@@ -18,7 +18,7 @@ speak the vllm_common vocabulary.
 import threading
 import time
 from dataclasses import dataclass, field
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
 from kv_cache_manager.py_connector.common.logger import logger
@@ -32,6 +32,7 @@ from kv_cache_manager.py_connector.common.tp_coordinator import (
 from kv_cache_manager.py_connector.vllm.config import TairKvCacheConnectorExtraConfig
 from kv_cache_manager.py_connector.vllm.location_query_manager import (
     LocationQueryManager,
+    manager_block_keys,
 )
 from kv_cache_manager.py_connector.vllm.metadata import (
     FinishRequest,
@@ -45,6 +46,7 @@ from kv_cache_manager.py_connector.vllm.vllm_common import (
     ALL_SPEC_GROUP,
     AttentionGroupMeta,
     GroupMeta,
+    PageGroupMeta,
     StateGroupMeta,
     build_spec_groups,
     spec_name,
@@ -61,6 +63,7 @@ if TYPE_CHECKING:
 class StatePage:
     block_id: int
     detached: bool
+    offered_epoch: int = 0
 
 
 @dataclass
@@ -99,6 +102,9 @@ class RequestLedger:
 class ConnectorScheduler:
     """State and hooks for the scheduler-role connector instance."""
 
+    _whole_page_mode = False
+    _whole_page_specs: frozenset[str] = frozenset()
+
     def __init__(
         self,
         extra_config: TairKvCacheConnectorExtraConfig,
@@ -111,11 +117,23 @@ class ConnectorScheduler:
     ) -> None:
         self._extra_config = extra_config
         self._group_metas = group_metas
+        self._whole_page_mode = any(
+            isinstance(meta, PageGroupMeta) for meta in group_metas
+        )
+        self._whole_page_specs = frozenset(
+            spec_name(rank, meta.group_idx, whole_page=True)
+            for rank in range(tp_size)
+            for meta in group_metas
+            if isinstance(meta, PageGroupMeta)
+        )
         self._num_groups = len(group_metas)
         self._state_group_idxs = [
             m.group_idx for m in group_metas if isinstance(m, StateGroupMeta)
         ]
         self._manager_block_size = manager_block_size
+        self._hybrid_explicit_block_keys = (
+            bool(self._state_group_idxs) and extra_config.hybrid_explicit_block_keys
+        )
         self._vllm_block_size = vllm_block_size
         self._tp_size = tp_size
         self._manager_client = manager_client
@@ -136,6 +154,9 @@ class ConnectorScheduler:
             extra_config.instance_id,
             extra_config.async_get_cache_location,
             extra_config.location_query_max_age_seconds,
+            explicit_key_block_size=manager_block_size
+            if self._hybrid_explicit_block_keys
+            else 0,
         )
 
         self._tracked: Dict[str, RequestLedger] = {}
@@ -212,6 +233,16 @@ class ConnectorScheduler:
         if released:
             self._kv_cache_manager.free_block_ids(released)
 
+    def _release_detached_offers(self, ledger: RequestLedger) -> None:
+        assert self._kv_cache_manager is not None
+        blocks = []
+        for pages in ledger.state_pages.values():
+            for boundary, page in list(pages.items()):
+                if page.detached:
+                    blocks.append(pages.pop(boundary).block_id)
+        if blocks:
+            self._kv_cache_manager.free_block_ids(blocks)
+
     def _prune_state_offers(
         self, ledger: RequestLedger, snapshot: Sequence[Sequence[int]]
     ) -> None:
@@ -220,9 +251,19 @@ class ConnectorScheduler:
         for gid, pages in ledger.state_pages.items():
             if not pages:
                 continue
-            live = set(snapshot[gid])
+            live = set(snapshot[gid]) if not self._whole_page_mode else set()
             for boundary, page in list(pages.items()):
-                if not page.detached and page.block_id not in live:
+                if page.detached:
+                    continue
+                if self._whole_page_mode:
+                    slot = boundary // self._manager_block_size - 1
+                    present = (
+                        slot < len(snapshot[gid])
+                        and snapshot[gid][slot] == page.block_id
+                    )
+                else:
+                    present = page.block_id in live
+                if not present:
                     released.append(pages.pop(boundary).block_id)
         if released:
             self._kv_cache_manager.free_block_ids(released)
@@ -262,7 +303,28 @@ class ConnectorScheduler:
                     continue
                 # The engine retains same-step hand-offs, including detached
                 # checkpoints. Pin before it can drop that reference.
-                pages[boundary] = StatePage(page, page not in snapshot[gid])
+                table = snapshot[gid]
+                detached = page not in table
+                if self._whole_page_mode:
+                    slot = boundary // self._manager_block_size - 1
+                    detached = slot >= len(table) or table[slot] != page
+                if self._whole_page_mode and detached:
+                    checkpoints = (
+                        getattr(scheduler_output, "mamba_prefill_checkpoints", None)
+                        or {}
+                    )
+                    checkpoint = checkpoints.get(gid, {}).get(req_id)
+                    if (
+                        checkpoint is None
+                        or checkpoint[1] != page
+                        or not 0
+                        < checkpoint[0]
+                        <= scheduler_output.num_scheduled_tokens.get(req_id, 0)
+                        or boundary
+                        != self._processed_tokens(ledger.vllm_request) + checkpoint[0]
+                    ):
+                        continue
+                pages[boundary] = StatePage(page, detached, self._epoch)
                 acquired.append(page)
                 if previous is not None:
                     replaced.append(previous.block_id)
@@ -336,6 +398,20 @@ class ConnectorScheduler:
     # ------------------------------------------------------------------ #
     # External matching
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _processed_tokens(request: "Request") -> int:
+        return request.num_computed_tokens - request.num_in_flight_tokens
+
+    @staticmethod
+    def _has_token_cache_key(request: "Request") -> bool:
+        # Token IDs omit alternate model context such as adapters and embeds.
+        return not (
+            getattr(request, "mm_features", None)
+            or getattr(request, "lora_request", None)
+            or getattr(request, "cache_salt", None)
+            or getattr(request, "prompt_embeds", None) is not None
+        )
+
     def _location_covers_states(self, location: dict) -> bool:
         """Does this published block carry every state group's spec for a rank?
 
@@ -344,9 +420,13 @@ class ConnectorScheduler:
         for the state groups. ``getCacheLocation`` reports the real coverage,
         which is what makes the sparsity visible here.
         """
-        names = {spec.get("name") for spec in location.get("location_specs", [])}
+        names = {
+            spec.get("name")
+            for spec in location.get("location_specs", [])
+            if not self._whole_page_mode or spec.get("uri")
+        }
         return all(
-            spec_name(rank, group_idx) in names
+            spec_name(rank, group_idx, whole_page=self._whole_page_mode) in names
             for rank in range(self._tp_size)
             for group_idx in self._state_group_idxs
         )
@@ -418,6 +498,12 @@ class ConnectorScheduler:
                 ledger.remote_matched_token_num = 0
             return 0, False
 
+        if self._whole_page_mode and (
+            num_computed_tokens % self._manager_block_size
+            or not self._has_token_cache_key(request)
+        ):
+            return 0, False
+
         computed_blocks = num_computed_tokens // self._manager_block_size
         need_load_locations = self._location_query_manager.get_locations_for_query(
             request, computed_blocks
@@ -480,6 +566,14 @@ class ConnectorScheduler:
         # the recurrent state: scan for the last one.
         keep = 0
         for i, location in enumerate(locations[:limit]):
+            if self._whole_page_mode:
+                available = {
+                    spec.get("name")
+                    for spec in location.get("location_specs", ())
+                    if spec.get("uri")
+                }
+                if not self._whole_page_specs <= available:
+                    break
             if self._location_covers_states(location):
                 keep = i + 1
         if keep < len(locations):
@@ -532,6 +626,13 @@ class ConnectorScheduler:
                 f"before this allocation"
             )
         locations, computed_blocks = consumed
+        if (
+            self._whole_page_mode
+            and num_external_tokens != len(locations) * self._manager_block_size
+        ):
+            raise RuntimeError(
+                f"req {req_id}: allocation disagrees with whole-page load plan"
+            )
         # Blocks were allocated for an external hit: the request is now
         # spending its external load (burns hybrid re-queries).
         self._load_attempted.add(req_id)
@@ -593,17 +694,23 @@ class ConnectorScheduler:
         settlement may retire a request within this step, so finishes flush
         last.
         """
-        meta = TairKvCacheConnectorMetadata(self._epoch)
+        meta = TairKvCacheConnectorMetadata(
+            self._epoch, no_forward=scheduler_output.total_num_scheduled_tokens == 0
+        )
         self._epoch += 1
 
         for req_id in getattr(scheduler_output, "preempted_req_ids", None) or ():
             ledger = self._tracked.get(req_id)
             if ledger is not None:
                 self._release_state_offers(ledger)
-        self._ingest_scheduled_reqs(scheduler_output)
+        if not self._whole_page_mode:
+            self._ingest_scheduled_reqs(scheduler_output)
         self._collect_load_instructions(meta)
         state_snapshots = self._record_state_offers(scheduler_output)
         self._dispatch_incremental_saves(scheduler_output, state_snapshots)
+        if self._whole_page_mode:
+            for req_id in state_snapshots:
+                self._release_detached_offers(self._tracked[req_id])
         self._collect_save_instructions(meta)
         self._collect_finish_instructions(meta)
         return meta
@@ -696,21 +803,43 @@ class ConnectorScheduler:
         scheduler_output: "SchedulerOutput",
         state_snapshots: Dict[str, Sequence[Sequence[int]]],
     ) -> None:
-        """Start async StartWriteCache calls for requests whose computed
-        prefix crossed a manager-block boundary since the last step.
-
-        This stage only acquires write locations (the HTTP call resolves tens
-        of ms later, off the scheduler thread); the data itself moves later,
-        gathered by the worker out of HBM. The session the http thread
-        produces surfaces in _collect_save_instructions on a later step.
-        """
+        """Acquire write locations, with same-step hand-off for whole pages."""
+        same_step_writes: List[Future[None]] = []
         for req_id, ledger in self._tracked.items():
             if ledger.load_pending or ledger.need_report_after_saving_finished:
                 continue
             snapshot = state_snapshots.get(req_id)
             mbs = self._manager_block_size
-            token_count = len(ledger.vllm_request.all_token_ids)
-            if self._state_group_idxs and self._kv_cache_manager is not None:
+            request = ledger.vllm_request
+            token_count = len(request.all_token_ids)
+            if self._whole_page_mode:
+                if self._kv_cache_manager is None or not self._has_token_cache_key(
+                    request
+                ):
+                    continue
+                processed = self._processed_tokens(request)
+                scheduled_end = processed + scheduler_output.num_scheduled_tokens.get(
+                    req_id, 0
+                )
+                # This step's offers name states that will exist before the
+                # worker stages the save, including states in the live table.
+                safe_tokens = max(
+                    processed,
+                    max(
+                        (
+                            boundary
+                            for pages in ledger.state_pages.values()
+                            for boundary, page in pages.items()
+                            if page.offered_epoch == self._epoch
+                            and boundary <= scheduled_end
+                        ),
+                        default=0,
+                    ),
+                )
+                token_count = min(token_count, safe_tokens)
+            if (
+                self._state_group_idxs or self._whole_page_mode
+            ) and self._kv_cache_manager is not None:
                 # The resolver walks the live page tables. Most decode steps
                 # have no new saveable boundary, so keep that walk off their path.
                 if (
@@ -750,7 +879,7 @@ class ConnectorScheduler:
                 mask = self._state_complete_mask(ledger, range(target_save_num))
                 tables = None
                 pin_id = None
-                if self._state_group_idxs:
+                if self._state_group_idxs or self._whole_page_mode:
                     if snapshot is None or self._kv_cache_manager is None:
                         # An engine without pin support can still publish attention.
                         # Never hand its unpinned recurrent pages to an async job.
@@ -760,19 +889,21 @@ class ConnectorScheduler:
                     )
                     if self._kv_cache_manager is not None:
                         pin_id = self._pin_save_blocks(tables, target_save_num)
+                args = (
+                    req_id,
+                    request.all_token_ids[: target_save_num * mbs],
+                    target_save_num,
+                    mask,
+                    tables,
+                    pin_id,
+                    self._epoch,
+                )
                 try:
-                    self._http_executor.submit(
-                        self.start_save_kvcache_async,
-                        req_id,
-                        ledger.vllm_request.all_token_ids[  # ty: ignore[invalid-argument-type]
-                            : target_save_num * self._manager_block_size
-                        ],
-                        target_save_num,
-                        mask,
-                        tables,
-                        pin_id,
-                        self._epoch,
+                    write = self._http_executor.submit(
+                        self.start_save_kvcache_async, *args
                     )
+                    if self._whole_page_mode:
+                        same_step_writes.append(write)
                 except RuntimeError:
                     self._release_save_pin(pin_id)
                     raise
@@ -781,6 +912,12 @@ class ConnectorScheduler:
                     # From now on the save job owns the exact source pages.
                     self._release_state_offers(ledger, target_save_num * mbs)
             ledger.has_saved_block_num = target_save_num
+
+        # Keep admission on the bounded write executor. All requests can
+        # acquire locations concurrently, but the producing step needs its
+        # metadata before its sources can be staged.
+        for write in same_step_writes:
+            write.result()
 
     def _collect_load_instructions(self, meta: TairKvCacheConnectorMetadata) -> None:
         """Hand the worker the loads whose blocks were allocated.
@@ -836,13 +973,14 @@ class ConnectorScheduler:
             meta.add_finish_request(finish_req)
         self._waiting_to_finish_requests = []
 
-    def _retire_request(self, req_id: str) -> None:
+    def _retire_request(self, req_id: str, *, notify_worker: bool = True) -> None:
         """The request's save obligations are settled: tell the worker to drop
         its bookkeeping and stop tracking the request ourselves."""
         ledger = self._tracked.pop(req_id)
-        self._waiting_to_finish_requests.append(
-            FinishRequest(req_id, ledger.receive_owns_retirement)
-        )
+        if notify_worker:
+            self._waiting_to_finish_requests.append(
+                FinishRequest(req_id, ledger.receive_owns_retirement)
+            )
         self._load_failed.discard(req_id)
         self._load_attempted.discard(req_id)
         self._location_query_manager.invalidate(req_id)
@@ -850,7 +988,7 @@ class ConnectorScheduler:
     def start_save_kvcache_async(
         self,
         req_id: str,
-        token_ids: List[int],
+        token_ids: Sequence[int],
         target_save_num: int,
         state_complete_mask: List[bool],
         block_tables: Optional[List[List[int]]] = None,
@@ -869,8 +1007,6 @@ class ConnectorScheduler:
         request = {
             "trace_id": "%s_%d" % (req_id, self._epoch if epoch is None else epoch),
             "instance_id": self._extra_config.instance_id,
-            "block_keys": [],
-            "token_ids": token_ids,
             "write_timeout_seconds": self._extra_config.write_timeout_seconds,
         }
         if self._state_group_idxs:
@@ -892,6 +1028,18 @@ class ConnectorScheduler:
         write_session_id = None
         handed_off = False
         try:
+            if self._hybrid_explicit_block_keys:
+                keys = manager_block_keys(token_ids, self._manager_block_size)
+                if not keys or len(keys) != target_save_num:
+                    raise ValueError(
+                        "hybrid write key count disagrees with the save window"
+                    )
+                request["block_keys"] = keys
+            else:
+                request["block_keys"] = []
+                request["token_ids"] = (
+                    token_ids if isinstance(token_ids, list) else list(token_ids)
+                )
             response = self._manager_client.start_write_cache(request)
             write_session_id = response["write_session_id"]
             locations = response["locations"]
@@ -1021,6 +1169,13 @@ class ConnectorScheduler:
 
         ledger.receive_owns_retirement = ledger.load_pending
         self._release_state_offers(ledger)
+        if (
+            self._whole_page_mode
+            and not ledger.load_pending
+            and ledger.scheduled_saving_count == 0
+        ):
+            self._retire_request(req_id, notify_worker=False)
+            return False, extra_info
         if ledger.scheduled_saving_count == ledger.sent_saving_count:
             self._retire_request(req_id)
             return True, extra_info

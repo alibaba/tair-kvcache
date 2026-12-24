@@ -4,7 +4,7 @@ Field defaults double as the documentation of every knob; unknown keys are
 rejected (typos in extra_config fail at startup instead of silently
 defaulting)."""
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 from pydantic import BaseModel, Field
 
@@ -13,8 +13,6 @@ class TairKvCacheConnectorExtraConfig(BaseModel):
     # --- Identity / registration ---
     manager_uri: str
     coordinator_base_port: int = Field(ge=1, le=65535)
-    # Peer retirement endpoint. Defaults to the port after the event port.
-    coordinator_query_port: Optional[int] = Field(default=None, ge=1, le=65535)
     instance_group: str
     instance_id: str
     # Manager block size override; 0 keeps the vLLM scheduler block size.
@@ -71,8 +69,11 @@ class TairKvCacheConnectorExtraConfig(BaseModel):
 
     # --- Manager queries ---
     async_get_cache_location: bool = True
+    # For managers that validate group counts before deriving keys from tokens.
+    hybrid_explicit_block_keys: bool = False
     # How long a cached GetCacheLocation answer may be served, measured
-    # from query issue; an older hit is a miss and re-fetched. Keep this
+    # from RPC start. Async queries retry expired hits up to three times
+    # per key. Expired inline responses fall back immediately. Keep this
     # plus one scheduling step plus the load transfer duration under the
     # manager's delay_before_delete_ms -- the reclaimer may delete the
     # pointed-to blocks that late.

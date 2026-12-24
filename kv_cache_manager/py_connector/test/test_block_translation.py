@@ -8,12 +8,16 @@ brute-force reference implementation, token by token.
 """
 
 import unittest
+from dataclasses import replace
 from typing import Any, Dict
+from unittest.mock import MagicMock
 
 from kv_cache_manager.py_connector.test.vllm_stubs import make_connector
 from kv_cache_manager.py_connector.vllm.transfer_types import (
     AttentionTransferGroup,
+    KVCacheInfo,
     KVLayout,
+    PageTransferGroup,
     StateTransferGroup,
 )
 
@@ -166,6 +170,55 @@ class TestStateBlockIds(unittest.TestCase):
         group = _make_group(group_bs=16, is_attention=False)
         self.assertEqual(conn._state_block_ids(group, [0, 1], [7, 3]), [7, 3])
         self.assertEqual(conn._state_block_ids(group, [2], [7, 3]), [0])
+
+
+class TestWholePagePlans(unittest.TestCase):
+    def test_rejects_invalid_prefix_rows_and_requires_state_only_at_tip(self):
+        worker = make_connector(manager_block_size=16)
+        worker._whole_page_mode = True
+        page_group = PageTransferGroup(0, "attn", ["qsa"], 16, 20, 1)
+        state_group = replace(
+            _make_group(16, is_attention=False), group_idx=2, spec_name="state"
+        )
+        worker._kvcache_info = KVCacheInfo(
+            tp_rank=0,
+            world_size=1,
+            groups=[page_group, state_group],
+            device=MagicMock(),
+            dtype=MagicMock(),
+        )
+        locations = [
+            {"location_specs": [{"name": "attn", "uri": "first"}]},
+            {
+                "location_specs": [
+                    {"name": "attn", "uri": "second"},
+                    {"name": "state", "uri": "state-tip"},
+                ]
+            },
+        ]
+        plan = worker._plan_group_transfers(
+            locations, [0, 1], [[10, 11], [], [0, 21]], require_state_tip=True
+        )
+        assert plan is not None
+        self.assertEqual([group.block_ids for group in plan], [[10, 11], [0, 21]])
+        for tables in (
+            [[10, 11]],
+            [[10], [], [0, 21]],
+            [[10, 0], [], [0, 21]],
+            [[10, 11], [], [0, 0]],
+        ):
+            with self.subTest(tables=tables):
+                self.assertIsNone(
+                    worker._plan_group_transfers(
+                        locations, [0, 1], tables, require_state_tip=True
+                    )
+                )
+        del locations[1]["location_specs"][0]["uri"]
+        self.assertIsNone(
+            worker._plan_group_transfers(
+                locations, [0, 1], [[10, 11], [], [0, 21]], require_state_tip=True
+            )
+        )
 
 
 if __name__ == "__main__":

@@ -9,6 +9,15 @@ Python-side connectors between serving engines and KVCM:
 - `kernel/` — Triton gather/scatter kernels
 - `test/` — pure-logic unit tests (no GPU / vLLM / pybind needed)
 
+## Supported vLLM versions
+
+The main branch tracks upstream releases and currently targets vLLM `0.35.0`.
+Hybrid offload requires a release with `bind_kv_cache_manager`,
+`get_transfer_results` and the boundary state hand-off. Compatibility with
+older versions such as `0.23` and `0.26` is not guaranteed. Nightly-only
+changes live on `feat/vllm-nightly-qwen4` and will be proposed for main
+after the corresponding upstream release.
+
 ## vLLM state pages and TP coordination
 
 Hybrid state publication requires the engine's boundary-state hand-off, cache
@@ -19,11 +28,10 @@ Engines without those APIs publish attention pages only, so the entries cannot
 end a hybrid cache hit. Engines with request-level receive failures report a
 failed hybrid prefix as a request instead of sending group-local block IDs.
 
-Reserve `coordinator_base_port` for transfer events and `coordinator_query_port`
-for TP retirement acknowledgments. The latter defaults to the next port. The
-rank-0 worker verifies both bindings at startup. Only rank 0 reports retirement
-to vLLM. Peer workers acknowledge their own retirements even when no new engine
-step arrives.
+Reserve one TCP port, `coordinator_base_port`, on rank 0. Each rank uses the
+block tables in its transfer instructions and sends completion events to that
+port. Rank 0 waits for all ranks before reporting completion to vLLM. Remove
+`coordinator_query_port` from configurations based on earlier PR revisions.
 
 ## Static checks (ruff + ty)
 
