@@ -294,9 +294,28 @@ namespace {
 // that the destructor was entered and release it afterwards, so a regression fails
 // the test instead of hanging the suite.
 struct DestroyGate {
+    DestroyGate() { release = release_prom.get_future().share(); }
+    void Release() {
+        if (!released.exchange(true)) {
+            release_prom.set_value();
+        }
+    }
+
+    // Declare as the last local in a test. It releases the gate before any async future
+    // is destroyed, so an assertion failure or a throw cannot leave a task waiting on an
+    // unreleased promise while std::async's future destructor joins it.
+    struct Guard {
+        std::shared_ptr<DestroyGate> gate;
+        ~Guard() { gate->Release(); }
+    };
+
     std::promise<void> entered;
     std::shared_future<void> release;
     std::atomic<int> destroyed{0};
+
+private:
+    std::promise<void> release_prom;
+    std::atomic<bool> released{false};
 };
 
 class BlockingDestroyBackend : public DummyBackend {
@@ -317,9 +336,7 @@ private:
 
 TEST_F(AdminServiceRemoveStorageTest, RemoveStorageReleasesLifecycleGuardsBeforeBackendDestruction) {
     SeedStorage("wedged_store");
-    std::promise<void> release_prom;
     auto gate = std::make_shared<DestroyGate>();
-    gate->release = release_prom.get_future().share();
     registry_manager_->data_storage_manager()->storage_map_["wedged_store"] =
         std::make_shared<BlockingDestroyBackend>(metrics_registry_, gate);
 
@@ -333,7 +350,7 @@ TEST_F(AdminServiceRemoveStorageTest, RemoveStorageReleasesLifecycleGuardsBefore
         return response.header().status().code();
     });
     if (entered.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-        release_prom.set_value();
+        gate->Release();
         removal.wait();
         FAIL() << "backend destructor was never entered";
     }
@@ -346,16 +363,14 @@ TEST_F(AdminServiceRemoveStorageTest, RemoveStorageReleasesLifecycleGuardsBefore
         std::unique_lock<std::shared_mutex> lifecycle_guard(lifecycle->mut_);
         return admin_service_->active_leader_only_request_count_.load();
     });
+    DestroyGate::Guard guard{gate};
     if (probe.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
-        release_prom.set_value();
-        probe.wait();
-        removal.wait();
         FAIL() << "storage lifecycle guards held while a backend destructor was wedged";
     }
     EXPECT_EQ(0, probe.get());
     EXPECT_EQ(0, gate->destroyed.load());
 
-    release_prom.set_value();
+    gate->Release();
     EXPECT_EQ(proto::admin::OK, removal.get());
     EXPECT_EQ(1, gate->destroyed.load());
     EXPECT_EQ(nullptr, registry_manager_->data_storage_manager()->GetDataStorageBackend("wedged_store"));

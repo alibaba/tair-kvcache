@@ -1040,9 +1040,28 @@ namespace {
 // that the destructor was entered and release it afterwards, so a regression fails
 // the test instead of hanging the suite.
 struct DestroyGate {
+    DestroyGate() { release = release_prom.get_future().share(); }
+    void Release() {
+        if (!released.exchange(true)) {
+            release_prom.set_value();
+        }
+    }
+
+    // Declare as the last local in a test. It releases the gate before any async future
+    // is destroyed, so an assertion failure or a throw cannot leave a task waiting on an
+    // unreleased promise while std::async's future destructor joins it.
+    struct Guard {
+        std::shared_ptr<DestroyGate> gate;
+        ~Guard() { gate->Release(); }
+    };
+
     std::promise<void> entered;
     std::shared_future<void> release;
     std::atomic<int> destroyed{0};
+
+private:
+    std::promise<void> release_prom;
+    std::atomic<bool> released{false};
 };
 
 class BlockingDestroyBackend : public DummyBackend {
@@ -1067,16 +1086,14 @@ TEST_F(RegistryManagerLocalBackendTest, DoCleanupDestroysBackendOutsideRegistryL
     CreateInstanceGroup("group1");
     AddNfsStorage("retiring", 1);
 
-    std::promise<void> release_prom;
     auto gate = std::make_shared<DestroyGate>();
-    gate->release = release_prom.get_future().share();
     registry_manager_->data_storage_manager()->storage_map_["retiring"] =
         std::make_shared<BlockingDestroyBackend>(metrics_registry_, gate);
 
     auto entered = gate->entered.get_future();
     auto cleanup = std::async(std::launch::async, [&] { return registry_manager_->DoCleanup(); });
     if (entered.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-        release_prom.set_value();
+        gate->Release();
         cleanup.wait();
         FAIL() << "backend destructor was never entered";
     }
@@ -1085,16 +1102,14 @@ TEST_F(RegistryManagerLocalBackendTest, DoCleanupDestroysBackendOutsideRegistryL
     // keep them waiting.
     auto probe = std::async(std::launch::async,
                             [&] { return registry_manager_->GetInstanceGroup(request_context_.get(), "group1"); });
+    DestroyGate::Guard guard{gate};
     if (probe.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
-        release_prom.set_value();
-        probe.wait();
-        cleanup.wait();
         FAIL() << "registry read blocked while a backend destructor was wedged";
     }
     probe.get();
     EXPECT_EQ(0, gate->destroyed.load());
 
-    release_prom.set_value();
+    gate->Release();
     EXPECT_EQ(EC_OK, cleanup.get());
     EXPECT_EQ(1, gate->destroyed.load());
     EXPECT_EQ(nullptr, registry_manager_->GetInstanceGroupConfig("group1"));
@@ -1106,9 +1121,7 @@ TEST_F(RegistryManagerLocalBackendTest, UpdateStorageDestroysReplacedBackendOuts
     CreateInstanceGroup("group1");
     AddNfsStorage("replaced", 1);
 
-    std::promise<void> release_prom;
     auto gate = std::make_shared<DestroyGate>();
-    gate->release = release_prom.get_future().share();
     registry_manager_->data_storage_manager()->storage_map_["replaced"] =
         std::make_shared<BlockingDestroyBackend>(metrics_registry_, gate);
 
@@ -1120,7 +1133,7 @@ TEST_F(RegistryManagerLocalBackendTest, UpdateStorageDestroysReplacedBackendOuts
         return registry_manager_->UpdateStorage(request_context_.get(), config, /*force_update=*/false);
     });
     if (entered.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-        release_prom.set_value();
+        gate->Release();
         update.wait();
         FAIL() << "backend destructor was never entered";
     }
@@ -1129,16 +1142,14 @@ TEST_F(RegistryManagerLocalBackendTest, UpdateStorageDestroysReplacedBackendOuts
     // unrelated registry read must succeed while the old backend is still tearing down.
     auto probe = std::async(std::launch::async,
                             [&] { return registry_manager_->GetInstanceGroup(request_context_.get(), "group1"); });
+    DestroyGate::Guard guard{gate};
     if (probe.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
-        release_prom.set_value();
-        probe.wait();
-        update.wait();
         FAIL() << "registry read blocked while a replaced backend destructor was wedged";
     }
     EXPECT_EQ(EC_OK, probe.get().first);
     EXPECT_EQ(0, gate->destroyed.load());
 
-    release_prom.set_value();
+    gate->Release();
     EXPECT_EQ(EC_OK, update.get());
     EXPECT_EQ(1, gate->destroyed.load());
     EXPECT_NE(nullptr, registry_manager_->data_storage_manager()->GetDataStorageBackend("replaced"));

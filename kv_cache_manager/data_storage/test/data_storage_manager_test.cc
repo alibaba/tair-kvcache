@@ -753,9 +753,28 @@ namespace {
 // that the destructor was entered and release it afterwards, so a regression fails
 // the test instead of hanging the suite.
 struct DestroyGate {
+    DestroyGate() { release = release_prom.get_future().share(); }
+    void Release() {
+        if (!released.exchange(true)) {
+            release_prom.set_value();
+        }
+    }
+
+    // Declare as the last local in a test. It releases the gate before any async future
+    // is destroyed, so an assertion failure or a throw cannot leave a task waiting on an
+    // unreleased promise while std::async's future destructor joins it.
+    struct Guard {
+        std::shared_ptr<DestroyGate> gate;
+        ~Guard() { gate->Release(); }
+    };
+
     std::promise<void> entered;
     std::shared_future<void> release;
     std::atomic<int> destroyed{0};
+
+private:
+    std::promise<void> release_prom;
+    std::atomic<bool> released{false};
 };
 
 class BlockingDestroyBackend : public DummyBackend {
@@ -771,12 +790,6 @@ public:
 private:
     std::shared_ptr<DestroyGate> gate_;
 };
-
-std::shared_ptr<DestroyGate> MakeDestroyGate(std::promise<void> &release_prom) {
-    auto gate = std::make_shared<DestroyGate>();
-    gate->release = release_prom.get_future().share();
-    return gate;
-}
 
 std::shared_ptr<DataStorageBackend> MakeLiveNfsBackend(const std::shared_ptr<MetricsRegistry> &metrics,
                                                        const std::string &name) {
@@ -814,15 +827,14 @@ TEST_F(DataStorageManagerTest, RegisterStorageHandsFailedOpenBackendToRetiredSin
 
 TEST_F(DataStorageManagerTest, UnRegisterStorageDestroysBackendOutsideStorageLock) {
     DataStorageManager manager(metrics_registry_);
-    std::promise<void> release_prom;
-    auto gate = MakeDestroyGate(release_prom);
+    auto gate = std::make_shared<DestroyGate>();
     manager.storage_map_["retiring"] = std::make_shared<BlockingDestroyBackend>(metrics_registry_, gate);
     manager.storage_map_["live"] = MakeLiveNfsBackend(metrics_registry_, "live");
 
     auto entered = gate->entered.get_future();
     auto unregister = std::async(std::launch::async, [&] { return manager.UnRegisterStorage("retiring"); });
     if (entered.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-        release_prom.set_value();
+        gate->Release();
         unregister.wait();
         FAIL() << "backend destructor was never entered";
     }
@@ -835,10 +847,8 @@ TEST_F(DataStorageManagerTest, UnRegisterStorageDestroysBackendOutsideStorageLoc
         const auto uris = manager.Create(&context, "live", {"key"}, 128, [] {});
         return std::make_pair(backend != nullptr, uris);
     });
+    DestroyGate::Guard guard{gate};
     if (probe.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
-        release_prom.set_value();
-        probe.wait();
-        unregister.wait();
         FAIL() << "business read blocked while a backend destructor was wedged";
     }
     const auto probed = probe.get();
@@ -848,22 +858,21 @@ TEST_F(DataStorageManagerTest, UnRegisterStorageDestroysBackendOutsideStorageLoc
     EXPECT_EQ(nullptr, manager.GetDataStorageBackend("retiring"));
     EXPECT_EQ(0, gate->destroyed.load());
 
-    release_prom.set_value();
+    gate->Release();
     EXPECT_EQ(EC_OK, unregister.get());
     EXPECT_EQ(1, gate->destroyed.load());
 }
 
 TEST_F(DataStorageManagerTest, DoCleanupDestroysBackendsOutsideStorageLock) {
     DataStorageManager manager(metrics_registry_);
-    std::promise<void> release_prom;
-    auto gate = MakeDestroyGate(release_prom);
+    auto gate = std::make_shared<DestroyGate>();
     manager.storage_map_["retiring"] = std::make_shared<BlockingDestroyBackend>(metrics_registry_, gate);
     manager.storage_map_["live"] = MakeLiveNfsBackend(metrics_registry_, "live");
 
     auto entered = gate->entered.get_future();
     auto cleanup = std::async(std::launch::async, [&] { return manager.DoCleanup(); });
     if (entered.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-        release_prom.set_value();
+        gate->Release();
         cleanup.wait();
         FAIL() << "backend destructor was never entered";
     }
@@ -871,16 +880,14 @@ TEST_F(DataStorageManagerTest, DoCleanupDestroysBackendsOutsideStorageLock) {
     // Cleanup unloads every entry before any destructor runs, so reads observe an
     // empty map. They must observe it promptly rather than wait on the storage lock.
     auto probe = std::async(std::launch::async, [&] { return manager.GetAllStorageNames(); });
+    DestroyGate::Guard guard{gate};
     if (probe.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
-        release_prom.set_value();
-        probe.wait();
-        cleanup.wait();
         FAIL() << "storage read blocked while a backend destructor was wedged";
     }
     EXPECT_TRUE(probe.get().empty());
     EXPECT_EQ(0, gate->destroyed.load());
 
-    release_prom.set_value();
+    gate->Release();
     EXPECT_EQ(EC_OK, cleanup.get());
     EXPECT_EQ(1, gate->destroyed.load());
 }

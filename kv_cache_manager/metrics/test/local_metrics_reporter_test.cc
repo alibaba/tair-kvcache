@@ -1263,9 +1263,28 @@ namespace {
 // that the destructor was entered and release it afterwards, so a regression fails
 // the test instead of hanging the suite.
 struct DestroyGate {
+    DestroyGate() { release = release_prom.get_future().share(); }
+    void Release() {
+        if (!released.exchange(true)) {
+            release_prom.set_value();
+        }
+    }
+
+    // Declare as the last local in a test. It releases the gate before any async future
+    // is destroyed, so an assertion failure or a throw cannot leave a task waiting on an
+    // unreleased promise while std::async's future destructor joins it.
+    struct Guard {
+        std::shared_ptr<DestroyGate> gate;
+        ~Guard() { gate->Release(); }
+    };
+
     std::promise<void> entered;
     std::shared_future<void> release;
     std::atomic<int> destroyed{0};
+
+private:
+    std::promise<void> release_prom;
+    std::atomic<bool> released{false};
 };
 
 // Drops the map's reference during its own usage observation, so the reporter's
@@ -1298,9 +1317,7 @@ private:
 } // namespace
 
 TEST_F(LocalMetricsReporterTest, ReportIntervalReleasesLifecycleLockBeforeBackendDestruction) {
-    std::promise<void> release_prom;
     auto gate = std::make_shared<DestroyGate>();
-    gate->release = release_prom.get_future().share();
     auto manager = std::make_shared<DataStorageManager>(metrics_registry_);
     registry_manager_->data_storage_manager_ = manager;
     auto backend = std::make_shared<SelfErasingBlockingBackend>(metrics_registry_, gate);
@@ -1314,7 +1331,7 @@ TEST_F(LocalMetricsReporterTest, ReportIntervalReleasesLifecycleLockBeforeBacken
     auto entered = gate->entered.get_future();
     auto tick = std::async(std::launch::async, [&] { reporter_->ReportInterval(); });
     if (entered.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-        release_prom.set_value();
+        gate->Release();
         tick.wait();
         FAIL() << "backend destructor was never entered";
     }
@@ -1325,16 +1342,14 @@ TEST_F(LocalMetricsReporterTest, ReportIntervalReleasesLifecycleLockBeforeBacken
         std::unique_lock<std::shared_mutex> guard(cache_manager_->metrics_lifecycle()->mut_);
         return true;
     });
+    DestroyGate::Guard destroy_guard{gate};
     if (probe.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
-        release_prom.set_value();
-        probe.wait();
-        tick.wait();
         FAIL() << "metrics lifecycle lock held while a backend destructor was wedged";
     }
     EXPECT_TRUE(probe.get());
     EXPECT_EQ(0, gate->destroyed.load());
 
-    release_prom.set_value();
+    gate->Release();
     tick.wait();
     EXPECT_EQ(1, gate->destroyed.load());
 }
