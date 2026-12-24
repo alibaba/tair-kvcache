@@ -310,16 +310,39 @@ MakePrecheckedWriteLocDataExistFunc(const CheckLocDataExistFunc &event_check_loc
 std::vector<std::string>
 FilterConfirmedMissingPruneIds(const CacheLocationMap &location_map,
                                const std::vector<std::string> &unavailable_loc_ids,
-                               const MetaSearcher::StorageLocationExistResult &storage_exist_result) {
-    if (unavailable_loc_ids.empty() || storage_exist_result.unknown.empty()) {
+                               const MetaSearcher::StorageLocationExistResult &storage_exist_result,
+                               std::vector<std::string> *out_values = nullptr) {
+    if (unavailable_loc_ids.empty()) {
+        return unavailable_loc_ids;
+    }
+    // prune 必须携带探测时的 location 快照作为删除期望值。排空复制会就地改写源
+    // （只换 URI，id 与 create_time 不变），无期望值的 prune 会让持有旧快照的写请求
+    // 删掉已采纳新地址的整行并释放活 GA。序列化只发生在即将被 prune 的 location 上。
+    const auto snapshot_of = [&location_map](const std::string &loc_id) {
+        const auto it = location_map.find(loc_id);
+        return it != location_map.end() && it->second ? it->second->ToJsonString() : std::string();
+    };
+    if (storage_exist_result.unknown.empty()) {
+        if (out_values != nullptr) {
+            out_values->reserve(unavailable_loc_ids.size());
+            for (const auto &loc_id : unavailable_loc_ids) {
+                out_values->push_back(snapshot_of(loc_id));
+            }
+        }
         return unavailable_loc_ids;
     }
     std::vector<std::string> confirmed;
     confirmed.reserve(unavailable_loc_ids.size());
-    for (const std::string &loc_id : unavailable_loc_ids) {
-        const CacheLocationMap::const_iterator it = location_map.find(loc_id);
+    if (out_values != nullptr) {
+        out_values->reserve(unavailable_loc_ids.size());
+    }
+    for (const auto &loc_id : unavailable_loc_ids) {
+        const auto it = location_map.find(loc_id);
         if (it != location_map.end() && it->second && storage_exist_result.IsMissing(it->second.get())) {
             confirmed.push_back(loc_id);
+            if (out_values != nullptr) {
+                out_values->push_back(it->second->ToJsonString());
+            }
         }
     }
     return confirmed;
@@ -2827,6 +2850,7 @@ ErrorCode CacheManager::FilterWriteCache(RequestContext *request_context,
     const auto submit_del_req = GetSubmitDelReqFunc(instance_id);
     KeyVector prune_keys;
     std::vector<std::vector<std::string>> prune_loc_ids_vec;
+    std::vector<std::vector<std::string>> prune_loc_values_vec;
 
     // Resolve instance_info for spec-group-aware filtering and full-block tiered target checks.
     // When location_spec_group_names is provided, we check per-spec-group
@@ -2890,10 +2914,12 @@ ErrorCode CacheManager::FilterWriteCache(RequestContext *request_context,
     for (size_t i = 0; i < location_maps.size(); ++i) {
         std::vector<std::string> unavailable_loc_ids;
         skip_write_flags[i] = existsForWrite(i, location_maps[i], unavailable_loc_ids);
-        std::vector<std::string> confirmed_prune_loc_ids =
-            FilterConfirmedMissingPruneIds(location_maps[i], unavailable_loc_ids, storage_exist_result);
+        std::vector<std::string> confirmed_prune_values;
+        auto confirmed_prune_loc_ids = FilterConfirmedMissingPruneIds(
+            location_maps[i], unavailable_loc_ids, storage_exist_result, &confirmed_prune_values);
         if (!confirmed_prune_loc_ids.empty()) {
             prune_keys.emplace_back(keys[i]);
+            prune_loc_values_vec.emplace_back(std::move(confirmed_prune_values));
             prune_loc_ids_vec.emplace_back(std::move(confirmed_prune_loc_ids));
         }
         if (!tiered_target_per_key[i].empty()) {
@@ -2913,7 +2939,7 @@ ErrorCode CacheManager::FilterWriteCache(RequestContext *request_context,
         refresh->Collect(keys, location_maps);
     }
     if (!prune_keys.empty() && submit_del_req) {
-        submit_del_req(prune_keys, prune_loc_ids_vec, {}, false);
+        submit_del_req(prune_keys, prune_loc_ids_vec, prune_loc_values_vec, false);
     }
 
     // Find the first write and check whether all blocks that need writing form a suffix.
@@ -2991,6 +3017,7 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
     const auto submit_del_req = GetSubmitDelReqFunc(instance_id);
     KeyVector prune_keys;
     std::vector<std::vector<std::string>> prune_loc_ids_vec;
+    std::vector<std::vector<std::string>> prune_loc_values_vec;
 
     // Fetched unconditionally: tiered_migration_enabled depends on instance_info (see FilterWriteCache above).
     std::shared_ptr<const InstanceInfo> instance_info =
@@ -3097,10 +3124,12 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
     for (size_t i = 0; i < location_maps.size(); ++i) {
         std::vector<std::string> unavailable_loc_ids;
         skip_write_flags[i] = existsForWrite(i, location_maps[i], unavailable_loc_ids);
-        std::vector<std::string> confirmed_prune_loc_ids =
-            FilterConfirmedMissingPruneIds(location_maps[i], unavailable_loc_ids, storage_exist_result);
+        std::vector<std::string> confirmed_prune_values;
+        auto confirmed_prune_loc_ids = FilterConfirmedMissingPruneIds(
+            location_maps[i], unavailable_loc_ids, storage_exist_result, &confirmed_prune_values);
         if (!confirmed_prune_loc_ids.empty()) {
             prune_keys.emplace_back(keys[i]);
+            prune_loc_values_vec.emplace_back(std::move(confirmed_prune_values));
             prune_loc_ids_vec.emplace_back(std::move(confirmed_prune_loc_ids));
         }
         if (!tiered_target_per_key[i].empty()) {
@@ -3134,7 +3163,7 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
         refresh->Collect(keys, location_maps);
     }
     if (!prune_keys.empty() && submit_del_req) {
-        submit_del_req(prune_keys, prune_loc_ids_vec, {}, false);
+        submit_del_req(prune_keys, prune_loc_ids_vec, prune_loc_values_vec, false);
     }
 
     size_t first_write_idx = location_maps.size();
@@ -6648,6 +6677,11 @@ SubmitDelReqFunc CacheManager::GetSubmitDelReqFunc(const std::string &instance_i
         request.location_ids = loc_ids;
         request.expected_location_values = expected_location_values;
         request.metadata_only = metadata_only;
+        // prune 的目标都是早已建立的行，按权威（持久）视图筛选。期望值快照取自服务读用的
+        // 热视图，而热镜像在主写失败时会被跳过、落后于持久视图；若按热视图比对，陈旧快照
+        // 会与陈旧热行完全一致而通过校验，CAS 又把热行内容写回持久视图，覆盖掉已采纳新
+        // 地址的源行并释放活 GA。按权威视图比对即可让这种陈旧 prune 被拒绝。
+        request.authoritative_read = true;
         if (reclaimer_task_supervisor_) {
             reclaimer_task_supervisor_->Submit(instance_id, std::move(request));
             KVCM_LOG_DEBUG("meta data del request submitted to reclaimer supervisor");

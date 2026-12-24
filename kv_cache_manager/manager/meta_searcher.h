@@ -322,32 +322,53 @@ public:
                                const CacheLocationVector &locations,
                                std::vector<AddLocationResult> &out_results,
                                const LocationIdVector &metadata_source_ids = {});
-    struct PromoteReplicaTask {
-        std::string dst_location_id;
+    struct AdoptReplicaTask {
         std::string src_location_id;
+        std::string dst_location_id;
         int64_t src_create_time = 0;
-        // 已搬迁的 spec，身份是 (name_id, uri) 二元组而非仅名称：源上同名但 URI 已变的
-        // spec 不是本次搬走的那一份，不能摘掉。
+        // 待交换的 spec，身份是 (name_id, uri) 二元组：uri 必须是源当前持有的旧地址。
+        // 源上同名但 URI 已变的 spec 不是本次搬走的那一份，不能换。
         std::vector<LocationSpec> moved_specs;
     };
-    struct PromoteReplicaResult {
-        // EC_OK：写入已确认。EC_TIMEOUT：modifier 已接受但发布未确认，写入可能已落地，
-        // 调用方必须保留副本。其他取值：写入未落地，可安全删除副本。
+    struct AdoptReplicaResult {
         ErrorCode ec = EC_UNKNOWN;
-        // 源的全部 spec 都已搬走，源保持原样不动：副本已覆盖整个 block，源随后由
-        // prune/reclaim 收敛。调用方据此保持去重键粘性——源仍指向排空节点。
-        bool source_superseded = false;
-        // 本次写入之后源持有的 spec 数。被完全取代时源尚未删除，故仍为原数量。
+        // modifier 是否产出过写入 payload。写结果不确定（EC_ERROR/EC_TIMEOUT/EC_IO_ERROR）
+        // 时该标记仍然保留：交换可能已落地，调用方绝不能据此走「未生效」的物理清理路径。
+        bool modifier_applied = false;
+        // 实际换入新地址的 spec 数。重放时为 0 且 already_adopted 为真。
+        size_t rewritten_spec_count = 0;
+        // 写入后源持有的 spec 总数。交换不改变分片个数。
         size_t source_spec_count = 0;
+        // 源已持有目标的新地址，本次未写入任何内容。
+        bool already_adopted = false;
+        // 换入源的新 spec（name + 新 uri），供审计记录真实采纳结果，而非请求意图。
+        std::vector<LocationSpec> adopted_specs;
+        // tombstone 行的字节数与类型。退休 CAD 结果不确定时，据此做一次性补偿扣减。
+        uint64_t tombstone_bytes = 0;
+        DataStorageType tombstone_type = DataStorageType::DATA_STORAGE_TYPE_UNKNOWN;
     };
-    // 每 key 一个 task。在同一次 RMW、同一分片锁内把副本提升为 SERVING 并从源上摘掉
-    // 已搬迁的 spec，因此读侧只会看到「完整源 + WRITING 副本」或「收窄源 + SERVING 副本」，
-    // 两者的 spec 并集都完整。源不匹配 id + create_time 时整个 task 失败，副本不提升。
-    // 不能用 MA_DELETE 表达「源被完全取代」：all-locations 路径下它删除整个 key。
-    ErrorCode BatchPromoteReplicaAndTrimSource(RequestContext *request_context,
-                                               const KeyVector &keys,
-                                               const std::vector<PromoteReplicaTask> &tasks,
-                                               std::vector<PromoteReplicaResult> &out_results);
+    // 每 key 一个 task。一次 targeted RMW 在同一分片锁内把源与目标两行的 spec 集合交换：
+    // 源换入目标的新 GA 地址，目标换成源被放弃的旧地址并成为 tombstone。源保留 id、
+    // create_time、CLS_SERVING、分片个数与分片顺序，因此写入后源单独覆盖整个 block。
+    //
+    // 不变量：任意时刻每个已分配 GA 恰好被一行元数据引用。写前源引用旧 GA、目标引用新 GA；
+    // 写后源引用新 GA、目标引用被放弃的旧 GA。因此任何既有清理路径对目标行都是正确的。
+    //
+    // tombstone 状态置为 CLS_DELETING 而非保持 WRITING，有两个必要性：其一，DELETING 值
+    // 触发 requires_secondary_admission——memory_primary 路由下据此走 ForceUpsert 强制入队
+    // 持久备份（是否强制取决于 force_deleting_async_enqueue 开关），默认的持久主路由则按
+    // 普通队列预留受理；两种路由下 EC_OK 都意味着两行已被持久受理，但 Sync 本身不能证明
+    // 入队，故调用方只在 EC_OK 后才退休 tombstone。其二，DELETING 被写存在性计数排除，
+    // 不会把 block 误判为已缓存。
+    // tombstone 持有的是被放弃的旧地址，没有任何其他行引用它们。本代码绝不提交其物理删除；
+    // operator 的整 key 删除仍会选中 DELETING 行，该交互见 replication_audit 文档的残留说明。
+    //
+    // 调用方随后用 BatchCADLocationStatus(expect_status = CLS_DELETING) 仅删元数据地退休
+    // tombstone，该调用按行字节数扣减 usage。本函数不做任何 Add/Sub。
+    ErrorCode BatchAdoptReplicaSpecs(RequestContext *request_context,
+                                     const KeyVector &keys,
+                                     const std::vector<AdoptReplicaTask> &tasks,
+                                     std::vector<AdoptReplicaResult> &out_results);
     struct AddLocationRollbackPlan {
         // Confirmed-successful items (EC_OK + non-empty location id). The
         // caller submits these to the standard location delete pipeline.

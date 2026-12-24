@@ -141,9 +141,9 @@ public:
     using ReplicaMarkReleaseCallback = std::function<void(const std::string &, int64_t, const std::string &, uint64_t)>;
     // 通知 ReplicationTrigger 释放某个源 location 的去重键，参数为
     // (instance_id, block_key, src_location_id, generation)。三种情形触发：受理后终态失败、
-    // 取消，以及副本完成时源已被收窄——收窄后源不再持有本次搬走的 spec，粘性保留会抑制
-    // 同一排空窗口内第二个 provider 的搬迁。源被完全取代时不通知：源仍指向排空 spec，
-    // 随后由 prune/reclaim 收敛，提前释放会让收敛落地前的每次读都重复入队。
+    // 取消，以及副本完成时新地址已换入源——此后源不再引用排空节点，粘性保留会抑制
+    // 同一排空窗口内第二个 provider 的搬迁。交换是全量或部分的都一样释放，因为源在两种
+    // 情形下都不再持有被搬走的旧地址。
     // generation 为原始准入代次，旧代次的工作不得清掉新代次的标记。
     // 回调在收尾线程执行，调用方须自行保证线程安全；传 nullptr 注销。
     void SetReplicaMarkReleaseCallback(ReplicaMarkReleaseCallback callback);
@@ -384,8 +384,9 @@ private:
         int64_t mark_deadline_ms = 0; // 提交时 mark 的 deadline（用于 match-clear）
         bool is_replica_request = false;                // 副本复制任务：独立并发额度 + 独立指标维度
         uint64_t replica_generation = 0;
-        // 副本复制实际搬迁的 spec（name_id + uri 即身份）。完成时据此收窄源 location：
-        // 源可能只被搬走一部分 spec，剩下的健康 spec 必须留在源上。非副本任务为空。
+        // 副本复制实际搬迁的 spec（name_id + uri 即身份，uri 是源当前持有的旧地址）。
+        // 完成时据此把这些 spec 的新 GA 地址换入源 location，源的分片个数与顺序不变。
+        // 非副本任务为空。
         std::vector<LocationSpec> moved_specs;
         CopyTaskState state = CopyTaskState::kRunning; // 收尾认领状态
     };
@@ -521,6 +522,26 @@ private:
     // 通知 ReplicationTrigger 释放该源 location 的去重键（若已注册回调）。锁内拷贝、锁外调用，
     // 避免回调反向拿锁造成死锁。携带原始准入代次。触发情形见 SetReplicaMarkReleaseCallback。
     void NotifyReplicaMarkRelease(const CopyTaskContext &ctx);
+
+    // 仅删元数据地退休 replica tombstone（CLS_DELETING，持有被放弃的旧地址）。
+    // 绝不物理删除：那些地址可能已被 provider 复用给别的 block。CAD 结果不确定时读回
+    // 两行判别，行已删而源仍持有采纳地址则补偿扣减一次用量。返回是否已退休。
+    bool RetireReplicaTombstone(MetaSearcher &meta_searcher,
+                                const std::shared_ptr<MetaIndexer> &indexer,
+                                RequestContext *request_context,
+                                const CopyTaskContext &ctx,
+                                const MetaSearcher::AdoptReplicaResult &adopt);
+
+    // 采纳写结果不确定时，按权威（持久）视图判别交换是否已落地。绝不按热视图判别：
+    // 写失败时热镜像可能被跳过，热视图与持久视图会分歧，据热视图清理会释放活 GA。
+    enum class ReplicaSwapVerdict {
+        kLanded,
+        kNotLanded,
+        kIndeterminate
+    };
+    ReplicaSwapVerdict DiscriminateReplicaSwap(const std::shared_ptr<MetaIndexer> &indexer,
+                                               RequestContext *request_context,
+                                               const CopyTaskContext &ctx);
 
     struct AsyncMigrationPrepareKey {
         std::uint64_t generation = 0;
