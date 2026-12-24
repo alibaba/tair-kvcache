@@ -1201,7 +1201,7 @@ TEST_F(ReplicationTriggerTest, TestStartStopIdempotent) {
 // 越界配置落回默认值，而不是被夹到边界上。
 TEST_F(ReplicationTriggerTest, TestOutOfRangeConfigFallsBackToDefault) {
     ScopedEnv enabled("kvcm.replication.enabled", "true");
-    ScopedEnv concurrency("kvcm.replication.max_concurrency", "65");
+    ScopedEnv concurrency("kvcm.replication.max_concurrency", "257");
     ScopedEnv batch_size("kvcm.replication.batch_size", "0");
     ScopedEnv min_remaining("kvcm.replication.min_remaining_ms", "-5");
     ScopedEnv dedup("kvcm.replication.mark_dedup_capacity", "0");
@@ -1256,6 +1256,49 @@ TEST_F(ReplicationTriggerTest, ParallelPreparationMakesProgressAndStopJoinsEvery
     concurrent_prepare_stub::state = nullptr;
     std::sort(state.keys.begin(), state.keys.end());
     EXPECT_EQ(state.keys, (std::vector<int64_t>{1, 2}));
+    EXPECT_TRUE(trigger_->queue_.empty());
+    EXPECT_FALSE(trigger_->IsRunning());
+}
+
+TEST_F(ReplicationTriggerTest, EightPreparationWorkersMakeProgressAndStopJoinsEverySubmission) {
+    ScopedEnv enabled("kvcm.replication.enabled", "true");
+    ScopedEnv workers("kvcm.replication.prepare_workers", "8");
+    ScopedEnv batch("kvcm.replication.batch_size", "1");
+    MakeTrigger(true, TimestampUtil::GetCurrentTimeMs() + 600000);
+    KeyVector keys;
+    CacheLocationVector locations;
+    for (int64_t key = 1; key <= 8; ++key) {
+        keys.push_back(key);
+        locations.push_back(MakeLocation(std::to_string(key), MakeBackendUri(key, 3)));
+    }
+    Serve(keys, locations);
+    trigger_->running_.store(false, std::memory_order_release);
+    concurrent_prepare_stub::State state;
+    concurrent_prepare_stub::state = &state;
+    Stub stub;
+    stub.set(ADDR(MigrationManager, SubmitReplicaBatch), concurrent_prepare_stub::Submit);
+    trigger_->Start();
+    {
+        std::unique_lock<std::mutex> lock(state.mutex);
+        EXPECT_TRUE(state.cv.wait_for(lock, std::chrono::seconds(2), [&] { return state.entered == 8; }));
+    }
+    std::promise<void> stopped;
+    auto completion = stopped.get_future();
+    std::thread stopper([&] {
+        trigger_->Stop();
+        stopped.set_value();
+    });
+    EXPECT_EQ(completion.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.release = true;
+    }
+    state.cv.notify_all();
+    EXPECT_EQ(completion.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    stopper.join();
+    concurrent_prepare_stub::state = nullptr;
+    std::sort(state.keys.begin(), state.keys.end());
+    EXPECT_EQ(state.keys, (std::vector<int64_t>{1, 2, 3, 4, 5, 6, 7, 8}));
     EXPECT_TRUE(trigger_->queue_.empty());
     EXPECT_FALSE(trigger_->IsRunning());
 }
