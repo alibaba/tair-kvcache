@@ -241,9 +241,9 @@ public:
     }
     bool IsIdleReclaimProbeValid() const noexcept { return idle_probe_valid_.load(); }
     ErrorCode ProbeIdleReclaimKeys(RequestContext *request_context,
-                                   const std::string &cursor,
-                                   std::string &next_cursor,
-                                   bool &has_keys) noexcept;
+                                   IdleReclaimScan &scan,
+                                   bool &has_keys,
+                                   bool &complete) noexcept;
 
     // Returns async write path stats from async backend.
     MetaStorageBackend::AsyncWriteStats GetAsyncWriteStats() noexcept;

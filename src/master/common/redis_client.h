@@ -56,6 +56,21 @@ public:
     std::vector<ErrorCode> GetFieldNamesWithPrefix(const std::vector<std::string> &keys,
                                                    const std::string &field_prefix,
                                                    std::vector<std::vector<std::string>> &out_field_names_vec);
+    // Idle probes use the same synchronous scan calls as recovery. Scope the short
+    // timeout and literal matching to the calling thread, never to a pooled client.
+    class ScopedIdleScan {
+    public:
+        explicit ScopedIdleScan(int64_t timeout_ms = 2000) : previous_(idle_scan_timeout_ms_) {
+            idle_scan_timeout_ms_ = timeout_ms;
+        }
+        ~ScopedIdleScan() { idle_scan_timeout_ms_ = previous_; }
+        ScopedIdleScan(const ScopedIdleScan &) = delete;
+        ScopedIdleScan &operator=(const ScopedIdleScan &) = delete;
+
+    private:
+        const int64_t previous_;
+    };
+
     static bool ParseClusterNodeCount(const std::string &info_output, int32_t &out_node_count);
     ErrorCode GetClusterNodeCount(int32_t &out_node_count);
     ErrorCode IScan(int32_t shard_idx,
@@ -68,8 +83,7 @@ public:
                    const std::string &cursor,
                    const int64_t limit,
                    std::string &out_next_cursor,
-                   std::vector<std::string> &out_keys,
-                   int64_t idle_reclaim_timeout_ms = 0);
+                   std::vector<std::string> &out_keys);
     ErrorCode Rand(const std::string &matching_prefix, const int64_t count, std::vector<std::string> &out_keys);
 
     using ReplyUPtr = std::unique_ptr<redisReply, void (*)(void *)>;
@@ -120,10 +134,10 @@ protected:
     virtual std::vector<ReplyUPtr> TryExecPipeline(const std::vector<CmdArgs> &cmds);
 
 private:
-    ErrorCode ExecuteScan(CmdArgs cmd,
-                          std::string &out_next_cursor,
-                          std::vector<std::string> &out_keys,
-                          int64_t idle_reclaim_timeout_ms = 0);
+    inline static thread_local int64_t idle_scan_timeout_ms_ = 0;
+    static std::string ScanPattern(const std::string &prefix);
+    ErrorCode RunScanCommand(const CmdArgs &cmd, std::vector<ReplyUPtr> &replies);
+    ErrorCode ExecuteScan(const CmdArgs &cmd, std::string &out_next_cursor, std::vector<std::string> &out_keys);
 
     ConnectionType connection_type_;
     redisContext *context_ = nullptr;
@@ -133,7 +147,6 @@ private:
     int64_t db_ = 0;
     int64_t timeout_ms_ = 2000;
     int64_t retry_count_ = 2;
-    bool suppress_scan_logs_ = false;
     int64_t randomkey_batch_num_ = kDefaultRandomKeyBatchNum;
     int64_t randomkey_early_return_pct_ = kDefaultRandomKeyEarlyReturnPct;
 };

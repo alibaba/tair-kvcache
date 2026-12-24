@@ -2463,10 +2463,10 @@ bool MetaIndexer::SyncDeletedLocations(RequestContext *request_context,
 bool MetaIndexer::SyncAll() noexcept { return backend_manager_->SyncAll(); }
 
 ErrorCode MetaIndexer::ProbeIdleReclaimKeys(RequestContext *request_context,
-                                            const std::string &cursor,
-                                            std::string &next_cursor,
-                                            bool &has_keys) noexcept {
-    return backend_manager_->ProbeIdleReclaimKeys(request_context, cursor, next_cursor, has_keys);
+                                            IdleReclaimScan &scan,
+                                            bool &has_keys,
+                                            bool &complete) noexcept {
+    return backend_manager_->ProbeIdleReclaimKeys(request_context, scan, has_keys, complete);
 }
 
 MetaStorageBackend::AsyncWriteStats MetaIndexer::GetAsyncWriteStats() noexcept {

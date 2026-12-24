@@ -273,137 +273,38 @@ TEST_F(RedisConnectionConcurrencyTest, ScanCommandTimeoutDropsUnresponsiveConnec
     auto scan = std::async(std::launch::async, [&] {
         std::string cursor;
         std::vector<std::string> keys;
-        return client.Scan("instance:", "0", 256, cursor, keys, /*idle_reclaim_timeout_ms=*/40);
+        RedisClient::ScopedIdleScan idle_scan(40);
+        return client.Scan("instance:", "0", 256, cursor, keys);
     });
     const auto status = scan.wait_for(std::chrono::seconds(1));
     server.reset(); // Release the waiter if a regression leaves the command blocked.
     EXPECT_EQ(std::future_status::ready, status);
     EXPECT_NE(EC_OK, scan.get());
     EXPECT_EQ(nullptr, client.context_);
-    EXPECT_FALSE(client.suppress_scan_logs_);
 }
 
 std::string Bulk(const std::string &s) { return "$" + std::to_string(s.size()) + "\r\n" + s + "\r\n"; }
 
-const std::string kSingle = Bulk("cluster_enabled:0\r\n");
-const std::string kProxy = Bulk("cluster_enabled:1\r\nnodecount:2\r\n");
-
-std::string Server(const std::string &id) { return Bulk("# Server\r\nrun_id:" + id + "\r\n"); }
-
-std::string Page(const std::string &cursor, bool hit = false) {
-    return "*2\r\n" + Bulk(cursor) + (hit ? "*1\r\n" + Bulk("instance:1") : "*0\r\n");
-}
-
-TEST_F(RedisConnectionConcurrencyTest, IdleReclaimSkipsUnsupportedTopology) {
-    PingServer server(true, Bulk("cluster_enabled:1\r\n"));
+TEST_F(RedisConnectionConcurrencyTest, IdleScanKeepsLiteralPrefixesAndSkipsNativeCluster) {
+    const auto cluster = Bulk("cluster_enabled:1\r\n");
+    PingServer server(true, cluster + cluster);
     ASSERT_TRUE(server.Start());
     RedisClient client(StandardUri::FromUri("redis://127.0.0.1:" + std::to_string(server.Port())));
     ASSERT_TRUE(client.Open());
-    std::string cursor;
-    std::vector<std::string> keys;
-    EXPECT_EQ(EC_UNIMPLEMENTED, client.Scan("instance:", "0", 256, cursor, keys, /*idle_reclaim_timeout_ms=*/500));
-    EXPECT_TRUE(cursor.empty());
-}
-
-TEST_F(RedisConnectionConcurrencyTest, IdleReclaimScansEveryShardAndRechecksEarlierShard) {
-    class Client : public RedisClient {
-    public:
-        using RedisClient::RedisClient;
-        std::vector<CmdArgs> scans;
-        std::vector<ReplyUPtr> TryExecPipeline(const std::vector<CmdArgs> &cmds) override {
-            for (const auto &cmd : cmds) {
-                if (cmd[0] == "ISCAN" || cmd[0] == "SCAN") {
-                    scans.push_back(cmd);
-                }
-            }
-            return RedisClient::TryExecPipeline(cmds);
-        }
-    };
-    const auto a = Server("a");
-    const auto b = Server("b");
-    PingServer server(true,
-                      kProxy + a + Page("42") + a + kProxy + a + Page("0") + a + kProxy + b + Page("0") + b + kProxy +
-                          a + kProxy);
-    ASSERT_TRUE(server.Start());
-    Client client(StandardUri::FromUri("redis://127.0.0.1:" + std::to_string(server.Port())));
-    ASSERT_TRUE(client.Open());
-    std::string cursor = "0";
-    std::vector<std::string> keys;
-    for (int i = 0; i < 4; ++i) {
-        std::string next;
-        ASSERT_EQ(EC_OK, client.Scan("instance:", cursor, 256, next, keys, 500));
-        EXPECT_TRUE(keys.empty());
-        EXPECT_EQ(i == 3, next == "0");
-        cursor = next;
+    int32_t shards = -1;
+    {
+        RedisClient::ScopedIdleScan idle_scan;
+        EXPECT_EQ(EC_UNIMPLEMENTED, client.GetClusterNodeCount(shards));
+        EXPECT_EQ(R"(id\[a\]\*\?\\*)", RedisClient::ScanPattern(R"(id[a]*?\)"));
     }
-    const std::vector<RedisClient::CmdArgs> expected{{"ISCAN", "0", "0", "MATCH", "instance:*", "COUNT", "256"},
-                                                     {"ISCAN", "0", "42", "MATCH", "instance:*", "COUNT", "256"},
-                                                     {"ISCAN", "1", "0", "MATCH", "instance:*", "COUNT", "256"}};
-    EXPECT_EQ(expected, client.scans);
-}
-
-TEST_F(RedisConnectionConcurrencyTest, IdleReclaimRejectsUnstableOrNonemptyShards) {
-    const auto a = Server("a");
-    const auto b = Server("b");
-    const auto empty = a + Page("0") + a + kProxy;
-    const auto run = [&](const std::string &replies, int pages, ErrorCode expected, bool hit = false) {
-        PingServer server(true, replies);
-        ASSERT_TRUE(server.Start());
-        RedisClient client(StandardUri::FromUri("redis://127.0.0.1:" + std::to_string(server.Port())));
-        ASSERT_TRUE(client.Open());
-        std::string cursor = "0";
-        std::vector<std::string> keys;
-        for (int i = 1; i <= pages; ++i) {
-            std::string next;
-            const auto ec = client.Scan("instance:", cursor, 256, next, keys, 500);
-            ASSERT_EQ(i == pages ? expected : EC_OK, ec);
-            if (ec != EC_OK) {
-                EXPECT_TRUE(next.empty());
-            } else if (i < pages) {
-                ASSERT_NE("0", next);
-                ASSERT_TRUE(keys.empty());
-            }
-            cursor = next;
-        }
-        EXPECT_EQ(hit, !keys.empty());
-    };
-    run(kProxy + empty + b + Page("0", true) + b + kProxy, 2, EC_OK, true);
-    run(kProxy + empty + empty, 2, EC_MISMATCH);
-    run(kProxy + empty + b + Page("0") + b + kProxy + Server("replacement") + kProxy, 3, EC_MISMATCH);
-    run(kProxy + a + Page("42") + a + kProxy + b + Page("0") + b + kProxy, 2, EC_MISMATCH);
-    run(kProxy + a + Page("0") + b + kProxy, 1, EC_MISMATCH);
-    run(kProxy + a + Page("0") + a + Bulk("nodecount:3\r\n"), 1, EC_MISMATCH);
-    run(kProxy + a + "-ERR unknown command ISCAN\r\n" + a + kProxy, 1, EC_ERROR);
-    run(kProxy + Server("") + Page("0") + Server("") + kProxy, 1, EC_MISMATCH);
-    const auto one = Bulk("cluster_enabled:0\r\nnodecount:1\r\n");
-    run(one + a + Page("0") + a + one, 1, EC_OK);
-}
-
-TEST_F(RedisConnectionConcurrencyTest, IdleReclaimScanRejectsCursorFromDifferentServer) {
-    const auto terminal_page = Server("second") + Page("0") + kSingle;
-    PingServer before(true, kSingle + Server("first") + Page("42") + kSingle + Server("first") + Page("84") + kSingle);
-    PingServer after(true, terminal_page + kSingle + terminal_page);
-    ASSERT_TRUE(before.Start());
-    ASSERT_TRUE(after.Start());
-    RedisClient first(StandardUri::FromUri("redis://127.0.0.1:" + std::to_string(before.Port())));
-    RedisClient second(StandardUri::FromUri("redis://127.0.0.1:" + std::to_string(after.Port())));
-    ASSERT_TRUE(first.Open());
-    ASSERT_TRUE(second.Open());
-
-    std::string cursor;
-    std::vector<std::string> keys;
-    ASSERT_EQ(EC_OK, first.Scan("instance:", "0", 256, cursor, keys, /*idle_reclaim_timeout_ms=*/500));
-    EXPECT_EQ("first:42", cursor);
-    EXPECT_TRUE(keys.empty());
-
-    std::string next_cursor;
-    ASSERT_EQ(EC_OK, first.Scan("instance:", cursor, 256, next_cursor, keys, /*idle_reclaim_timeout_ms=*/500));
-    EXPECT_EQ("first:84", next_cursor);
-    cursor = std::move(next_cursor);
-    EXPECT_EQ(EC_MISMATCH, second.Scan("instance:", cursor, 256, next_cursor, keys, /*idle_reclaim_timeout_ms=*/500));
-    EXPECT_TRUE(next_cursor.empty());
-    EXPECT_EQ(EC_OK, second.Scan("instance:", "0", 256, next_cursor, keys, /*idle_reclaim_timeout_ms=*/500));
-    EXPECT_EQ("0", next_cursor);
+    EXPECT_EQ(EC_OK, client.GetClusterNodeCount(shards));
+    EXPECT_EQ(0, shards);
+    EXPECT_EQ("id[a]*?*", RedisClient::ScanPattern("id[a]*?"));
+    timeval timeout{};
+    socklen_t size = sizeof(timeout);
+    ASSERT_EQ(0, getsockopt(client.context_->fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, &size));
+    EXPECT_EQ(0, timeout.tv_sec);
+    EXPECT_EQ(0, timeout.tv_usec);
 }
 
 } // namespace

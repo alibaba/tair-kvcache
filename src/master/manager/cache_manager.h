@@ -28,6 +28,7 @@
 #include "src/master/manager/meta_searcher.h"
 #include "src/master/manager/select_location_policy.h"
 #include "src/master/manager/write_location_manager.h"
+#include "src/master/meta/types.h"
 #include "src/master/protocol/protobuf/meta_service.pb.h"
 
 namespace kv_cache_manager {
@@ -366,7 +367,7 @@ private:
         std::weak_ptr<MetaIndexer> indexer;
         uint64_t activity_revision = 0;
         bool started = false;
-        std::string cursor = "0";
+        IdleReclaimScan scan{};
     };
 
     bool RememberIdleInstance(const InstanceInfoConstPtr &instance);

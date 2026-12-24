@@ -447,7 +447,7 @@ arena 数量自动读取；未使用 jemalloc、只有一个 arena 或启用 per
 
 Redis 主备沿用原有注册表目录格式。注册表快照不完整时，节点无法升主，也不会启动静默回收。升级后，旧记录缺少超时字段的组默认关闭回收，已保存的正数继续生效。所有组均关闭时，回收器跳过普通实例枚举，已提交的删除继续收尾。回退前先确认自动删除已完成。详见[灰度注意事项](design/idle_empty_instance_gc.md#61-灰度注意事项)。
 
-主备模式下仅进入 Leader 业务层的访问参与续期。排队中的请求和发往 Follower 的 `GetClusterInfo` 无法保活。生产环境建议采用天级静默窗口，为旧主异步写入留出时间。启用前请查看[部署要求](design/idle_empty_instance_gc.md#31-当前-pr-的启用条件)和[已知限制](design/idle_empty_instance_gc.md#62-known-issues)。
+主备模式下仅进入 Leader 业务层的访问参与续期。排队中的请求和发往 Follower 的 `GetClusterInfo` 无法保活。双层元数据恢复完成后只按内存索引判空，Redis 独有的 key 可能残留。生产环境建议采用天级静默窗口，为旧主异步写入留出时间。启用前请查看[部署要求](design/idle_empty_instance_gc.md#31-当前-pr-的启用条件)和[已知限制](design/idle_empty_instance_gc.md#62-known-issues)。
 
 ```TEXT
 {

@@ -31,6 +31,7 @@ cc_library(
     deps = [
         ":replication_audit",
         "//src/master/meta:meta_indexer",
+        "//src/master/meta:types",
         ":cache_garbage_collector",
         ":cache_location_view",
         ":cache_manager_metrics_recorder",

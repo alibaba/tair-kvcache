@@ -689,21 +689,6 @@ ErrorCode MetaAsyncRedisBackend::ScanKeys(std::optional<int32_t> shard_idx,
     return StripPrefixInKeys(cache_key_prefix_, instance_id_, full_keys, out_keys) ? EC_OK : EC_ERROR;
 }
 
-ErrorCode MetaAsyncRedisBackend::ProbeIdleReclaimKeys(RequestContext * /*request_context*/,
-                                                      const std::string &cursor,
-                                                      std::string &next_cursor,
-                                                      bool &has_keys) noexcept {
-    auto handle = read_client_pool_->AcquireClient(timeout_ms_);
-    if (!handle) {
-        return EC_TIMEOUT;
-    }
-    std::vector<std::string> keys;
-    const auto ec = handle->Scan(
-        EscapeRedisScanPrefix(cache_key_prefix_), cursor, 256, next_cursor, keys, /*idle_reclaim_timeout_ms=*/2000);
-    has_keys = !keys.empty();
-    return ec;
-}
-
 ErrorCode MetaAsyncRedisBackend::ScanLocationsForMaintenance(RequestContext *request_context,
                                                              const std::string &cursor,
                                                              const int64_t limit,

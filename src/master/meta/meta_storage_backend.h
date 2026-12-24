@@ -492,18 +492,6 @@ public:
         return EC_UNIMPLEMENTED;
     }
 
-    // MetaStorageBackendManager selects supported backends. Local uses ListKeys
-    // for the whole instance. Redis backends override this to validate scan continuity.
-    virtual ErrorCode ProbeIdleReclaimKeys(RequestContext *request_context,
-                                           const std::string &cursor,
-                                           std::string &next_cursor,
-                                           bool &has_keys) noexcept {
-        KeyTypeVec keys;
-        const auto ec = ListKeys(request_context, cursor, 256, next_cursor, keys);
-        has_keys = !keys.empty();
-        return ec;
-    }
-
     // Scan keys and their full CacheLocationMap for background maintenance.
     // Unlike the online ListKeys/GetLocations path, this operation must not
     // update access/LRU/revisit state or populate another cache tier.

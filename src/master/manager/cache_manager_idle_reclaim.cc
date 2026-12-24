@@ -17,7 +17,6 @@
 #include "src/master/manager/cache_manager.h"
 #include "src/master/manager/meta_searcher_manager.h"
 #include "src/master/manager/migration_manager.h"
-#include "src/master/meta/common.h"
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/meta_indexer_manager.h"
 #include "src/master/metrics/metrics_lifecycle.h"
@@ -230,21 +229,21 @@ bool CacheManager::AdvanceIdleInstanceProbe(RequestContext *request_context) {
             return false;
         }
         bool has_keys = false;
-        std::string next_cursor;
-        const auto ec = indexer->ProbeIdleReclaimKeys(request_context, probe.cursor, next_cursor, has_keys);
-        if (ec != EC_OK || has_keys || next_cursor.empty()) {
+        bool complete = false;
+        const auto ec = indexer->ProbeIdleReclaimKeys(request_context, probe.scan, has_keys, complete);
+        if (ec != EC_OK || has_keys) {
             defer();
         }
         if (ec == EC_UNIMPLEMENTED && probe.group) {
             // An unsupported backend is a skip. Pending removals still need a visible failure.
             return false;
         }
-        if (ec != EC_OK || (!has_keys && next_cursor.empty())) {
+        if (ec != EC_OK) {
             RecordIdleReclaimResult(metrics_registry_.get(), "scan_failed");
             KVCM_PERIOD_LOG_WARN(kIdleReclaimLogPeriodSeconds,
                                  "idle instance reclaim failed, instance[%s] stage[scan] ec[%d]",
                                  id.c_str(),
-                                 ec == EC_OK ? EC_ERROR : ec);
+                                 ec);
             return false;
         }
         if (has_keys) {
@@ -256,11 +255,10 @@ bool CacheManager::AdvanceIdleInstanceProbe(RequestContext *request_context) {
             }
             return false;
         }
-        if (next_cursor == SCAN_BASE_CURSOR) {
+        if (complete) {
             CommitIdleInstanceRemoval(request_context, probe, std::move(indexer));
             return false;
         }
-        probe.cursor = std::move(next_cursor);
     }
     return true;
 }

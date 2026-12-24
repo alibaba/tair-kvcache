@@ -1295,13 +1295,16 @@ TEST_F(CacheManagerTest, IdleInstanceRemovalDiscardsPagedProbeAfterMetadataWrite
             return sync_ok;
         }
 
-        ErrorCode ProbeIdleReclaimKeys(RequestContext *,
-                                       const std::string &,
-                                       std::string &next_cursor,
-                                       bool &has_keys) noexcept override {
+        ErrorCode ListKeys(RequestContext *,
+                           const std::string &,
+                           int64_t,
+                           std::string &next_cursor,
+                           KeyTypeVec &keys) noexcept override {
             // Later SCAN pages may all be empty after a write behind the cursor.
             next_cursor = std::to_string(++pages_read);
-            has_keys = nonempty;
+            if (nonempty) {
+                keys.push_back(123);
+            }
             return EC_OK;
         }
     };
@@ -1338,7 +1341,7 @@ TEST_F(CacheManagerTest, IdleInstanceRemovalDiscardsPagedProbeAfterMetadataWrite
 
     cache_manager_->RunIdleInstanceReclaim();
     ASSERT_TRUE(cache_manager_->idle_probe_);
-    ASSERT_NE(SCAN_BASE_CURSOR, cache_manager_->idle_probe_->cursor);
+    ASSERT_NE(SCAN_BASE_CURSOR, cache_manager_->idle_probe_->scan.cursor);
     EXPECT_TRUE(indexer->IsIdleReclaimProbeValid());
     const size_t pages_read = backend_ptr->pages_read;
 
@@ -1418,12 +1421,15 @@ TEST_F(CacheManagerTest, PendingIdleRemovalBacksOffBeforeRescanButNotRegistryCom
             ++syncs;
             return sync_ok;
         }
-        ErrorCode ProbeIdleReclaimKeys(RequestContext *,
-                                       const std::string &,
-                                       std::string &next_cursor,
-                                       bool &has_keys) noexcept override {
+        ErrorCode ListKeys(RequestContext *,
+                           const std::string &,
+                           int64_t,
+                           std::string &next_cursor,
+                           KeyTypeVec &keys) noexcept override {
             next_cursor = SCAN_BASE_CURSOR;
-            has_keys = nonempty;
+            if (nonempty) {
+                keys.push_back(123);
+            }
             return scan_result;
         }
     };

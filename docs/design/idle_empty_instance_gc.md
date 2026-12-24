@@ -1,6 +1,6 @@
 # 长期静默空实例自动回收设计
 
-Instance Group 可以设置静默超时。只有 **Leader 业务层在完整静默窗口内没有记录到对应 `instance_id` 的访问、元数据确认零 key、没有活跃迁移和外部 Searcher / Indexer 引用** 时，才会回收实例。Leader 处理的有效心跳和带实例 ID 的 `GetClusterInfo` 都会刷新活跃度。静默回收默认关闭（`0`），按组设置正数超时后启用。
+Instance Group 可以设置静默超时。只有 **Leader 业务层在完整静默窗口内没有记录到对应 `instance_id` 的访问、[判空范围](#41-判空范围)内没有 block key、没有活跃迁移和外部 Searcher / Indexer 引用** 时，才会回收实例。Leader 处理的有效心跳和带实例 ID 的 `GetClusterInfo` 都会刷新活跃度。静默回收默认关闭（`0`），按组设置正数超时后启用。
 
 支持单进程内存协调和共享 Redis 注册表的 Redis 主备。策略按组设置，按实例独立计时，仅用于普通 block 缓存实例。
 
@@ -80,20 +80,18 @@ Leader 完整恢复注册表后启动低频实例扫描，按启用组枚举候�
 
 ### 4.1 判空范围
 
-零 key 指该实例的完整 block key 空间为空。只有属性或空 Location 的条目也算 key，含 WRITING、SERVING、DELETING 或 EventReport Location 的条目同样保留实例。使用无副作用的读取，已有 key 计数可作为扫描提示。该计数可能因 failover 偏离实值，删除由实际存储决定。 [MetaIndexer](../../src/master/meta/meta_indexer.cc)
+回收器按实例检查当前服务使用的 block key。只有属性或空 Location 的条目也算 key，含 WRITING、SERVING、DELETING 或 EventReport Location 的条目同样保留实例。计数可能在切主后偏离实值，回收以实际列举结果为准。
 
 | 元数据模式 | 判空依据 |
 | --- | --- |
-| Local | 对该实例实际的本地 key 空间做存在性探测。 |
-| Redis 或 Async Redis | `SyncAll` 成功后按实例前缀探测持久层。单节点用 `SCAN`，Tair 代理按分片用 `ISCAN`。对前缀做 glob 转义。发现任意 key 即保留，所有分片都扫完且身份复核通过后才能确认空。 |
-| 内存与 Redis 双层 | 同时检查本地和持久层。内存主存储模式先完成异步写屏障，再读取 Redis。 |
-| 其他持久层 | RocksDB 等后端尚未接入完整判空，保留实例。 |
+| Local | 用 `ListKeys` 检查该实例的本地索引。 |
+| 内存与 Redis 双层 | `kRecover` 期间跳过。进入 `kRunning` 后与在线查询一致，只检查内存索引，不扫描 Redis。 |
+| 仅 Redis 或 Async Redis | 用 `GetScanShardCount` 取得分片数。单节点用 `ListKeys`，Tair 代理报告正数 `nodecount` 时依次调用 `ListKeysInShard`。 |
+| 其他持久层 | RocksDB 等后端暂不参与回收。 |
 
-读取错误、屏障失败、恢复未完成和游标未结束都保留实例。`MetaStorageBackendManager::ListPersistentKeys` 能直接读取持久层。普通 `Scan` 在双层 Running 时通常读取内存，普通 GC 的 maintenance view 也可能省略 Redis 冷 key。 [元数据后端的扫描入口](../../src/master/meta/meta_storage_backend_manager.cc) · [Redis 前缀扫描](../../src/master/common/redis_client.cc)
+探测前保留 `SyncAll` 写屏障。读取失败、屏障失败或恢复未完成时保留实例。发现任意 key 就结束本轮探测。空页仍须继续，直到游标归零。分片模式下，每个分片从游标 `0` 开始，所有分片都扫完且全程未发现 key 才可提交。每轮最多推进 8 页，未完成时保留分片号和原始游标。 [探测入口](../../src/master/meta/meta_storage_backend_manager.cc) · [回收线程](../../src/master/manager/cache_manager_idle_reclaim.cc)
 
-Redis 判空先通过 `INFO cluster` 识别拓扑。单节点沿用 `INFO server` 的 `run_id` 校验。Tair 代理返回正数 `nodecount` 时，从分片 0 开始，每页在 `ISCAN` 前后用 `IINFO <分片号> server` 校验该分片的 `run_id`。游标归零后继续下一分片。最后一页完成后，按相反顺序复核之前的分片身份。每页及每次复核都检查分片数，共用每轮 8 页预算。完整扫描会遍历所在 DB，回收延迟可能显著大于静默超时。 [Redis 扫描实现](../../src/master/common/redis_client.cc)
-
-代理需要支持上述命令并返回可区分各分片的进程标识。分片数变化、身份变化或重复、命令失败时保留实例，丢弃本轮进度，不回退到普通 `SCAN`。原生 Redis Cluster 直连、未知拓扑仍跳过。分片数和进程标识无法识别同一批节点间的在线槽迁移，迁移前应暂停该组回收，待路由稳定后再启用。
+纯 Redis 判空使用 `INFO cluster` 和 `SCAN MATCH` 或 `ISCAN MATCH`。实例前缀按字面量匹配。无法识别拓扑或直连原生 Redis Cluster 时跳过回收，分片扫描失败也不会回退到单节点扫描。完整扫描会遍历所在 DB，大库的回收延迟可能显著大于静默超时。持久层残留和扫描中途切主的限制见[已知限制](#62-known-issues)。 [Redis 扫描实现](../../src/master/common/redis_client.cc)
 
 ### 4.2 并发提交顺序
 
@@ -120,7 +118,7 @@ flowchart LR
 
 ### 4.3 失败恢复与同 ID 重注册
 
-本地检查失败且未进入 pending 时，恢复运行时对象并重新开放准入。写入结果不明时，在本进程内保留门禁并沿用原删除 ID 重试。重启或切主后以注册表为准。正常实例重新计时，带 `idle_removal_id` 的 `kDeleting` 实例重新判空，有残留则保留数据和删除意图并记录异常。若目录已标为 `<id>:retired`，仅完成注册表收尾。 [现有恢复入口](../../src/master/manager/cache_manager.cc) · [注册表恢复](../../src/master/config/registry_manager.cc)
+本地检查失败且未进入 pending 时，恢复运行时对象并重新开放准入。写入结果不明时，在本进程内保留门禁并沿用原删除 ID 重试。重启或切主后以注册表为准。正常实例重新计时，带 `idle_removal_id` 的 `kDeleting` 实例按[相同范围](#41-判空范围)重新判空，发现 key 时保留数据和删除意图并记录异常。若目录已标为 `<id>:retired`，仅完成注册表收尾。 [现有恢复入口](../../src/master/manager/cache_manager.cc) · [注册表恢复](../../src/master/config/registry_manager.cc)
 
 升主时，Registry 先校验并恢复完整快照，再由服务端开放请求和回收。快照不完整时升主失败，Meta 和 Admin 的注册入口保持关闭，回收器也不会启动。
 
@@ -133,7 +131,7 @@ flowchart LR
 - **回收专用改动。** 组级配置、按实例的访问登记、Leader 扫描、判空和条件删除组成核心路径。回收线程及扫描提交的实现集中在 `cache_manager_idle_reclaim.cc`，由 `CacheManager` 接入实例生命周期。访问登记集中在业务层，传输层和请求执行器沿用原有逻辑。Redis 字面前缀处理放到判空路径，普通扫描继续使用原有接口。 [回收实现](../../src/master/manager/cache_manager_idle_reclaim.cc)
 - **复用删除收尾。** 自动回收有独立条件入口，只复用删除标记、对象退役和注册表收尾。活跃迁移、Searcher 或 Indexer 的外部引用会阻止提交。
 - **按实例短时协调。** 请求从共享表中取得实例状态，然后在实例锁内更新时间或关闭准入。扫描器遇到活跃迁移或仍有引用时跳过。摘除对象和清理 metrics 时短时复用 `metrics_lifecycle_->mut_`。分页扫描、`SyncAll`、退役和重试在这些锁之外执行。注册表的删除标记和收尾复用已有 Registry 写锁。 [手工删除](../../src/master/manager/cache_manager.cc) · [注册表写入](../../src/master/config/registry_manager.cc) · [现有生命周期锁](../../src/master/metrics/metrics_lifecycle.h)
-- **Redis 判空超时。** 拓扑查询、分片扫描和身份复核沿用 2 秒 socket 读写超时。发生超时就放弃本次探测，后续轮次重新检查。停机还可能等待 Redis 建连、连接池、注册表写入和元数据退役。 [Redis 扫描命令](../../src/master/common/redis_client.cc)
+- **Redis 判空超时。** 只有静默回收的拓扑查询和扫描命令设置 2 秒 socket 读写超时，普通扫描沿用原有配置。发生超时就放弃本次探测，后续轮次重新检查。停机还可能等待 Redis 建连、连接池、注册表写入和元数据退役。 [Redis 扫描命令](../../src/master/common/redis_client.cc)
 
 **关闭与重新开启。** 所有组的超时均为 `0` 时，扫描器检查组配置后跳过普通实例枚举，仍接续已提交的删除。支持回收的部署在业务层保留一次按 ID 的内存查表，未处于观察期的实例跳过计时。重新启用时，从扫描器首次看到新配置起等待完整窗口。 [候选枚举](../../src/master/config/registry_manager.cc) · [回收入口](../../src/master/manager/cache_manager_idle_reclaim.cc)
 
@@ -148,13 +146,13 @@ flowchart LR
 | 配置与启用条件 | 缺省与显式 `0` 均关闭，正数启用，重启后配置仍生效。全关时无普通回收候选，重新启用时给出完整窗口。文件协调或 Redis 协调搭配本地注册表时保留实例。 |
 | Redis 主备 | 同一窗口内，持续向 Leader 探测的 ID 保留，仅向 Follower 探测的空实例可回收。主动降级或强杀旧主后，新主为正常服务的实例重新等待完整窗口。检测到失主或租约不足时停止推进删除，保留已持久化的删除意图。 |
 | 访问归属 | 零推理但同 ID 有心跳时保留。心跳业务返回失败仍刷新已注册实例。到达 Leader 的带实例 ID 的 `GetClusterInfo` 参与续期，空 ID 探测只用于集群发现。 |
-| 判空 | 纯 Local、Redis 和双层各验证零 key。内存空但 Redis 有 key、Redis 中间页为空但游标非零、异步写失败等情况不会提前提交。 |
+| 判空 | 双层恢复期间跳过，恢复完成后只查内存。纯 Redis 中间页为空但游标非零时继续扫描，后续分片有 key、扫描报错或写屏障失败时保留实例。 |
 | 竞争与锁粒度 | 探测期间的业务访问使候选失效。分别持有 Searcher 或 Indexer，验证回收跳过该实例，释放引用后可重新回收。验证 `closing` 时业务请求被拒绝，其他实例仍可读写。 |
 | 重启与重试 | 注入删除标记结果不明、元数据退役失败和注册表收尾失败。验证进程内重试及重启接续，存活实例重新计时，同 ID 在收尾后可以注册。 |
 | RTP-LLM 灰度 | 用实际镜像按 ID 检查 `ReportEvent`、`GetClusterInfo` 和注册访问，覆盖纯远端缓存和 HBM 与远端缓存同时启用。要保留的在线 ID 在零推理跨过一个超时窗口后仍能续期。停进程并确认 key 清零后，等待自动回收并验证同 ID 重注册。 |
 | Python connector 灰度 | 对比默认配置和启用 Leader 探测时的空闲流量。周期请求稳定到达 Leader 的 ID 跨过一个超时窗口仍可续期。组已启用回收时，采用默认 connector 配置的空实例可以静默到期。回收后检查下一笔缓存请求和推理的表现。 |
 
-单测可复用 `CacheManagerTest` 中的 owner drain、Redis 残留和收尾失败用例。 [CacheManager 测试](../../src/master/manager/test/cache_manager_test.cc)
+[CacheManager 测试](../../src/master/manager/test/cache_manager_test.cc)覆盖并发提交和失败重试，[元数据后端测试](../../src/master/meta/test/meta_storage_backend_manager_test.cc)覆盖双层与分片判空。
 
 ### 6.1 灰度注意事项
 
@@ -174,3 +172,5 @@ flowchart LR
 
 4. **排队中的请求不续期。** HTTP 或 gRPC 已接收、尚未进入业务层的请求不会阻止回收。若回收先关闭准入，请求执行时可能收到 `INSTANCE_NOT_EXIST`。若同 ID 已重新注册，排队请求可能访问新实例。
 5. **写会话与异步任务不单独保留实例。** 已写入的 `WRITING` 条目仍算 key。若实例已无 key，写会话或排队中的 EventReport 清理任务尚未持有 Searcher 或 Indexer，且静默窗口已满，实例可能先被回收。后续回调按 ID 查找实例时可能找不到原实例。设置超时时应为排队、写会话和异步清理留足时间。
+6. **双层模式可能留下 Redis 独有的 key。** 恢复时可能跳过 Location 过多或过大的条目。进入 `kRunning` 后，这些条目对在线查询和静默判空都不可见。若内存为空且满足其他条件，实例仍会被回收。`MetaIndexer::Retire()` 只删除实例统计记录，Redis 中的 block key 和关联存储数据可能残留。同 ID 重新注册并恢复时，符合回填条件的旧 key 可能重新出现。需要确保持久层也为空的组应关闭自动回收。 [恢复跳过逻辑](../../src/master/meta/meta_storage_backend_manager.cc) · [退役逻辑](../../src/master/meta/meta_indexer.cc)
+7. **Redis 扫描跨切主或拓扑变化可能漏 key。** 分页扫描沿用后端游标，不校验 Redis 进程身份。扫描期间若发生重启、主从切换、扩缩容或槽迁移，旧游标可能漏掉仍存在的 key，导致误判为空。计划变更前应暂停受影响组的回收，待拓扑稳定后再开启。遇到明确的读取错误时丢弃进度，下轮从头扫描。
