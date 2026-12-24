@@ -1,1 +1,2 @@
 -r ./requirements_base.txt
+pyzmq==27.1.0

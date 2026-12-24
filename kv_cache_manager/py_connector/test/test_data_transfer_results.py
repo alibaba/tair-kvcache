@@ -217,6 +217,18 @@ class TestNullStateBlocks(unittest.TestCase):
         getattr(dtm, method)(mr, 0, self._state_group(), **kwargs)
         return results["flat"]
 
+    def test_ready_event_fences_the_save_stream(self):
+        dtm = _make_dtm()
+        dtm._save_stream = MagicMock()
+        group = self._state_group()
+        pool = MagicMock()
+        dtm._pools = {group.spec_name: pool}
+        pool.acquire.side_effect = RuntimeError("stop before device IO")
+        ready = MagicMock()
+        with self.assertRaisesRegex(RuntimeError, "stop before device IO"):
+            dtm._save_valid_blocks(group, ["uri"], None, [7], ready, [0], [False])
+        ready.wait.assert_called_once_with(dtm._save_stream)
+
     def test_save_null_state_blocks_abstain_not_succeed(self):
         # No state and (consistently) no location for it: the group abstains.
         flat = self._run(

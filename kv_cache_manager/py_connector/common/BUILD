@@ -7,8 +7,12 @@ version_info_py(name = "gen_version_info")
 py_library(
     name = "common",
     srcs = glob(["*.py"]) + [":gen_version_info"],
+    imports = ["../../.."],
     deps = [
         "//stub_source/kv_cache_manager/py_connector/common:common",
+        "@pip_cpu//orjson",
+        "@pip_cpu//pyzmq",
+        "@pip_cpu//requests",
     ],
 )
 
@@ -18,13 +22,14 @@ py_library(
 py_library(
     name = "manager_client",
     srcs = [
-        ":gen_version_info",
         "logger.py",
         "manager_client.py",
         "service_discovery.py",
         "service_discovery_factory.py",
         "static_service_discovery.py",
+        ":gen_version_info",
     ],
+    imports = ["../../.."],
     deps = [
         "//stub_source/kv_cache_manager/py_connector/common:common",
         "@pip_cpu//requests",

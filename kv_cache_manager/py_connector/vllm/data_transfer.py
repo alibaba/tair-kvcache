@@ -262,6 +262,9 @@ class DataTransferManager:
             max_workers=32, thread_name_prefix="kvcm_io_", initializer=_init_worker
         )
 
+    def shutdown(self) -> None:
+        self._io_executor.shutdown()
+
     def submit_task(
         self, func: Callable[..., Any], *args: Any, **kwargs: Any
     ) -> Future:
@@ -464,11 +467,8 @@ class DataTransferManager:
             f"group {group.spec_name}: save batch contains a block without a "
             f"location; _save_dispositions must have failed it"
         )
-        # Wait for the engine's forward pass *before* taking a pool slot:
-        # the slot is needed only for the gather + SDK transfer, so holding
-        # it while the model still runs only extends the pool occupancy and
-        # queues concurrent loads behind a save that is not even staging.
-        ready_event.wait()
+        # Queue the wait on the same stream that reads the source pages.
+        ready_event.wait(self._save_stream)
         pool = self._pools[group.spec_name]
         start = pool.acquire(len(valid))
         try:
@@ -709,6 +709,8 @@ class DataTransferManager:
         block_ids: List[int],
         num_blocks: int,
         report_failures: bool = True,
+        *,
+        report_request_failure: bool = False,
     ) -> Callable[[List[Optional[bool]]], None]:
         """A manager block is loaded only if every group that had data for it
         succeeded.
@@ -717,15 +719,10 @@ class DataTransferManager:
         (mamba "align" interior blocks, see load_task) and are skipped, exactly
         as in the save callback.
 
-        block_ids is the block table used to report vLLM-visible invalid block
-        ids. vLLM's invalid-block recovery unpacks a single-group block table
-        (https://github.com/vllm-project/vllm/blob/releases/v0.26.0/vllm/v1/core/sched/scheduler.py#L2693,
-        "TODO (davidb): add support for hybrid memory allocator"); for a
-        multi-group (hybrid) model the unpack raises ValueError and crashes
-        the scheduler, so hybrid connectors pass report_failures=False: the
-        failure is logged, vLLM keeps the partially loaded KV, and the request
-        may produce corrupt output -- the contained alternative to an
-        engine-wide crash. See start_load_kv for the full trade-off."""
+        Single-group engines use invalid block ids to recover a valid prefix.
+        Multi-group engines with request-level recovery do not accept block ids:
+        a failed request must discard the entire external prefix.
+        """
 
         def cb(flat: List[Optional[bool]]) -> None:
             merged = [None] * num_blocks
@@ -745,11 +742,13 @@ class DataTransferManager:
                 ]
             elif not all(merged):
                 logger.warning(
-                    "load failed for %d/%d blocks of req %s (hybrid: "
-                    "not reporting invalid block ids)",
+                    "load failed for %d/%d blocks of req %s (%s)",
                     merged.count(False),
                     num_blocks,
                     req_id,
+                    "reporting request failure"
+                    if report_request_failure
+                    else "hybrid: not reporting invalid block ids",
                 )
             msg = CoordinateMessage(
                 time.time(),
@@ -758,6 +757,7 @@ class DataTransferManager:
                     tp_rank=tp_rank,
                     epoch=epoch,
                     failed_block_idxs=failed,
+                    load_failed=report_request_failure and not all(merged),
                 ),
             )
             self._coordinator_client.send(CoordinateMsgSerializer.dumps(msg))

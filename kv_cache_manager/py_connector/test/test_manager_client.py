@@ -1066,8 +1066,33 @@ class TestGetClusterInfoPublicApi(unittest.TestCase):
 class TestMetaServiceApiWrappers(unittest.TestCase):
     """Tests for MetaService API wrappers not covered by integration-style tests."""
 
+    def test_start_write_retries_only_connect_timeout_with_same_request(self):
+        client = KvCacheManagerClient(
+            "http://manager.test:8080", auto_discover_leader=False
+        )
+        self.addCleanup(client.close)
+        post = MagicMock(
+            side_effect=[
+                requests.ConnectTimeout(),
+                _make_mock_response(_ok_response_json()),
+            ]
+        )
+        with patch.object(client.session, "post", post):
+            client.start_write_cache({"trace_id": "same-write"})
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_args_list[0], post.call_args_list[1])
+        post = MagicMock(side_effect=requests.ReadTimeout)
+        with (
+            patch.object(client.session, "post", post),
+            self.assertRaises(requests.ReadTimeout),
+        ):
+            client.start_write_cache({"trace_id": "unknown-write"})
+        post.assert_called_once()
+
     def test_start_write_sends_existing_key_metadata_through_http(self):
-        client = KvCacheManagerClient("http://manager.test:8080", auto_discover_leader=False)
+        client = KvCacheManagerClient(
+            "http://manager.test:8080", auto_discover_leader=False
+        )
         try:
             client.session.post = MagicMock(
                 return_value=_make_mock_response(_ok_response_json())
@@ -1079,7 +1104,9 @@ class TestMetaServiceApiWrappers(unittest.TestCase):
                 "cache_key_metas": ["UAA=", "RA=="],
                 "refresh_existing_key_meta": "UAA=",
             }
-            self.assertEqual(client.start_write_cache(request)["header"]["status"]["code"], "OK")
+            self.assertEqual(
+                client.start_write_cache(request)["header"]["status"]["code"], "OK"
+            )
             self.assertEqual(
                 client.session.post.call_args[0][0],
                 "http://manager.test:8080/api/startWriteCache",

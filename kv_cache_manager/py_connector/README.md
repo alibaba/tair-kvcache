@@ -9,6 +9,22 @@ Python-side connectors between serving engines and KVCM:
 - `kernel/` — Triton gather/scatter kernels
 - `test/` — pure-logic unit tests (no GPU / vLLM / pybind needed)
 
+## vLLM state pages and TP coordination
+
+Hybrid state publication requires the engine's boundary-state hand-off, cache
+manager block references, and worker completion metadata. The scheduler retains
+handed-off pages until the save task takes its own references. Each task releases
+its references after all TP ranks settle the write or write admission is canceled.
+Engines without those APIs publish attention pages only, so the entries cannot
+end a hybrid cache hit. Engines with request-level receive failures report a
+failed hybrid prefix as a request instead of sending group-local block IDs.
+
+Reserve `coordinator_base_port` for transfer events and `coordinator_query_port`
+for TP retirement acknowledgments. The latter defaults to the next port. The
+rank-0 worker verifies both bindings at startup. Only rank 0 reports retirement
+to vLLM. Peer workers acknowledge their own retirements even when no new engine
+step arrives.
+
 ## Static checks (ruff + ty)
 
 All Python under this directory is gated by three checks, configured in
