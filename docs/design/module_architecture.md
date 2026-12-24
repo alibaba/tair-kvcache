@@ -180,8 +180,7 @@ flowchart TD
     ops["kvcm_ops / Admin CLI"]
 
     %% 核心下降链（控制流）
-    main --> service -->|"请求分发和实例活跃度登记"| manager --> meta --> config --> data_storage --> common
-    manager -->|"实例注册与静默回收的条件删除"| config
+    main --> service --> manager --> meta --> config --> data_storage --> common
     manager -->|"回收任务读取存储负载基准与结构化 Delete 结果"| data_storage
 
     %% 通用支撑依赖

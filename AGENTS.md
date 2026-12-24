@@ -16,12 +16,11 @@ flowchart TD
     main["main.cpp"] --> service["service（接入层/装配入口/Request 工作池/请求门禁）"]
     main --> command["CommandLine（进程生命周期）"]
     command --> process_extension["ProcessExtension（可选进程扩展）"]
-    service -->|"请求分发和实例活跃度登记"| manager["manager（CacheManager / KvMetaManager）"]
+    service --> manager["manager（CacheManager / KvMetaManager）"]
     manager --> meta["meta（索引/CacheLocation）"]
     meta --> config["config（注册表/启动配置/选主任期）"]
     config --> data_storage["data_storage（存储后端）"]
     data_storage --> common["common"]
-    manager -->|"实例注册与静默回收的条件删除"| config
     manager -->|"回收任务读取存储负载基准与结构化 Delete 结果；ReplicationTrigger 读取节点排空截止时间"| data_storage
 
     manager --> event["event"]

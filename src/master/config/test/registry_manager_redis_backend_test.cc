@@ -315,7 +315,8 @@ TEST_F(RegistryManagerRedisBackendTest, TestRedisDbIsolation) {
 }
 
 TEST_F(RegistryManagerRedisBackendTest, IdleTimeoutTracksGroupChangesAndSurvivesRecovery) {
-    ASSERT_TRUE(InitRegistryManager());
+    registry_manager_ = std::make_shared<RegistryManager>(NewRegistryUri(), metrics_registry_);
+    ASSERT_TRUE(registry_manager_->Init());
     auto *ctx = request_context_.get();
     CreateInstanceGroup("off");
     auto group = *registry_manager_->GetInstanceGroupConfig("off");
@@ -344,7 +345,8 @@ TEST_F(RegistryManagerRedisBackendTest, IdleTimeoutTracksGroupChangesAndSurvives
 }
 
 TEST_F(RegistryManagerRedisBackendTest, IdleRemovalResumesWithOriginalDirectoryFormat) {
-    ASSERT_TRUE(InitRegistryManager());
+    registry_manager_ = std::make_shared<RegistryManager>(NewRegistryUri(), metrics_registry_);
+    ASSERT_TRUE(registry_manager_->Init());
     auto *ctx = request_context_.get();
     ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
     CreateInstanceGroup("idle");
@@ -379,7 +381,8 @@ TEST_F(RegistryManagerRedisBackendTest, IdleRemovalResumesWithOriginalDirectoryF
 }
 
 TEST_F(RegistryManagerRedisBackendTest, IncompleteSnapshotKeepsIdleReclaimDisabledUntilRecovery) {
-    ASSERT_TRUE(InitRegistryManager());
+    registry_manager_ = std::make_shared<RegistryManager>(NewRegistryUri(), metrics_registry_);
+    ASSERT_TRUE(registry_manager_->Init());
     auto *ctx = request_context_.get();
     ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
     CreateInstanceGroup("partial");
