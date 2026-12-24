@@ -6,14 +6,15 @@ End-to-end integration tests for the KVCM vLLM connector
 through the OpenAI API and verifies that the KV cache data saved to / loaded
 from KVCM is correct.
 
-Requires 1-2 GPUs and a compatible vLLM build. Full-attention coverage includes
+Requires a compatible vLLM build and one GPU per TP rank. Full-attention coverage includes
 vLLM 0.22.1, 0.23.0 and 0.26.0. Hybrid round trips require a build with
 `KVConnectorBlockState.boundary_state_offloads`, block ID references via the
 scheduler's `KVCacheManager`, worker completion metadata, and request-level
 asynchronous load failure reporting. Older engines can publish attention
-pages, but those entries cannot end a hybrid external hit without state.
+pages. Models with multiple block tables require request-level reporting for
+external reads, including reads of previously published state-complete entries.
 
-## What is verified
+## Round-trip checks
 
 The connector translates between three block spaces per `kv_cache_group`:
 
@@ -34,8 +35,8 @@ block-table mapping:
 2. **Phase 2** — same prompts + suffix: connector reports an external match and
    loads from KVCM. The loaded blocks are captured (**loaded** captures).
 3. The driver (`e2e_lib.py`) matches loaded captures against references by
-   token content and compares per layer, requiring bit-exact equality (the
-   transfer is a verbatim byte round trip; all scenarios achieve it).
+   token content and compares per layer, requiring bit-exact equality for the
+   captured pages. The hybrid failure scenario below uses different checks.
 
 ## Model coverage
 
@@ -68,7 +69,7 @@ Hybrid specifics verified:
 | `test_prefill_only` | 1 | 2 | A max_tokens=1 request on an otherwise idle engine (a PD prefill node) must still commit all its blocks: its last save session arrives on a step with no forward pass |
 | `test_multi_turn` | 1 | 1 | Growing conversation: each turn loads the previous turns' blocks and saves new ones |
 | `test_cross_request_prefix` | 1 | 2 | Request B is a strict token prefix of saved request A, ending inside one of A's blocks. Hybrid: B's match must be truncated to the last block whose recurrent state was really materialized, and B's output must be token-identical to a no-cache reference |
-| `test_load_failure` | 1 | 1 | Storage files deleted between phases: load fails, retry loop must not spin, request still completes |
+| `test_load_failure` | 1 | 1 per policy | Delete storage files between phases. Verify surviving KV for single-table models. On engines supporting hybrid recovery, verify request-scoped `fail` and full `recompute` against a cold reference. |
 | `test_mutation` | 1 | 1 | Meta-test: injected off-by-one in the slot translation must make verification FAIL (proves the harness is not vacuous) |
 
 ## Running
@@ -99,6 +100,35 @@ bazelisk test //integration_test/vllm_e2e:e2e_tests \
   --test_env=KVCM_E2E_MODEL=/path/to/model \
   --per_file_copt='external/jsoncpp_git/.*@-Wno-error'
 ```
+
+### Hybrid failure scenario requirements
+
+Use a dedicated scratch directory and a disposable local-file Manager. This
+scenario deletes test files. Run from the repository root after the build above
+with a release that exposes request-level receive failures, such as vLLM 0.35.0.
+Use a hybrid model available in that release, such as Qwen3.5-4B.
+
+```bash
+KVCM_E2E_MODEL=/path/to/Qwen3.5-4B \
+KVCM_E2E_PYTHON=/path/to/vllm-venv/bin/python \
+VLLM_KV_CACHE_LAYOUT=BLNHC PYTHONHASHSEED=0 \
+KVCM_E2E_VLLM_ARGS='{"max-model-len":16384,"max-num-seqs":8,"no-async-scheduling":null,"enforce-eager":null}' \
+PYTHONPATH=integration_test/vllm_e2e \
+/path/to/vllm-venv/bin/python -m unittest test_load_failure.TestLoadFailure
+```
+
+The harness enables hybrid prefix caching and passes the same model settings
+to the cold reference. Set `KVCM_E2E_TP` for a multi-rank run. An optional
+`KVCM_E2E_EXPECT_PLAN` checks five comma-separated values using the public
+cache configuration and the Manager registration. The values are block size,
+hash block size, cache-hit alignment, transfer-group count, and TP size.
+
+For one spec and request, require a successful SDK read of a retained head
+block and a failed SDK call for a removed tail block. Correlate these with the
+scheduler receipt and terminal outcome. Recompute must start at zero and
+reproduce the cold output tokens. Running
+`test_load_failure.TestHybridOutcomeAssertions` checks the offline assertions
+only. Live fault coverage requires the separate GPU command above.
 
 ## Environment variables
 

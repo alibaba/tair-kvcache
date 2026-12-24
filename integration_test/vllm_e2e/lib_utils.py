@@ -57,7 +57,7 @@ def is_hybrid_model(model_path: str) -> bool:
     # string must never shadow the knobs. A model_type prefix is not a hybrid
     # signal: qwen3_vl, qwen3_moe and qwen3_vl_moe are full attention.
     archs = ", ".join(cfg.get("architectures", []) or [])
-    arch_markers = ("Qwen3Next", "Zamba", "FalconH1", "Samba", "Jamba")
+    arch_markers = ("Qwen3Next", "Qwen4ExpForConditionalGeneration", "Zamba", "FalconH1", "Samba", "Jamba")
     return (
         any(m in archs for m in arch_markers)
         or "full_attention_interval" in text_cfg

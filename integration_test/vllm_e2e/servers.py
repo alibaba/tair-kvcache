@@ -159,7 +159,7 @@ class VllmServer:
                  tp_size: int, coordinator_base_port: int,
                  instance_id: str, preferred_block_size: int,
                  enable_prefix_caching: bool,
-                 connector_name: str = "VerifyingConnector",
+                 connector_name: str | None = "VerifyingConnector",
                  log_level: str = "INFO",
                  extra_config_overrides: Optional[dict] = None,
                  kv_load_failure_policy: Optional[str] = None):
@@ -225,7 +225,8 @@ class VllmServer:
         ]
         for flag, value in vllm_args.items():
             cmd += [f"--{flag}"] if value is None else [f"--{flag}", str(value)]
-        cmd += ["--kv-transfer-config", json.dumps(kv_transfer_config)]
+        if self.connector_name is not None:
+            cmd += ["--kv-transfer-config", json.dumps(kv_transfer_config)]
         if self.enable_prefix_caching:
             # Hybrid models need prefix caching to expose per-group block tables
             # (mamba_cache_mode="align"); align mode requires chunked prefill.
@@ -253,7 +254,7 @@ class VllmServer:
         # vLLM auto-select an MLA backend (TRITON_MLA on Ampere; every MLA
         # backend registers the same 3-D (num_blocks, block, head_size) latent
         # cache, which the connector detects from the tensor shape).
-        if not is_mla_model(MODEL_PATH):
+        if env["VLLM_KV_CACHE_LAYOUT"] != "BLNHC" and not is_mla_model(MODEL_PATH):
             env.setdefault("VLLM_ATTENTION_BACKEND", "FLASH_ATTN")
         # Use the PyTorch-native sampler; the flashinfer sampler JIT-compiles
         # with ninja, which is not available in the test environment.
@@ -297,7 +298,7 @@ class ScenarioEnv:
     def __init__(self, scenario: str, tp_size: Optional[int] = None,
                  preferred_block_size: int = 0,
                  enable_prefix_caching: Optional[bool] = None,
-                 connector_name: str = "VerifyingConnector",
+                 connector_name: str | None = "VerifyingConnector",
                  log_level: str = "INFO",
                  extra_config_overrides: Optional[dict] = None,
                  key_count_per_file: int = 8,
@@ -359,11 +360,11 @@ class ScenarioEnv:
     def manager_block_size(self) -> int:
         return get_manager_block_size(self.manager.manager_uri(), self.instance_id)
 
-    def scan_connector_logs(self, pattern: str) -> list:
-        """Regex-scan all vLLM std streams; returns list of match groups."""
+    def scan_connector_logs(self, pattern: str, *, log_suffix: str = "*") -> list:
+        """Scan vLLM std streams for regex matches, optionally for one phase."""
         import re
         out = []
-        for path in glob.glob(os.path.join(self.vllm_dir, "vllm*.std*")):
+        for path in glob.glob(os.path.join(self.vllm_dir, f"vllm{log_suffix}.std*")):
             with open(path, errors="replace") as f:
                 for line in f:
                     m = re.search(pattern, line)

@@ -60,15 +60,20 @@ import hashlib
 import os
 import threading
 import typing
+from urllib.parse import urlparse
 
 import torch
 
 from kv_cache_manager.py_connector.common.logger import logger
+from kv_cache_manager.py_connector.vllm.connector_worker import ConnectorWorker
+from kv_cache_manager.py_connector.vllm.data_transfer import kvcm_py_client
 from kv_cache_manager.py_connector.vllm.metadata import TairKvCacheConnectorMetadata
 from kv_cache_manager.py_connector.vllm.v1_connector import (
-    TairKvCacheConnector, attn_kv_views)
-from kv_cache_manager.py_connector.vllm.connector_worker import ConnectorWorker
-from kv_cache_manager.py_connector.vllm.vllm_common import AttentionGroupMeta
+    TairKvCacheConnector,
+    attn_kv_views,
+    spec_name,
+)
+from kv_cache_manager.py_connector.vllm.vllm_common import AttentionGroupMeta, PageGroupMeta
 
 CAPTURE_DIR_ENV = "KVCM_E2E_CAPTURE_DIR"
 
@@ -344,6 +349,139 @@ class VerifyingConnector(TairKvCacheConnector):
         logger.warning(
             "VerifyingConnector captured %s block=%d tokens=%d..%d tp=%s -> %s",
             kind, manager_block_idx, positions[0], positions[-1], self._tp_rank, path)
+
+
+class _LoadReadObserver:
+    """Associate a single-block SDK read with its load instruction."""
+
+    def __init__(self, client, rank):
+        self._client = client
+        self._rank = rank
+        self._owners = {}
+        self._lock = threading.Lock()
+
+    def register_loads(self, requests):
+        with self._lock:
+            for request in requests:
+                for location in request.need_load_locations:
+                    for spec in location["location_specs"]:
+                        uri = spec.get("uri")
+                        if uri:
+                            previous = self._owners.setdefault(uri, request.req_id)
+                            if previous != request.req_id:
+                                self._owners[uri] = None
+
+    def LoadKvCaches(self, uris, buffers):
+        try:
+            result = self._client.LoadKvCaches(uris, buffers)
+        except Exception:
+            self._record(uris, False)
+            raise
+        ok = kvcm_py_client.ClientErrorCode.ER_OK
+        self._record(uris, type(result) is type(ok) and result == ok)
+        return result
+
+    def _record(self, uris, success):
+        if len(uris) != 1:
+            return
+        uri = uris[0]
+        with self._lock:
+            req_id = self._owners.get(uri)
+        if req_id is not None:
+            logger.info(
+                "rank=%d load failure observation req=%s %s=%s",
+                self._rank, req_id, "read_success" if success else "read_failure",
+                urlparse(uri).path,
+            )
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+
+class LoadFailureConnector(TairKvCacheConnector):
+    """Observe real storage reads and engine scheduling during a fault scenario."""
+
+    def __init__(self, vllm_config, role, kv_cache_config=None):
+        super().__init__(vllm_config, role, kv_cache_config)
+        if self.connector_scheduler is not None:
+            expected = os.environ.get("KVCM_E2E_EXPECT_PLAN")
+            if expected:
+                plan = (
+                    vllm_config.cache_config.block_size,
+                    kv_cache_config.hash_block_size,
+                    kv_cache_config.cache_hit_alignment_tokens,
+                    len(kv_cache_config.transfer_group_ids),
+                    vllm_config.parallel_config.tensor_parallel_size,
+                )
+                logger.info("load failure scenario block/hash/hit/groups/tp=%s", plan)
+                if plan != tuple(map(int, expected.split(","))):
+                    raise ValueError(f"unexpected failure recovery plan {plan}, expected {expected}")
+            self._failed_receives = set()
+            self._recomputing_requests = set()
+            attention_group = next(
+                meta for meta in self._group_metas if isinstance(meta, AttentionGroupMeta)
+            )
+            logger.info(
+                "load failure scenario attention spec=%s",
+                spec_name(
+                    0, attention_group.group_idx,
+                    whole_page=isinstance(attention_group, PageGroupMeta),
+                ),
+            )
+            logger.info(
+                "load failure scenario request-level recovery enabled=%s",
+                self._supports_request_load_failures,
+            )
+
+    def register_kv_caches(self, kv_caches):
+        super().register_kv_caches(kv_caches)
+        worker = self.connector_worker
+        transfer = worker._data_transfer
+        self._load_read_observer = _LoadReadObserver(transfer._transfer_client, worker._tp_rank)
+        transfer._transfer_client = self._load_read_observer
+
+    def start_load_kv(self, forward_context, **kwargs):
+        meta = self._get_connector_metadata()
+        self._load_read_observer.register_loads(meta.to_load_requests)
+        super().start_load_kv(forward_context, **kwargs)
+
+    def update_state_after_alloc(self, request, blocks, num_external_tokens):
+        super().update_state_after_alloc(request, blocks, num_external_tokens)
+        if num_external_tokens:
+            logger.info("load failure observation req=%s load=%d",
+                        request.request_id, num_external_tokens)
+
+    def update_connector_output(self, connector_output):
+        super().update_connector_output(connector_output)
+        finished = connector_output.finished_recving or ()
+        for req_id in getattr(connector_output, "failed_recving", None) or ():
+            self._failed_receives.add(req_id)
+            logger.info("load failure observation req=%s receipt=%s",
+                        req_id, req_id in finished)
+
+    def get_num_new_matched_tokens(self, request, num_computed_tokens):
+        result = super().get_num_new_matched_tokens(request, num_computed_tokens)
+        # Correlate a retry with the failure previously seen in the output hook.
+        if request.request_id in self._failed_receives:
+            self._recomputing_requests.add(request.request_id)
+            logger.info("load failure observation req=%s retry=%d,%d,%s,%s",
+                        request.request_id, request.num_computed_tokens,
+                        num_computed_tokens, *result)
+        return result
+
+    def build_connector_meta(self, scheduler_output):
+        for request in scheduler_output.scheduled_new_reqs:
+            if request.req_id in self._recomputing_requests:
+                self._recomputing_requests.remove(request.req_id)
+                self._failed_receives.discard(request.req_id)
+                logger.info("load failure observation req=%s prefill_start=%d",
+                            request.req_id, request.num_computed_tokens)
+        return super().build_connector_meta(scheduler_output)
+
+    def request_finished_all_groups(self, request, block_ids):
+        logger.info("load failure observation req=%s finish=%s",
+                    request.request_id, request.status.name)
+        return super().request_finished_all_groups(request, block_ids)
 
 
 class MutatedWorkerCore(ConnectorWorker):
