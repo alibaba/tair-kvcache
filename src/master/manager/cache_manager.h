@@ -65,6 +65,7 @@ public:
         QT_REVERSE_ROLL_SW_MATCH = 3,
         QT_PREFIX_MATCH_WITH_MAMBA = 4,
         QT_PREFIX_MATCH_WITH_SWA = 5,
+        QT_PREFIX_MATCH_WITH_MAMBA_CROSS_NODE_TP = 6,
     };
     std::string QueryTypeToString(QueryType query_type) const {
         switch (query_type) {
@@ -78,6 +79,8 @@ public:
             return "prefix_match_with_mamba";
         case QueryType::QT_PREFIX_MATCH_WITH_SWA:
             return "prefix_match_with_swa";
+        case QueryType::QT_PREFIX_MATCH_WITH_MAMBA_CROSS_NODE_TP:
+            return "prefix_match_with_mamba_cross_node_tp";
         default:
             return "unspecified";
         }

@@ -193,7 +193,8 @@ public:
                                          const HostCacheQueryCallbacks *callbacks = nullptr,
                                          size_t top_k_host_count = 0,
                                          const std::vector<DataStorageType> &backend_types = {},
-                                         SelectLocationPolicy *policy = nullptr) const;
+                                         SelectLocationPolicy *policy = nullptr,
+                                         bool cross_node_tp = false) const;
     ErrorCode PrefixMatchWithSwaByHost(RequestContext *request_context,
                                        const KeyVector &keys,
                                        size_t window_blocks,
@@ -523,7 +524,8 @@ private:
                                           const std::vector<DataStorageType> &backend_types,
                                           SelectLocationPolicy *policy,
                                           char state_category,
-                                          size_t window_blocks) const;
+                                          size_t window_blocks,
+                                          bool cross_node_tp = false) const;
     template <typename Task>
     class LocationSpecsTaskView;
 

@@ -13500,6 +13500,81 @@ TEST_F(HostCacheStateWithoutP2PTest, TairProjectsSharedVineyardReporterToRankedH
     EXPECT_EQ(0u, hosts.count(shared_reporter));
 }
 
+TEST_F(HostCacheStateWithoutP2PTest, CrossNodeMambaCombinesN0WithBareTairSpecsOnlyWhenRequested) {
+    using QueryType = CacheManager::QueryType;
+    std::vector<LocationSpecInfo> specs;
+    std::vector<LocationSpecGroup> groups;
+    for (const std::string base : {"F0", "F1", "L2", "L3"}) {
+        for (const auto *suffix : {"", "_N0", "_N1"}) {
+            const std::string name = base + suffix;
+            specs.emplace_back(name, 512);
+            groups.emplace_back(name, std::vector<std::string>{name});
+        }
+    }
+    Prepare(QueryType::QT_PREFIX_MATCH_WITH_MAMBA, specs, groups);
+    Report(101, {"F0_N0", "F1_N0", "L2_N0", "L3_N0"});
+    Report(101, {"F0_N1", "F1_N1", "L2_N1", "L3_N1"}, true);
+    Report(102, {"F0_N0", "L2"});
+    AddTair(102, "F1");
+    Report(103, {"F0_N0", "F1_N0", "L2_N0"});
+    AddTair(103, "L3");
+    Report(104, {"F0_N0", "L2_N0", "L3_N0"});
+    AddTair(104, "F1_N1");
+    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<std::string_view> &uris) {
+        return std::vector<bool>(uris.size(), true);
+    });
+    for (size_t top_k : {0, 2}) {
+        const auto query = [&](QueryType type) {
+            return cache_manager_->GetHostCacheState(request_context_.get(),
+                                                     instance_id_,
+                                                     type,
+                                                     {101, 102, 103, 104},
+                                                     {"mem"},
+                                                     top_k,
+                                                     {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL});
+        };
+        auto [ec, matches] = query(QueryType::QT_PREFIX_MATCH_WITH_MAMBA_CROSS_NODE_TP);
+        ASSERT_EQ(EC_OK, ec);
+        ASSERT_EQ(1u, matches.size());
+        EXPECT_EQ(worker_, matches[0].host_ip_port);
+        EXPECT_EQ(1, matches[0].local);
+        EXPECT_EQ(top_k == 0 ? 1 : 3, matches[0].global);
+        for (auto type : {QueryType::QT_UNSPECIFIED, QueryType::QT_PREFIX_MATCH_WITH_MAMBA}) {
+            auto [legacy_ec, legacy_matches] = query(type);
+            EXPECT_EQ(EC_OK, legacy_ec);
+            EXPECT_TRUE(legacy_matches.empty());
+        }
+    }
+}
+
+TEST_F(HostCacheStateWithoutP2PTest, CrossNodeMambaPureTairSkipsKnownSecondaryReporters) {
+    using QueryType = CacheManager::QueryType;
+    Prepare(QueryType::QT_PREFIX_MATCH_WITH_MAMBA_CROSS_NODE_TP,
+            {LocationSpecInfo("F0", 512), LocationSpecInfo("L1", 512), LocationSpecInfo("F0_N1", 512)},
+            {LocationSpecGroup("F0", {"F0"}), LocationSpecGroup("L1", {"L1"}), LocationSpecGroup("F0_N1", {"F0_N1"})});
+    for (int64_t key : {101, 102}) {
+        AddTairLocation(key, tair_name_, {"F0", "L1"});
+    }
+    Report(102, {"F0_N1"}, true);
+    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<std::string_view> &uris) {
+        return std::vector<bool>(uris.size(), true);
+    });
+    for (const KeyVector &keys : {KeyVector{101, 102}, KeyVector{102, 101}}) {
+        auto [ec, matches] = cache_manager_->GetHostCacheState(request_context_.get(),
+                                                               instance_id_,
+                                                               QueryType::QT_UNSPECIFIED,
+                                                               keys,
+                                                               {"mem"},
+                                                               2,
+                                                               {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL});
+        ASSERT_EQ(EC_OK, ec);
+        ASSERT_EQ(1u, matches.size());
+        EXPECT_EQ(worker_, matches[0].host_ip_port);
+        EXPECT_EQ(0, matches[0].local);
+        EXPECT_EQ(2, matches[0].global);
+    }
+}
+
 TEST_F(HostCacheStateWithoutP2PTest, MambaPureTairUsesReporterHosts) {
     Prepare(CacheManager::QueryType::QT_PREFIX_MATCH_WITH_MAMBA,
             {LocationSpecInfo("full", 512), LocationSpecInfo("linear", 512)},
