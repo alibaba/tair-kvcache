@@ -894,51 +894,16 @@ std::vector<ErrorCode> MigrationManager::SubmitReplicaBatch(const std::string &t
         group.batch.push_back(std::move(request));
     }
 
-    // 独立并发额度：与真实迁移的 group 预算互不蚕食（真实迁移 group 名非空，复制恒为空）。
-    // 本入口只由 ReplicationTrigger 的单 worker 线程调用，故这里不必与 BatchSubmit 的短准入锁
-    // 合并成同一临界区；每组提交后重新读表，已 reserve 的任务对下一组立即可见。
-    const bool limited = copy_limit.max_concurrency != SIZE_MAX;
-    auto remaining_slots = [this, &copy_limit, limited]() -> std::size_t {
-        if (!limited) {
-            return SIZE_MAX;
-        }
-        std::lock_guard<std::mutex> lock(task_mutex_);
-        const auto active = ActiveReplicaCountForGroupUnsafe(std::string());
-        return copy_limit.max_concurrency > active ? copy_limit.max_concurrency - active : 0;
-    };
-
+    // The replica budget is checked and reserved atomically inside BatchSubmit.
+    // Preparation may run concurrently; a snapshot of free slots is insufficient.
     for (auto &group : groups) {
-        const std::size_t slots_available = remaining_slots();
-        std::size_t submit_count = group.batch.size();
-        if (submit_count > slots_available) {
-            // 超出额度的项按背压拒绝；调用方据此清掉自己的去重键，等下一次读再触发。
-            submit_count = slots_available;
-            for (std::size_t i = submit_count; i < group.slots.size(); ++i) {
-                results[group.slots[i]] = EC_OUT_OF_LIMIT;
-                const auto &request = group.batch[i];
-                LogReplicationAudit("replica_skipped",
-                                    request.instance_id,
-                                    request.block_key,
-                                    trace_id,
-                                    [&](ReplicationAuditWriter &writer) {
-                                        AuditString(writer, "src_location_id", request.src_location_id);
-                                        AuditString(writer, "reason", "concurrency_limit");
-                                        writer.Key("max_concurrency");
-                                        writer.Uint64(copy_limit.max_concurrency);
-                                        AuditSpecs(writer, "source_specs", request.src_specs);
-                                    });
-            }
-        }
-        if (submit_count == 0) {
-            continue;
-        }
+        const std::size_t submit_count = group.batch.size();
         std::vector<MigrationRequest> batch;
         batch.reserve(submit_count);
         for (std::size_t i = 0; i < submit_count; ++i) {
             batch.push_back(std::move(group.batch[i]));
         }
-        // 传空 limit：group 额度已在上面核算过，BatchSubmit 的既有 group 统计保持不变。
-        const auto submitted = BatchSubmit(trace_id, std::move(batch), CopyConcurrencyLimit());
+        const auto submitted = BatchSubmit(trace_id, std::move(batch), copy_limit, false, true);
         for (std::size_t i = 0; i < submit_count && i < submitted.size(); ++i) {
             results[group.slots[i]] = submitted[i];
         }
@@ -949,7 +914,8 @@ std::vector<ErrorCode> MigrationManager::SubmitReplicaBatch(const std::string &t
 std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id,
                                                      std::vector<MigrationRequest> requests,
                                                      CopyConcurrencyLimit copy_limit,
-                                                     bool lifecycle_lock_held) {
+                                                     bool lifecycle_lock_held,
+                                                     bool replica_limit) {
     if (requests.empty()) {
         return {};
     }
@@ -1138,8 +1104,9 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         }
         std::lock_guard<std::mutex> lock(task_mutex_);
         std::size_t available_group_slots = SIZE_MAX;
-        if (copy_limit.enabled()) {
-            const auto active = ActiveTaskCountForGroupUnsafe(copy_limit.instance_group_name);
+        if (copy_limit.enabled() || (replica_limit && copy_limit.max_concurrency != SIZE_MAX)) {
+            const auto active = replica_limit ? ActiveReplicaCountForGroupUnsafe(std::string())
+                                             : ActiveTaskCountForGroupUnsafe(copy_limit.instance_group_name);
             available_group_slots = copy_limit.max_concurrency > active ? copy_limit.max_concurrency - active : 0;
         }
         for (auto &item : items) {
@@ -1150,6 +1117,10 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             // instance 正在 drain 时拒绝（覆盖 reclaimer + admin 两路，与 Submit 一致）。
             if (draining_instances_.count(request.instance_id) > 0) {
                 item.MarkFailed(EC_ERROR);
+                continue;
+            }
+            if (replica_limit && !request.is_replica_request) {
+                item.MarkFailed(EC_BADARGS);
                 continue;
             }
             if (copy_limit.enabled() && request.instance_group_name != copy_limit.instance_group_name) {
@@ -1163,7 +1134,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             }
             // 在同一个 task_mutex_ 临界区内先 reserve 再检查剩余 slot：这样即使 slot 已满，
             // 同 block 重复项仍稳定返回 EC_EXIST；非重复项则立即回滚临时 reservation。
-            if (copy_limit.enabled() && available_group_slots == 0) {
+            if ((copy_limit.enabled() || replica_limit) && available_group_slots == 0) {
                 RemovePreparingTaskLocked(request.instance_id, request.block_key);
                 item.MarkFailed(EC_OUT_OF_LIMIT);
                 continue;
@@ -1180,7 +1151,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             }
             // 只有并发和字节两项准入都成功才占用本批次 slot；较大的请求因字节不足
             // 被拒绝时，后续较小请求仍可使用这个 slot。
-            if (copy_limit.enabled()) {
+            if (copy_limit.enabled() || (replica_limit && copy_limit.max_concurrency != SIZE_MAX)) {
                 --available_group_slots;
             }
         }
