@@ -25,7 +25,8 @@ the request reaches the manager cannot age a pointer the manager has not
 created yet. RPC start is deliberately earlier than the manager's snapshot,
 so request flight, manager processing, response flight and post-answer
 scheduler waiting all remain inside the measured exposure. An expired hit
-is a miss: the slot is superseded and the query re-issued. In-flight
+is retried up to three times per key. Further expiry settles as a miss.
+An inline RPC already past the horizon settles immediately as a miss. In-flight
 queries are never expired -- the client's request timeout bounds them.
 
 **An empty answer never expires.** ``[]`` contains no location pointer, so
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 QUERY_TYPE = "QT_PREFIX_MATCH"
+_MAX_STALE_RETRIES = 3
 
 
 @dataclass(frozen=True)
@@ -98,8 +100,8 @@ class LocationQueryManager:
     One ``_Query`` slot per request. Re-asking the slot's own offset
     deduplicates (in flight -> wait, answered -> serve while fresh);
     asking a different offset *supersedes* the slot. An answered hit
-    older than ``max_answer_age_s`` is a miss: the slot is superseded
-    and the query re-issued.
+    older than ``max_answer_age_s`` is never served. Repeated expiry
+    settles as a cached miss so the scheduler can proceed locally.
     """
 
     def __init__(
@@ -123,6 +125,7 @@ class LocationQueryManager:
         self._queries: Dict[str, _Query] = {}
         # Hits refused for age and re-fetched.
         self.stale_supersede_count = 0
+        self.stale_miss_count = 0
         # Consecutive expired non-empty answers, isolated by the full query key.
         # Only a fresh answer observed by the hook breaks a streak: an answer
         # that merely lands in the slot may already be too old to serve.
@@ -207,10 +210,9 @@ class LocationQueryManager:
         this exact query key, None while a query is in flight for it (the
         scheduler re-asks next step), and [] when the query answered "no
         hit" (that answer never expires: it holds no pointer). An ask at a
-        different offset -- or one whose cached hit has expired --
-        supersedes the slot: a new query starts immediately, and the old
-        answer can no longer be consumed. An RPC error settles the current
-        slot as a miss, which lets the request compute locally.
+        different offset supersedes the slot. An RPC error or an exhausted
+        freshness retry budget settles the current slot as a miss, which
+        lets the request compute locally.
         """
         req_id = request.request_id
         key = self._key(request, computed_blocks)
@@ -234,9 +236,20 @@ class LocationQueryManager:
                 if age <= self._max_answer_age_s:
                     self._expired_streaks.pop(key, None)
                     return q.locations
-                # Expired: a miss. Old answers are never served.
-                self.stale_supersede_count += 1
                 expired_count = self._expired_streaks.get(key, 0) + 1
+                if expired_count > _MAX_STALE_RETRIES:
+                    logger.error(
+                        "req_id=%s expired location retry budget exhausted; "
+                        "computing locally offset=%d count=%d",
+                        req_id,
+                        key.computed_blocks,
+                        expired_count,
+                    )
+                    self._expired_streaks.pop(key, None)
+                    self.stale_miss_count += 1
+                    q.locations = []
+                    return q.locations
+                self.stale_supersede_count += 1
                 self._expired_streaks[key] = expired_count
                 logger.info(
                     "req:%s location answer expired after %.3fs from RPC "
@@ -245,15 +258,6 @@ class LocationQueryManager:
                     age,
                     self._max_answer_age_s,
                 )
-                if expired_count > 3:
-                    logger.error(
-                        "req_id=%s non-empty location answer expired "
-                        "consecutively: computed_blocks=%d offset=%d count=%d",
-                        req_id,
-                        key.computed_blocks,
-                        key.computed_blocks,
-                        expired_count,
-                    )
             elif q is not None:
                 # A different query key starts a new streak and retires the
                 # old key, so offsets and request generations cannot mix.
@@ -271,9 +275,19 @@ class LocationQueryManager:
             return None
         locations = self._fetch_or_miss(request, q)
         with self._lock:
-            if self._queries.get(req_id) is q:
-                q.locations = locations
-        return locations
+            if self._queries.get(req_id) is not q:
+                return []
+            # Inline mode has no second poll to enforce freshness. Never
+            # block the scheduler on another RPC after a slow response.
+            if locations and (
+                q.exposure_start is None
+                or time.monotonic() - q.exposure_start > self._max_answer_age_s
+            ):
+                self.stale_miss_count += 1
+                locations = []
+            self._expired_streaks.pop(key, None)
+            q.locations = locations
+            return locations
 
     def store_result(self, req_id: str, locations: List[dict]) -> None:
         """Overwrite the cached answer (the match hook clamps it to a
