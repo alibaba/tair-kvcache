@@ -96,6 +96,9 @@ class TestTransferShutdown(unittest.TestCase):
             closing = executor.submit(transfer.shutdown, progress.release)
             try:
                 self.assertTrue(progress.acquire(timeout=1))
+                # A single task can exceed the peer idle interval. Keep the
+                # coordinator alive even before the first task completes.
+                self.assertTrue(progress.acquire(timeout=0.8))
                 first.set()
                 self.assertTrue(progress.acquire(timeout=1))
                 self.assertFalse(closing.done())
@@ -608,7 +611,7 @@ class TestTransferBudget(unittest.TestCase):
     def test_writer_holds_slots_until_reader_budget_runs_out(self):
         sdk = self.dtm._transfer_client
         sdk.SaveKvCaches.side_effect, entered, release = self._block_sdk(
-            (kvcm_py_client.ClientErrorCode.ER_OK,)
+            (kvcm_py_client.ClientErrorCode.ER_OK, [])
         )
         saved, loaded = [], []
         with ThreadPoolExecutor(max_workers=1) as writer:

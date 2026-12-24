@@ -12,6 +12,7 @@ import orjson
 import zmq
 
 from kv_cache_manager.py_connector.common.logger import logger
+from kv_cache_manager.py_connector.common.manager_client import WriteCleanupExpired
 
 
 _LOAD_HISTORY_SIZE = 8192
@@ -20,6 +21,7 @@ _MAX_WRITE_SESSIONS = 256
 _WRITE_SETTLEMENT_WORKERS = 4
 _RANK_DRAIN_GRACE_SECONDS = 3.0
 _EVENT_TIMEOUT_MS = 1000
+WRITE_CLEANUP_SECONDS = 2.0
 _REGISTRATION_TIMEOUT_MS = 100
 _DRAIN_REPLAY_SECONDS = 2 * _EVENT_TIMEOUT_MS / 1000 + 0.1
 _QUERY_DRAIN = b"drained"
@@ -180,6 +182,7 @@ class SaveContext:
     locations: List[Dict[str, Any]]
     result_per_rank: Dict[int, List[bool]] = field(default_factory=dict)
     cancelled: bool = False
+    cleanup_deadline: Optional[Callable[[], Optional[float]]] = None
 
     def add_new_rank(self, tp_rank: int, is_successes: List[bool]) -> None:
         if tp_rank in self.result_per_rank:
@@ -229,8 +232,11 @@ class TpCoordinatorServer:
         self._closed = threading.Event()
         self._closing = threading.Event()
         self._rank_progress = threading.Condition()
-        self._last_rank_event = 0.0
+        self._last_rank_events: Dict[int, float] = {}
+        self._drained_ranks: Set[int] = set()
         self._all_ranks_drained = False
+        self._cleanup_deadline: Optional[float] = None
+        self._skipped_settlements = 0
         self._write_slots = threading.BoundedSemaphore(_MAX_WRITE_SESSIONS)
         self._settlement = ThreadPoolExecutor(
             max_workers=_WRITE_SETTLEMENT_WORKERS,
@@ -288,7 +294,12 @@ class TpCoordinatorServer:
         idle_timeout = io_timeout_seconds + _RANK_DRAIN_GRACE_SECONDS
         with self._rank_progress:
             while not self._all_ranks_drained:
-                idle = time.monotonic() - max(started, self._last_rank_event)
+                oldest = min(
+                    max(started, self._last_rank_events.get(rank, started))
+                    for rank in range(self._tp_world_size)
+                    if rank not in self._drained_ranks
+                )
+                idle = time.monotonic() - oldest
                 if idle >= idle_timeout:
                     break
                 self._rank_progress.wait(timeout=idle_timeout - idle)
@@ -304,11 +315,31 @@ class TpCoordinatorServer:
         self._closed.set()
         for listener in self._listeners:
             listener.join()
+        if self._cleanup_deadline is None:
+            self._cleanup_deadline = time.monotonic() + WRITE_CLEANUP_SECONDS
         self._settlement.shutdown()
+        if self._skipped_settlements:
+            logger.warning(
+                "left %d unsettled writes to Manager expiry", self._skipped_settlements
+            )
+
+    def _write_cleanup_deadline(self) -> Optional[float]:
+        return self._cleanup_deadline
 
     def _settle_save(self, save_id: RunningId, save_context: SaveContext) -> None:
         try:
+            # Do not start another wave of HTTP calls after the drain budget.
+            # An already issued Finish must complete under its original owner.
+            if (
+                self._cleanup_deadline is not None
+                and time.monotonic() >= self._cleanup_deadline
+            ):
+                raise WriteCleanupExpired("TP settlement cleanup deadline reached")
+            save_context.cleanup_deadline = self._write_cleanup_deadline
             self._on_finished_callback(save_id.write_session_id, save_context)
+        except WriteCleanupExpired:
+            with self._finished_saving_lock:
+                self._skipped_settlements += 1
         except Exception:
             logger.exception(
                 "could not finalize write session %s", save_id.write_session_id
@@ -466,13 +497,22 @@ class TpCoordinatorServer:
             ):
                 drained = len(drained_ranks) == self._tp_world_size
                 if drained:
+                    if self._cleanup_deadline is None:
+                        self._cleanup_deadline = (
+                            time.monotonic() + WRITE_CLEANUP_SECONDS
+                        )
                     # A drain follows local I/O and every completion exchange.
                     for save_id in list(running_save):
                         running_save[save_id].cancelled = True
                         settle(save_id)
                 with self._rank_progress:
                     self._all_ranks_drained = drained
-                    self._last_rank_event = time.monotonic()
+                    rank = msg.content.tp_rank
+                    if isinstance(msg.content, RankDrainedEvent):
+                        self._drained_ranks.add(rank)
+                        self._last_rank_events.pop(rank, None)
+                    else:
+                        self._last_rank_events[rank] = time.monotonic()
                     self._rank_progress.notify_all()
             socket.send(reply)
 
@@ -520,7 +560,7 @@ class TpCoordinatorClient:
                 socket.immediate = 1
                 socket.connect(f"tcp://{self._host_ip}:{self._port}")
                 self._event_socket = socket
-            socket.sndtimeo = timeout_ms
+            socket.sndtimeo = max(0, math.ceil((deadline - time.monotonic()) * 1000))
             socket.send(payload)
             sent = True
             socket.rcvtimeo = max(0, math.ceil((deadline - time.monotonic()) * 1000))

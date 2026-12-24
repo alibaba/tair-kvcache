@@ -287,6 +287,7 @@ def make_connector(
     conn._tp_size = tp_size
     conn._tp_rank = 0
     conn._closing = False
+    conn._submission_lock = threading.RLock()
     conn._coordinator_client = MagicMock()
     conn._active_load_epochs = {}
     conn._aborted_loads = set()
@@ -410,6 +411,11 @@ def make_connector_scheduler(
     core._canceled_save_request_ids = []
     core._pending_write_cancellations = []
     core._http_executor = MagicMock()
+    core._cancel_executor = MagicMock()
+    core._cancel_executor.submit.side_effect = lambda fn, *args: fn(*args)
+    core._cancel_slots = threading.BoundedSemaphore(64)
+    core._cancel_deadline = None
+    core._skipped_cancellations = 0
     core._manager_client = MagicMock()
     core._coordinator_client = MagicMock()
     core._coordinator_client.register_saves.side_effect = lambda events: (

@@ -757,6 +757,137 @@ class TestWriteSettlement(unittest.TestCase):
             self.assertEqual(send(RankDrainedEvent(1)), b"ok")
             closing.result(timeout=1)
 
+    def test_heartbeat_cannot_extend_another_ranks_drain_timeout(self):
+        finish = MagicMock()
+        server, send = self._make_server(finish, tp_size=3)
+        send(SendBlockStartEvent("request", "unresolved", [{}]))
+        send(RankDrainedEvent(0))
+        waiting = Queue()
+        wait = server._rank_progress.wait
+
+        def observe_wait(*args, **kwargs):
+            waiting.put(None)
+            return wait(*args, **kwargs)
+
+        with (
+            patch.object(tp_coordinator, "time", wraps=time) as clock,
+            patch.object(tp_coordinator, "_RANK_DRAIN_GRACE_SECONDS", 0),
+            patch.object(server._rank_progress, "wait", side_effect=observe_wait),
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            clock.monotonic.return_value = 100.0
+            closing = executor.submit(server.close_after_workers, 10.0)
+            try:
+                waiting.get(timeout=1)
+                clock.monotonic.return_value = 109.0
+                self.assertEqual(send(RankProgressEvent(1)), b"ok")
+                waiting.get(timeout=1)
+                self.assertFalse(closing.done())
+                clock.monotonic.return_value = 110.0
+                send(RankProgressEvent(1))
+                with self.assertRaisesRegex(
+                    RuntimeError, "did not receive all rank drain"
+                ):
+                    closing.result(timeout=1)
+            finally:
+                if not server._closed.is_set():
+                    send(RankDrainedEvent(1))
+                    send(RankDrainedEvent(2))
+        self.assertEqual(server._query_reply(b"drained"), b"no")
+        finish.assert_not_called()
+
+    def test_shutdown_skips_queued_http_after_cleanup_deadline(self):
+        http_started = threading.Event()
+        release_http = threading.Event()
+        http_completed = threading.Event()
+        executor_shutdown_started = threading.Event()
+        worker = make_connector(tp_size=2)
+        seen_deadlines = []
+
+        def finish_write_cache(request, *, deadline, cleanup_deadline):
+            if request["write_session_id"] == "inflight":
+                seen_deadlines.append(cleanup_deadline())
+                http_started.set()
+                if release_http.wait(timeout=5):
+                    seen_deadlines.append(cleanup_deadline())
+                    http_completed.set()
+
+        manager = MagicMock()
+        manager.finish_write_cache.side_effect = finish_write_cache
+        worker._manager_client = manager
+        with (
+            patch.object(tp_coordinator, "_WRITE_SETTLEMENT_WORKERS", 1),
+            patch.object(tp_coordinator, "_MAX_WRITE_SESSIONS", 3),
+        ):
+            server, send = self._make_server(worker.on_save_finished)
+        shutdown = server._settlement.shutdown
+
+        def observe_shutdown():
+            executor_shutdown_started.set()
+            shutdown()
+
+        with (
+            patch.object(tp_coordinator, "time", wraps=time) as clock,
+            patch.object(server._settlement, "shutdown", side_effect=observe_shutdown),
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            try:
+                clock.monotonic.return_value = 100.0
+                for session in ("inflight", "queued", "partial"):
+                    self.assertEqual(
+                        send(SendBlockStartEvent(session, session, [{}])), b"ok"
+                    )
+                for rank in range(2):
+                    send(SendBlockFinishedEvent("inflight", rank, "inflight", [True]))
+                self.assertTrue(http_started.wait(timeout=1))
+                for rank in range(2):
+                    send(SendBlockFinishedEvent("queued", rank, "queued", [True]))
+                send(SendBlockFinishedEvent("partial", 0, "partial", [True]))
+                self.assertEqual(send(RankDrainedEvent(0)), b"ok")
+                self.assertIsNone(server._cleanup_deadline)
+                self.assertEqual(server._query_reply(b"drained"), b"no")
+
+                clock.monotonic.return_value = 101.0
+                self.assertEqual(send(RankDrainedEvent(1)), b"ok")
+                cleanup_deadline = 101.0 + tp_coordinator.WRITE_CLEANUP_SECONDS
+                self.assertEqual(server._cleanup_deadline, cleanup_deadline)
+                self.assertEqual(server._query_reply(b"drained"), b"yes")
+                clock.monotonic.return_value = cleanup_deadline - 0.5
+                self.assertEqual(send(RankDrainedEvent(1)), b"ok")
+                self.assertEqual(server._cleanup_deadline, cleanup_deadline)
+
+                closing = executor.submit(server.close_after_workers, 0.5)
+                self.assertTrue(executor_shutdown_started.wait(timeout=1))
+                clock.monotonic.return_value = cleanup_deadline + 0.5
+                with self.assertRaises(TimeoutError):
+                    closing.result(timeout=0.05)
+                manager.finish_write_cache.assert_called_once()
+                self.assertEqual(server.drain_finished_tasks(), ([], []))
+            finally:
+                release_http.set()
+            closing.result(timeout=1)
+
+        self.assertTrue(http_completed.is_set())
+        self.assertEqual(seen_deadlines, [None, cleanup_deadline])
+        manager.finish_write_cache.assert_called_once()
+        request = manager.finish_write_cache.call_args.args[0]
+        self.assertEqual(request["write_session_id"], "inflight")
+        self.assertEqual(request["success_blocks"], {"bool_masks": {"values": [True]}})
+        self.assertEqual(server._skipped_settlements, 2)
+        self.assertCountEqual(
+            server.drain_finished_tasks()[0],
+            [
+                RunningId(session, session)
+                for session in ("inflight", "queued", "partial")
+            ],
+        )
+        self.assertEqual(server.drain_finished_tasks(), ([], []))
+        self.assertEqual(server._query_reply(b"drained"), b"yes")
+        for _ in range(3):
+            self.assertTrue(server._write_slots.acquire(blocking=False))
+            self.addCleanup(server._write_slots.release)
+        self.assertFalse(server._write_slots.acquire(blocking=False))
+
     def test_missing_rank_preserves_partial_lease_and_drains_ready_work(self):
         finish = MagicMock()
         server, send = self._make_server(finish)
@@ -845,17 +976,29 @@ class TestConfirmedEvents(unittest.TestCase):
         self.addCleanup(client.close)
         socket = context.socket.return_value
         socket.recv.return_value = b"[true,false]"
-        result = client.register_saves(
-            [
-                SendBlockStartEvent("first", "one", [{}]),
-                SendBlockStartEvent("second", "two", [{}]),
-            ]
-        )
+        with patch.object(tp_coordinator, "time", wraps=time) as clock:
+            clock.monotonic.return_value = 100.0
+
+            def connect(_):
+                clock.monotonic.return_value = 100.03125
+
+            def send(_):
+                clock.monotonic.return_value = 100.0625
+
+            socket.connect.side_effect = connect
+            socket.send.side_effect = send
+            result = client.register_saves(
+                [
+                    SendBlockStartEvent("first", "one", [{}]),
+                    SendBlockStartEvent("second", "two", [{}]),
+                ]
+            )
         self.assertEqual(result, [True, False])
+        socket.connect.assert_called_once()
         socket.send.assert_called_once()
         socket.recv.assert_called_once()
-        self.assertEqual(socket.sndtimeo, 100)
-        self.assertLessEqual(socket.rcvtimeo, 100)
+        self.assertEqual(socket.sndtimeo, 69)
+        self.assertEqual(socket.rcvtimeo, 38)
 
 
 if __name__ == "__main__":

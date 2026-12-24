@@ -22,8 +22,12 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
 from kv_cache_manager.py_connector.common.logger import logger
-from kv_cache_manager.py_connector.common.manager_client import KvCacheManagerClient
+from kv_cache_manager.py_connector.common.manager_client import (
+    KvCacheManagerClient,
+    WriteCleanupExpired,
+)
 from kv_cache_manager.py_connector.common.tp_coordinator import (
+    WRITE_CLEANUP_SECONDS,
     EventDeliveryError,
     EventRejected,
     SendBlockStartEvent,
@@ -162,6 +166,13 @@ class ConnectorScheduler:
         self._http_executor = ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="kvcm_save_http_"
         )
+        # Rejected leases must not starve the next step's StartWriteCache.
+        self._cancel_executor = ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="kvcm_cancel_http_"
+        )
+        self._cancel_slots = threading.BoundedSemaphore(64)
+        self._cancel_deadline: Optional[float] = None
+        self._skipped_cancellations = 0
         self._location_query_executor = ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="kvcm_location_http_"
         )
@@ -196,6 +207,7 @@ class ConnectorScheduler:
             if self._closing:
                 return
             self._closing = True
+            self._cancel_deadline = time.monotonic() + WRITE_CLEANUP_SECONDS
             unsubmitted, self._waiting_to_save_requests = (
                 self._waiting_to_save_requests,
                 [],
@@ -207,6 +219,7 @@ class ConnectorScheduler:
             self._location_query_executor.shutdown()
             self._http_executor.shutdown()
             self.handle_canceled_save_req()
+            self._cancel_executor.shutdown()
             self._drain_watcher_stop.set()
             if self._drain_watcher is not None:
                 self._drain_watcher.join()
@@ -1089,9 +1102,7 @@ class ConnectorScheduler:
 
     def _discard_unsubmitted_save(self, save_req: SaveRequest) -> None:
         self._release_save_pin(save_req.pin_id)
-        self._http_executor.submit(
-            self._cancel_write_session, save_req.write_session_id
-        )
+        self._queue_cancellation(save_req.write_session_id)
 
     def _collect_finish_instructions(self, meta: TairKvCacheConnectorMetadata) -> None:
         """Flush retirements queued since the last step. Runs last on purpose:
@@ -1232,20 +1243,44 @@ class ConnectorScheduler:
             if isinstance(write_session_id, str) and write_session_id:
                 self._pending_write_cancellations.append(write_session_id)
 
+    def _queue_cancellation(self, session: str) -> None:
+        if not self._cancel_slots.acquire(blocking=False):
+            self._skip_cancellation()
+            return
+        self._cancel_executor.submit(self._cancel_write_session, session)
+
+    def _skip_cancellation(self) -> None:
+        with self._canceled_save_request_ids_lock:
+            self._skipped_cancellations += 1
+            count = self._skipped_cancellations
+        if count & (count - 1) == 0:
+            logger.warning("left %d unsubmitted writes to Manager expiry", count)
+
+    def _write_cleanup_deadline(self) -> Optional[float]:
+        return self._cancel_deadline
+
     def _cancel_write_session(self, write_session_id: str) -> None:
         try:
+            if deadline_reached(self._cancel_deadline):
+                self._skip_cancellation()
+                return
             self._manager_client.finish_write_cache(
                 {
                     "trace_id": "finish_%s" % write_session_id[:8],
                     "instance_id": self._extra_config.instance_id,
                     "write_session_id": write_session_id,
                     "success_blocks": {"bool_masks": {"offset": 0}},
-                }
+                },
+                cleanup_deadline=self._write_cleanup_deadline,
             )
+        except WriteCleanupExpired:
+            self._skip_cancellation()
         except Exception:
             logger.exception(
                 "finish_write_cache failed for session %s", write_session_id
             )
+        finally:
+            self._cancel_slots.release()
 
     def handle_canceled_save_req(self) -> None:
         with self._canceled_save_request_ids_lock:
@@ -1271,11 +1306,7 @@ class ConnectorScheduler:
         # Submit HTTP cleanup after this step's admissions have returned.
         # An expired lease must not hold up the handoff of its peers.
         for write_session_id in write_cancellations:
-            if self._closing:
-                # Shutdown drains late admissions after joining the HTTP pool.
-                self._cancel_write_session(write_session_id)
-            else:
-                self._http_executor.submit(self._cancel_write_session, write_session_id)
+            self._queue_cancellation(write_session_id)
 
     def get_finished_count(self) -> int:
         # Only rank0 reports finished requests.

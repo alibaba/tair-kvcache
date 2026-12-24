@@ -20,8 +20,9 @@ data path, so the connector competes with the engine for exactly zero HBM.
 
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import torch
@@ -69,6 +70,14 @@ def _get_device_module(device: Optional[torch.device] = None) -> Any:
 _pending_sdk_owners: List[Tuple[torch.Tensor, Any]] = []
 
 
+class DeviceTransferError(RuntimeError):
+    """Device access could not be confirmed to have ended."""
+
+
+_failed_device_owners: List["DataTransferManager"] = []
+_device_failure_lock = threading.Lock()
+
+
 class _StagingPool:
     """Bounded, pre-allocated *pinned host* slots for one TransferGroup.
 
@@ -107,6 +116,7 @@ class _StagingPool:
         # Free runs as [start, start+len) block ranges, kept sorted by start.
         self._runs = [[0, max_blocks]]
         self._quarantined: Dict[int, int] = {}
+        self._device_failed = False
         self._max_reusable_run = max_blocks
 
     def _take_run(self, n: int) -> Optional[int]:
@@ -143,6 +153,7 @@ class _StagingPool:
         with self._cond:
             waited = False
             while True:
+                self._check_device_access()
                 remaining = (
                     deadline - time.monotonic() if deadline is not None else None
                 )
@@ -166,6 +177,7 @@ class _StagingPool:
         """Reserve a contiguous run without waiting for an outstanding I/O."""
         self._validate_count(n)
         with self._cond:
+            self._check_device_access()
             start = self._take_run(n)
             if start is None:
                 self._record_no_contiguous_slots(n)
@@ -191,9 +203,20 @@ class _StagingPool:
             n,
         )
 
+    def stop_device_access(self) -> None:
+        with self._cond:
+            self._device_failed = True
+            self._cond.notify_all()
+
+    def _check_device_access(self) -> None:
+        if self._device_failed:
+            raise DeviceTransferError(
+                "staging disabled after unconfirmed device access"
+            )
+
     def release(self, start: int, n: int) -> None:
         with self._cond:
-            if start in self._quarantined:
+            if self._device_failed or start in self._quarantined:
                 return
             pos, run = 0, [start, n]
             for pos, (s, _len) in enumerate(self._runs):
@@ -261,6 +284,8 @@ def _effective_pool_blocks(
 
 
 class DataTransferManager:
+    _device_error: Optional[BaseException] = None
+
     def __init__(
         self,
         kvcache_info: KVCacheInfo,
@@ -268,7 +293,12 @@ class DataTransferManager:
         transfer_client: Any,
         coordinator_client: TpCoordinatorClient,
         extra_config: TairKvCacheConnectorExtraConfig,
+        *,
+        kv_caches: Dict[str, Any],
     ) -> None:
+        # Attention transfer groups hold raw page addresses. Retain their tensors
+        # along with the host staging buffers and streams after a device fault.
+        self._kv_caches = kv_caches
         self._info = kvcache_info
         self._manager_block_size = manager_block_size
         self._transfer_client = transfer_client
@@ -349,8 +379,38 @@ class DataTransferManager:
                         break
                 on_progress()
                 with self._io_progress:
-                    self._io_progress.wait_for(lambda: self._io_inflight < pending)
+                    self._io_progress.wait_for(
+                        lambda: self._io_inflight < pending, timeout=0.5
+                    )
         self._io_executor.shutdown()
+        self.raise_if_device_failed()
+
+    def raise_if_device_failed(self) -> None:
+        if self._device_error is not None:
+            raise DeviceTransferError(
+                "could not prove that KV device access ended"
+            ) from self._device_error
+
+    @contextmanager
+    def _confirm_stream_completion(self, stream: Any) -> Generator[None, None, None]:
+        self.raise_if_device_failed()
+        try:
+            yield
+        except BaseException:
+            try:
+                stream.synchronize()
+            except BaseException as exc:
+                with _device_failure_lock:
+                    if self._device_error is None:
+                        self._device_error = exc
+                        _failed_device_owners.append(self)
+                        for pool in self._pools.values():
+                            pool.stop_device_access()
+                        logger.exception(
+                            "KV device synchronization failed; retaining staging and cache owners"
+                        )
+                self.raise_if_device_failed()
+            raise
 
     def _io_task_done(self, future: Future) -> None:
         with self._io_progress:
@@ -360,6 +420,7 @@ class DataTransferManager:
     def submit_task(
         self, func: Callable[..., Any], *args: Any, **kwargs: Any
     ) -> Future:
+        self.raise_if_device_failed()
         with self._io_progress:
             future = self._io_executor.submit(func, *args, **kwargs)
             self._io_inflight += 1
@@ -457,6 +518,8 @@ class DataTransferManager:
                     ok_mask,
                     deadline,
                 )
+        except DeviceTransferError:
+            raise
         except Exception:
             # Fail the whole task: partially transferred blocks are unknown, so
             # report conservatively -- never publish a block we cannot vouch
@@ -467,6 +530,7 @@ class DataTransferManager:
                 n,
             )
             ok_mask = [False] * n
+        self.raise_if_device_failed()
         multi_result.submit_result(task_idx, ok_mask)
 
     def _save_dispositions(
@@ -579,7 +643,7 @@ class DataTransferManager:
         block_ids: Optional[List[int]],
         valid: List[int],
     ) -> None:
-        try:
+        with self._confirm_stream_completion(self._save_stream):
             with self._device_mod.stream(self._save_stream):
                 # Gather straight into the pinned host slot: the kernel
                 # (attention) and copy_ (state) write host pinned memory
@@ -610,9 +674,6 @@ class DataTransferManager:
                 done = self._device_mod.Event()
                 done.record(self._save_stream)
             done.synchronize()
-        except BaseException:
-            self._save_stream.synchronize()
-            raise
 
     def _transfer_batch(
         self,
@@ -623,6 +684,7 @@ class DataTransferManager:
         *,
         load: bool,
     ) -> bool:
+        self.raise_if_device_failed()
         # Safety is a separate verdict from success. A timeout, a malformed
         # reply or an exception can leave the SDK using the entire batch.
         count = len(buffers)
@@ -631,10 +693,18 @@ class DataTransferManager:
             if load:
                 code = self._transfer_client.LoadKvCaches(uris, buffers)
             else:
-                code = self._transfer_client.SaveKvCaches(uris, buffers)[0]
+                result = self._transfer_client.SaveKvCaches(uris, buffers)
+                if (
+                    type(result) is not tuple
+                    or len(result) != 2
+                    or type(result[1]) is not list
+                ):
+                    raise ValueError("invalid SDK save response")
+                code = result[0]
             codes = kvcm_py_client.ClientErrorCode
-            if isinstance(code, bool):
-                raise ValueError("invalid boolean SDK status")
+            # Python equality alone also accepts floats and booleans.
+            if type(code) is not type(codes.ER_OK):
+                raise ValueError("invalid SDK status type")
             if code == codes.ER_OK:
                 safe = True
                 return True
@@ -763,12 +833,15 @@ class DataTransferManager:
                         )
                         start = None  # The persistence task now owns the slots.
                         return
+        except DeviceTransferError:
+            raise
         except Exception:
             logger.exception("could not stage whole-page save for %s", group.spec_name)
             ok_mask = [False] * n
         finally:
             if start is not None:
                 pool.release(start, len(valid))
+        self.raise_if_device_failed()
         multi_result.submit_result(task_idx, ok_mask)
 
     def _persist_page_save(
@@ -795,6 +868,7 @@ class DataTransferManager:
             ok_mask = [False] * len(remote_uris)
         finally:
             pool.release(start, len(valid))
+        self.raise_if_device_failed()
         multi_result.submit_result(task_idx, ok_mask)
 
     def create_save_done_callback(
@@ -832,6 +906,7 @@ class DataTransferManager:
                     is_success_list=is_success,
                 ),
             )
+            self.raise_if_device_failed()
             self._coordinator_client.send(
                 CoordinateMsgSerializer.dumps(msg), completion=True
             )
@@ -880,6 +955,8 @@ class DataTransferManager:
                 )
                 for i in valid:
                     ok_mask[i] = ok
+        except DeviceTransferError:
+            raise
         except Exception:
             logger.exception(
                 "load task crashed group=%s blocks=%d, failing them all",
@@ -887,6 +964,7 @@ class DataTransferManager:
                 n,
             )
             ok_mask = [False] * n
+        self.raise_if_device_failed()
         multi_result.submit_result(task_idx, ok_mask)
 
     def _load_valid_blocks(
@@ -923,43 +1001,42 @@ class DataTransferManager:
             if deadline_reached(deadline):
                 return False
             if ok:
-                with self._device_mod.stream(self._load_stream):
-                    # Scatter straight out of the pinned host slot: the
-                    # kernel (attention) and copy_ (state) read host pinned
-                    # memory directly over PCIe; no device-side staging copy.
-                    if isinstance(group, AttentionTransferGroup):
-                        view = cpu_buffer.view(self._info.dtype).view(
-                            len(valid),
-                            group.num_kv_ptrs,
-                            self._manager_block_size,
-                            group.per_token_dim,
-                        )
-                        batch_gather_scatter_helper.batch_scatter_kv_caches(
-                            group.kvcache_ptr_tensor_gpu,
-                            view,
-                            # Attention tasks always carry token indices
-                            # (see _iter_task_chunks).
-                            [block_token_indices[i] for i in valid],  # ty: ignore[not-subscriptable]
-                            list(range(len(valid))),
-                            self._manager_block_size,
-                            group.per_token_dim,
-                            block_stride=group.block_stride,
-                            local_block_size=group.kernel_block_size,
-                        )
-                    else:
-                        assert (
-                            isinstance(group, PageTransferGroup)
-                            and block_ids is not None
-                        )
-                        self._copy_pages(group, cpu_buffer, block_ids, valid, load=True)
-                    done = self._device_mod.Event()
-                    done.record(self._load_stream)
-                done.synchronize()
+                with self._confirm_stream_completion(self._load_stream):
+                    with self._device_mod.stream(self._load_stream):
+                        # Scatter straight out of the pinned host slot: the
+                        # kernel (attention) and copy_ (state) read host pinned
+                        # memory directly over PCIe; no device-side staging copy.
+                        if isinstance(group, AttentionTransferGroup):
+                            view = cpu_buffer.view(self._info.dtype).view(
+                                len(valid),
+                                group.num_kv_ptrs,
+                                self._manager_block_size,
+                                group.per_token_dim,
+                            )
+                            batch_gather_scatter_helper.batch_scatter_kv_caches(
+                                group.kvcache_ptr_tensor_gpu,
+                                view,
+                                # Attention tasks always carry token indices
+                                # (see _iter_task_chunks).
+                                [block_token_indices[i] for i in valid],  # ty: ignore[not-subscriptable]
+                                list(range(len(valid))),
+                                self._manager_block_size,
+                                group.per_token_dim,
+                                block_stride=group.block_stride,
+                                local_block_size=group.kernel_block_size,
+                            )
+                        else:
+                            assert (
+                                isinstance(group, PageTransferGroup)
+                                and block_ids is not None
+                            )
+                            self._copy_pages(
+                                group, cpu_buffer, block_ids, valid, load=True
+                            )
+                        done = self._device_mod.Event()
+                        done.record(self._load_stream)
+                    done.synchronize()
             return ok
-        except BaseException:
-            # Drain the stream before the slots go back (as in save).
-            self._load_stream.synchronize()
-            raise
         finally:
             pool.release(start, len(valid))
 
@@ -1022,6 +1099,7 @@ class DataTransferManager:
                     load_failed=report_request_failure and not all(merged),
                 ),
             )
+            self.raise_if_device_failed()
             self._coordinator_client.send(
                 CoordinateMsgSerializer.dumps(msg), completion=True
             )

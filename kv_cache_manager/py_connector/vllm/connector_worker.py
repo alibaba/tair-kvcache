@@ -31,6 +31,7 @@ from kv_cache_manager.py_connector.common.tp_coordinator import (
 )
 from kv_cache_manager.py_connector.vllm.config import TairKvCacheConnectorExtraConfig
 from kv_cache_manager.py_connector.vllm.data_transfer import (
+    DeviceTransferError,
     MultiResult,
     DataTransferManager,
     _get_device_module,
@@ -95,6 +96,9 @@ class ConnectorWorker:
         self._tp_size = tp_size
         self._manager_client = manager_client
         self._coordinator_client = coordinator_client
+        # Includes inline staging, which reads pinned device pages before
+        # the first I/O future exists. get_finished may call wait_for_save.
+        self._submission_lock = threading.RLock()
         self._closing = False
 
         # Per-request in-flight save sessions (write_session granularity).
@@ -250,6 +254,7 @@ class ConnectorWorker:
             self._transfer_client,
             self._coordinator_client,
             self._extra_config,
+            kv_caches=kv_caches,
         )
 
         logger.warning(
@@ -560,7 +565,11 @@ class ConnectorWorker:
         meta: TairKvCacheConnectorMetadata,
         **kwargs: Any,
     ) -> None:
-        self._check_running()
+        with self._submission_lock:
+            self._check_running()
+            self._submit_loads(meta)
+
+    def _submit_loads(self, meta: TairKvCacheConnectorMetadata) -> None:
         for load_req in meta.to_load_requests:
             if not self._whole_page_mode and not load_req.need_load_locations:
                 continue
@@ -665,7 +674,11 @@ class ConnectorWorker:
             )
 
     def wait_for_save(self, meta: TairKvCacheConnectorMetadata) -> None:
-        self._check_running()
+        with self._submission_lock:
+            self._check_running()
+            self._submit_saves(meta)
+
+    def _submit_saves(self, meta: TairKvCacheConnectorMetadata) -> None:
         self._account_saves(meta)
         if not meta.to_save_requests or self._saves_submitted_epoch == meta.epoch:
             return
@@ -755,6 +768,7 @@ class ConnectorWorker:
                 "success_blocks": {"bool_masks": {"values": success_mask}},
             },
             deadline=deadline,
+            cleanup_deadline=save_context.cleanup_deadline,
         )
 
     def _queue_peer_retirements(self, request_ids: set[str]) -> None:
@@ -814,7 +828,13 @@ class ConnectorWorker:
             with self._peer_finished:
                 self._peer_retirement_error = exc
 
+    def _check_device_access(self) -> None:
+        transfer = getattr(self, "_data_transfer", None)
+        if transfer is not None:
+            transfer.raise_if_device_failed()
+
     def _check_running(self) -> None:
+        self._check_device_access()
         if self._closing:
             raise RuntimeError("TP worker is shutting down")
         self._coordinator_client.raise_if_completion_failed()
@@ -828,24 +848,37 @@ class ConnectorWorker:
             )
 
     def shutdown(self) -> None:
-        if self._closing:
-            return
-        self._closing = True
+        # Inline page staging may itself wait on a long-running device event.
+        while not self._submission_lock.acquire(timeout=0.5):
+            self._report_shutdown_progress()
+        try:
+            if self._closing:
+                self._check_device_access()
+                return
+            self._closing = True
+        finally:
+            self._submission_lock.release()
         if self._tp_rank == 0:
             self._coordinator_server.stop_accepting_writes()
+        device_failed = False
         try:
             try:
                 data_transfer = getattr(self, "_data_transfer", None)
                 if data_transfer is not None:
                     data_transfer.shutdown(on_progress=self._report_shutdown_progress)
                 self._coordinator_client.rank_drained(self._tp_rank)
+            except DeviceTransferError:
+                device_failed = True
+                raise
             finally:
                 with self._peer_finished:
                     self._peer_retirement_closed = True
                     self._peer_finished.notify_all()
                 if self._peer_retirement_thread is not None:
                     self._peer_retirement_thread.join()
-                if self._tp_rank == 0:
+                if self._tp_rank == 0 and device_failed:
+                    self._coordinator_server.close()
+                elif self._tp_rank == 0:
                     io_timeout_seconds = (
                         max(
                             self._extra_config.sdk_get_timeout_ms,
@@ -872,7 +905,16 @@ class ConnectorWorker:
         finish_write_cache). The scheduler's FinishRequest -- sent when its
         own ledger says the request is settled -- either reports immediately
         or defers until the last session lands."""
-        self._check_running()
+        with self._submission_lock:
+            self._check_running()
+            return self._collect_finished(finished_req_ids, meta, submit_saves)
+
+    def _collect_finished(
+        self,
+        finished_req_ids: set,
+        meta: TairKvCacheConnectorMetadata,
+        submit_saves: bool,
+    ) -> Tuple[Optional[set], Optional[set]]:
         # Legacy no-forward steps omit wait_for_save. Newer runners may call
         # get_finished before the draft forward and submit saves in finalize_step.
         self._account_saves(meta)
@@ -932,20 +974,24 @@ class ConnectorWorker:
         }
         aborted = retired & self._aborted_loads
         self._aborted_loads.difference_update(aborted)
+        self._check_device_access()
         self._coordinator_server.publish_finished_saving(retired)
         return retired - receive_owned - aborted, finished_loading | aborted
 
     def get_block_ids_with_load_errors(self) -> set[int]:
+        self._check_device_access()
         failed, self._load_errors = self._load_errors, set()
         if failed:
             logger.warning("block_ids_with_load_errors: %s", failed)
         return failed
 
     def get_failed_receives(self) -> set[str]:
+        self._check_device_access()
         failed, self._failed_receives = self._failed_receives, set()
         return failed
 
     def build_connector_worker_meta(self) -> Optional[SavePinCompletions]:
+        self._check_device_access()
         if not self._finished_save_pins:
             return None
         completed, self._finished_save_pins = self._finished_save_pins, set()

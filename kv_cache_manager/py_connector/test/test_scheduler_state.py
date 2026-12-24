@@ -664,11 +664,28 @@ class TestStartWriteCacheSpecGroups(unittest.TestCase):
         self.assertEqual(conn._canceled_save_request_ids, [("req", None)])
         conn._manager_client.finish_write_cache.assert_not_called()
         conn.handle_canceled_save_req()
-        cancel, *cancel_args = conn._http_executor.submit.call_args.args
-        cancel(*cancel_args)
         finish = conn._manager_client.finish_write_cache.call_args.args[0]
         self.assertEqual(finish["write_session_id"], "slow")
         self.assertEqual(finish["success_blocks"], {"bool_masks": {"offset": 0}})
+
+    def test_write_lease_uses_manager_limit_for_request_and_budget(self):
+        for configured in (1800, 3600):
+            with self.subTest(configured=configured):
+                conn = self._conn(num_state_groups=0)
+                conn._extra_config = make_extra_config(write_timeout_seconds=configured)
+                conn._manager_client.start_write_cache.return_value = {
+                    "write_session_id": "lease",
+                    "locations": [{}],
+                    "block_mask": {"offset": 0},
+                }
+                with patch.object(time, "monotonic", return_value=100.0):
+                    conn.start_save_kvcache_async("req", list(range(16)), 1, [True])
+                request = conn._manager_client.start_write_cache.call_args.args[0]
+                self.assertEqual(request["write_timeout_seconds"], 1800)
+                self.assertEqual(conn._waiting_to_save_requests[0].deadline, 1900.0)
+        for invalid in (0, -1, 1.5, "invalid"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                make_extra_config(write_timeout_seconds=invalid)
 
     def test_impossible_write_budget_never_starts_a_lease(self):
         conn = self._conn(num_state_groups=0)
@@ -1392,6 +1409,49 @@ class TestWorkerLoadLifetime(unittest.TestCase):
         self.assertEqual(self.worker.get_finished(set(), next_meta), (set(), set()))
         self.assertIsNone(self.worker.build_connector_worker_meta())
 
+    def test_rank_drain_waits_for_inline_page_staging(self):
+        worker = self.worker
+        worker._whole_page_mode = True
+        worker._device_mod = MagicMock()
+        transfer = worker._data_transfer = MagicMock()
+        worker._plan_group_transfers = MagicMock(return_value=[])
+        worker._iter_task_chunks = MagicMock(return_value=[()])
+        entered, release = threading.Event(), threading.Event()
+        closing, drained = threading.Event(), threading.Event()
+        alive = threading.Event()
+        client = worker._coordinator_client = MagicMock()
+        client.rank_progress.side_effect = lambda rank: alive.set()
+        client.rank_drained.side_effect = lambda rank: drained.set()
+        self.meta.add_save_request(SaveRequest("r", [{}], [0], "s", pin_id=42))
+
+        def stage(*args, **kwargs):
+            entered.set()
+            if not release.wait(timeout=3):
+                raise AssertionError("staging was not released")
+
+        def close():
+            closing.set()
+            worker.shutdown()
+
+        transfer.stage_page_save.side_effect = stage
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            saving = pool.submit(worker.wait_for_save, self.meta)
+            try:
+                self.assertTrue(entered.wait(timeout=1))
+                stopped = pool.submit(close)
+                self.assertTrue(closing.wait(timeout=1))
+                self.assertTrue(alive.wait(timeout=1.5))
+                self.assertFalse(drained.is_set())
+                transfer.shutdown.assert_not_called()
+                self.assertIsNone(worker.build_connector_worker_meta())
+            finally:
+                release.set()
+            saving.result(timeout=1)
+            stopped.result(timeout=1)
+        self.assertTrue(drained.is_set())
+        with self.assertRaisesRegex(RuntimeError, "shutting down"):
+            worker.wait_for_save(self.meta)
+
     def test_worker_drains_local_io_before_rank_receipt(self):
         worker = self.worker
         client = worker._coordinator_client = MagicMock()
@@ -1572,7 +1632,7 @@ class TestWholePageSaveLifetime(unittest.TestCase):
                     [pool.cpu_view(0, 1).tolist() for pool in pools.values()]
                 )
                 code = kvcm_py_client.ClientErrorCode.ER_OK
-                return (code if this_rank == 0 else object(),)
+                return (code if this_rank == 0 else object(), [])
 
             dtm._copy_pages = MagicMock(side_effect=copy)
             dtm._transfer_client.SaveKvCaches.side_effect = sdk_write
@@ -1798,8 +1858,6 @@ class TestBuildConnectorMeta(unittest.TestCase):
                 self.assertEqual(
                     list(cache_manager.free_block_ids.call_args.args[0]), [77, 101, 100]
                 )
-                cancel, *cancel_args = conn._http_executor.submit.call_args.args
-                cancel(*cancel_args)
                 conn._manager_client.finish_write_cache.assert_called_once()
 
     def test_slow_sibling_admission_expires_only_the_earlier_lease(self):
@@ -1863,6 +1921,64 @@ class TestBuildConnectorMeta(unittest.TestCase):
         self.assertEqual(set(conn._pinned_saves), {meta.to_save_requests[0].pin_id})
         self.assertEqual(conn._tracked["early"].sent_saving_count, 1)
 
+    def test_cancel_queue_saturation_and_expiry_bound_http_work(self):
+        conn = make_scheduler_connector(mbs=self.MBS)
+        conn._cancel_slots = threading.BoundedSemaphore(1)
+        self.assertTrue(conn._cancel_slots.acquire(blocking=False))
+        conn._queue_cancellation("overflow")
+        conn._cancel_slots.release()
+        conn._cancel_deadline = 0.0
+        conn._queue_cancellation("expired")
+        conn._manager_client.finish_write_cache.assert_not_called()
+        self.assertEqual(conn._skipped_cancellations, 2)
+        self.assertTrue(conn._cancel_slots.acquire(blocking=False))
+
+    def test_slow_cancellations_cannot_starve_the_next_step(self):
+        conn = make_scheduler_connector(mbs=self.MBS)
+        conn._whole_page_mode = True
+        conn._group_metas[0] = PageGroupMeta(0, ["a"], self.MBS, 4, (4,))
+        conn.bind_kv_cache_manager(MagicMock())
+        entered, release = threading.Barrier(5), threading.Event()
+
+        def cancel(request, *, cleanup_deadline):
+            entered.wait(timeout=3)
+            release.wait(timeout=4)
+
+        conn._manager_client.finish_write_cache.side_effect = cancel
+        conn._manager_client.start_write_cache.return_value = {
+            "write_session_id": "new",
+            "locations": [{}],
+            "block_mask": {"offset": 0},
+        }
+        alloc(
+            conn,
+            FakeRequest("new", list(range(self.MBS)), num_computed_tokens=self.MBS),
+            0,
+            [[1]],
+        )
+        out = fake_scheduler_output(block_state=block_state({}, {"new": [[1]]}))
+        alloc(conn, FakeRequest("load", list(range(self.MBS))), 0, [[2]])
+        conn._waiting_to_load_requests.append(LoadRequest("load", [0], [{}], [[2]]))
+        with (
+            ThreadPoolExecutor(max_workers=4) as http,
+            ThreadPoolExecutor(max_workers=4) as cleanup,
+            ThreadPoolExecutor(max_workers=1) as engine,
+        ):
+            conn._http_executor = http
+            conn._cancel_executor = cleanup
+            try:
+                for i in range(4):
+                    conn._discard_unsubmitted_save(
+                        SaveRequest(str(i), [{}], [0], str(i))
+                    )
+                entered.wait(timeout=2)
+                meta = engine.submit(conn.build_connector_meta, out).result(timeout=1)
+                self.assertEqual([r.req_id for r in meta.to_load_requests], ["load"])
+                self.assertEqual([r.req_id for r in meta.to_save_requests], ["new"])
+            finally:
+                release.set()
+        self.assertEqual(conn._manager_client.finish_write_cache.call_count, 4)
+
     def test_expired_admission_cleanup_does_not_block_sibling_handoff(self):
         conn = make_scheduler_connector(mbs=self.MBS)
         conn._whole_page_mode = True
@@ -1882,7 +1998,7 @@ class TestBuildConnectorMeta(unittest.TestCase):
                 "block_mask": {"offset": 0},
             }
 
-        def finish_write(_request):
+        def finish_write(_request, *, cleanup_deadline):
             cleanup_started.set()
             if not release_cleanup.wait(timeout=5):
                 raise RuntimeError("test did not release cleanup")
@@ -1899,9 +2015,11 @@ class TestBuildConnectorMeta(unittest.TestCase):
         with (
             patch.object(time, "monotonic", side_effect=lambda: clock[0]),
             ThreadPoolExecutor(max_workers=1) as http,
+            ThreadPoolExecutor(max_workers=1) as cleanup,
             ThreadPoolExecutor(max_workers=1) as engine,
         ):
             conn._http_executor = http
+            conn._cancel_executor = cleanup
             try:
                 meta = engine.submit(conn.build_connector_meta, out).result(timeout=3)
                 self.assertTrue(cleanup_started.wait(timeout=3))
