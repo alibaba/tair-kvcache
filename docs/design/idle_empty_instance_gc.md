@@ -110,7 +110,7 @@ flowchart LR
 1. **取候选。** 捕获实例身份、组配置和活动序号。单个回收线程在写屏障前开启探测。写批次在释放分片锁前使当前探测失效，覆盖探测开始前已在途的写入。没有有效探测时，写批次只读取标志。
 2. **核实元数据。** 在后台完成写屏障和分页探测。请求可继续访问。任何活动或元数据变更使旧候选及其游标失效。这样可以把一次 Redis 前缀扫描摊开，同时缩短封住单个实例准入的时间。
 3. **提交条件删除。** Redis 主备模式下先在实例锁外复核本地 Leader 身份和租约，随后尝试取得生命周期写锁，锁忙就跳过本轮。拿到锁后在实例锁内复核访问序号。若有新访问，放弃本轮回收。否则关闭实例准入，摘除 Searcher 和 Indexer，确认对象身份和探测结果仍然有效。若还有外部持有者，恢复对象并重新开放准入。释放生命周期锁后再提交注册表。
-4. **持久化并收尾。** 在 Registry 已有临界区内检查实例仍是同一条注册记录且组版本匹配，提交 `kDeleting` 并记录自动回收原因和删除 ID。复用该状态阻止同 ID 并发注册，再复用已有的 searcher/indexer detach、owner drain、元数据 `Retire`、注册表 `CompleteRemoveInstance` 和 metrics 清理。自动回收只退役确认空的实例元数据与运行时对象，物理缓存由现有缓存回收路径处理。 [现有实例删除](../../src/master/manager/cache_manager.cc) · [删除标记和终态](../../src/master/config/registry_manager.cc) · [写会话](../../src/master/manager/write_location_manager.h)
+4. **持久化并收尾。** Registry 在写锁内复核实例注册记录和组版本，写入 `kDeleting` 和本次自动回收的删除 ID，阻止同 ID 并发注册。随后回收器调用 `Retire` 退役实例元数据，清理实例指标，最后调用 `CompleteRemoveInstance` 删除注册记录。物理缓存仍由现有缓存回收流程处理。 [回收实现](../../src/master/manager/cache_manager_idle_reclaim.cc) · [删除标记和终态](../../src/master/config/registry_manager.cc)
 
 从置为 `closing` 到 Registry 提交期间，需要实例准入的 Meta 请求（含 `RegisterInstance`）可能收到 `INSTANCE_NOT_EXIST`，包括最终放弃删除的情况。这个窗口包含等待 Registry 锁和持久化写入的时间。若本次提交未进入 `pending`，恢复运行时对象后重新开放准入。 [请求准入](../../src/master/service/meta_service_impl.cc) · [回收提交](../../src/master/manager/cache_manager_idle_reclaim.cc)
 

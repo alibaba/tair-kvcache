@@ -53,7 +53,6 @@ bool CacheManager::RememberIdleInstance(const InstanceInfoConstPtr &instance) {
     }
     auto activity = std::make_shared<IdleInstanceActivity>();
     activity->instance = instance;
-    activity->last_access = std::chrono::steady_clock::now();
     if (current) {
         idle_activities_.Upsert(id, activity);
     } else {

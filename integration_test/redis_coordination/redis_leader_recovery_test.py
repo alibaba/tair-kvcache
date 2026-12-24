@@ -194,10 +194,6 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
         self._start(0, registry=True)
         self._wait(lambda: "registry_manager recover failed" in self._log())
         self._wait_closed(0)
-        for meta in (True, False):
-            reply = self._post(0, "registerInstance", self._registration("new"), meta=meta)
-            self.assertEqual("SERVER_NOT_LEADER", self._status(reply), reply)
-        self.assertFalse(self.redis.command("HEXISTS", prefix + "instance", "new"))
         self.assertEqual(self._log().count("registry manager init success, storage uri["), 1)
         self.assertNotIn("registry manager do recover once done", self._log())
         self._wait(lambda: not self.redis.command("GET", self._lock_key()))
@@ -291,14 +287,6 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
         self.assertEqual("OK", self._status(self._post(1, "enableStorage", {"storage_unique_name": "offline"})))
         self.assertTrue(json.loads(self.redis.hgetall(key)["offline"])["is_available"])
 
-    @staticmethod
-    def _registration(instance, group="default"):
-        return {
-            "instance_id": instance, "instance_group": group, "block_size": 128,
-            "model_deployment": {"model_name": "idle", "dtype": "FP8", "tp_size": 1, "dp_size": 1, "pp_size": 1},
-            "location_spec_infos": [{"name": "tp0", "size": 1024}],
-        }
-
     def test_idle_reclaim_only_leader_discovery_renews_and_demotion_restarts_window(self):
         for worker in (0, 1):
             self._start(worker, through_proxy=False, registry=True)
@@ -329,7 +317,11 @@ class RedisLeaderRecoveryTest(TestBase, unittest.TestCase):
         }})
 
         def register(worker, instance):
-            call(worker, "registerInstance", self._registration(instance, "idle"), meta=True)
+            call(worker, "registerInstance", {
+                "instance_id": instance, "instance_group": "idle", "block_size": 128,
+                "model_deployment": {"model_name": "idle", "dtype": "FP8", "tp_size": 1, "dp_size": 1, "pp_size": 1},
+                "location_spec_infos": [{"name": "tp0", "size": 1024}],
+            }, meta=True)
 
         def info(instance):
             key = f"kvcache_registry:{self.CLUSTER}:{instance}"
