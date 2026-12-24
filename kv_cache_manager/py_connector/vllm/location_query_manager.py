@@ -46,7 +46,7 @@ import threading
 import time
 from concurrent.futures import Executor
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from kv_cache_manager.py_connector.common.manager_client import KvCacheManagerClient
 from kv_cache_manager.py_connector.common.logger import logger
@@ -80,20 +80,6 @@ class _Query:
     exposure_start: Optional[float] = None
 
 
-def manager_block_keys(token_ids: Sequence[int], block_size: int) -> List[int]:
-    """Generate the server's signed 64-bit cache keys for full prefix blocks."""
-    mask = (1 << 64) - 1
-    sign = 1 << 63
-    chained = 0
-    keys = []
-    for block_start in range(0, len(token_ids) // block_size * block_size, block_size):
-        for token in token_ids[block_start : block_start + block_size]:
-            chained ^= token + 0x9E3779B97F4A7C15 + (chained << 12) + (chained >> 32)
-            chained = ((chained & mask) ^ sign) - sign
-        keys.append(chained)
-    return keys
-
-
 class LocationQueryManager:
     """Per-request location query cache: produce on match, consume on alloc.
 
@@ -111,15 +97,12 @@ class LocationQueryManager:
         instance_id: str,
         async_get_cache_location: bool,
         max_answer_age_s: float = 1.0,
-        *,
-        explicit_key_block_size: int = 0,
     ) -> None:
         self._manager_client = manager_client
         self._http_executor = http_executor
         self._instance_id = instance_id
         self._async_get_cache_location = async_get_cache_location
         self._max_answer_age_s = max_answer_age_s
-        self._explicit_key_block_size = explicit_key_block_size
         self._lock = threading.Lock()
         # req_id -> the request's one active query slot.
         self._queries: Dict[str, _Query] = {}
@@ -153,18 +136,13 @@ class LocationQueryManager:
             # Before serialization and request flight: the manager can only
             # snapshot the location later, so this never understates its age.
             q.exposure_start = time.monotonic()
-        token_ids = request.prompt_token_ids or ()
-        key_size = self._explicit_key_block_size
         get_request = {
             "trace_id": request.request_id,
             "instance_id": self._instance_id,
             "query_type": QUERY_TYPE,
             "block_mask": {"offset": computed_blocks},
+            "token_ids": list(request.prompt_token_ids or ()),
         }
-        if key_size and len(token_ids) >= key_size:
-            get_request["block_keys"] = manager_block_keys(token_ids, key_size)
-        else:
-            get_request["token_ids"] = list(token_ids)
         logger.debug("get_kvcache_location request: %s", get_request)
         result = self._manager_client.get_cache_location(get_request)
         logger.debug("get_kvcache_location result: %s", result)

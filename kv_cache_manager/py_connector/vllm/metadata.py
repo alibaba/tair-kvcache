@@ -53,6 +53,8 @@ class LoadRequest:
     all_block_ids: List[List[int]] = field(default_factory=list)
     # Monotonic end of the configured backend retention window.
     deadline: Optional[float] = None
+    # Scheduler-selected failure protocol, shared by every rank in the step.
+    report_request_failure: bool = False
 
 
 @dataclass

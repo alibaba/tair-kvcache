@@ -17,7 +17,6 @@ from kv_cache_manager.client.pybind import kvcm_py_client  # ty: ignore[unresolv
 
 import torch
 from vllm.distributed import get_tensor_model_parallel_rank
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 
 from kv_cache_manager.py_connector.common.logger import logger
 from kv_cache_manager.py_connector.common.manager_client import KvCacheManagerClient
@@ -57,6 +56,7 @@ from kv_cache_manager.py_connector.vllm.vllm_common import (
     StateGroupMeta,
     attn_kv_views,
     attention_page_view,
+    block_failure_group,
     spec_name,
     state_kv_view,
 )
@@ -73,6 +73,9 @@ class ConnectorWorker:
     """State and hooks for the worker-role connector instance (one per TP rank)."""
 
     _whole_page_mode = False
+    _report_request_failure = False
+    _report_block_failure = True
+    _whole_page_block_count: Optional[int] = None
 
     def __init__(
         self,
@@ -84,8 +87,15 @@ class ConnectorWorker:
         manager_client: KvCacheManagerClient,
         coordinator_client: TpCoordinatorClient,
         register_response: Dict[str, Any],
+        *,
+        report_request_failure: bool,
+        report_block_failure: bool,
+        whole_page_block_count: Optional[int],
     ) -> None:
         self._extra_config = extra_config
+        self._report_request_failure = report_request_failure
+        self._report_block_failure = report_block_failure
+        self._whole_page_block_count = whole_page_block_count
         self._clock_domain = monotonic_clock_domain()
         self._group_metas = group_metas
         self._whole_page_mode = any(
@@ -268,13 +278,8 @@ class ConnectorWorker:
     def _build_page_group(
         self, meta: PageGroupMeta, kv_caches: Dict[str, Any]
     ) -> PageTransferGroup:
-        kernel_sizes = getattr(kv_caches, "kernel_block_sizes", None)
-        if kernel_sizes is not None and kernel_sizes[meta.group_idx] != meta.block_size:
-            raise NotImplementedError(
-                f"group {meta.group_idx}: split kernel pages are unsupported"
-            )
         views = [
-            attention_page_view(kv_caches[name], size)
+            attention_page_view(kv_caches[name], size, self._whole_page_block_count)
             for name, size in zip(meta.layer_names, meta.layer_page_bytes, strict=True)
         ]
         return PageTransferGroup(
@@ -314,7 +319,12 @@ class ConnectorWorker:
         # logical dims (blk, tok, head, dim) contiguous within a block. This
         # is vLLM's NHD order; HND would interleave heads across tokens.
         for v in ref_views:
-            assert v.stride()[1:] == (per_token_dim, v.shape[3], 1), (
+            assert all(
+                size == 1 or stride == expected
+                for size, stride, expected in zip(
+                    v.shape[1:], v.stride()[1:], (per_token_dim, v.shape[3], 1)
+                )
+            ), (
                 f"kv cache page not token-major: shape={tuple(v.shape)} "
                 f"stride={v.stride()}; set VLLM_KV_CACHE_LAYOUT=NHD"
             )
@@ -570,31 +580,29 @@ class ConnectorWorker:
             self._submit_loads(meta)
 
     def _submit_loads(self, meta: TairKvCacheConnectorMetadata) -> None:
-        for load_req in meta.to_load_requests:
-            if not self._whole_page_mode and not load_req.need_load_locations:
-                continue
+        # Validate the entire step before any local device work can enter.
+        loads = [
+            (load, block_failure_group(self._group_metas, len(load.all_block_ids)))
+            for load in meta.to_load_requests
+        ]
+        for load, attention in loads:
+            supported = (
+                self._report_request_failure
+                if attention is None
+                else self._report_block_failure
+            )
+            if load.report_request_failure != (attention is None) or not supported:
+                raise RuntimeError(
+                    f"rank {self._tp_rank}: incompatible KV load failure protocol "
+                    f"for request {load.req_id}"
+                )
+
+        for load_req, attention in loads:
             if self._tp_rank == 0:
                 self._active_load_epochs[load_req.req_id] = meta.epoch
             num_blocks = len(load_req.manager_block_idxes)
-            # Block IDs are usable for a single attention table. With multiple
-            # groups, the nightly reports a failed request instead of IDs that
-            # may alias between tables.
             report_ids = []
-            attention = next(
-                (
-                    group
-                    for group in self._group_metas
-                    if isinstance(group, AttentionGroupMeta)
-                ),
-                None,
-            )
-            report_failures = (
-                not self._whole_page_mode
-                and len(load_req.all_block_ids) == 1
-                and attention is not None
-                and attention.group_idx == 0
-            )
-            if report_failures and attention is not None:
+            if attention is not None:
                 table = load_req.all_block_ids[0]
                 report_ids = [
                     table[(mb * self._manager_block_size) // attention.block_size]
@@ -606,11 +614,8 @@ class ConnectorWorker:
                 meta.epoch,
                 report_ids,
                 num_blocks,
-                report_failures=report_failures,
-                report_request_failure=(
-                    not report_failures
-                    and hasattr(KVConnectorBase_V1, "get_transfer_results")
-                ),
+                report_failures=attention is not None,
+                report_request_failure=load_req.report_request_failure,
             )
 
             if load_req.deadline is not None and self._transfer_budget_exhausted(
@@ -627,15 +632,19 @@ class ConnectorWorker:
                     load_req.all_block_ids,
                     require_state_tip=self._whole_page_mode,
                 )
-            if plans is None:
-                # Nothing submitted; report the whole load as failed.
-                mr = MultiResult(1, done_cb)
-                mr.submit_result(0, [False] * num_blocks * self._num_groups)
-                continue
-
-            chunks = list(
-                self._iter_task_chunks(plans, self._extra_config.block_per_load_task)
+            chunks = (
+                list(
+                    self._iter_task_chunks(
+                        plans, self._extra_config.block_per_load_task
+                    )
+                )
+                if plans is not None
+                else []
             )
+            if not chunks:
+                # An admitted load with no usable transfer is a complete failure.
+                done_cb([False] * num_blocks * self._num_groups)
+                continue
             multi_result = MultiResult(len(chunks), done_cb)
             for task_idx, chunk in enumerate(chunks):
                 self._data_transfer.submit_task(

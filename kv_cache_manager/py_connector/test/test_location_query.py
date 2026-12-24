@@ -20,7 +20,8 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from typing import TYPE_CHECKING, cast
+from unittest.mock import patch
 
 from kv_cache_manager.py_connector.test.vllm_stubs import (  # noqa: F401  installs stubs
     _install_stubs,
@@ -29,8 +30,11 @@ from kv_cache_manager.py_connector.test.vllm_stubs import (  # noqa: F401  insta
 from kv_cache_manager.py_connector.vllm import location_query_manager
 from kv_cache_manager.py_connector.vllm.location_query_manager import (
     LocationQueryManager,
-    manager_block_keys,
 )
+
+
+if TYPE_CHECKING:
+    from vllm.v1.request import Request
 
 
 class FakeClock:
@@ -277,23 +281,16 @@ class LocationQueryFanoutTest(unittest.TestCase):
                     self.assertEqual(self._await_answer(lqm, 1), [])
                     self.assertEqual(fetch.call_count, 2)
 
-    def test_explicit_key_queries_preserve_offset_and_fall_back_for_short_prompts(self):
+    def test_token_query_serializes_array_and_preserves_offset(self):
         lqm = self._manager(async_mode=False)
-        lqm._explicit_key_block_size = 2
+        self.req.prompt_token_ids = array("q", [1, 2, 3, 4, 5])
         with patch.object(
             self.client, "get_cache_location", return_value={"locations": []}
         ) as fetch:
-            self.req.prompt_token_ids = array("q", [1, 2, 3, 4, 5])
             self.assertEqual(lqm.get_locations_for_query(self.req, 1), [])
-            request = fetch.call_args.args[0]
-            self.assertEqual(request["block_keys"], manager_block_keys([1, 2, 3, 4], 2))
-            self.assertEqual(request["block_mask"], {"offset": 1})
-            self.assertNotIn("token_ids", request)
-            self.req.prompt_token_ids = array("q", [1])
-            self.assertEqual(lqm.get_locations_for_query(self.req, 0), [])
-            request = json.loads(json.dumps(fetch.call_args.args[0]))
-            self.assertEqual(request["token_ids"], [1])
-            self.assertNotIn("block_keys", request)
+        request = json.loads(json.dumps(fetch.call_args.args[0]))
+        self.assertEqual(request["token_ids"], [1, 2, 3, 4, 5])
+        self.assertEqual(request["block_mask"], {"offset": 1})
 
     # ------------------------------------------------------------------ #
     # Expiry: an old answer is a miss, never a hit
@@ -400,8 +397,11 @@ class LocationQueryFanoutTest(unittest.TestCase):
         lqm = self._manager()
         scheduler = make_connector_scheduler()
         scheduler._location_query_manager = lqm
-        req = MagicMock(
-            request_id="r1", prompt_token_ids=list(range(33)), num_tokens=33
+        req = cast(
+            "Request",
+            SimpleNamespace(
+                request_id="r1", prompt_token_ids=list(range(33)), num_tokens=33
+            ),
         )
         with patch.object(location_query_manager, "time", clock):
             for i in range(4):

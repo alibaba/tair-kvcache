@@ -14,7 +14,6 @@ Covers, against fake vLLM SchedulerOutput / Request objects:
   and the two ``request_finished`` paths (saves landed / in-flight).
 """
 
-from array import array
 import socket
 import threading
 import time
@@ -40,6 +39,7 @@ from kv_cache_manager.py_connector.common.tp_coordinator import (
 )
 from kv_cache_manager.py_connector.test.vllm_stubs import (
     STUBBED,
+    KVConnectorTransferResults,
     make_connector,
     make_connector_scheduler,
     make_extra_config,
@@ -74,7 +74,7 @@ from kv_cache_manager.py_connector.vllm.metadata import (
     TairKvCacheConnectorMetadata,
 )
 from kv_cache_manager.py_connector.vllm.v1_connector import TairKvCacheConnector
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
+from vllm.distributed.kv_transfer.kv_connector.v1 import base
 
 if TYPE_CHECKING:
     from vllm.v1.request import Request
@@ -150,7 +150,7 @@ def fake_scheduler_output(
 
 
 def block_state(offers, live):
-    """Engine hand-off with the nightly's same-step table resolver."""
+    """Engine hand-off with a same-step table resolver."""
     return SimpleNamespace(boundary_state_offloads=offers, get_block_ids=live.get)
 
 
@@ -608,28 +608,6 @@ class TestStartWriteCacheSpecGroups(unittest.TestCase):
         (req,), _ = conn._manager_client.start_write_cache.call_args
         return req
 
-    def test_write_protocol_is_explicit_and_stable_across_prefix_growth(self):
-        for explicit in (False, True):
-            with self.subTest(explicit=explicit):
-                conn = self._conn(num_state_groups=1)
-                conn._hybrid_explicit_block_keys = explicit
-                conn.start_save_kvcache_async("r", array("q", range(16)), 1, [True])
-                conn.start_save_kvcache_async(
-                    "r", array("q", range(32)), 2, [False, True]
-                )
-                first, second = [
-                    call.args[0]
-                    for call in conn._manager_client.start_write_cache.call_args_list
-                ]
-                self.assertEqual(second["location_spec_group_names"], ["attn", "full"])
-                if explicit:
-                    self.assertNotIn("token_ids", second)
-                    self.assertEqual(first["block_keys"], second["block_keys"][:1])
-                    self.assertEqual(len(second["block_keys"]), 2)
-                else:
-                    self.assertEqual(second["token_ids"], list(range(32)))
-                    self.assertEqual(second["block_keys"], [])
-
     def test_hybrid_sends_per_key_group_names(self):
         conn = self._conn(num_state_groups=1)
         conn.start_save_kvcache_async("r0", list(range(48)), 3, [True, False, True])
@@ -1039,8 +1017,7 @@ class TestSkippedGroupIndexing(unittest.TestCase):
     def test_skipped_drafter_shape_disables_block_id_reporting(self):
         # Two vLLM block tables (skipped drafter group 0 + transferred
         # attention group 1): upstream recovery unpacks exactly one table,
-        # so reporting would crash the scheduler. Failures must NOT be
-        # reported for this shape even though the model is attention-only.
+        # so this shape must use the request failure protocol.
         conn = make_connector(manager_block_size=self.MBS)
         conn._group_metas = [
             AttentionGroupMeta(
@@ -1051,6 +1028,7 @@ class TestSkippedGroupIndexing(unittest.TestCase):
         conn._extra_config = (  # ty: ignore[invalid-assignment]
             SimpleNamespace(block_per_load_task=8)
         )
+        conn._report_request_failure = True
         conn._data_transfer = MagicMock()
         conn._plan_group_transfers = MagicMock(return_value=None)
         meta = TairKvCacheConnectorMetadata(epoch=0)
@@ -1061,21 +1039,24 @@ class TestSkippedGroupIndexing(unittest.TestCase):
                 need_load_locations=[{"location_specs": []}] * 2,
                 # Group 0 (drafter) has a lagging 1-entry table.
                 all_block_ids=[[999], [10, 11]],
+                report_request_failure=True,
             )
         )
         conn.start_load_kv(MagicMock(), meta)
         args, kwargs = conn._data_transfer.create_load_done_callback.call_args
         self.assertEqual(args[3], [])  # no report ids when not reporting
         self.assertFalse(kwargs["report_failures"])
+        self.assertTrue(kwargs["report_request_failure"])
 
     def test_multi_attention_group_shape_disables_block_id_reporting(self):
         # Two transferred attention groups (e.g. unmerged sw + full): two
         # vLLM block tables, attention-only, still breaks the single-table
-        # recovery unpack -- must not be reported.
+        # recovery unpack, so use the request failure protocol.
         conn = make_connector(manager_block_size=self.MBS, num_groups=2)
         conn._extra_config = (  # ty: ignore[invalid-assignment]
             SimpleNamespace(block_per_load_task=8)
         )
+        conn._report_request_failure = True
         conn._data_transfer = MagicMock()
         conn._plan_group_transfers = MagicMock(return_value=None)
         meta = TairKvCacheConnectorMetadata(epoch=0)
@@ -1085,12 +1066,14 @@ class TestSkippedGroupIndexing(unittest.TestCase):
                 manager_block_idxes=[0],
                 need_load_locations=[{"location_specs": []}],
                 all_block_ids=[[10], [20]],
+                report_request_failure=True,
             )
         )
         conn.start_load_kv(MagicMock(), meta)
         args, kwargs = conn._data_transfer.create_load_done_callback.call_args
         self.assertEqual(args[3], [])
         self.assertFalse(kwargs["report_failures"])
+        self.assertTrue(kwargs["report_request_failure"])
 
     def test_hybrid_shape_disables_block_id_reporting(self):
         # Attention + mamba: two vLLM block tables, the original hybrid case.
@@ -1100,6 +1083,7 @@ class TestSkippedGroupIndexing(unittest.TestCase):
         conn._extra_config = (  # ty: ignore[invalid-assignment]
             SimpleNamespace(block_per_load_task=8)
         )
+        conn._report_request_failure = True
         conn._data_transfer = MagicMock()
         conn._plan_group_transfers = MagicMock(return_value=None)
         meta = TairKvCacheConnectorMetadata(epoch=0)
@@ -1109,22 +1093,16 @@ class TestSkippedGroupIndexing(unittest.TestCase):
                 manager_block_idxes=[0],
                 need_load_locations=[{"location_specs": []}],
                 all_block_ids=[[10], [20]],
+                report_request_failure=True,
             )
         )
         conn.start_load_kv(MagicMock(), meta)
         args, kwargs = conn._data_transfer.create_load_done_callback.call_args
         self.assertEqual(args[3], [])
         self.assertFalse(kwargs["report_failures"])
+        self.assertTrue(kwargs["report_request_failure"])
 
-    def test_lone_state_group_reports_nothing(self):
-        # A single vLLM block table that is not attention (pure mamba): the
-        # failure report speaks upstream's token-granular recovery, which
-        # divides by an *attention* group's block size, so state block ids must
-        # never reach it. With no attention group among the transferred ones
-        # there is nothing to express the report in, and the load proceeds
-        # unreported; parse_groups already refuses a pure-mamba model, so this
-        # shape is only a safety net, and a traceback in it would kill the
-        # engine for a model the connector never adopts.
+    def test_lone_state_group_rejects_block_failure_protocol(self):
         conn = make_connector(manager_block_size=self.MBS)
         conn._group_metas = [
             StateGroupMeta(
@@ -1150,10 +1128,12 @@ class TestSkippedGroupIndexing(unittest.TestCase):
                 all_block_ids=[[10]],
             )
         )
-        conn.start_load_kv(MagicMock(), meta)
-        args, kwargs = conn._data_transfer.create_load_done_callback.call_args
-        self.assertEqual(args[3], [])
-        self.assertFalse(kwargs["report_failures"])
+        with self.assertRaisesRegex(
+            RuntimeError, "incompatible KV load failure protocol"
+        ):
+            conn.start_load_kv(MagicMock(), meta)
+        conn._data_transfer.create_load_done_callback.assert_not_called()
+        conn._plan_group_transfers.assert_not_called()
 
 
 class TestWorkerLoadLifetime(unittest.TestCase):
@@ -1348,18 +1328,11 @@ class TestWorkerLoadLifetime(unittest.TestCase):
         shell.connector_worker = self.worker
         shell._connector_metadata = self.meta
 
-        def base_envelope(connector, finished):
-            sending, receiving = connector.get_finished(finished)
-            return SimpleNamespace(
-                finished_sending=sending,
-                finished_recving=receiving,
-                failed_recving=set(),
-                engine_field="retained",
-            )
+        @dataclass(slots=True)
+        class ExtendedResults(KVConnectorTransferResults):
+            engine_field: str = "retained"
 
-        with patch.object(
-            KVConnectorBase_V1, "get_transfer_results", base_envelope, create=True
-        ):
+        with patch.object(base, "KVConnectorTransferResults", ExtendedResults):
             result = shell.get_transfer_results(set())
         self.assertEqual(result.finished_recving, {"r"})
         self.assertEqual(result.failed_recving, {"r"})
@@ -1551,7 +1524,6 @@ class TestWholePageSaveLifetime(unittest.TestCase):
             num_scheduled={"detached": 17},
             block_state=block_state({"detached": [(1, 2, 16)]}, {"detached": tables}),
         )
-        step.mamba_prefill_checkpoints = {1: {"detached": (16, 2)}}
         detached_meta = scheduler.build_connector_meta(step)
         self.assertEqual(detached_meta.to_save_requests[0].all_block_ids, [[1], [2]])
         self.assertFalse(scheduler._tracked["detached"].state_pages[1])

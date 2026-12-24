@@ -36,7 +36,6 @@ from kv_cache_manager.py_connector.common.tp_coordinator import (
 from kv_cache_manager.py_connector.vllm.config import TairKvCacheConnectorExtraConfig
 from kv_cache_manager.py_connector.vllm.location_query_manager import (
     LocationQueryManager,
-    manager_block_keys,
 )
 from kv_cache_manager.py_connector.vllm.metadata import (
     FinishRequest,
@@ -54,6 +53,7 @@ from kv_cache_manager.py_connector.vllm.vllm_common import (
     GroupMeta,
     PageGroupMeta,
     StateGroupMeta,
+    block_failure_group,
     build_spec_groups,
     spec_name,
 )
@@ -108,6 +108,7 @@ class RequestLedger:
 class ConnectorScheduler:
     """State and hooks for the scheduler-role connector instance."""
 
+    _external_loads_enabled = True
     _whole_page_mode = False
     _whole_page_specs: frozenset[str] = frozenset()
 
@@ -120,8 +121,11 @@ class ConnectorScheduler:
         tp_size: int,
         manager_client: KvCacheManagerClient,
         coordinator_client: TpCoordinatorClient,
+        *,
+        external_loads_enabled: bool,
     ) -> None:
         self._extra_config = extra_config
+        self._external_loads_enabled = external_loads_enabled
         self._clock_domain = monotonic_clock_domain()
         if (
             extra_config.write_timeout_seconds
@@ -147,9 +151,6 @@ class ConnectorScheduler:
             m.group_idx for m in group_metas if isinstance(m, StateGroupMeta)
         ]
         self._manager_block_size = manager_block_size
-        self._hybrid_explicit_block_keys = (
-            bool(self._state_group_idxs) and extra_config.hybrid_explicit_block_keys
-        )
         self._vllm_block_size = vllm_block_size
         self._tp_size = tp_size
         self._manager_client = manager_client
@@ -182,9 +183,6 @@ class ConnectorScheduler:
             extra_config.instance_id,
             extra_config.async_get_cache_location,
             extra_config.location_query_max_age_seconds,
-            explicit_key_block_size=manager_block_size
-            if self._hybrid_explicit_block_keys
-            else 0,
         )
 
         self._tracked: Dict[str, RequestLedger] = {}
@@ -378,22 +376,6 @@ class ConnectorScheduler:
                 if self._whole_page_mode:
                     slot = boundary // self._manager_block_size - 1
                     detached = slot >= len(table) or table[slot] != page
-                if self._whole_page_mode and detached:
-                    checkpoints = (
-                        getattr(scheduler_output, "mamba_prefill_checkpoints", None)
-                        or {}
-                    )
-                    checkpoint = checkpoints.get(gid, {}).get(req_id)
-                    if (
-                        checkpoint is None
-                        or checkpoint[1] != page
-                        or not 0
-                        < checkpoint[0]
-                        <= scheduler_output.num_scheduled_tokens.get(req_id, 0)
-                        or boundary
-                        != self._processed_tokens(ledger.vllm_request) + checkpoint[0]
-                    ):
-                        continue
                 pages[boundary] = StatePage(page, detached, self._epoch)
                 acquired.append(page)
                 if previous is not None:
@@ -550,6 +532,9 @@ class ConnectorScheduler:
         (``_safe_external_prefix``).
         """
         req_id = request.request_id
+        if not self._external_loads_enabled or not self._has_token_cache_key(request):
+            self._record_external_match(request, num_computed_tokens, 0)
+            return 0, False
         if self._external_match_burned(req_id):
             # vLLM re-asks whenever a request falls back to the waiting queue:
             # preemption, or a failed load under kv_load_failure_policy=
@@ -568,10 +553,7 @@ class ConnectorScheduler:
                 ledger.remote_matched_token_num = 0
             return 0, False
 
-        if self._whole_page_mode and (
-            num_computed_tokens % self._manager_block_size
-            or not self._has_token_cache_key(request)
-        ):
+        if self._whole_page_mode and num_computed_tokens % self._manager_block_size:
             return 0, False
 
         computed_blocks = num_computed_tokens // self._manager_block_size
@@ -599,6 +581,14 @@ class ConnectorScheduler:
         # Cache the clamped answer: the allocation consumes exactly this.
         self._location_query_manager.store_result(req_id, need_load_locations)
         new_matched_count = len(need_load_locations) * self._manager_block_size
+        self._record_external_match(request, num_computed_tokens, new_matched_count)
+        logger.info("req:%s matched %d external tokens", req_id, new_matched_count)
+        return new_matched_count, new_matched_count > 0
+
+    def _record_external_match(
+        self, request: "Request", local_tokens: int, remote_tokens: int
+    ) -> None:
+        req_id = request.request_id
         # Hit accounting: record the answer the request will finish with
         # (local = vLLM's hit when asked, remote = this clamped answer).
         ledger = self._tracked.get(req_id)
@@ -609,10 +599,8 @@ class ConnectorScheduler:
                 has_saved_block_num=0,
             )
             self._tracked[req_id] = ledger
-        ledger.local_matched_token_num = num_computed_tokens
-        ledger.remote_matched_token_num = new_matched_count
-        logger.info("req:%s matched %d external tokens", req_id, new_matched_count)
-        return new_matched_count, new_matched_count > 0
+        ledger.local_matched_token_num = local_tokens
+        ledger.remote_matched_token_num = remote_tokens
 
     def _safe_external_prefix(
         self,
@@ -699,6 +687,10 @@ class ConnectorScheduler:
 
         if num_external_tokens <= 0:
             return
+        if not self._external_loads_enabled:
+            raise RuntimeError(
+                f"req {req_id}: allocated KV for a disabled external load"
+            )
         consumed = self._location_query_manager.consume_locations(req_id)
         if consumed is None:
             # Invariant violation: vLLM allocated blocks for an external hit
@@ -736,6 +728,10 @@ class ConnectorScheduler:
                 need_load_locations=locations,
                 all_block_ids=[list(b) for b in ledger.block_ids_per_group],
                 deadline=self._load_deadline(exposure_start),
+                report_request_failure=block_failure_group(
+                    self._group_metas, len(ledger.block_ids_per_group)
+                )
+                is None,
             )
         )
 
@@ -902,11 +898,11 @@ class ConnectorScheduler:
             snapshot = state_snapshots.get(req_id)
             mbs = self._manager_block_size
             request = ledger.vllm_request
+            if not self._has_token_cache_key(request):
+                continue
             token_count = len(request.all_token_ids)
             if self._whole_page_mode:
-                if self._kv_cache_manager is None or not self._has_token_cache_key(
-                    request
-                ):
+                if self._kv_cache_manager is None:
                     continue
                 processed = self._processed_tokens(request)
                 scheduled_end = processed + scheduler_output.num_scheduled_tokens.get(
@@ -1171,18 +1167,8 @@ class ConnectorScheduler:
                 <= self._extra_config.write_transfer_reserve_seconds
             ):
                 return
-            if self._hybrid_explicit_block_keys:
-                keys = manager_block_keys(token_ids, self._manager_block_size)
-                if not keys or len(keys) != target_save_num:
-                    raise ValueError(
-                        "hybrid write key count disagrees with the save window"
-                    )
-                request["block_keys"] = keys
-            else:
-                request["block_keys"] = []
-                request["token_ids"] = (
-                    token_ids if isinstance(token_ids, list) else list(token_ids)
-                )
+            request["block_keys"] = []
+            request["token_ids"] = list(token_ids)
             deadline = time.monotonic() + self._extra_config.write_timeout_seconds
             response = self._manager_client.start_write_cache(request)
             write_session_id = response["write_session_id"]

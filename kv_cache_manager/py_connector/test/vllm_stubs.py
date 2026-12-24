@@ -14,6 +14,7 @@ import json
 import sys
 import threading
 import types
+from dataclasses import dataclass, field
 from typing import Any, Optional
 from unittest.mock import MagicMock
 
@@ -98,6 +99,46 @@ def _stub_third_party():
         orjson.loads = json.loads
 
 
+@dataclass(slots=True)
+class KVConnectorTransferResults:
+    finished_sending: set[str] = field(default_factory=set)
+    finished_recving: set[str] = field(default_factory=set)
+    failed_recving: set[str] = field(default_factory=set)
+
+
+@dataclass(slots=True)
+class KVConnectorOutput:
+    finished_sending: Optional[set[str]] = None
+    finished_recving: Optional[set[str]] = None
+    invalid_block_ids: set[int] = field(default_factory=set)
+    failed_recving: set[str] = field(default_factory=set)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AttentionSpec:
+    block_size: int = 16
+    real_page_size_bytes: int = 128
+    tokens_per_state: int = 1
+    cache_role: Optional[str] = None
+    kv_quant_mode: int = 0
+
+
+@dataclass(frozen=True, kw_only=True)
+class LayerMLAAttentionSpec(AttentionSpec):
+    cache_dtype_str: Optional[str] = None
+
+
+@dataclass(slots=True)
+class KVCacheGroup:
+    kv_cache_specs: dict[str, Any]
+    block_size: int = 16
+    enable_kv_transfer: bool = True
+    host_resident: bool = False
+    prefix_cacheable: bool = True
+    sliding_window_reach: Optional[int] = None
+    prefix_replay_tokens: int = 0
+
+
 def _install_stubs():
     _stub_third_party()
     existing = sys.modules.get("vllm")
@@ -148,6 +189,16 @@ def _install_stubs():
         def _get_connector_metadata(self):
             return self._connector_metadata
 
+        def get_finished(self, finished_req_ids):
+            return None, None
+
+        def get_transfer_results(self, finished_req_ids):
+            sending, receiving = self.get_finished(finished_req_ids)
+            return KVConnectorTransferResults(set(sending or ()), set(receiving or ()))
+
+        def get_block_ids_with_load_errors(self):
+            return set()
+
     class SupportsHMA:
         pass
 
@@ -155,6 +206,7 @@ def _install_stubs():
     base.KVConnectorMetadata = KVConnectorMetadata
     base.KVConnectorWorkerMetadata = type("KVConnectorWorkerMetadata", (), {})
     base.KVConnectorRole = KVConnectorRole
+    base.KVConnectorTransferResults = KVConnectorTransferResults
     base.SupportsHMA = SupportsHMA
 
     utils = _module("vllm.utils")
@@ -201,7 +253,10 @@ def _install_stubs():
         def __init__(self, block_size, page_size_bytes):
             self.block_size = block_size
             self.page_size_bytes = page_size_bytes
+            self.real_page_size_bytes = page_size_bytes
 
+    kv_cache_interface.AttentionSpec = AttentionSpec
+    kv_cache_interface.KVCacheGroup = KVCacheGroup
     kv_cache_interface.FullAttentionSpec = FullAttentionSpec
     kv_cache_interface.MLAAttentionSpec = MLAAttentionSpec
     kv_cache_interface.MambaSpec = MambaSpec
@@ -213,7 +268,7 @@ def _install_stubs():
     sched.output = output
 
     outputs = _module("vllm.v1.outputs")
-    outputs.KVConnectorOutput = MagicMock
+    outputs.KVConnectorOutput = KVConnectorOutput
     v1.kv_cache_interface = kv_cache_interface
     v1.outputs = outputs
 
@@ -382,7 +437,6 @@ def make_connector_scheduler(
         num_groups, num_state_groups, core._vllm_block_size
     )
     core._num_groups = len(core._group_metas)
-    core._hybrid_explicit_block_keys = False
     core._state_group_idxs = [
         m.group_idx for m in core._group_metas if isinstance(m, StateGroupMeta)
     ]

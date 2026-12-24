@@ -73,8 +73,6 @@ class TairKvCacheConnectorExtraConfig(BaseModel):
 
     # --- Manager queries ---
     async_get_cache_location: bool = True
-    # For managers that validate group counts before deriving keys from tokens.
-    hybrid_explicit_block_keys: bool = False
     # How long a cached GetCacheLocation answer may be served, measured
     # from RPC start; an older hit is a miss and re-fetched.
     location_query_max_age_seconds: float = 1.0
@@ -93,10 +91,7 @@ class TairKvCacheConnectorExtraConfig(BaseModel):
 
     log_level: str = ""
 
-    # Escape hatch for the hybrid capability probe: when
-    # Scheduler._mamba_block_aligned_split exists but its source cannot be
-    # inspected (frozen/bytecode-only vLLM) the connector fails closed;
-    # set this to true to force-enable hybrid models there.
+    # Deprecated compatibility option. Cannot override engine failure reporting.
     force_hybrid_support: bool = False
 
     model_config = {"extra": "forbid"}

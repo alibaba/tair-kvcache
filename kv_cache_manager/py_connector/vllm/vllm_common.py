@@ -8,11 +8,13 @@ and the thin connector shell (v1_connector) build on this module; nothing
 here may import them.
 """
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, List, Optional
+from collections.abc import Sequence
+from dataclasses import dataclass, fields, is_dataclass
+from typing import TYPE_CHECKING, Any, List, Optional
 
 import torch
 
+from vllm.v1 import kv_cache_interface
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from kv_cache_manager.py_connector.common.logger import logger
@@ -117,6 +119,57 @@ class PageGroupMeta(AttentionGroupMeta):
     """Full-prefix pages in one block table, possibly with different layouts."""
 
     layer_page_bytes: tuple[int, ...]
+
+
+def block_failure_group(
+    group_metas: List[GroupMeta], num_block_tables: int
+) -> Optional[AttentionGroupMeta]:
+    """Identify the token-granular group recoverable by flat block IDs."""
+    if num_block_tables != 1 or len(group_metas) != 1:
+        return None
+    group = group_metas[0]
+    if (
+        isinstance(group, AttentionGroupMeta)
+        and not isinstance(group, PageGroupMeta)
+        and group.group_idx == 0
+    ):
+        return group
+    return None
+
+
+def _has_envelope_fields(envelope: object, *names: str) -> bool:
+    return (
+        isinstance(envelope, type)
+        and is_dataclass(envelope)
+        and set(names) <= {field.name for field in fields(envelope)}
+    )
+
+
+def supports_request_load_failures() -> bool:
+    """Check the public request-level transfer and scheduler output contract."""
+    from vllm.distributed.kv_transfer.kv_connector.v1 import base
+    from vllm.v1.outputs import KVConnectorOutput
+
+    required = ("failed_recving", "finished_recving", "finished_sending")
+    return (
+        callable(getattr(base.KVConnectorBase_V1, "get_transfer_results", None))
+        and _has_envelope_fields(
+            getattr(base, "KVConnectorTransferResults", None), *required
+        )
+        and _has_envelope_fields(KVConnectorOutput, *required)
+    )
+
+
+def supports_block_load_failures() -> bool:
+    """Check the legacy block-level reporting contract before admitting loads."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
+    from vllm.v1.outputs import KVConnectorOutput
+
+    return callable(
+        getattr(KVConnectorBase_V1, "get_block_ids_with_load_errors", None)
+    ) and _has_envelope_fields(
+        KVConnectorOutput, "invalid_block_ids", "finished_recving", "finished_sending"
+    )
 
 
 def state_kv_view(
@@ -246,10 +299,10 @@ def _check_mla_supported(idx: int, spec: "MLAAttentionSpec") -> None:
             f"{spec.compress_ratio} tokens; compressed MLA KV is not "
             f"supported by TairKvCacheConnector"
         )
-    if getattr(spec, "cache_dtype_str", None) == "fp8_ds_mla":
+    if getattr(spec, "cache_dtype_str", None) in ("fp8_ds_mla", "nvfp4_ds_mla"):
         raise NotImplementedError(
-            f"group {idx}: MLAAttentionSpec cache_dtype_str=fp8_ds_mla is a "
-            f"custom packed fp8 layout; it is not yet supported by "
+            f"group {idx}: MLAAttentionSpec cache_dtype_str={spec.cache_dtype_str} is a "
+            f"custom packed layout; it is not yet supported by "
             f"TairKvCacheConnector"
         )
     if getattr(spec, "kv_quant_mode", None):
@@ -261,10 +314,14 @@ def _check_mla_supported(idx: int, spec: "MLAAttentionSpec") -> None:
         )
 
 
-def attention_page_view(cache: torch.Tensor, page_bytes: int) -> torch.Tensor:
+def attention_page_view(
+    cache: torch.Tensor, page_bytes: int, block_count: Optional[int] = None
+) -> torch.Tensor:
     """Alias a dense [B, H, N, C] view as compact byte pages."""
     if cache.ndim != 4 or cache.shape[0] <= 0:
         raise ValueError(f"expected [B, H, N, C] page view, got {cache.shape}")
+    if block_count is not None and cache.shape[0] != block_count:
+        raise ValueError(f"expected {block_count} unsplit pages, got {cache.shape[0]}")
     size = 1
     for stride, dim in sorted(zip(cache.stride()[1:], cache.shape[1:])):
         if dim == 1:
@@ -290,110 +347,80 @@ def attention_page_view(cache: torch.Tensor, page_bytes: int) -> torch.Tensor:
     )
 
 
-def _supported_full_prefix_spec(spec: object, block_size: int) -> bool:
-    from vllm.v1.kv_cache_interface import (
-        AttentionSpec,
-        MLAAttentionSpec,
-        SparseCacheRole,
-    )
-
-    if type(spec) is AttentionSpec:
-        return spec.tokens_per_state == 1 and not getattr(spec, "kv_quant_mode", None)
-    if type(spec) is not MLAAttentionSpec:
-        return False
-    if spec.cache_role == SparseCacheRole.INDEXER:
-        ratio = spec.tokens_per_state
-        return isinstance(ratio, int) and ratio > 1 and block_size % ratio == 0
-    if spec.tokens_per_state != 1 or spec.cache_role is not None:
-        return False
-    _check_mla_supported(-1, spec)
-    return True
-
-
 def _parse_layer_groups(
-    kv_cache_config: "KVCacheConfig", manager_block_size: int
+    groups: Sequence[Any], manager_block_size: int
 ) -> List[GroupMeta]:
-    from vllm.v1.core.single_type_kv_cache_manager import (
-        CircularBufferManager,
-        FullAttentionManager,
-        MambaManager,
-    )
-    from vllm.v1.kv_cache_interface import (
-        MLAAttentionSpec,
-        SparseCacheRole,
-    )
+    """Translate vLLM's per-layer specs and public prefix-cache policy."""
+    from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
 
-    groups = kv_cache_config.kv_cache_groups
-    indexers = {
-        name: spec.tokens_per_state
-        for group in groups
-        if group.manager_cls is FullAttentionManager and group.enable_kv_transfer
-        for name, spec in group.kv_cache_specs.items()
-        if type(spec) is MLAAttentionSpec and spec.cache_role == SparseCacheRole.INDEXER
-    }
+    transferable = [
+        (idx, group) for idx, group in enumerate(groups) if group.enable_kv_transfer
+    ]
+    # Use the token path for a uniform single table of ordinary attention or
+    # MLA. Other plans stage complete pages from the engine's live block tables.
+    token_granular = False
+    if len(transferable) == len(groups) == 1:
+        specs = tuple(transferable[0][1].kv_cache_specs.values())
+        token_granular = (
+            bool(specs)
+            and type(specs[0]) in (AttentionSpec, MLAAttentionSpec)
+            and all(spec == specs[0] for spec in specs)
+        )
+
     metas: List[GroupMeta] = []
-    for idx, group in enumerate(groups):
+    for idx, group in transferable:
         specs = group.kv_cache_specs
-        manager = group.manager_cls
-        if (
-            manager is CircularBufferManager
-            and specs
-            and all(
-                name.endswith("raw_key_cache")
-                and isinstance(
-                    ratio := indexers.get(
-                        name.removesuffix("raw_key_cache") + "compressed_key_cache"
-                    ),
-                    int,
-                )
-                and ratio > 1
-                and group.block_size == ratio
-                and manager_block_size % ratio == 0
-                for name in specs
-            )
-        ):
-            # At a whole compression boundary, the ring holds no open-group
-            # keys. The next forward fills its own ring from the first new token.
-            continue
         if (
             not specs
-            or not group.enable_kv_transfer
             or group.host_resident
-            or group.block_size != manager_block_size
+            or not group.prefix_cacheable
+            or (not token_granular and group.block_size != manager_block_size)
+            or any(spec.block_size != group.block_size for spec in specs.values())
         ):
             raise NotImplementedError(
-                f"group {idx}: expected transferable device pages of "
-                f"{manager_block_size} tokens, found {manager.__name__} "
-                f"with block size {group.block_size}"
+                f"group {idx}: expected full-prefix device pages at a supported block size"
             )
         sizes = tuple(spec.real_page_size_bytes for spec in specs.values())
-        if manager is MambaManager and all(
-            isinstance(spec, MambaSpec) for spec in specs.values()
-        ):
-            params = group.manager_config.params
-            if (
-                not isinstance(params, MambaManager.Params)
-                or not params.enable_prefix_caching
-                or len(set(sizes)) != 1
-            ):
-                raise NotImplementedError(
-                    f"group {idx}: expected aligned recurrent state pages"
-                )
+        if all(isinstance(spec, MambaSpec) for spec in specs.values()):
+            if len(set(sizes)) != 1:
+                raise NotImplementedError(f"group {idx}: unequal recurrent state pages")
             metas.append(
                 StateGroupMeta(idx, list(specs), group.block_size, sum(sizes), sizes[0])
             )
-        elif manager is FullAttentionManager and all(
-            _supported_full_prefix_spec(spec, manager_block_size)
-            for spec in specs.values()
-        ):
-            metas.append(
-                PageGroupMeta(idx, list(specs), group.block_size, sum(sizes), sizes)
+        elif (
+            group.sliding_window_reach is None
+            and not group.prefix_replay_tokens
+            and all(
+                type(spec) in (AttentionSpec, MLAAttentionSpec)
+                and spec.tokens_per_state == 1
+                and spec.cache_role is None
+                and not spec.kv_quant_mode
+                for spec in specs.values()
             )
+        ):
+            for spec in specs.values():
+                if isinstance(spec, MLAAttentionSpec):
+                    _check_mla_supported(idx, spec)
+            if token_granular:
+                metas.append(
+                    AttentionGroupMeta(
+                        idx,
+                        list(specs),
+                        group.block_size,
+                        sum(sizes) // group.block_size * manager_block_size,
+                    )
+                )
+            else:
+                metas.append(
+                    PageGroupMeta(idx, list(specs), group.block_size, sum(sizes), sizes)
+                )
         else:
             raise NotImplementedError(
-                f"group {idx}: unsupported cache group {manager.__name__} "
-                f"with specs {[type(spec).__name__ for spec in specs.values()]}"
+                f"group {idx}: unsupported full-prefix specs "
+                f"{[type(spec).__name__ for spec in specs.values()]}"
             )
+    if not any(isinstance(meta, AttentionGroupMeta) for meta in metas):
+        raise NotImplementedError("no transferable full attention KV cache groups")
     return metas
 
 
@@ -402,12 +429,10 @@ def parse_groups(
 ) -> List[GroupMeta]:
     """Derive transfer metadata from the engine's group and layer specs."""
     groups = kv_cache_config.kv_cache_groups
-    if not groups or not hasattr(groups[0], "kv_cache_specs"):
-        return _parse_legacy_groups(kv_cache_config, manager_block_size)
-    metas = _parse_layer_groups(kv_cache_config, manager_block_size)
-    if not any(isinstance(meta, AttentionGroupMeta) for meta in metas):
-        raise NotImplementedError("no transferable full attention KV cache groups")
-    return metas
+    layer_group = getattr(kv_cache_interface, "KVCacheGroup", None)
+    if groups and layer_group is not None and isinstance(groups[0], layer_group):
+        return _parse_layer_groups(groups, manager_block_size)
+    return _parse_legacy_groups(kv_cache_config, manager_block_size)
 
 
 def _parse_legacy_groups(
@@ -417,7 +442,9 @@ def _parse_legacy_groups(
     (https://github.com/vllm-project/vllm/blob/v0.26.0/vllm/v1/kv_cache_interface.py#L952:
     kv_cache_groups holds one KVCacheGroupSpec per block table, each with its
     kv_cache_spec -- FullAttentionSpec at L227, MambaSpec at L690)."""
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, MLAAttentionSpec
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    full_attention_spec = getattr(kv_cache_interface, "FullAttentionSpec", ())
 
     metas = []
     for idx, group in enumerate(kv_cache_config.kv_cache_groups):
@@ -437,7 +464,7 @@ def _parse_legacy_groups(
                     page_size_bytes=spec.page_size_bytes,
                 )
             )
-        elif isinstance(spec, FullAttentionSpec):
+        elif isinstance(spec, full_attention_spec):
             if isinstance(spec, MLAAttentionSpec):
                 _check_mla_supported(idx, spec)
             # FullAttentionSpec doubles as the merged spec of hybrid
@@ -550,74 +577,4 @@ def attn_kv_views(ref: torch.Tensor) -> tuple:
         f"unrecognized kv cache layout {tuple(ref.shape)}; expected the packed "
         f"4-D (vllm >= 0.26.0) or one of the split K/V 5-D layouts "
         f"(vllm <= 0.25.x)"
-    )
-
-
-def _hybrid_external_load_supported() -> Optional[bool]:
-    """vLLM <= 0.22.x cannot combine mamba align mode with a KV connector:
-    ``Scheduler._mamba_block_aligned_split`` asserts
-    ``num_external_computed_tokens == 0`` ("External KV connector is not
-    verified yet"), so the first external match would crash the scheduler.
-    Probe the installed vLLM for that blocking assert (a capability check,
-    not a version-string comparison).
-
-    Returns:
-        True   -- supported (assert absent, or the method was removed by a
-                  newer vLLM: the assert went away with it);
-        False  -- unsupported (the blocking assert is present);
-        None   -- the method exists but its source is unavailable (frozen /
-                  bytecode-only install), so the assert cannot be ruled out.
-    """
-    try:
-        from vllm.v1.core.sched.scheduler import Scheduler
-
-        method = Scheduler._mamba_block_aligned_split
-    except (ImportError, AttributeError):
-        # No such method: the blocking assert was removed/refactored away.
-        return True
-    try:
-        import inspect
-
-        src = inspect.getsource(method)
-    except Exception:
-        return None  # method exists but cannot be inspected
-    return "External KV connector is not verified yet" not in src
-
-
-def ensure_hybrid_supported(force: bool = False) -> None:
-    """Fail fast with a clear message when a hybrid (mamba) model is served on
-    a vLLM whose scheduler rejects external KV loads (vllm <= 0.22.x).
-
-    When the probe is inconclusive (method present but source unavailable) the
-    gate fails closed: a wrong guess would crash the scheduler on the first
-    external match. ``force`` (extra_config ``force_hybrid_support``) bypasses
-    the inconclusive case for source-restricted environments."""
-    supported = _hybrid_external_load_supported()
-    if supported:
-        return
-    if supported is None:
-        if force:
-            logger.warning(
-                "force_hybrid_support=true: skipping the hybrid external-load "
-                "capability probe; if this vLLM's scheduler still asserts "
-                "'External KV connector is not verified yet' the first "
-                "external match will crash it"
-            )
-            return
-        raise NotImplementedError(
-            "TairKvCacheConnector: cannot verify that this vLLM supports "
-            "hybrid (mamba) models with an external KV connector -- "
-            "Scheduler._mamba_block_aligned_split exists but its source is "
-            "unavailable, so the vllm <= 0.22.x blocking assert cannot be "
-            "ruled out. If you know this vLLM is >= 0.23.0, set "
-            'kv_connector_extra_config {"force_hybrid_support": true} to '
-            "bypass this check."
-        )
-    raise NotImplementedError(
-        "TairKvCacheConnector: this vLLM version cannot combine hybrid "
-        "(mamba) models with an external KV connector -- its scheduler "
-        "asserts num_external_computed_tokens == 0 in "
-        "_mamba_block_aligned_split ('External KV connector is not "
-        "verified yet'). Upgrade to vLLM >= 0.23.0 for hybrid model "
-        "support; full-attention models are unaffected."
     )

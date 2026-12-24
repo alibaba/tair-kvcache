@@ -9,17 +9,12 @@ anything else:
 * 5-D KV-first ``(2, num_blocks, block, H, D)`` -- vLLM <= 0.22.1
 
 ``_build_transfer_group`` must derive the transfer pointers / strides from the
-normalized views, and ``ensure_hybrid_supported`` must fail fast when the
-installed vLLM's scheduler rejects external KV loads for hybrid models
-(vLLM <= 0.22.x).
+normalized views.
 
 Attention tests run without torch using FakeTensor for strided-view semantics.
 State copy tests use real CPU tensors and skip when torch is unavailable.
 """
 
-import sys
-import types
-from typing import Any
 import unittest
 
 from kv_cache_manager.py_connector.test.vllm_stubs import STUBBED, make_connector
@@ -30,10 +25,7 @@ from kv_cache_manager.py_connector.vllm.vllm_common import (
     attention_page_view,
 )
 import torch
-from kv_cache_manager.py_connector.vllm.v1_connector import (
-    attn_kv_views,
-    ensure_hybrid_supported,
-)
+from kv_cache_manager.py_connector.vllm.v1_connector import attn_kv_views
 from kv_cache_manager.py_connector.vllm.transfer_types import (
     KVLayout,
     PageTransferGroup,
@@ -443,106 +435,6 @@ class TestStateKvViews(unittest.TestCase):
         self.assertIsInstance(context.exception.__cause__, ValueError)
 
 
-class _BlockedScheduler:
-    """Mimics vLLM <= 0.22.x: external loads are asserted away."""
-
-    def _mamba_block_aligned_split(
-        self,
-        request,
-        num_new_tokens,
-        num_new_local_computed_tokens=0,
-        num_external_computed_tokens=0,
-    ):
-        assert num_external_computed_tokens == 0, (
-            "External KV connector is not verified yet"
-        )
-
-
-class _OpenScheduler:
-    """Mimics vLLM >= 0.23.0: the split handles external tokens."""
-
-    def _mamba_block_aligned_split(
-        self,
-        request,
-        num_new_tokens,
-        num_new_local_computed_tokens=0,
-        num_external_computed_tokens=0,
-    ):
-        return num_new_tokens
-
-
-# Method exists but inspect.getsource fails (frozen / bytecode-only vLLM):
-# compiled from a string, so there is no source file to read.
-_exec_ns = {}
-exec(
-    compile(
-        "def _mamba_block_aligned_split(self, *a, **kw):\n    pass\n",
-        "<kvcm-test-no-source>",
-        "exec",
-    ),
-    _exec_ns,
-)
-_SourcelessScheduler = type(
-    "_SourcelessScheduler",
-    (),
-    {"_mamba_block_aligned_split": _exec_ns["_mamba_block_aligned_split"]},
-)
-
-
-class TestHybridGate(unittest.TestCase):
-    MOD = "vllm.v1.core.sched.scheduler"
-
-    def _with_scheduler(self, cls):
-        mod: Any = types.ModuleType(self.MOD)
-        mod.Scheduler = cls
-        old = sys.modules.get(self.MOD)
-        sys.modules[self.MOD] = mod
-        self.addCleanup(
-            lambda: (
-                sys.modules.pop(self.MOD, None),
-                old and sys.modules.__setitem__(self.MOD, old),
-            )
-        )
-
-    def test_old_vllm_hybrid_raises_gracefully(self):
-        self._with_scheduler(_BlockedScheduler)
-        with self.assertRaises(NotImplementedError) as ctx:
-            ensure_hybrid_supported()
-        # The message must tell the operator what to do.
-        self.assertIn("vLLM >= 0.23.0", str(ctx.exception))
-        self.assertIn("hybrid", str(ctx.exception))
-
-    def test_new_vllm_hybrid_passes(self):
-        self._with_scheduler(_OpenScheduler)
-        ensure_hybrid_supported()  # must not raise
-
-    def test_method_removed_does_not_block(self):
-        # Future vLLM refactors _mamba_block_aligned_split away: the blocking
-        # assert went with it, so hybrid must not be blocked.
-        self._with_scheduler(object)  # no _mamba_block_aligned_split at all
-        ensure_hybrid_supported()  # must not raise
-
-    def test_sourceless_method_fails_closed(self):
-        # Method exists but its source is unavailable: the vllm <= 0.22.x
-        # blocking assert cannot be ruled out, so the gate must fail closed
-        # with an actionable override hint.
-        self._with_scheduler(_SourcelessScheduler)
-        with self.assertRaises(NotImplementedError) as ctx:
-            ensure_hybrid_supported()
-        self.assertIn("force_hybrid_support", str(ctx.exception))
-
-    def test_sourceless_method_force_override(self):
-        self._with_scheduler(_SourcelessScheduler)
-        ensure_hybrid_supported(force=True)  # must not raise
-
-    def test_force_does_not_unblock_known_bad_vllm(self):
-        # force only bypasses the *inconclusive* probe; a positively detected
-        # blocking assert still raises.
-        self._with_scheduler(_BlockedScheduler)
-        with self.assertRaises(NotImplementedError):
-            ensure_hybrid_supported(force=True)
-
-
 @unittest.skipIf("torch" in STUBBED, "requires real CPU tensor views")
 class TestWholePageBytes(unittest.TestCase):
     def test_copies_unequal_layer_sizes_without_stride_padding(self):
@@ -559,6 +451,11 @@ class TestWholePageBytes(unittest.TestCase):
         expected = before.clone()
         expected[66:78], expected[80:88] = staged[:12], staged[12:]
         self.assertTrue(torch.equal(raw, expected))
+
+    def test_rejects_mismatched_public_block_count(self):
+        cache = torch.zeros(4, 1, 2, 2, dtype=torch.uint8)
+        with self.assertRaisesRegex(ValueError, "expected 2 unsplit pages, got 4"):
+            attention_page_view(cache, 4, block_count=2)
 
     def test_rejects_non_dense_page(self):
         raw = torch.zeros(64, dtype=torch.uint8)

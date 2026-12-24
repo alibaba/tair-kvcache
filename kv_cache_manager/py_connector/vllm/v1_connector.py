@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 
 from vllm.config import VllmConfig
+from vllm.distributed.kv_transfer.kv_connector.v1 import base as connector_base
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
@@ -71,12 +72,15 @@ from kv_cache_manager.py_connector.vllm.connector_worker import ConnectorWorker
 from kv_cache_manager.py_connector.vllm.metadata import SavePinCompletions
 from kv_cache_manager.py_connector.vllm.vllm_common import (
     GroupMeta,
+    PageGroupMeta,
     StateGroupMeta,
     attn_kv_views,
+    block_failure_group,
     build_spec_groups,
-    ensure_hybrid_supported,
     parse_groups,
     spec_name,
+    supports_block_load_failures,
+    supports_request_load_failures,
 )
 
 if typing.TYPE_CHECKING:
@@ -94,7 +98,6 @@ if typing.TYPE_CHECKING:
 __all__ = [
     "TairKvCacheConnector",
     "attn_kv_views",
-    "ensure_hybrid_supported",
     "GroupMeta",
     "spec_name",
     "build_spec_groups",
@@ -151,10 +154,11 @@ class TairKvCacheConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
         groups = kv_cache_config.kv_cache_groups
-        whole_pages = bool(groups) and hasattr(groups[0], "kv_cache_specs")
         manager_block_size = self._vllm_block_size
+        self._group_metas = parse_groups(kv_cache_config, manager_block_size)
+        whole_pages = any(isinstance(meta, PageGroupMeta) for meta in self._group_metas)
         if whole_pages:
-            if kv_cache_config.kv_cache_layout != "BLNHC":
+            if getattr(kv_cache_config, "kv_cache_layout", None) != "BLNHC":
                 raise NotImplementedError(
                     "Whole-page transfer requires VLLM_KV_CACHE_LAYOUT=BLNHC"
                 )
@@ -162,42 +166,49 @@ class TairKvCacheConnector(KVConnectorBase_V1, SupportsHMA):
                 raise NotImplementedError(
                     "Whole-page transfer requires --no-async-scheduling"
                 )
-            if (
-                vllm_config.num_speculative_tokens
-                or any(
-                    getattr(vllm_config.parallel_config, attr, 1) != 1
-                    for attr in (
-                        "decode_context_parallel_size",
-                        "prefill_context_parallel_size",
-                    )
+            if vllm_config.num_speculative_tokens or any(
+                getattr(vllm_config.parallel_config, attr, 1) != 1
+                for attr in (
+                    "decode_context_parallel_size",
+                    "prefill_context_parallel_size",
                 )
-                or getattr(vllm_config.attention_config, "hisparse_config", None)
-                is not None
             ):
                 raise NotImplementedError(
-                    "Whole-page transfer requires speculation, context parallelism and HiSparse disabled"
+                    "Whole-page transfer requires speculation and context parallelism disabled"
                 )
-            if kv_cache_config.cache_hit_alignment_tokens not in (
-                None,
-                manager_block_size,
-            ) or kv_cache_config.hash_block_size not in (None, manager_block_size):
-                raise NotImplementedError(
-                    "Whole-page transfer requires cache hit and hash alignment at the manager block size"
-                )
-        else:
-            from vllm.v1.kv_cache_interface import MambaSpec
-
-            if extra_config.preferred_block_size and not any(
-                isinstance(group.kv_cache_spec, MambaSpec) for group in groups
-            ):
-                manager_block_size = extra_config.preferred_block_size
-        self._manager_block_size = manager_block_size
-        self._group_metas = parse_groups(kv_cache_config, manager_block_size)
-        self._has_state_groups = any(
+        elif extra_config.preferred_block_size and not any(
             isinstance(meta, StateGroupMeta) for meta in self._group_metas
+        ):
+            manager_block_size = extra_config.preferred_block_size
+            if manager_block_size != self._vllm_block_size:
+                self._group_metas = parse_groups(kv_cache_config, manager_block_size)
+        self._manager_block_size = manager_block_size
+        self._supports_request_load_failures = supports_request_load_failures()
+        block_failures = supports_block_load_failures()
+        use_block_failures = (
+            block_failure_group(self._group_metas, len(groups)) is not None
         )
-        if self._has_state_groups:
-            ensure_hybrid_supported(force=extra_config.force_hybrid_support)
+        aligned = not whole_pages or all(
+            getattr(kv_cache_config, field, None) in (None, manager_block_size)
+            for field in ("cache_hit_alignment_tokens", "hash_block_size")
+        )
+        external_loads_enabled = aligned and (
+            block_failures
+            if use_block_failures
+            else self._supports_request_load_failures
+        )
+        if extra_config.force_hybrid_support:
+            logger.warning(
+                "force_hybrid_support is deprecated and ignored; KVCM requires "
+                "vLLM's public request-level failure protocol for hybrid external loads"
+            )
+        if role == KVConnectorRole.SCHEDULER and not external_loads_enabled:
+            logger.warning(
+                "KVCM external loads disabled: unavailable %s failure reporting "
+                "or incompatible cache hit/hash alignment (%d block tables)",
+                "block-level" if use_block_failures else "request-level",
+                len(groups),
+            )
         if extra_config.preferred_block_size not in (0, manager_block_size):
             logger.warning(
                 "preferred_block_size=%d ignored (manager blocks use %d tokens)",
@@ -259,6 +270,7 @@ class TairKvCacheConnector(KVConnectorBase_V1, SupportsHMA):
                     extra_config.coordinator_base_port,
                     extra_config.coordinator_query_port,
                 ),
+                external_loads_enabled=external_loads_enabled,
             )
             logger.warning(
                 "TairKvCacheConnector scheduler inited, extra_config: %r, "
@@ -282,6 +294,11 @@ class TairKvCacheConnector(KVConnectorBase_V1, SupportsHMA):
                     extra_config.coordinator_query_port,
                 ),
                 register_response,
+                report_request_failure=self._supports_request_load_failures and aligned,
+                report_block_failure=block_failures,
+                whole_page_block_count=kv_cache_config.num_blocks
+                if whole_pages
+                else None,
             )
 
     def shutdown(self) -> None:
@@ -397,12 +414,13 @@ class TairKvCacheConnector(KVConnectorBase_V1, SupportsHMA):
         self, finished_req_ids: set
     ) -> Tuple[Optional[set], Optional[set]]:
         assert self.connector_worker is not None
-        # See start_load_kv: the bound metadata is always our subclass.
-        return self.connector_worker.get_finished(
+        finished = self.connector_worker.get_finished(
             finished_req_ids,
             self._get_connector_metadata(),  # ty: ignore[invalid-argument-type]
-            submit_saves=not hasattr(KVConnectorBase_V1, "get_transfer_results"),
         )
+        if self.connector_worker.get_failed_receives():
+            raise RuntimeError("legacy get_finished cannot report failed KV receives")
+        return finished
 
     def get_block_ids_with_load_errors(self) -> set:
         assert self.connector_worker is not None
@@ -414,12 +432,29 @@ class TairKvCacheConnector(KVConnectorBase_V1, SupportsHMA):
         return True
 
     def get_transfer_results(self, finished_req_ids: set[str]) -> Any:
-        # Only newer engines call this hook. Let the base class build its
-        # version of the completion envelope from our get_finished method.
-        get_results = getattr(super(), "get_transfer_results")
-        results = get_results(finished_req_ids)
+        results_cls = getattr(connector_base, "KVConnectorTransferResults", None)
+        if results_cls is None:
+            raise RuntimeError("vLLM does not expose KVConnectorTransferResults")
         assert self.connector_worker is not None
-        results.failed_recving.update(self.connector_worker.get_failed_receives())
+        sending, receiving = self.connector_worker.get_finished(
+            finished_req_ids,
+            self._get_connector_metadata(),  # ty: ignore[invalid-argument-type]
+            # New engines submit saves via wait_for_save, possibly after the
+            # draft forward. A completion snapshot only accounts for them.
+            submit_saves=False,
+        )
+        results = results_cls(
+            finished_sending=set(sending or ()), finished_recving=set(receiving or ())
+        )
+        failed = self.connector_worker.get_failed_receives()
+        if failed:
+            failure_field = getattr(results, "failed_recving", None)
+            finished = getattr(results, "finished_recving", None) or ()
+            if failure_field is None or not failed.issubset(finished):
+                raise RuntimeError(
+                    "vLLM cannot report failed KV receives with their completions"
+                )
+            failure_field.update(failed)
         return results
 
     def build_connector_worker_meta(self) -> Optional[SavePinCompletions]:
