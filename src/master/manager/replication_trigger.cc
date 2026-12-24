@@ -146,11 +146,11 @@ ReplicationTrigger::ReplicationTrigger(std::shared_ptr<MigrationManager> migrati
     , metrics_registry_(std::move(metrics_registry))
     , enabled_(ReadBoolEnv("kvcm.replication.enabled", "kvcm_replication_enabled", kDefaultEnabled))
     , max_concurrency_(ReadBoundedInt32(
-          "kvcm.replication.max_concurrency", "kvcm_replication_max_concurrency", kDefaultMaxConcurrency, 1, 64))
+          "kvcm.replication.max_concurrency", "kvcm_replication_max_concurrency", kDefaultMaxConcurrency, 1, 256))
     , batch_size_(
           ReadBoundedInt32("kvcm.replication.batch_size", "kvcm_replication_batch_size", kDefaultBatchSize, 1, 1024))
     , prepare_workers_(
-          ReadBoundedInt32("kvcm.replication.prepare_workers", "kvcm_replication_prepare_workers", 1, 1, 4))
+          ReadBoundedInt32("kvcm.replication.prepare_workers", "kvcm_replication_prepare_workers", 1, 1, 16))
     , min_remaining_ms_(ReadPositiveInt64(
           "kvcm.replication.min_remaining_ms", "kvcm_replication_min_remaining_ms", kDefaultMinRemainingMs))
     , fallback_grace_ms_(ReadPositiveInt64(
@@ -762,7 +762,10 @@ void ReplicationTrigger::WorkerLoop() {
                                       ? static_cast<std::size_t>(max_concurrency_) - active
                                       : 0;
         if (slots == 0) {
-            std::this_thread::sleep_for(kWorkerBusyBackoff);
+            migration_manager_->WaitForReplicaCapacity(
+                static_cast<size_t>(max_concurrency_),
+                std::min(static_cast<size_t>(batch_size_), static_cast<size_t>(max_concurrency_)),
+                kWorkerBusyBackoff);
             continue;
         }
         std::vector<ReplicationTask> batch;
@@ -787,8 +790,7 @@ void ReplicationTrigger::WorkerLoop() {
         }
         if (SubmitBatch(std::move(batch))) {
             std::unique_lock<std::mutex> lock(queue_mutex_);
-            queue_cv_.wait_for(
-                lock, std::chrono::milliseconds(100), [this] { return !running_.load(std::memory_order_acquire); });
+            queue_cv_.wait_for(lock, kWorkerBusyBackoff, [this] { return !running_.load(std::memory_order_acquire); });
         }
     }
 }

@@ -2434,6 +2434,7 @@ void MigrationManager::SubmitSourceLocationDelete(const CopyTaskContext &ctx) {
 }
 
 void MigrationManager::MonitorLoop() {
+    std::size_t not_ready_scans = 0;
     while (running_.load(std::memory_order_relaxed)) {
         ProcessExpiredMarks();
 
@@ -2455,13 +2456,20 @@ void MigrationManager::MonitorLoop() {
         if (!has_cell) {
             continue;
         }
-        auto status = cell.future.wait_for(kFutureWaitTime);
+        auto status = cell.future.wait_for(std::chrono::microseconds(0));
         if (status != std::future_status::ready) {
             // 尚未完成，放回队尾稍后再查。
-            std::lock_guard<std::mutex> lock(pending_mutex_);
+            std::unique_lock<std::mutex> lock(pending_mutex_);
             pending_copies_.push_back(std::move(cell));
+            // Poll each pending future without blocking on an earlier slow copy.
+            // Only back off after a full scan made no completion progress.
+            if (++not_ready_scans >= pending_copies_.size()) {
+                not_ready_scans = 0;
+                pending_cv_.wait_for(lock, kFutureWaitTime);
+            }
             continue;
         }
+        not_ready_scans = 0;
         PlanExecuteResult result;
         try {
             result = cell.future.get();
@@ -3012,6 +3020,7 @@ bool MigrationManager::RemoveActiveTaskLocked(const std::string &instance_id, in
         active_tasks_by_instance_.erase(instance_iter); // 内层空则收回外层，避免 stale 空 map
     }
     UpdateActiveTasksGauge();
+    replica_capacity_cv_.notify_all();
     return true;
 }
 
@@ -3192,6 +3201,15 @@ size_t MigrationManager::ActiveReplicaCountForGroupUnsafe(const std::string &ins
         }
     }
     return total;
+}
+
+void MigrationManager::WaitForReplicaCapacity(size_t limit, size_t free_slots, std::chrono::microseconds timeout) {
+    free_slots = std::min(limit, std::max<size_t>(1, free_slots));
+    std::unique_lock<std::mutex> lock(task_mutex_);
+    replica_capacity_cv_.wait_for(lock, timeout, [&] {
+        const auto active = ActiveReplicaCountForGroupUnsafe(std::string());
+        return active <= limit && free_slots <= limit - active;
+    });
 }
 
 size_t MigrationManager::ActiveReplicaCount() const {

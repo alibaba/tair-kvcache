@@ -234,6 +234,8 @@ public:
     size_t ActiveTaskCountForGroup(const std::string &instance_group_name) const;
     // 副本复制的独立计数：只统计 is_replica_request 的活跃任务，不参与上面的 group 预算。
     size_t ActiveReplicaCount() const;
+    // Wait only for capacity notification; actual admission remains atomic in BatchSubmit.
+    void WaitForReplicaCapacity(size_t limit, size_t free_slots, std::chrono::microseconds timeout);
     // 仅供诊断/测试；生产 group 并发预算统一使用 ActiveTaskCountForGroup。
     size_t ActiveTaskCountForInstances(const std::vector<std::string> &instance_ids) const;
     // 取指定 instance 的活跃 copy task block_key 列表（用于 drain 前 BatchCancel）。
@@ -649,6 +651,7 @@ private:
 
     // 活跃 Copy 任务表。
     mutable std::mutex task_mutex_;
+    std::condition_variable replica_capacity_cv_;
     std::uint64_t next_copy_task_id_ = 0;
     std::optional<std::uint64_t> scheduled_replica_resolution_generation_;
     std::unordered_map<std::string, std::unordered_map<int64_t, CopyTaskContext>> active_tasks_by_instance_;
