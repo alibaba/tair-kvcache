@@ -881,6 +881,10 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocation(RequestContext 
                                                                  const LocationModifierFunc &modifier,
                                                                  bool adjust_reclaimed_key_count,
                                                                  bool fill_missing_cache) noexcept {
+    if (request_context && request_context->preserve_lru()) {
+        return ReadModifyWriteLocationsForMaintenance(
+            request_context, keys, location_ids, modifier, adjust_reclaimed_key_count);
+    }
     return ReadModifyWriteLocationImpl(
         request_context, keys, location_ids, modifier, adjust_reclaimed_key_count, false, fill_missing_cache, false);
 }
@@ -932,6 +936,7 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
     RequestContext ephemeral_request_context(
         track_created_key_count ? "read_modify_write_target_locations" : "read_modify_write_location",
         ephemeral_metrics_lease.collector());
+    ephemeral_request_context.set_preserve_lru(request_context->preserve_lru());
 
     std::vector<IndexBatch> batches = MakeBatches(keys);
     KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, query_batch_num, batches.size());
@@ -1646,7 +1651,9 @@ MetaIndexer::Result MetaIndexer::GetLocations(RequestContext *request_context,
     const auto &trace_id = request_context->trace_id();
 
     int64_t begin_get_io_time = TimestampUtil::GetCurrentTimeUs();
-    auto error_codes = backend_manager_->GetLocations(request_context, keys, out_location_maps);
+    auto error_codes = request_context->preserve_lru()
+                           ? backend_manager_->GetLocationMapsForMaintenance(request_context, keys, out_location_maps)
+                           : backend_manager_->GetLocations(request_context, keys, out_location_maps);
     if (error_codes.size() != keys.size() || out_location_maps.size() != keys.size()) {
         PREFIX_INDEXER_LOG(ERROR,
                            "GetLocations result size mismatch, keys[%lu], ecs[%lu], locations[%lu]",
@@ -1707,11 +1714,12 @@ MetaIndexer::Result MetaIndexer::GetLocationValues(RequestContext *request_conte
         error_codes.assign(keys.size(), EC_ERROR);
         out_locations.clear();
         out_locations.resize(keys.size());
+        auto *context = request_context->preserve_lru() ? request_context : nullptr;
         const bool completed = query_executor_->ParallelFor(
-            keys.size(), [this, &keys, &error_codes, &out_locations](std::size_t begin, std::size_t end) {
+            keys.size(), [this, context, &keys, &error_codes, &out_locations](std::size_t begin, std::size_t end) {
                 KeyVector chunk_keys(keys.begin() + begin, keys.begin() + end);
                 LocationsPerKey chunk_locations;
-                auto chunk_errors = backend_manager_->GetLocationValues(nullptr, chunk_keys, chunk_locations);
+                auto chunk_errors = backend_manager_->GetLocationValues(context, chunk_keys, chunk_locations);
                 const std::size_t expected = end - begin;
                 if (chunk_errors.size() != expected || chunk_locations.size() != expected) {
                     KVCM_LOG_ERROR(
@@ -1776,11 +1784,12 @@ MetaIndexer::Result MetaIndexer::GetLocationValues(RequestContext *request_conte
         const size_t chunk_size = query_executor_->chunk_size();
         std::vector<CompactLocationsPerKey> chunks(1 + (keys.size() - 1) / chunk_size);
         errors.assign(keys.size(), EC_ERROR);
+        auto *context = request_context->preserve_lru() ? request_context : nullptr;
         const bool completed =
             query_executor_->ParallelForWithChunkSize(keys.size(), chunk_size, [&](size_t begin, size_t end) {
                 CompactLocationsPerKey &chunk = chunks[begin / chunk_size];
                 const std::vector<ErrorCode> chunk_errors =
-                    backend_manager_->GetLocationValuesCompact(nullptr, keys.data() + begin, end - begin, chunk);
+                    backend_manager_->GetLocationValuesCompact(context, keys.data() + begin, end - begin, chunk);
                 if (chunk_errors.size() != end - begin || !chunk.IsValid(end - begin)) {
                     std::fill(errors.begin() + begin, errors.begin() + end, EC_MISMATCH);
                     return;

@@ -2998,6 +2998,18 @@ TEST_F(MetaStorageBackendManagerTest, TestGroupLruMaintenanceViewDuringAndAfterR
               mgr.GetLocationMapsForMaintenance(nullptr, {1, 2, 3}, locations));
     EXPECT_EQ(1, locations[0].count("loc_1"));
     EXPECT_EQ(1, locations[1].count("hot"));
+    RequestContext context("candidate_read");
+    context.set_preserve_lru(true);
+    KeyVector keys{1, 2, 3};
+    CompactLocationsPerKey values;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_NOENT}),
+              mgr.GetLocationValuesCompact(&context, keys.data(), keys.size(), values));
+    ASSERT_TRUE(values.IsValid(keys.size()));
+    ASSERT_EQ(1u, values[0].size());
+    ASSERT_EQ(1u, values[1].size());
+    EXPECT_EQ("loc_1", (*values[0].begin())->id());
+    EXPECT_EQ("hot", (*values[1].begin())->id());
+    EXPECT_TRUE(values[2].empty());
     EXPECT_EQ((std::vector<ErrorCode>{EC_NOENT}),
               mgr.cache_backend_->GetLocationMapsForMaintenance(nullptr, {1}, locations));
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
@@ -3008,6 +3020,10 @@ TEST_F(MetaStorageBackendManagerTest, TestGroupLruMaintenanceViewDuringAndAfterR
     EXPECT_EQ((KeyVector{1, 2}), sampled);
     mgr.recover_state_ = MetaStorageBackendManager::RecoverState::kRunning;
     EXPECT_EQ((std::vector<ErrorCode>{EC_NOENT, EC_OK}), mgr.GetLocationMapsForMaintenance(nullptr, {1, 2}, locations));
+    EXPECT_EQ((std::vector<ErrorCode>{EC_NOENT, EC_OK, EC_NOENT}),
+              mgr.GetLocationValuesCompact(&context, keys.data(), keys.size(), values));
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, mgr.cache_backend_->GetLastAccessTimesForMaintenance(nullptr, {2}, after));
+    EXPECT_EQ(before, after);
     ASSERT_EQ(EC_OK, SampleReclaimKeysForTest(&mgr, 10, sampled));
     EXPECT_EQ((KeyVector{2}), sampled);
     ASSERT_EQ(EC_OK, mgr.cache_backend_->Close());

@@ -72,6 +72,8 @@ public:
     const JsonFragment &request_debug_json() const { return request_debug_json_; }
     const JsonFragment &response_debug_json() const { return response_debug_json_.Get(); }
     bool need_span_tracer() const { return need_span_tracer_; }
+    bool preserve_lru() const { return preserve_lru_; }
+    void set_preserve_lru(bool value) { preserve_lru_ = value; }
     SpanTracer *parent_span_tracer() const { return parent_span_tracer_; }
     std::string EndAndGetSpanTracerDebugStr() const;
     void set_api_name(const std::string &value) { api_name_ = value; }
@@ -105,6 +107,7 @@ private:
     };
 
     bool need_span_tracer_ = false;
+    bool preserve_lru_ = false;
     std::string trace_id_;   // 用户传递的trace_id
     std::string request_id_; // 为每一次请求生成的request_id
     int64_t request_begin_time_us_;

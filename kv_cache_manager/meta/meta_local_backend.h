@@ -463,7 +463,8 @@ private:
     ErrorCode DeleteLocationsForOneKey(KeyType key, const std::vector<LocationId> &location_ids);
     ErrorCode GetForOneKeyForMaintenance(KeyType key,
                                          CacheLocationMap *out_location_map,
-                                         std::vector<LocationId> *out_location_ids);
+                                         std::vector<LocationId> *out_location_ids,
+                                         CacheLocationVector *out_values = nullptr);
     template <bool TouchLru>
     std::vector<ErrorCode> GetPropertiesImpl(const KeyTypeVec &keys,
                                              const std::vector<std::string> &field_names,

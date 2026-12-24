@@ -340,6 +340,7 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
     std::vector<CacheLocationMap> location_maps;
     BlockMask empty_mask;
     auto ctx = std::make_shared<RequestContext>("schedule_plan_executor_call");
+    ctx->set_preserve_lru(task.preserve_lru);
     ErrorCode get_locations_ec = meta_searcher.BatchGetLocation(ctx.get(), task.block_keys, empty_mask, location_maps);
     if (get_locations_ec != ErrorCode::EC_OK) {
         return MakeErrorResult(ErrorCode::EC_ERROR,
@@ -1034,7 +1035,8 @@ SchedulePlanExecutor::PrepareDeleteTask(const CacheLocationDelRequest &task, con
                                         task.free_busy.get(),
                                         task.reservation.get(),
                                         trim_batch,
-                                        expected_locations);
+                                        expected_locations,
+                                        task.preserve_lru);
     result.actual_task.reservation = task.reservation;
     result.actual_task.free_busy = task.free_busy;
     result.actual_task.metadata_only = task.metadata_only;
@@ -1052,9 +1054,11 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                                             const FreeBusyTask *free_busy,
                                             const DeleteReservation *reservation,
                                             const TrimBatch *trim_batch,
-                                            const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations) {
+                                            const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations,
+                                            bool preserve_lru) {
     LocationDelAdmissionResult admission_result;
     admission_result.actual_task = CacheLocationDelRequest{instance_id, {}, {}, delay};
+    admission_result.actual_task.preserve_lru = preserve_lru;
 
     if (stop_) {
         admission_result.result = MakeErrorResult(ErrorCode::EC_ERROR, "SchedulePlanExecutor stopped.");
@@ -1071,6 +1075,7 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
     const auto &location_maps = trim_batch ? trim_batch->locations : loaded;
     BlockMask empty_mask;
     auto request_context = std::make_shared<RequestContext>("schedule_plan_executor_call");
+    request_context->set_preserve_lru(preserve_lru);
     ErrorCode get_locations_ec = ErrorCode::EC_OK;
     if (!trim_batch && authoritative_read) {
         const MetaIndexer::Result get_result =

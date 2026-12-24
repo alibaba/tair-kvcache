@@ -2058,7 +2058,7 @@ MetaSearcher::MetaSearcher(const std::shared_ptr<MetaIndexer> &meta_indexer,
                            SubmitDelReqFunc submit_del_req)
     : meta_indexer_(meta_indexer)
     , check_loc_data_exist_func_(check_loc_data_exist)
-    , submit_del_req_func_(submit_del_req) {}
+    , submit_del_req_func_(std::move(submit_del_req)) {}
 
 MetaSearcher::~MetaSearcher() = default;
 

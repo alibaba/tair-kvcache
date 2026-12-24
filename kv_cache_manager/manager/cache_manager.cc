@@ -1555,7 +1555,9 @@ void CacheManager::ResolveTailSubBlocks(RequestContext *request_context,
     KeyVector sub_keys;
     std::vector<SubBlockQuery::Match> candidates;
     RequestContext sub_context(request_context->trace_id());
-    if (auto indexer = meta_indexer_manager_->GetMetaIndexer(instance_id)) {
+    sub_context.set_preserve_lru(true);
+    auto indexer = meta_indexer_manager_->GetMetaIndexer(instance_id);
+    if (indexer) {
         PropertyMapVector properties;
         const auto result =
             indexer->GetPropertiesForMaintenance(&sub_context, anchors, {PROPERTY_SUB_BLOCKS}, properties);
@@ -1573,7 +1575,11 @@ void CacheManager::ResolveTailSubBlocks(RequestContext *request_context,
         }
     }
     MainLocations sub_locations;
-    if (!sub_keys.empty() && lookup(&sub_context, sub_keys, sub_locations) == EC_OK) {
+    if (!sub_keys.empty() &&
+        lookup(MetaSearcher(indexer, {}, GetSubmitDelReqFunc(instance_id, sub_context.preserve_lru())),
+               &sub_context,
+               sub_keys,
+               sub_locations) == EC_OK) {
         for (size_t i = 0; i < sub_locations.size() && i < candidates.size(); ++i) {
             auto &candidate = candidates[i];
             if constexpr (std::is_same_v<MainLocations, CacheLocationVector>) {
@@ -1960,19 +1966,20 @@ CacheManager::GetCacheLocationsByBackend(RequestContext *request_context,
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, EC_INSTANCE_NOT_EXIST, BatchLocationsView, "instance not found");
     }
     if (sub_blocks) {
-        auto lookup = [&, searcher = meta_searcher.get()](RequestContext *context, const KeyVector &sub_keys,
-                                                           LocationsPerKey &sub_locations) {
-            return searcher->BatchGetBestLocationByBackendWithStorageCheck(context,
-                                                                            sub_keys,
-                                                                            sub_locations,
-                                                                            policy.get(),
-                                                                            backend_selectors,
-                                                                            {},
-                                                                            BlockMaskOffset{0},
-                                                                            check_loc_data_exist,
-                                                                            check_storage_locations_exist,
-                                                                            instance_id,
-                                                                            nullptr);
+        auto lookup = [&](const MetaSearcher &searcher,
+                          RequestContext *context,
+                          const KeyVector &sub_keys,
+                          LocationsPerKey &sub_locations) {
+            return searcher.BatchGetBestLocationByBackendWithStorageCheck(context,
+                                                                          sub_keys,
+                                                                          sub_locations,
+                                                                          policy.get(),
+                                                                          backend_selectors,
+                                                                          {},
+                                                                          BlockMaskOffset{0},
+                                                                          check_loc_data_exist,
+                                                                          check_storage_locations_exist,
+                                                                          instance_id);
         };
         ResolveTailSubBlocks(request_context, instance_id, query_keys, block_mask, false, locations_per_key,
                              instance_info->location_spec_infos().size(), *sub_blocks, lookup);
@@ -2308,6 +2315,7 @@ void CacheManager::ScheduleFifoEvictedSubBlockDeletes(RequestContext *request_co
 
     CacheLocationDelRequest del_req;
     del_req.instance_id = instance_id;
+    del_req.preserve_lru = true;
     for (size_t index = 0; index < evicted_sub_keys.size(); ++index) {
         if (get_res.error_codes[index] != EC_OK) {
             continue;
@@ -3068,8 +3076,8 @@ ErrorCode CacheManager::RemoveCache(RequestContext *request_context,
     if (max_sub_blocks_per_main_block_.load(std::memory_order_relaxed) > 0) {
         if (auto indexer = meta_indexer_manager_->GetMetaIndexer(instance_id)) {
             PropertyMapVector properties;
-            const auto result =
-                indexer->GetProperties(request_context, request.block_keys, {PROPERTY_SUB_BLOCKS}, properties);
+            const auto result = indexer->GetPropertiesForMaintenance(
+                request_context, request.block_keys, {PROPERTY_SUB_BLOCKS}, properties);
             std::unordered_set<KeyType> seen;
             for (size_t i = 0; i < properties.size() && i < result.error_codes.size(); ++i) {
                 if (result.error_codes[i] != EC_OK) {
@@ -6564,15 +6572,16 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
             RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_INSTANCE_NOT_EXIST, "instance not found");
         }
         if (sub_blocks) {
-            auto lookup = [&](RequestContext *context, const KeyVector &sub_keys, CacheLocationVector &sub_locations) {
-                return meta_searcher->BatchGetBestLocation(context,
-                                                           sub_keys,
-                                                           sub_locations,
-                                                           policy.get(),
-                                                           check_loc_data_exist,
-                                                           check_storage_locations_exist,
-                                                           {},
-                                                           nullptr);
+            auto lookup = [&](const MetaSearcher &searcher,
+                              RequestContext *context,
+                              const KeyVector &sub_keys,
+                              CacheLocationVector &sub_locations) {
+                return searcher.BatchGetBestLocation(context,
+                                                     sub_keys,
+                                                     sub_locations,
+                                                     policy.get(),
+                                                     check_loc_data_exist,
+                                                     check_storage_locations_exist);
             };
             ResolveTailSubBlocks(request_context,
                                  instance_id,
@@ -7180,11 +7189,11 @@ CacheManager::GetHostCacheStateQueryCallbacks(const std::string &instance_id) co
     return callbacks;
 }
 
-SubmitDelReqFunc CacheManager::GetSubmitDelReqFunc(const std::string &instance_id) const {
-    return [this, instance_id](const std::vector<std::int64_t> &blk_keys,
-                               const std::vector<std::vector<std::string>> &loc_ids,
-                               const std::vector<std::vector<std::string>> &expected_location_values,
-                               bool metadata_only) -> void {
+SubmitDelReqFunc CacheManager::GetSubmitDelReqFunc(const std::string &instance_id, bool preserve_lru) const {
+    return [this, instance_id, preserve_lru](const std::vector<std::int64_t> &blk_keys,
+                                             const std::vector<std::vector<std::string>> &loc_ids,
+                                             const std::vector<std::vector<std::string>> &expected_location_values,
+                                             bool metadata_only) -> void {
         CacheLocationDelRequest request;
         request.instance_id = instance_id;
         request.delay = std::chrono::seconds(0);
@@ -7192,6 +7201,7 @@ SubmitDelReqFunc CacheManager::GetSubmitDelReqFunc(const std::string &instance_i
         request.location_ids = loc_ids;
         request.expected_location_values = expected_location_values;
         request.metadata_only = metadata_only;
+        request.preserve_lru = preserve_lru;
         if (reclaimer_task_supervisor_) {
             reclaimer_task_supervisor_->Submit(instance_id, std::move(request));
             KVCM_LOG_DEBUG("meta data del request submitted to reclaimer supervisor");

@@ -517,7 +517,7 @@ private:
     CheckLocDataExistFunc GetRequestCheckLocDataExistFunc(const std::string &instance_id) const;
     MetaSearcher::CheckStorageLocationsExistFunc GetCheckStorageLocationsExistFunc() const;
     MetaSearcher::HostCacheQueryCallbacks GetHostCacheStateQueryCallbacks(const std::string &instance_id) const;
-    SubmitDelReqFunc GetSubmitDelReqFunc(const std::string &instance_id) const;
+    SubmitDelReqFunc GetSubmitDelReqFunc(const std::string &instance_id, bool preserve_lru = false) const;
     void ClearEventCleanupCallbacks();
     void DeactivateEventCleanupCallbacks();
     void ActivateEventCleanupCallbacks();

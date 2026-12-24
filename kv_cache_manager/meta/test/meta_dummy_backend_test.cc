@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "kv_cache_manager/common/error_code.h"
+#include "kv_cache_manager/common/request_context.h"
 #include "kv_cache_manager/common/unittest.h"
 #include "kv_cache_manager/config/meta_storage_backend_config.h"
 #include "kv_cache_manager/meta/common.h"
@@ -384,6 +385,14 @@ TEST_F(MetaDummyBackendTest, TestMaintenanceScanReturnsLocationsWithoutTouchingL
     ASSERT_EQ((std::vector<ErrorCode>{ErrorCode::EC_OK}), batch.location_results);
     ASSERT_EQ(1, batch.locations.size());
     ASSERT_TRUE(batch.locations[0].count("loc_1") > 0);
+
+    RequestContext context("candidate_read");
+    context.set_preserve_lru(true);
+    CompactLocationsPerKey values;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              backend->GetLocationValuesCompact(&context, batch.keys.data(), batch.keys.size(), values));
+    ASSERT_EQ(1u, values.values.size());
+    EXPECT_EQ(location, values.values.front());
 
     int64_t lru_after = 0;
     ASSERT_TRUE(backend->table_.FindAndApply(

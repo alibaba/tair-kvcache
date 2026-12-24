@@ -230,7 +230,7 @@ public:
     void SetRevisitHistogram(std::shared_ptr<RevisitIntervalHistogram> histogram);
 
     // Only the single local backend is safe and useful to fan out: its cache
-    // and items are independently sharded/locked and it ignores RequestContext.
+    // and items are independently sharded/locked and it only reads the LRU policy.
     // Redis and cached modes retain their existing batched request semantics.
     bool SupportsConcurrentLocationValueReads() const noexcept;
     bool SupportsSingleLocationRmw() const noexcept;

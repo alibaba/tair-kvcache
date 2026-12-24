@@ -12,6 +12,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
 #include "kv_cache_manager/common/env_util.h"
 #include "kv_cache_manager/common/request_context.h"
 #include "kv_cache_manager/common/standard_uri.h"
@@ -33,6 +34,7 @@
 #include "kv_cache_manager/meta/meta_local_backend.h"
 #include "kv_cache_manager/meta/meta_storage_backend_manager.h"
 #include "kv_cache_manager/metrics/metrics_registry.h"
+#include "kv_cache_manager/metrics/revisit_interval_histogram.h"
 
 namespace kv_cache_manager {
 namespace {
@@ -162,8 +164,9 @@ protected:
     PropertyTrackingBackend *TrackPropertyReads() {
         manager_->cache_reclaimer()->Stop();
         auto tracking = std::make_unique<PropertyTrackingBackend>();
-        if (tracking->Init(instance_, std::make_shared<MetaStorageBackendConfig>()) != EC_OK ||
-            tracking->Open() != EC_OK) {
+        auto config = std::make_shared<MetaStorageBackendConfig>();
+        config->SetStorageUri("local://?num_shard_bits=0");
+        if (tracking->Init(instance_, config) != EC_OK || tracking->Open() != EC_OK) {
             return nullptr;
         }
         auto *backend = tracking.get();
@@ -622,6 +625,94 @@ TEST_F(SubBlockTest, FifoProtectsSharedChildrenAndActiveWriters) {
     ASSERT_EQ(EC_OK, manager_->FinishWriteCache(&context_, instance_, writer.write_session_id(), BlockMaskOffset{1}));
     EXPECT_EQ(CLS_SERVING, Locations(52).begin()->second->status());
 }
+TEST_F(SubBlockTest, CandidateQueriesOnlyPromoteMainBlock) {
+    for (bool by_backend : {false, true}) {
+        SCOPED_TRACE(by_backend);
+        auto *backend = TrackPropertyReads();
+        ASSERT_NE(nullptr, backend);
+        ASSERT_NO_FATAL_FAILURE(Write({1, 2, 11, 12}, {{1, 10, 11}, {1, 20, 12}}));
+        if (by_backend) {
+            indexer_->SetQueryExecutor(std::make_shared<QueryExecutor>(2, 2, 1, 4));
+        }
+        const KeyVector keys{11, 12, 1, 2};
+        ASSERT_EQ(keys.size(), backend->TouchKeysForMaintenance(keys));
+        auto histogram = std::make_shared<RevisitIntervalHistogram>();
+        ASSERT_TRUE(histogram->Init(std::make_shared<MetricsRegistry>(), {1.0}, instance_));
+        backend->SetRevisitHistogram(histogram);
+        std::vector<int64_t> before, after;
+        const std::vector<ErrorCode> found(keys.size(), EC_OK);
+        ASSERT_EQ(found, backend->GetLastAccessTimesForMaintenance(nullptr, keys, before));
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            Query query;
+            if (by_backend) {
+                const std::vector<BackendSelector> selectors = {
+                    {DataStorageType::DATA_STORAGE_TYPE_NFS, LocationSelectStrategy::LSS_WEIGHTED_RANDOM}};
+                const auto result = manager_->GetCacheLocationsByBackend(&context_,
+                                                                         instance_,
+                                                                         QueryType::QT_BATCH_GET,
+                                                                         {1},
+                                                                         {},
+                                                                         BlockMaskOffset{0},
+                                                                         0,
+                                                                         {},
+                                                                         selectors,
+                                                                         &query);
+                ASSERT_EQ(EC_OK, result.first);
+            } else {
+                query = Read({1});
+            }
+            ASSERT_EQ(2u, query.matches.size());
+            EXPECT_EQ(11, query.matches[0].binding.sub_block_key);
+            EXPECT_EQ(12, query.matches[1].binding.sub_block_key);
+        }
+        ASSERT_EQ(found, backend->GetLastAccessTimesForMaintenance(nullptr, keys, after));
+        EXPECT_EQ(before[0], after[0]);
+        EXPECT_EQ(before[1], after[1]);
+        EXPECT_GT(after[2], before[2]);
+        EXPECT_EQ(before[3], after[3]);
+        EXPECT_EQ(3u, histogram->GetCount());
+        for (KeyType oldest : {11, 12, 2}) {
+            ASSERT_GT(backend->GetMemUsage(), 0u);
+            backend->cache_->SetCapacity(backend->GetMemUsage() - 1);
+            EXPECT_EQ((std::vector<ErrorCode>{EC_NOENT, EC_OK}),
+                      backend->GetLastAccessTimesForMaintenance(nullptr, {oldest, 1}, after));
+        }
+    }
+}
+
+TEST_F(SubBlockTest, PruningMissingCandidateLocationPreservesSurvivingReplica) {
+    auto *backend = TrackPropertyReads();
+    ASSERT_NE(nullptr, backend);
+    ASSERT_NO_FATAL_FAILURE(Write({1, 11}, {{1, 10, 11}}));
+    const auto original = Locations(11);
+    ASSERT_EQ(1u, original.size());
+    ASSERT_NO_FATAL_FAILURE(UseDummyStorage(0));
+    const std::string missing_uri = "dummy://sub_block_files" + GetPrivateTestRuntimeDataPath() + "missing";
+    auto missing = std::make_shared<CacheLocation>("missing",
+                                                   CLS_SERVING,
+                                                   DataStorageType::DATA_STORAGE_TYPE_DUMMY,
+                                                   1,
+                                                   std::vector<LocationSpec>{{"attn", missing_uri}});
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, backend->Upsert(&context_, {11}, {{{"missing", missing}}}, {{}}));
+    auto histogram = std::make_shared<RevisitIntervalHistogram>();
+    ASSERT_TRUE(histogram->Init(std::make_shared<MetricsRegistry>(), {1.0}, instance_));
+    backend->SetRevisitHistogram(histogram);
+    std::vector<int64_t> before, after;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, backend->GetLastAccessTimesForMaintenance(nullptr, {11}, before));
+    const Query query = Read({}, {1});
+    ASSERT_EQ(1u, query.matches.size());
+    ASSERT_EQ(1u, query.matches.front().locations.size());
+    EXPECT_EQ(DataStorageType::DATA_STORAGE_TYPE_NFS, query.matches.front().locations.front()->type());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (Locations(11).count("missing") && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(original, Locations(11));
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, backend->GetLastAccessTimesForMaintenance(nullptr, {11}, after));
+    EXPECT_EQ(before, after);
+    EXPECT_EQ(0u, histogram->GetCount());
+}
+
 TEST_F(SubBlockTest, QueriesStopAtGapsAndPreserveBackendOffset) {
     Write({1, 2, 3, 11, 12, 13}, {{1, 40, 11}, {2, 600, 12}, {3, 30, 13}},
           {"FL", "F", "FL", "FL", "FL", "FL"});

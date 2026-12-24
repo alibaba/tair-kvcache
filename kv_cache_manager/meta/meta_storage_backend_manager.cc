@@ -694,7 +694,8 @@ std::vector<ErrorCode> MetaStorageBackendManager::Upsert(RequestContext *request
         GetWriteRoute(memory_primary_ && recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning);
     // Upsert may touch only a subset of fields, so missing Recover keys must
     // be filled first to avoid overwriting unmentioned fields with empty values.
-    if (cache_backend_ && recover_state_.load(std::memory_order_acquire) == RecoverState::kRecover) {
+    if (cache_backend_ && recover_state_.load(std::memory_order_acquire) == RecoverState::kRecover &&
+        !(request_context && request_context->preserve_lru())) {
         if (!EnsureKeyInCache(request_context, keys)) {
             return std::vector<ErrorCode>(keys.size(), EC_ERROR);
         }

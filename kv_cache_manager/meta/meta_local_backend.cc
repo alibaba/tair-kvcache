@@ -13,6 +13,7 @@
 #include "kv_cache_manager/common/cache/lru_cache.h"
 #include "kv_cache_manager/common/logger.h"
 #include "kv_cache_manager/common/memory_util.h"
+#include "kv_cache_manager/common/request_context.h"
 #include "kv_cache_manager/common/standard_uri.h"
 #include "kv_cache_manager/config/meta_storage_backend_config.h"
 #include "kv_cache_manager/data_storage/storage_config.h"
@@ -948,10 +949,13 @@ std::vector<ErrorCode> MetaLocalBackend::PutIfAbsent(RequestContext * /*request_
     return results;
 }
 
-std::vector<ErrorCode> MetaLocalBackend::Upsert(RequestContext * /*request_context*/,
+std::vector<ErrorCode> MetaLocalBackend::Upsert(RequestContext *request_context,
                                                 const KeyTypeVec &keys,
                                                 const CacheLocationMapVector &locations,
                                                 const PropertyMapVector &properties) noexcept {
+    if (request_context && request_context->preserve_lru()) {
+        return Upsert(request_context, keys, locations, properties, std::vector<ErrorCode>(keys.size(), EC_OK));
+    }
     std::vector<ErrorCode> results(keys.size(), EC_OK);
     bool has_duplicate_keys = false;
     bool keys_are_sorted = true;
@@ -1252,6 +1256,34 @@ std::vector<ErrorCode> MetaLocalBackend::Upsert(RequestContext *request_context,
                                                 const CacheLocationMapVector &locations,
                                                 const PropertyMapVector &properties,
                                                 const std::vector<ErrorCode> &previous_error_codes) noexcept {
+    if (request_context && request_context->preserve_lru()) {
+        auto results = previous_error_codes;
+        for (size_t index = 0; index < keys.size(); ++index) {
+            if (results[index] != EC_OK) {
+                continue;
+            }
+            const size_t available = cache_->GetAvailableCapacity(KeyToView(keys[index]));
+            const bool found = cache_->ApplyToEntryNoTouch(
+                KeyToView(keys[index]), [&](Cache::ObjectPtr value, size_t, const Cache::CacheItemHelper *) -> ssize_t {
+                    auto *item = static_cast<MetaMemCacheItem *>(value);
+                    if (!item) {
+                        results[index] = EC_ERROR;
+                        return 0;
+                    }
+                    std::unique_lock lock(ItemMutex(keys[index]));
+                    if (item->EstimateMergeGrowth(locations[index], properties[index]) > available) {
+                        results[index] = EC_NOSPC;
+                        return 0;
+                    }
+                    const ssize_t delta = item->MergeLocations(locations[index]);
+                    return delta + item->MergeProperties(properties[index]);
+                });
+            if (!found) {
+                results[index] = EC_NOENT;
+            }
+        }
+        return results;
+    }
     std::vector<ErrorCode> results(keys.size(), EC_OK);
     for (size_t i = 0; i < keys.size(); ++i) {
         results[i] = (previous_error_codes[i] == EC_OK) ? UpsertForOneKey(keys[i], locations[i], properties[i], false)
@@ -1292,7 +1324,8 @@ std::vector<ErrorCode> MetaLocalBackend::DeleteLocations(RequestContext *request
 
 ErrorCode MetaLocalBackend::GetForOneKeyForMaintenance(KeyType key,
                                                        CacheLocationMap *out_location_map,
-                                                       std::vector<LocationId> *out_location_ids) {
+                                                       std::vector<LocationId> *out_location_ids,
+                                                       CacheLocationVector *out_values) {
     ErrorCode result = EC_OK;
     const bool found = cache_->ApplyToEntryNoTouch(
         KeyToView(key),
@@ -1310,6 +1343,11 @@ ErrorCode MetaLocalBackend::GetForOneKeyForMaintenance(KeyType key,
                 out_location_ids->reserve(item->LocationCount());
                 item->ForEachLocation([out_location_ids](const LocationId &location_id, const CacheLocationConstPtr &) {
                     out_location_ids->push_back(location_id);
+                });
+            }
+            if (out_values) {
+                item->ForEachLocation([out_values](const LocationId &, const CacheLocationConstPtr &location) {
+                    out_values->push_back(location);
                 });
             }
             return 0;
@@ -1407,12 +1445,18 @@ std::vector<ErrorCode> MetaLocalBackend::GetLocations(RequestContext * /*request
     return results;
 }
 
-std::vector<ErrorCode> MetaLocalBackend::GetLocationValues(RequestContext * /*request_context*/,
+std::vector<ErrorCode> MetaLocalBackend::GetLocationValues(RequestContext *request_context,
                                                            const KeyTypeVec &keys,
                                                            LocationsPerKey &out_locations) noexcept {
     std::vector<ErrorCode> results(keys.size(), EC_OK);
     out_locations.clear();
     out_locations.resize(keys.size());
+    if (request_context && request_context->preserve_lru()) {
+        for (size_t index = 0; index < keys.size(); ++index) {
+            results[index] = GetForOneKeyForMaintenance(keys[index], nullptr, nullptr, &out_locations[index]);
+        }
+        return results;
+    }
     BatchLookupItems(
         keys.data(),
         keys.size(),
@@ -1428,7 +1472,7 @@ std::vector<ErrorCode> MetaLocalBackend::GetLocationValues(RequestContext * /*re
     return results;
 }
 
-std::vector<ErrorCode> MetaLocalBackend::GetLocationValuesCompact(RequestContext * /*request_context*/,
+std::vector<ErrorCode> MetaLocalBackend::GetLocationValuesCompact(RequestContext *request_context,
                                                                   const KeyType *keys,
                                                                   size_t key_count,
                                                                   CompactLocationsPerKey &out_locations) noexcept {
@@ -1443,6 +1487,13 @@ std::vector<ErrorCode> MetaLocalBackend::GetLocationValuesCompact(RequestContext
     }
     const size_t location_capacity = key_count <= std::numeric_limits<size_t>::max() / 4 ? key_count * 4 : key_count;
     out_locations.Clear(key_count, location_capacity);
+    if (request_context && request_context->preserve_lru()) {
+        for (size_t index = 0; index < key_count; ++index) {
+            results[index] = GetForOneKeyForMaintenance(keys[index], nullptr, nullptr, &out_locations.values);
+            out_locations.FinishKey();
+        }
+        return results;
+    }
     BatchLookupItems(
         keys,
         key_count,

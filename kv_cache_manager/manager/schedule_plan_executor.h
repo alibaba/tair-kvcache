@@ -103,6 +103,7 @@ struct CacheLocationDelRequest {
     std::shared_ptr<FreeBusyTask> free_busy;
     DeleteDemand demand;
     std::shared_ptr<DeleteReservation> reservation;
+    bool preserve_lru{false};
 };
 
 struct EventReportMetadataDeleteTarget {
@@ -281,7 +282,8 @@ private:
                           const FreeBusyTask *free_busy = nullptr,
                           const DeleteReservation *reservation = nullptr,
                           const TrimBatch *trim_batch = nullptr,
-                          const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations = nullptr);
+                          const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations = nullptr,
+                          bool preserve_lru = false);
     void RunDeleteAdmission(const std::shared_ptr<PromiseCompletion> &completion,
                             std::chrono::microseconds delay,
                             const std::function<LocationDelAdmissionResult()> &prepare,

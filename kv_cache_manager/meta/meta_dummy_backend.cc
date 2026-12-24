@@ -14,6 +14,7 @@
 
 #include "kv_cache_manager/common/jsonizable.h"
 #include "kv_cache_manager/common/logger.h"
+#include "kv_cache_manager/common/request_context.h"
 #include "kv_cache_manager/common/standard_uri.h"
 #include "kv_cache_manager/common/string_util.h"
 #include "kv_cache_manager/common/timestamp_util.h"
@@ -182,7 +183,7 @@ std::vector<ErrorCode> MetaDummyBackend::Put(RequestContext * /*request_context*
     return results;
 }
 
-std::vector<ErrorCode> MetaDummyBackend::Upsert(RequestContext * /*request_context*/,
+std::vector<ErrorCode> MetaDummyBackend::Upsert(RequestContext *request_context,
                                                 const KeyTypeVec &keys,
                                                 const CacheLocationMapVector &locations,
                                                 const PropertyMapVector &properties) noexcept {
@@ -196,7 +197,9 @@ std::vector<ErrorCode> MetaDummyBackend::Upsert(RequestContext * /*request_conte
             for (const auto &[prop_name, prop_value] : properties[i]) {
                 existing.properties[prop_name] = prop_value;
             }
-            existing.properties[PROPERTY_LRU_TIME] = std::to_string(TimestampUtil::GetCurrentTimeUs());
+            if (!request_context || !request_context->preserve_lru()) {
+                existing.properties[PROPERTY_LRU_TIME] = std::to_string(TimestampUtil::GetCurrentTimeUs());
+            }
         });
         if (!found) {
             DummyItem item;
@@ -273,9 +276,12 @@ std::vector<ErrorCode> MetaDummyBackend::Get(RequestContext * /*request_context*
     return results;
 }
 
-std::vector<ErrorCode> MetaDummyBackend::GetLocations(RequestContext * /*request_context*/,
+std::vector<ErrorCode> MetaDummyBackend::GetLocations(RequestContext *request_context,
                                                       const KeyTypeVec &keys,
                                                       CacheLocationMapVector &out_locations) noexcept {
+    if (request_context && request_context->preserve_lru()) {
+        return GetLocationMapsForMaintenance(request_context, keys, out_locations);
+    }
     std::vector<ErrorCode> results(keys.size(), EC_OK);
     out_locations.resize(keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -292,7 +298,7 @@ std::vector<ErrorCode> MetaDummyBackend::GetLocations(RequestContext * /*request
     return results;
 }
 
-std::vector<std::vector<ErrorCode>> MetaDummyBackend::GetLocations(RequestContext * /*request_context*/,
+std::vector<std::vector<ErrorCode>> MetaDummyBackend::GetLocations(RequestContext *request_context,
                                                                    const KeyTypeVec &keys,
                                                                    const LocationIdsPerKey &location_ids,
                                                                    LocationsPerKey &out_locations) noexcept {
@@ -310,9 +316,7 @@ std::vector<std::vector<ErrorCode>> MetaDummyBackend::GetLocations(RequestContex
                 }
             }
         });
-        if (!found) {
-            // All remain EC_NOENT (key not found).
-        } else {
+        if (found && (!request_context || !request_context->preserve_lru())) {
             table_.FindAndModify(keys[i], [](DummyItem &item) {
                 item.properties[PROPERTY_LRU_TIME] = std::to_string(TimestampUtil::GetCurrentTimeUs());
             });
