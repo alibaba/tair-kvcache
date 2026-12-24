@@ -1,0 +1,15 @@
+{
+  "kv_connector": "TairKvCacheConnector",
+  "kv_connector_module_path": "kv_cache_manager.py_connector.vllm.v1_connector",
+  "kv_role": "kv_both",
+  "kv_load_failure_policy": "recompute",
+  "kv_connector_extra_config": {
+    "manager_uri": "http://127.0.0.1:8888",
+    "coordinator_base_port": 19120,
+    "instance_group": "qwen4-test",
+    "instance_id": "qwen4-test-01",
+    "staging_pool_blocks": 8,
+    "block_per_load_task": 4,
+    "block_per_save_task": 4
+  }
+}
