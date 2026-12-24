@@ -14,19 +14,24 @@ Covers, against fake vLLM SchedulerOutput / Request objects:
   and the two ``request_finished`` paths (saves landed / in-flight).
 """
 
+import json
+import sys
 import unittest
+from array import array
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any, Dict
-from unittest.mock import MagicMock
+from typing import TYPE_CHECKING, Any, Dict, cast
+from unittest.mock import MagicMock, patch
 
 from kv_cache_manager.py_connector.test.vllm_stubs import (
     make_connector,
     make_connector_scheduler,
 )
 from kv_cache_manager.py_connector.vllm.connector_scheduler import RequestLedger
+from kv_cache_manager.py_connector.vllm.location_query_manager import manager_block_keys
 from kv_cache_manager.py_connector.vllm.vllm_common import (
     AttentionGroupMeta,
+    PageGroupMeta,
     StateGroupMeta,
     parse_groups,
 )
@@ -37,6 +42,10 @@ from kv_cache_manager.py_connector.vllm.metadata import (
 )
 
 
+if TYPE_CHECKING:
+    from vllm.v1.request import Request
+
+
 # --------------------------------------------------------------------------- #
 # Fakes
 # --------------------------------------------------------------------------- #
@@ -45,6 +54,12 @@ class FakeRequest:
     request_id: str
     prompt_token_ids: list
     output_token_ids: list = field(default_factory=list)
+    mm_features: list = field(default_factory=list)
+    lora_request: Any = None
+    cache_salt: Any = None
+    prompt_embeds: Any = None
+    num_computed_tokens: int = 0
+    num_in_flight_tokens: int = 0
 
     @property
     def num_tokens(self):
@@ -367,6 +382,98 @@ class TestSpecGroups(unittest.TestCase):
         )
 
 
+class TestWholePageScheduling(unittest.TestCase):
+    def test_external_match_stops_at_missing_dense_page(self):
+        conn = make_scheduler_connector(num_groups=1, num_state_groups=1, tp_size=2)
+        conn._whole_page_mode = True
+        conn._group_metas[0] = PageGroupMeta(0, ["main", "indexer"], 16, 48, (32, 16))
+
+        def location(*spec_names):
+            return {
+                "location_specs": [
+                    {"name": name, "uri": "cache"} for name in spec_names
+                ]
+            }
+
+        full = location(
+            "tp0_g0_blnhc_v1", "tp1_g0_blnhc_v1", "tp0_g1_blnhc_v1", "tp1_g1_blnhc_v1"
+        )
+        broken = location("tp0_g0_blnhc_v1", "tp0_g1_blnhc_v1", "tp1_g1_blnhc_v1")
+        assert conn._safe_external_prefix("r0", [full, broken, full], 0, 60) == [full]
+
+    def test_save_uses_only_processed_and_live_boundary_pages(self):
+        conn = make_scheduler_connector(num_groups=1, num_state_groups=1)
+        conn._whole_page_mode = True
+        req = FakeRequest("r0", list(range(60)))
+        req.num_computed_tokens = 48
+        req.num_in_flight_tokens = 16
+        ledger = RequestLedger(
+            cast("Request", req), [[100, 101, 102], [203, 204, 205]], 0
+        )
+        conn._tracked[req.request_id] = ledger
+        conn.start_save_kvcache_async = MagicMock()
+        snapshot = ([100, 101, 102], [0, 204, 205])
+        block_state = SimpleNamespace(
+            req_ids={"r0"},
+            boundary_state_offloads={"r0": [(1, 205, 16), (1, 204, 32), (1, 205, 48)]},
+            get_block_ids=MagicMock(return_value=snapshot),
+        )
+
+        conn.build_connector_meta(fake_scheduler_output(block_state=block_state))
+        block_state.get_block_ids.assert_called_once_with("r0")
+
+        conn.start_save_kvcache_async.assert_called_once_with(
+            "r0", list(range(32)), 2, [False, True], [[100, 101, 102], [0, 204, 205]]
+        )
+        assert ledger.has_saved_block_num == 2
+
+    def test_detached_checkpoint_is_saved_only_in_its_export_step(self):
+        conn = make_scheduler_connector(mbs=32, num_state_groups=2)
+        conn._whole_page_mode = True
+        req = FakeRequest("r0", list(range(65)))
+        conn._tracked[req.request_id] = RequestLedger(cast("Request", req), [], 0)
+        conn.start_save_kvcache_async = MagicMock()
+        block_state = SimpleNamespace(
+            req_ids={"r0"},
+            boundary_state_offloads={"r0": [(1, 310, 64), (2, 410, 64)]},
+            get_block_ids=MagicMock(
+                return_value=([100, 101, 102], [0, 0, 203], [0, 0, 204])
+            ),
+        )
+        output = fake_scheduler_output(block_state=block_state)
+        output.num_scheduled_tokens = {"r0": 65}
+        output.mamba_prefill_checkpoints = {1: {"r0": (64, 310)}, 2: {"r0": (64, 410)}}
+
+        conn.build_connector_meta(output)
+
+        conn.start_save_kvcache_async.assert_called_once_with(
+            "r0",
+            list(range(64)),
+            2,
+            [False, True],
+            [[100, 101, 102], [0, 310, 203], [0, 410, 204]],
+        )
+        block_state.get_block_ids.assert_called_once_with("r0")
+        self.assertEqual(conn._state_pages_for("r0", 1), {})
+        self.assertEqual(conn._state_pages_for("r0", 2), {})
+
+    def test_receive_only_abort_never_requests_sending_completion(self):
+        conn = make_scheduler_connector()
+        conn._whole_page_mode = True
+        req = FakeRequest("r0", list(range(65)))
+        conn._tracked[req.request_id] = RequestLedger(
+            cast("Request", req), [], 2, receiving=True
+        )
+        conn.on_finished_recving = MagicMock()
+
+        delay_free, _ = conn.request_finished_all_groups(req, ([],))
+        self.assertFalse(delay_free)
+        self.assertFalse(conn._waiting_to_finish_requests)
+        self.assertNotIn(req.request_id, conn._tracked)
+        conn.update_connector_output(SimpleNamespace(finished_recving={req.request_id}))
+        conn.on_finished_recving.assert_called_once_with(req.request_id)
+
+
 class TestStateCompleteMask(unittest.TestCase):
     """Which manager blocks have a materialized recurrent state comes from the
     engine's hand-off (``boundary_state_offloads``), not from the state group's
@@ -581,10 +688,40 @@ class TestStartWriteCacheSpecGroups(unittest.TestCase):
             ["full", "attn", "full"],
         )
 
+    def test_incremental_hybrid_write_preserves_the_prefix_chain(self):
+        conn = self._conn(num_state_groups=1)
+        tokens = array("i", range(49))
+        conn.start_save_kvcache_async("r0", tokens[:16], 1, [True])
+        first = self._request_sent(conn)
+        conn.start_save_kvcache_async("r0", tokens[:48], 3, [True, False, True])
+        extended = json.loads(json.dumps(self._request_sent(conn)))
+
+        self.assertNotIn("token_ids", extended)
+        self.assertEqual(extended["block_keys"], manager_block_keys(tokens, 16))
+        self.assertEqual(extended["block_keys"][:1], first["block_keys"])
+        self.assertNotEqual(
+            extended["block_keys"][1:], manager_block_keys(tokens[16:], 16)
+        )
+        self.assertEqual(
+            extended["location_spec_group_names"], ["full", "attn", "full"]
+        )
+
+    def test_array_backed_token_slice_is_a_json_list(self):
+        conn = self._conn(num_state_groups=0)
+        tokens = array("i", range(33))[:32]
+        conn.start_save_kvcache_async("r0", tokens, 2, [])
+        self.assertEqual(
+            json.loads(json.dumps(self._request_sent(conn)))["token_ids"],
+            list(range(32)),
+        )
+
     def test_full_attention_omits_group_names(self):
         conn = self._conn(num_state_groups=0)
         conn.start_save_kvcache_async("r0", list(range(32)), 2, [True, True])
-        self.assertNotIn("location_spec_group_names", self._request_sent(conn))
+        request = self._request_sent(conn)
+        self.assertNotIn("location_spec_group_names", request)
+        self.assertEqual(request["block_keys"], [])
+        self.assertEqual(request["token_ids"], list(range(32)))
 
     def test_mask_length_is_checked(self):
         conn = self._conn(num_state_groups=1)
@@ -649,6 +786,64 @@ class TestParseGroups(unittest.TestCase):
                 page_size_bytes,  # ty: ignore[invalid-argument-type]
             ),
         )
+
+    def test_nightly_qsa_index_and_state_share_a_prefix_boundary(self):
+        from vllm.v1 import kv_cache_interface as api
+
+        managers = SimpleNamespace(
+            FullAttentionManager=type("FullAttentionManager", (), {}),
+            MambaManager=type("MambaManager", (), {}),
+            CircularBufferManager=type("CircularBufferManager", (), {}),
+        )
+        attention = type("AttentionSpec", (SimpleNamespace,), {})
+        index = type("MLAAttentionSpec", (attention,), {})
+        state = MagicMock(spec=api.MambaSpec, real_page_size_bytes=64)
+
+        def group(manager, specs, size=16):
+            return SimpleNamespace(
+                kv_cache_specs=specs,
+                manager_cls=manager,
+                block_size=size,
+                manager_config=SimpleNamespace(
+                    params=SimpleNamespace(enable_prefix_caching=True)
+                ),
+                host_resident=False,
+                enable_kv_transfer=True,
+            )
+
+        groups = [
+            group(
+                managers.FullAttentionManager,
+                {
+                    "attention": attention(real_page_size_bytes=32, tokens_per_state=1),
+                    "compressed_key_cache": index(
+                        real_page_size_bytes=8, tokens_per_state=4, cache_role="indexer"
+                    ),
+                },
+            ),
+            group(managers.CircularBufferManager, {"raw_key_cache": object()}, 4),
+            group(managers.MambaManager, {"state": state}),
+        ]
+        with (
+            patch.dict(
+                sys.modules, {"vllm.v1.core.single_type_kv_cache_manager": managers}
+            ),
+            patch.multiple(
+                api,
+                AttentionSpec=attention,
+                MLAAttentionSpec=index,
+                SparseCacheRole=SimpleNamespace(INDEXER="indexer"),
+                create=True,
+            ),
+        ):
+            pages, recurrent = self._parse(groups, 16)
+            self.assertIsInstance(pages, PageGroupMeta)
+            self.assertEqual(pages.per_block_bytes, 40)
+            self.assertEqual(recurrent.group_idx, 2)
+            self.assertEqual(recurrent.per_block_bytes, 64)
+            groups[1].block_size = 2
+            with self.assertRaises(NotImplementedError):
+                self._parse(groups, 16)
 
     def test_full_attention_single_group(self):
         mbs = 32
@@ -1368,7 +1563,7 @@ class TestSchedulerLifecycleSeams(unittest.TestCase):
         conn.on_finished_recving.assert_called_once_with("loaded")
 
         req = FakeRequest("retire", [1])
-        conn._tracked["retire"] = RequestLedger(req, [], 0)
+        conn._tracked["retire"] = RequestLedger(cast("Request", req), [], 0)
         conn.on_request_retired = MagicMock()
         conn._retire_request("retire")
         conn.on_request_retired.assert_called_once_with("retire")

@@ -26,6 +26,7 @@ from kv_cache_manager.py_connector.test.vllm_stubs import STUBBED, make_connecto
 from kv_cache_manager.py_connector.vllm.vllm_common import (
     AttentionGroupMeta,
     StateGroupMeta,
+    attention_page_view,
     state_kv_view,
 )
 import torch
@@ -235,6 +236,25 @@ class TestBuildTransferGroup(unittest.TestCase):
     def test_unrecognized_layout_fails_fast(self):
         with self.assertRaises(NotImplementedError):
             self._build({"l0": FakeTensor.contiguous([10, 16, 4])})
+
+
+@unittest.skipIf("torch" in STUBBED, "requires real CPU tensors")
+class TestAttentionPageView(unittest.TestCase):
+    def test_preserves_byte_offsets_and_interleaved_block_stride(self):
+        storage = torch.arange(96, dtype=torch.uint8)
+        # Two typed cache pages share backing storage with other layers.
+        cache = storage.view(torch.bfloat16).as_strided((3, 2, 2, 2), (16, 2, 4, 1), 3)
+        pages = attention_page_view(cache, 16)
+        self.assertTrue(torch.equal(pages[1], storage[38:54]))
+        pages[2].zero_()
+        self.assertTrue(torch.equal(storage[70:86], torch.zeros(16, dtype=torch.uint8)))
+        self.assertEqual(storage[69].item(), 69)
+        self.assertEqual(storage[86].item(), 86)
+
+    def test_rejects_padding_inside_page(self):
+        cache = torch.empty((3, 2, 2, 3), dtype=torch.uint8)[..., :2]
+        with self.assertRaisesRegex(ValueError, "not dense"):
+            attention_page_view(cache, 8)
 
 
 @unittest.skipIf("torch" in STUBBED, "requires real CPU tensors")

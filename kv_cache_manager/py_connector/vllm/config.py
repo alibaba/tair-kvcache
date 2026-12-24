@@ -12,7 +12,8 @@ from pydantic import BaseModel, Field
 class TairKvCacheConnectorExtraConfig(BaseModel):
     # --- Identity / registration ---
     manager_uri: str
-    coordinator_base_port: int
+    # The query socket occupies the next port.
+    coordinator_base_port: int = Field(ge=1, le=65534)
     instance_group: str
     instance_id: str
     # Manager block size override; 0 keeps the vLLM scheduler block size.

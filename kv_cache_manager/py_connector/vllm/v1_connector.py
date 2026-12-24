@@ -42,7 +42,6 @@ except ImportError:
     )
 
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.outputs import KVConnectorOutput
 
 from kv_cache_manager.py_connector.common.manager_client import KvCacheManagerClient
@@ -71,6 +70,7 @@ from kv_cache_manager.py_connector.vllm.connector_scheduler import ConnectorSche
 from kv_cache_manager.py_connector.vllm.connector_worker import ConnectorWorker
 from kv_cache_manager.py_connector.vllm.vllm_common import (
     GroupMeta,
+    StateGroupMeta,
     attn_kv_views,
     build_spec_groups,
     ensure_hybrid_supported,
@@ -79,6 +79,9 @@ from kv_cache_manager.py_connector.vllm.vllm_common import (
 )
 
 if typing.TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+        KVConnectorTransferResults,
+    )
     from vllm.forward_context import ForwardContext
 
     # vllm.attention no longer exists in vLLM >= 0.26; kept for the older
@@ -170,26 +173,63 @@ class TairKvCacheConnector(KVConnectorBase_V1, SupportsHMA):
         # but mamba state exists once per scheduler block, so hybrid models must
         # keep manager block == scheduler block.
         manager_block_size = self._vllm_block_size
+        # New-style groups carry per-layer specs and use whole-block pages.
+        nightly_groups = any(
+            hasattr(group, "kv_cache_specs")
+            for group in kv_cache_config.kv_cache_groups
+        )
+        if nightly_groups:
+            if kv_cache_config.kv_cache_layout != "BLNHC":
+                raise NotImplementedError(
+                    "Whole-page transfer requires VLLM_KV_CACHE_LAYOUT=BLNHC"
+                )
+            if vllm_config.scheduler_config.async_scheduling:
+                raise NotImplementedError(
+                    "Whole-page transfer requires --no-async-scheduling"
+                )
+            if vllm_config.num_speculative_tokens or any(
+                getattr(vllm_config.parallel_config, attr, 1) != 1
+                for attr in (
+                    "decode_context_parallel_size",
+                    "prefill_context_parallel_size",
+                )
+            ):
+                raise NotImplementedError(
+                    "Whole-page transfer requires speculative decoding and context parallelism disabled"
+                )
+            if extra_config.transfer_backend_module_path:
+                raise NotImplementedError(
+                    "Whole-page transfer requires the built-in staging backend"
+                )
+        else:
+            from vllm.v1.kv_cache_interface import MambaSpec
+
+            if extra_config.preferred_block_size and not any(
+                isinstance(group.kv_cache_spec, MambaSpec)
+                for group in kv_cache_config.kv_cache_groups
+            ):
+                manager_block_size = extra_config.preferred_block_size
+        self._manager_block_size = manager_block_size
+        self._group_metas = parse_groups(kv_cache_config, manager_block_size)
+        if nightly_groups and (
+            kv_cache_config.cache_hit_alignment_tokens not in (None, manager_block_size)
+            or kv_cache_config.hash_block_size not in (None, manager_block_size)
+        ):
+            raise NotImplementedError(
+                "Whole-page transfer requires cache hit and hash alignment at the manager block size"
+            )
+        self._whole_page_mode = nightly_groups
         self._has_state_groups = any(
-            isinstance(g.kv_cache_spec, MambaSpec)
-            for g in kv_cache_config.kv_cache_groups
+            isinstance(meta, StateGroupMeta) for meta in self._group_metas
         )
         if self._has_state_groups:
             ensure_hybrid_supported(force=extra_config.force_hybrid_support)
-        if extra_config.preferred_block_size != 0:
-            if self._has_state_groups:
-                if extra_config.preferred_block_size != self._vllm_block_size:
-                    logger.warning(
-                        "preferred_block_size=%d ignored for hybrid model: mamba state is "
-                        "per scheduler block (%d)",
-                        extra_config.preferred_block_size,
-                        self._vllm_block_size,
-                    )
-            else:
-                manager_block_size = extra_config.preferred_block_size
-        self._manager_block_size = manager_block_size
-
-        self._group_metas = parse_groups(kv_cache_config, manager_block_size)
+        if extra_config.preferred_block_size not in (0, manager_block_size):
+            logger.warning(
+                "preferred_block_size=%d ignored: whole-block transfer requires %d tokens",
+                extra_config.preferred_block_size,
+                manager_block_size,
+            )
 
         deployment = {
             "model_name": model_config.served_model_name,
@@ -215,7 +255,10 @@ class TairKvCacheConnector(KVConnectorBase_V1, SupportsHMA):
             "model_deployment": deployment,
             "block_size": manager_block_size,
             "location_spec_infos": [
-                {"name": spec_name(rank, meta.group_idx), "size": meta.per_block_bytes}
+                {
+                    "name": spec_name(rank, meta.group_idx, whole_page=nightly_groups),
+                    "size": meta.per_block_bytes,
+                }
                 for rank in range(self._tp_size)
                 for meta in self._group_metas
             ],
@@ -386,6 +429,24 @@ class TairKvCacheConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector_worker.get_finished(
             finished_req_ids,
             self._get_connector_metadata(),  # ty: ignore[invalid-argument-type]
+        )
+
+    def get_transfer_results(
+        self, finished_req_ids: set[str]
+    ) -> "KVConnectorTransferResults":
+        if not self._whole_page_mode:
+            return super().get_transfer_results(finished_req_ids)
+
+        from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+            KVConnectorTransferResults,
+        )
+
+        finished_sending, finished_recving = self.get_finished(finished_req_ids)
+        assert self.connector_worker is not None
+        return KVConnectorTransferResults(
+            finished_sending=set(finished_sending or ()),
+            finished_recving=set(finished_recving or ()),
+            failed_recving=self.connector_worker.failed_recving,
         )
 
     def get_block_ids_with_load_errors(self) -> set:

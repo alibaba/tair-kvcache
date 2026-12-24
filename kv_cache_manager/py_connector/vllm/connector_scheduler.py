@@ -46,6 +46,7 @@ from kv_cache_manager.py_connector.vllm.vllm_common import (
     ATTN_ONLY_SPEC_GROUP,
     ALL_SPEC_GROUP,
     GroupMeta,
+    PageGroupMeta,
     StateGroupMeta,
     build_spec_groups,
     spec_name,
@@ -94,10 +95,13 @@ class RequestLedger:
     sent_saving_count: int = 0
     # Set when the request finished while sessions were still in flight.
     need_report_after_saving_finished: bool = False
+    receiving: bool = False
 
 
 class ConnectorScheduler:
     """State and hooks for the scheduler-role connector instance."""
+
+    _whole_page_mode = False
 
     def __init__(
         self,
@@ -111,6 +115,9 @@ class ConnectorScheduler:
     ) -> None:
         self._extra_config = extra_config
         self._group_metas = group_metas
+        self._whole_page_mode = any(
+            isinstance(meta, PageGroupMeta) for meta in group_metas
+        )
         self._num_groups = len(group_metas)
         self._state_group_idxs = [
             m.group_idx for m in group_metas if isinstance(m, StateGroupMeta)
@@ -123,8 +130,8 @@ class ConnectorScheduler:
 
         self._epoch = 0
         # Location queries are latency-critical, while write-location calls may block.
-# Size the shared executor for both classes of work so save traffic cannot
-# starve location queries.
+        # Size the shared executor for both classes of work so save traffic cannot
+        # starve location queries.
         self._http_executor = ThreadPoolExecutor(
             max_workers=32, thread_name_prefix="kvcm_http_"
         )
@@ -135,6 +142,7 @@ class ConnectorScheduler:
             extra_config.async_get_cache_location,
             extra_config.location_query_max_age_seconds,
             manager_block_size,
+            use_block_keys=bool(self._state_group_idxs),
         )
 
         self._tracked: Dict[str, RequestLedger] = {}
@@ -150,8 +158,8 @@ class ConnectorScheduler:
         self._load_failed: set = set()
         self._load_attempted: set = set()
         # boundary_state_offloads is authoritative for the boundary-to-page mapping.
-# Snapshot it with the same step's block table and prune freed pages; never
-# infer state completeness from append-only allocation history.
+        # Snapshot it with the same step's block table and prune freed pages; never
+        # infer state completeness from append-only allocation history.
         self._state_pages: Dict[str, Dict[int, Dict[int, int]]] = {}
 
     def shutdown(self) -> None:
@@ -217,45 +225,63 @@ class ConnectorScheduler:
                 return meta.block_size
         raise KeyError(f"no such transferred group: {group_idx}")
 
-    def _record_state_offers(self, scheduler_output: "SchedulerOutput") -> None:
-        """Updates the authoritative boundary -> page map for every request.
+    def _record_state_offers(
+        self,
+        scheduler_output: "SchedulerOutput",
+        snapshots: Optional[Dict[str, Tuple[List[int], ...]]] = None,
+    ) -> Dict[str, List[Tuple[int, int]]]:
+        """Read exact boundary-page offers and retain only owned source pages.
 
-        ``boundary_state_offloads`` is the scheduler's explicit hand-off: only a
-        boundary listed there may be copied out, and the page it names is the
-        one holding that boundary's state (a copy-on-write page, not necessarily
-        the one the allocation log recorded). Entries are accumulated across
-        steps -- a boundary handed off earlier stays valid while its page is
-        still in the request's block table -- and pruned against the same step's
-        snapshot, so a page the engine has freed can never be published.
+        Detached checkpoints are populated by this step's forward. Their
+        backing pages may be reused after the step, so the returned entries
+        must be removed once this step's save plans have copied their IDs.
         """
-        if not self._state_group_idxs:
-            return
         block_state = getattr(scheduler_output, "kv_connector_block_state", None)
-        if block_state is None:
-            return
+        detached: Dict[str, List[Tuple[int, int]]] = {}
+        if not self._state_group_idxs or block_state is None:
+            return detached
         offers = getattr(block_state, "boundary_state_offloads", None) or {}
-        snapshots = getattr(block_state, "block_ids", None) or {}
+        checkpoints = getattr(scheduler_output, "mamba_prefill_checkpoints", None) or {}
+        if snapshots is None:
+            snapshots = getattr(block_state, "block_ids", None) or {}
         for req_id, entries in offers.items():
+            if self._whole_page_mode and req_id not in snapshots:
+                continue
             mine = self._state_pages.setdefault(req_id, {})
             for gid, page, boundary in entries:
-                gid, page, boundary = int(gid), int(page), int(boundary)
-                if gid not in self._state_group_idxs or page == 0:
+                if gid not in self._state_group_idxs or page <= 0 or boundary <= 0:
                     continue
-                gbs = self._group_block_size(gid)
-                if boundary % gbs:
+                if boundary % self._group_block_size(gid):
                     continue
                 mine.setdefault(gid, {})[boundary] = page
-        for req_id, mine in list(self._state_pages.items()):
-            snapshot = snapshots.get(req_id)
-            if snapshot is None:
-                continue
+        for req_id, snapshot in snapshots.items():
+            mine = self._state_pages.get(req_id, {})
             for gid, pages in list(mine.items()):
-                live = {int(block) for block in snapshot[gid]}
-                kept = {b: p for b, p in pages.items() if p in live}
-                if kept:
-                    mine[gid] = kept
-                else:
-                    mine.pop(gid, None)
+                table = snapshot[gid]
+                if not self._whole_page_mode:
+                    live = set(table)
+                    mine[gid] = {b: p for b, p in pages.items() if p in live}
+                    continue
+                kept = {}
+                checkpoint = checkpoints.get(gid, {}).get(req_id)
+                for boundary, page in pages.items():
+                    logical = boundary // self._manager_block_size - 1
+                    if not 0 <= logical < len(table):
+                        continue
+                    if table[logical] == page:
+                        kept[boundary] = page
+                    elif (
+                        checkpoint is not None
+                        and checkpoint[1] == page
+                        and 0
+                        < checkpoint[0]
+                        <= scheduler_output.num_scheduled_tokens.get(req_id, 0)
+                        and (gid, page, boundary) in offers.get(req_id, ())
+                    ):
+                        kept[boundary] = page
+                        detached.setdefault(req_id, []).append((gid, boundary))
+                mine[gid] = kept
+        return detached
 
     def _state_pages_for(self, req_id: str, gid: int) -> Dict[int, int]:
         return self._state_pages.get(req_id, {}).get(gid, {})
@@ -337,9 +363,13 @@ class ConnectorScheduler:
         for the state groups. ``getCacheLocation`` reports the real coverage,
         which is what makes the sparsity visible here.
         """
-        names = {spec.get("name") for spec in location.get("location_specs", [])}
+        names = {
+            spec.get("name")
+            for spec in location.get("location_specs", [])
+            if not self._whole_page_mode or spec.get("uri")
+        }
         return all(
-            spec_name(rank, group_idx) in names
+            spec_name(rank, group_idx, whole_page=self._whole_page_mode) in names
             for rank in range(self._tp_size)
             for group_idx in self._state_group_idxs
         )
@@ -378,6 +408,17 @@ class ConnectorScheduler:
             return False
         return len(ledger.block_ids_per_group) > 1
 
+    @staticmethod
+    def _has_token_only_cache_key(request: "Request") -> bool:
+        # Manager keys contain only token IDs; these inputs add model context
+        # that is not represented by those IDs.
+        return not (
+            request.mm_features
+            or request.lora_request
+            or request.cache_salt
+            or request.prompt_embeds is not None
+        )
+
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> Tuple[Optional[int], bool]:
@@ -415,6 +456,11 @@ class ConnectorScheduler:
                 ledger.remote_matched_token_num = 0
             return 0, False
 
+        if self._whole_page_mode and (
+            num_computed_tokens % self._manager_block_size
+            or not self._has_token_only_cache_key(request)
+        ):
+            return 0, False
         computed_blocks = num_computed_tokens // self._manager_block_size
         need_load_locations = self._location_query_manager.get_locations_for_query(
             request, computed_blocks
@@ -473,14 +519,6 @@ class ConnectorScheduler:
             and num_computed_tokens + limit * self._manager_block_size >= num_tokens
         ):
             limit -= 1
-        # Within that allowance the match may only end on a block carrying
-        # the recurrent state: scan for the last one.
-        keep = 0
-        for i, location in enumerate(locations[:limit]):
-            if self._location_covers_states(location):
-                keep = i + 1
-        # Capacity truncation and missing recurrent state are logged separately so
-# each external-match result has an explicit reason.
         if limit < len(locations):
             logger.info(
                 "req:%s capped external match from %d to %d blocks "
@@ -489,6 +527,31 @@ class ConnectorScheduler:
                 len(locations),
                 limit,
             )
+        if self._whole_page_mode:
+            required = {
+                spec_name(rank, meta.group_idx, whole_page=True)
+                for rank in range(self._tp_size)
+                for meta in self._group_metas
+                if isinstance(meta, PageGroupMeta)
+            }
+            for idx, location in enumerate(locations[:limit]):
+                available = {
+                    spec.get("name")
+                    for spec in location.get("location_specs", ())
+                    if spec.get("uri")
+                }
+                if not required.issubset(available):
+                    logger.info(
+                        "req:%s missing full-prefix specs at block %d", req_id, idx
+                    )
+                    limit = idx
+                    break
+        # Within that allowance the match may only end on a block carrying
+        # the recurrent state: scan for the last one.
+        keep = 0
+        for i, location in enumerate(locations[:limit]):
+            if self._location_covers_states(location):
+                keep = i + 1
         if keep < limit:
             logger.info(
                 "req:%s truncated external match from %d to %d blocks "
@@ -538,11 +601,19 @@ class ConnectorScheduler:
                 f"before this allocation"
             )
         locations, computed_blocks = consumed
+        if (
+            self._whole_page_mode
+            and num_external_tokens != len(locations) * self._manager_block_size
+        ):
+            raise RuntimeError(
+                f"req {req_id}: allocation disagrees with whole-page load plan"
+            )
         # Blocks were allocated for an external hit: the request is now
         # spending its external load (burns hybrid re-queries).
         self._load_attempted.add(req_id)
         if not locations:
             return
+        ledger.receiving = True
         total_remote_blocks = computed_blocks + len(locations)
         ledger.has_saved_block_num = total_remote_blocks
         self._waiting_to_load_requests.append(
@@ -564,6 +635,8 @@ class ConnectorScheduler:
         failed block is enough -- the request recomputes as a whole, which
         blocks to recompute exactly is vLLM's decision.
         """
+        failed_requests = getattr(connector_output, "failed_recving", None) or ()
+        self._load_failed.update(self._tracked.keys() & failed_requests)
         invalid = getattr(connector_output, "invalid_block_ids", None)
         if invalid:
             for req_id, ledger in self._tracked.items():
@@ -581,6 +654,8 @@ class ConnectorScheduler:
         for req_id in getattr(connector_output, "finished_sending", None) or ():
             self.on_finished_sending(req_id)
         for req_id in getattr(connector_output, "finished_recving", None) or ():
+            if ledger := self._tracked.get(req_id):
+                ledger.receiving = False
             self.on_finished_recving(req_id)
 
     # ------------------------------------------------------------------ #
@@ -604,9 +679,31 @@ class ConnectorScheduler:
             getattr(scheduler_output, "preempted_req_ids", ()) or ()
         )
 
-        self._ingest_scheduled_reqs(scheduler_output)
-        self._record_state_offers(scheduler_output)
-        self._dispatch_incremental_saves()
+        if self._whole_page_mode:
+            for req_id in meta.preempted_req_ids:
+                self._state_pages.pop(req_id, None)
+            block_state = scheduler_output.kv_connector_block_state
+            snapshots = {}
+            if block_state is not None:
+                active = block_state.req_ids & self._tracked.keys()
+                for req_id in active - meta.preempted_req_ids:
+                    if snapshot := block_state.get_block_ids(req_id):
+                        snapshots[req_id] = snapshot
+            detached = self._record_state_offers(scheduler_output, snapshots)
+            scheduled_checkpoints = {
+                req_id: scheduler_output.num_scheduled_tokens[req_id]
+                for req_id in detached
+            }
+            try:
+                self._dispatch_incremental_saves(snapshots, scheduled_checkpoints)
+            finally:
+                for req_id, entries in detached.items():
+                    for gid, boundary in entries:
+                        self._state_pages[req_id][gid].pop(boundary)
+        else:
+            self._ingest_scheduled_reqs(scheduler_output)
+            self._record_state_offers(scheduler_output)
+            self._dispatch_incremental_saves()
         self._collect_load_instructions(meta)
         self._collect_save_instructions(meta)
         self._collect_finish_instructions(meta)
@@ -689,16 +786,30 @@ class ConnectorScheduler:
         """
         return target_save_num
 
-    def _dispatch_incremental_saves(self) -> None:
-        """Start async StartWriteCache calls for requests whose computed
-        prefix crossed a manager-block boundary since the last step.
+    def _dispatch_incremental_saves(
+        self,
+        snapshots: Optional[Dict[str, Tuple[List[int], ...]]] = None,
+        scheduled_checkpoints: Optional[Dict[str, int]] = None,
+    ) -> None:
+        """Acquire write locations for newly saveable cache blocks.
 
-        This stage only acquires write locations (the HTTP call resolves tens
-        of ms later, off the scheduler thread); the data itself moves later,
-        gathered by the worker out of HBM. The session the http thread
-        produces surfaces in _collect_save_instructions on a later step.
+        Whole-page snapshots are handed to this step's worker. Legacy
+        leases are resolved asynchronously and can arrive in a later step.
         """
-        for ledger in self._tracked.values():
+        whole_pages = self._whole_page_mode
+        ledgers = (
+            (self._tracked[req_id] for req_id in snapshots)
+            if snapshots is not None
+            else self._tracked.values()
+        )
+        for ledger in ledgers:
+            if whole_pages:
+                request = ledger.vllm_request
+                if snapshots is None or not self._has_token_only_cache_key(request):
+                    continue
+                ledger.block_ids_per_group = [
+                    list(group) for group in snapshots[request.request_id]
+                ]
             # Count blocks by the key material (all_token_ids), never by the
             # scheduled token count: during decode all_token_ids lags one
             # token behind (the token scheduled in this step is appended only
@@ -717,6 +828,21 @@ class ConnectorScheduler:
                 // self._manager_block_size
             )
             target_save_num = self._clamp_save_window(ledger, target_save_num)
+            if whole_pages:
+                # Allocation can run ahead of the worker. Store only processed
+                # pages and wait for a materialized recurrent tip before writing.
+                safe_tokens = request.num_computed_tokens - request.num_in_flight_tokens
+                if scheduled_checkpoints is not None:
+                    # Detached checkpoint pages and their attention rows will
+                    # be populated before this step's worker stages the save.
+                    safe_tokens += scheduled_checkpoints.get(request.request_id, 0)
+                target_save_num = min(
+                    target_save_num, safe_tokens // self._manager_block_size
+                )
+                while target_save_num > ledger.has_saved_block_num:
+                    if self._state_complete_mask(ledger, [target_save_num - 1])[0]:
+                        break
+                    target_save_num -= 1
             if target_save_num > ledger.has_saved_block_num:
                 logger.info(
                     "req:%s incremental save: %d -> %d blocks "
@@ -735,22 +861,29 @@ class ConnectorScheduler:
                 # current page (see _record_state_offers).
                 mask = self._state_complete_mask(ledger, range(target_save_num))
                 tables = self._tables_with_state_pages(ledger, target_save_num)
-                # Snapshot the state mask and page IDs before asynchronous dispatch. The
-# engine's hand-off defines the page-lifetime contract; allocation history and
-# output-equivalence observations are not substitutes for that contract.
-                self._http_executor.submit(
-                    self.start_save_kvcache_async,
+                args = (
                     ledger.vllm_request.request_id,
-                    # vLLM types all_token_ids as list[ConstantList | int];
-                    # at runtime it only ever holds ints.
-                    ledger.vllm_request.all_token_ids[  # ty: ignore[invalid-argument-type]
+                    ledger.vllm_request.all_token_ids[
                         : target_save_num * self._manager_block_size
                     ],
                     target_save_num,
                     mask,
                     tables,
                 )
-            ledger.has_saved_block_num = target_save_num
+                if whole_pages:
+                    # The same step must hand the snapshot to the worker,
+                    # before vLLM can reuse a state page from this offer.
+                    lease_start = time.monotonic()
+                    self.start_save_kvcache_async(*args)
+                    logger.debug(
+                        "req:%s acquired write lease in %.3fs",
+                        ledger.vllm_request.request_id,
+                        time.monotonic() - lease_start,
+                    )
+                else:
+                    self._http_executor.submit(self.start_save_kvcache_async, *args)
+            if not whole_pages or target_save_num > ledger.has_saved_block_num:
+                ledger.has_saved_block_num = target_save_num
 
     def _collect_load_instructions(self, meta: TairKvCacheConnectorMetadata) -> None:
         """Hand the worker the loads whose blocks were allocated.
@@ -812,10 +945,11 @@ class ConnectorScheduler:
             meta.add_finish_request(finish_req)
         self._waiting_to_finish_requests = []
 
-    def _retire_request(self, req_id: str) -> None:
+    def _retire_request(self, req_id: str, *, notify_worker: bool = True) -> None:
         """The request's save obligations are settled: tell the worker to drop
         its bookkeeping and stop tracking the request ourselves."""
-        self._waiting_to_finish_requests.append(FinishRequest(req_id))
+        if notify_worker:
+            self._waiting_to_finish_requests.append(FinishRequest(req_id))
         self._tracked.pop(req_id, None)
         self._state_pages.pop(req_id, None)
         self._load_failed.discard(req_id)
@@ -826,7 +960,7 @@ class ConnectorScheduler:
     def start_save_kvcache_async(
         self,
         req_id: str,
-        token_ids: List[int],
+        token_ids: Sequence[int],
         target_save_num: int,
         state_complete_mask: List[bool],
         block_tables: Optional[List[List[int]]] = None,
@@ -840,17 +974,24 @@ class ConnectorScheduler:
         advertises) only the specs that will really hold data -- absence is
         never encoded as a successful write.
         """
+        # Each key includes the complete preceding prefix, even when the
+        # manager's write mask selects only a suffix of the blocks.
+        keys = manager_block_keys(token_ids, self._manager_block_size)
         request = {
             "trace_id": "%s_%d" % (req_id, self._epoch),
             "instance_id": self._extra_config.instance_id,
-            "block_keys": [],
-            "token_ids": token_ids,
             "write_timeout_seconds": self._extra_config.write_timeout_seconds,
         }
         if self._state_group_idxs:
             assert len(state_complete_mask) == target_save_num, (
                 f"state mask {len(state_complete_mask)} != {target_save_num} blocks"
             )
+            assert keys and len(keys) == target_save_num, (
+                f"block keys {len(keys)} != {target_save_num} blocks or empty write"
+            )
+            # Managers that validate group names before deriving keys need an
+            # explicit key for every group entry.
+            request["block_keys"] = keys
             request["location_spec_group_names"] = [
                 ALL_SPEC_GROUP if complete else ATTN_ONLY_SPEC_GROUP
                 for complete in state_complete_mask
@@ -863,9 +1004,11 @@ class ConnectorScheduler:
                     state_complete_mask.count(False),
                     target_save_num,
                 )
-        # Reader and writer use the same block-key derivation. Log the keys for
-# short writes to compare both paths without recording complete token lists.
-        keys = manager_block_keys(token_ids, self._manager_block_size)
+        else:
+            request["block_keys"] = []
+            request["token_ids"] = (
+                token_ids if isinstance(token_ids, list) else list(token_ids)
+            )
         if len(keys) <= 4:
             logger.info(
                 "req:%s save keys: n_tokens=%d block_keys=%s",
@@ -1031,6 +1174,14 @@ class ConnectorScheduler:
             "local_matched_token_num": ledger.local_matched_token_num,
             "remote_matched_token_num": ledger.remote_matched_token_num,
         }
+
+        if self._whole_page_mode and (
+            ledger.receiving or not ledger.scheduled_saving_count
+        ):
+            # An aborted receiver is released by vLLM on the last TP receive
+            # verdict. A send completion would release those same pages again.
+            self._retire_request(req_id, notify_worker=False)
+            return False, extra_info
 
         if ledger.scheduled_saving_count == ledger.sent_saving_count:
             self._retire_request(req_id)

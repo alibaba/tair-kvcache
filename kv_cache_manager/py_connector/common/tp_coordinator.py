@@ -59,6 +59,15 @@ class LoadBlockFinishedEvent:
 
 
 @dataclass
+class LoadRequestFinishedEvent:
+    request_id: str
+    tp_rank: int
+    epoch: int
+    failed: bool
+    type: str = "LoadRequestFinishedEvent"
+
+
+@dataclass
 class StorageConfigsEvent:
     """One instance's storage roster: the ``storage_configs`` string of the
     ``registerInstance`` reply, unparsed. Only the registrant (the scheduler) sees
@@ -75,6 +84,7 @@ class StorageConfigsEvent:
 CoordinateEventUnion = Union[
     SendBlockFinishedEvent,
     LoadBlockFinishedEvent,
+    LoadRequestFinishedEvent,
     SendBlockStartEvent,
     StorageConfigsEvent,
 ]
@@ -91,6 +101,7 @@ msg_type_mapping: Dict[str, type] = {
     "SendBlockStartEvent": SendBlockStartEvent,
     "SendBlockFinishedEvent": SendBlockFinishedEvent,
     "LoadBlockFinishedEvent": LoadBlockFinishedEvent,
+    "LoadRequestFinishedEvent": LoadRequestFinishedEvent,
     "StorageConfigsEvent": StorageConfigsEvent,
 }
 
@@ -130,11 +141,16 @@ class LoadContext:
     # KV blocks.
     failed_block_idxs: List[int] = field(default_factory=list)
 
-    def add_new_rank(self, tp_rank: int, failed_block_idxs: List[int]) -> None:
+    failed: bool = False
+
+    def add_new_rank(
+        self, tp_rank: int, failed_block_idxs: List[int], *, failed: bool = False
+    ) -> None:
         if tp_rank in self.finished_rank:
             return
         self.finished_rank.add(tp_rank)
         self.failed_block_idxs.extend(failed_block_idxs)
+        self.failed |= failed
 
     def get_size(self) -> int:
         return len(self.finished_rank)
@@ -172,9 +188,8 @@ class TpCoordinatorServer:
         self._coordinator_thread = threading.Thread(
             target=self.coordinator_routine, daemon=True
         )
-        self._coordinator_thread.start()
-
         self._finished_loading = []
+        self._failed_loading_requests: Set[str] = set()
         # A completion a rank may *ask* for, instead of only being told once.
         # The worker whose output the engine consumes is not known to this
         # process (vLLM takes `output[0]` from the executor, and under pipeline
@@ -201,6 +216,7 @@ class TpCoordinatorServer:
             rank: [] for rank in range(tp_world_size)
         }
         self._on_finished_callback = on_finished_callback
+        self._coordinator_thread.start()
 
     def publish_finished_saving(self, request_ids: Set[str]) -> None:
         """Queues rank-0 request retirements for every other worker to consume."""
@@ -354,8 +370,12 @@ class TpCoordinatorServer:
                     complete_save_if_ready(
                         save_id, content.write_session_id, content.request_id
                     )
-            elif isinstance(msg.content, LoadBlockFinishedEvent):
-                content: LoadBlockFinishedEvent = msg.content
+            elif isinstance(
+                msg.content, (LoadBlockFinishedEvent, LoadRequestFinishedEvent)
+            ):
+                content: Union[LoadBlockFinishedEvent, LoadRequestFinishedEvent] = (
+                    msg.content
+                )
                 load_id = RunningId(str(content.epoch), content.request_id)
                 if load_id in completed_loads:
                     continue
@@ -373,7 +393,10 @@ class TpCoordinatorServer:
                 # the last event's list dropped a failed rank's blocks whenever
                 # a success arrived last -- at 32 ranks that is ~31/32 of
                 # asymmetric failures silently reported as clean.
-                load_ctx.add_new_rank(content.tp_rank, content.failed_block_idxs)
+                if isinstance(content, LoadRequestFinishedEvent):
+                    load_ctx.add_new_rank(content.tp_rank, [], failed=content.failed)
+                else:
+                    load_ctx.add_new_rank(content.tp_rank, content.failed_block_idxs)
                 if _TRACE:
                     logger.info(
                         "[coordinator] load %s ranks %d/%d (new %d, epoch %s)",
@@ -387,10 +410,13 @@ class TpCoordinatorServer:
                     running_load.pop(load_id)
                     remember_completed(completed_loads, load_id)
 
-                    self._finished_loading_lock.acquire()
-                    self._failed_loading_block_idxs.extend(load_ctx.failed_block_idxs)
-                    self._finished_loading.append(load_id)
-                    self._finished_loading_lock.release()
+                    with self._finished_loading_lock:
+                        if load_ctx.failed:
+                            self._failed_loading_requests.add(content.request_id)
+                        self._failed_loading_block_idxs.extend(
+                            load_ctx.failed_block_idxs
+                        )
+                        self._finished_loading.append(load_id)
                     with self._loading_history_lock:
                         self._loading_history.append(content.request_id)
                         del self._loading_history[:-_HISTORY]
@@ -429,20 +455,23 @@ class TpCoordinatorServer:
                 len(storage_configs),
             )
 
+    def get_finished_tasks_with_failures(
+        self,
+    ) -> Tuple[List[str], List[RunningId], Set[str]]:
+        """Drain completions and request-level failures in the same snapshot."""
+        with self._finished_loading_lock:
+            finished_loading, self._finished_loading = self._finished_loading, []
+            failures, self._failed_loading_requests = (
+                self._failed_loading_requests,
+                set(),
+            )
+        with self._finished_saving_lock:
+            finished_saving, self._finished_saving = self._finished_saving, []
+        return finished_saving, finished_loading, failures
+
     def get_finished_tasks_with_ids(self) -> Tuple[List[str], List[RunningId]]:
         """Drain completions without dropping the load generation."""
-        finished_saving = []
-        finished_loading = []
-        if len(self._finished_loading) > 0:
-            self._finished_loading_lock.acquire()
-            finished_loading = self._finished_loading.copy()
-            self._finished_loading = []
-            self._finished_loading_lock.release()
-        if len(self._finished_saving) > 0:
-            self._finished_saving_lock.acquire()
-            finished_saving = self._finished_saving.copy()
-            self._finished_saving = []
-            self._finished_saving_lock.release()
+        finished_saving, finished_loading, _ = self.get_finished_tasks_with_failures()
         return finished_saving, finished_loading
 
     def get_finished_tasks(self) -> Tuple[List[str], List[str]]:
@@ -466,7 +495,7 @@ class TpCoordinatorClient:
         self._port = port
         self._lock = threading.Lock()
         #: Reuse the query socket instead of creating a connection per rank and step.
-#: query_count records actual load queries rather than scheduler steps.
+        #: query_count records actual load queries rather than scheduler steps.
         self._query_lock = threading.Lock()
         self._query_socket: Optional[zmq.Socket] = None
         self.query_count = 0

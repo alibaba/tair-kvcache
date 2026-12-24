@@ -10,6 +10,7 @@ shell.
 
 import copy
 import json
+import threading
 import time
 import typing
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -47,6 +48,7 @@ from kv_cache_manager.py_connector.vllm.transfer_backend import (
 from kv_cache_manager.py_connector.vllm.transfer_types import (
     AttentionTransferGroup,
     KVCacheInfo,
+    PageTransferGroup,
     StateTransferGroup,
     TransferChunk,
     TransferGroup,
@@ -55,7 +57,9 @@ from kv_cache_manager.py_connector.vllm.transfer_types import (
 from kv_cache_manager.py_connector.vllm.vllm_common import (
     AttentionGroupMeta,
     GroupMeta,
+    PageGroupMeta,
     StateGroupMeta,
+    attention_page_view,
     attn_kv_views,
     spec_name,
     state_kv_view,
@@ -96,6 +100,8 @@ class ConnectorWorker:
     """State and hooks for the worker-role connector instance (one per worker
     rank; see worker_rank)."""
 
+    _whole_page_mode = False
+
     def __init__(
         self,
         extra_config: TairKvCacheConnectorExtraConfig,
@@ -109,6 +115,10 @@ class ConnectorWorker:
     ) -> None:
         self._extra_config = extra_config
         self._group_metas = group_metas
+        self._whole_page_mode = any(
+            isinstance(meta, PageGroupMeta) for meta in group_metas
+        )
+        self.failed_recving: set[str] = set()
         self._num_groups = len(group_metas)
         self._manager_block_size = manager_block_size
         self._tp_size = tp_size
@@ -138,7 +148,9 @@ class ConnectorWorker:
             )
 
         self._self_spec_names = {
-            meta.group_idx: spec_name(self._tp_rank, meta.group_idx)
+            meta.group_idx: spec_name(
+                self._tp_rank, meta.group_idx, whole_page=self._whole_page_mode
+            )
             for meta in self._group_metas
         }
         max_group_bytes = max(m.per_block_bytes for m in self._group_metas)
@@ -291,7 +303,9 @@ class ConnectorWorker:
 
         groups: List[TransferGroup] = []
         for meta in self._group_metas:
-            if isinstance(meta, AttentionGroupMeta):
+            if isinstance(meta, PageGroupMeta):
+                groups.append(self._build_page_group(meta, kv_caches))
+            elif isinstance(meta, AttentionGroupMeta):
                 groups.append(self._build_attention_group(meta, kv_caches))
             else:
                 # parse_groups only produces attention/state GroupMetas;
@@ -346,6 +360,28 @@ class ConnectorWorker:
         )
         assert client is not None, "kvcm_py_client.TransferClient.Create failed"
         return client
+
+    def _build_page_group(
+        self, meta: PageGroupMeta, kv_caches: Dict[str, Any]
+    ) -> PageTransferGroup:
+        kernel_sizes = getattr(kv_caches, "kernel_block_sizes", None)
+        if kernel_sizes is not None and kernel_sizes[meta.group_idx] != meta.block_size:
+            raise NotImplementedError(
+                f"group {meta.group_idx}: split kernel pages are unsupported"
+            )
+        views = [
+            attention_page_view(kv_caches[name], size)
+            for name, size in zip(meta.layer_names, meta.layer_page_bytes, strict=True)
+        ]
+        return PageTransferGroup(
+            group_idx=meta.group_idx,
+            spec_name=self._self_spec_names[meta.group_idx],
+            layer_names=meta.layer_names,
+            block_size=meta.block_size,
+            per_block_bytes=meta.per_block_bytes,
+            layer_num=len(views),
+            block_view_tensors=views,
+        )
 
     def _build_attention_group(
         self, meta: AttentionGroupMeta, kv_caches: Dict[str, Any]
@@ -556,6 +592,8 @@ class ConnectorWorker:
         locations: List[Dict[str, Any]],
         manager_block_idxes: Sequence[int],
         block_ids_per_group: List[List[int]],
+        *,
+        require_state_tip: bool = False,
     ) -> Optional[List[TransferPlan]]:
         """Build the per-group TransferPlans for a set of manager blocks.
 
@@ -577,9 +615,15 @@ class ConnectorWorker:
         # per-group extraction below then reads by name instead of rescanning
         # every location's spec list for every group.
         per_block_uri_maps = [
-            {s["name"]: s["uri"] for s in location.get("location_specs", [])}
+            {s.get("name"): s.get("uri") for s in location.get("location_specs", [])}
             for location in locations
         ]
+        if self._whole_page_mode and any(
+            group.group_idx >= len(block_ids_per_group)
+            for group in self._kvcache_info.groups
+        ):
+            logger.warning("missing block table for a full-prefix cache group")
+            return None
         self._check_block_table_covers(block_ids_per_group)
         plans = []
         for group in self._kvcache_info.groups:
@@ -597,18 +641,39 @@ class ConnectorWorker:
                         manager_block_ids=tuple(manager_block_idxes),
                     )
                 )
-            else:
-                # KVCacheInfo groups are only attention or state groups;
-                # ty cannot infer that the complement is StateTransferGroup.
+            elif isinstance(group, StateTransferGroup):
+                pages = self._state_block_ids(group, manager_block_idxes, block_table)
+                if require_state_tip and (not pages or pages[-1] <= 0):
+                    logger.warning(
+                        "group %s: missing recurrent destination", group.spec_name
+                    )
+                    return None
                 plans.append(
                     TransferPlan(
                         group=group,
                         uris=uris,
-                        block_ids=self._state_block_ids(
-                            group,  # ty: ignore[invalid-argument-type]
-                            manager_block_idxes,
-                            block_table,
-                        ),
+                        block_ids=pages,
+                        manager_block_ids=tuple(manager_block_idxes),
+                    )
+                )
+            else:
+                if any(not 0 <= idx < len(block_table) for idx in manager_block_idxes):
+                    logger.warning(
+                        "group %s: incomplete full-prefix block table", group.spec_name
+                    )
+                    return None
+                page_ids = [block_table[idx] for idx in manager_block_idxes]
+                if any(page_id <= 0 for page_id in page_ids) or not all(uris):
+                    logger.warning(
+                        "group %s: missing full-prefix page or location",
+                        group.spec_name,
+                    )
+                    return None
+                plans.append(
+                    TransferPlan(
+                        group=group,
+                        uris=uris,
+                        block_ids=page_ids,
                         manager_block_ids=tuple(manager_block_idxes),
                     )
                 )
@@ -646,51 +711,31 @@ class ConnectorWorker:
             # to stay silent: the coordinator still needs this rank's verdict
             # for the exact request generation. A non-empty location list with
             # the wrong cardinality remains a whole-load failure in the planner.
+            whole_pages = self._whole_page_mode
+            load_options = {"require_state_tip": True} if whole_pages else {}
             plans = (
                 self._plan_group_transfers(
                     load_req.need_load_locations,
                     load_req.manager_block_idxes,
                     load_req.all_block_ids,
+                    **load_options,
                 )
-                if load_req.need_load_locations
+                if whole_pages or load_req.need_load_locations
                 else []
             )
 
-            # Report failures against the block table vLLM can act on: map each
-            # manager block to the logical block holding its first token. vLLM
-            # truncates computed tokens at the first invalid block, so this is
-            # sufficient for recovery.
-            #
-            # UPSTREAM LIMITATION: vLLM's invalid-block recovery
-            # (Scheduler._update_requests_with_invalid_blocks, vllm/v1/core/
-            # sched/scheduler.py) unpacks a single-group block table --
-            # "(req_block_ids,) = ...get_block_ids(req_id)" under
-            # "TODO (davidb): add support for hybrid memory allocator" -- so
-            # for multi-group models (hybrid attn+mamba, or any model whose
-            # vLLM block table has more than one entry -- skipped EAGLE/MTP
-            # drafter groups still count) a failed load CANNOT be reported
-            # and is only logged; vLLM then decodes from whatever bytes the
-            # partial load left in the paged cache, which can produce corrupt
-            # output. Gate on the block-table shape (all_block_ids is the
-            # snapshot of kv_cache_manager.get_block_ids -- the very table
-            # the recovery path unpacks), not on is_hybrid: a multi-group
-            # attention-only model is not hybrid yet still breaks the unpack.
-            # Remove the gating once upstream supports multi-group
-            # invalid-block recovery.
+            # Legacy vLLM expects physical IDs against a single block table.
+            # Whole-page engines recover at request granularity after TP drain.
             report_ids = []
-            report_failures = (plans is None or bool(plans)) and (
-                len(load_req.all_block_ids) == 1
-                or _multi_group_invalid_block_recovery()
+            report_failures = (
+                not whole_pages
+                and (plans is None or bool(plans))
+                and (
+                    len(load_req.all_block_ids) == 1
+                    or _multi_group_invalid_block_recovery()
+                )
             )
             if report_failures:
-                # Report against the *attention* group: upstream's single-group
-                # recovery, and a downstream multi-group one alike, resolve an
-                # invalid id against the request's block tables, and the token
-                # granularity its truncation is expressed in is the attention
-                # group's block size. A lone state group would feed state block
-                # ids into that math (it divides by block_size), which is why the
-                # single-table case still insists the transferred group is
-                # attention.
                 only = next(
                     (
                         meta
@@ -708,6 +753,7 @@ class ConnectorWorker:
                         table[(mb * self._manager_block_size) // gbs]
                         for mb in load_req.manager_block_idxes
                     ]
+            failure_options = {"report_request_failure": True} if whole_pages else {}
             done_cb = self._backend.create_load_done_callback(
                 load_req.req_id,
                 self._tp_rank,
@@ -715,6 +761,7 @@ class ConnectorWorker:
                 copy.copy(report_ids),
                 num_blocks,
                 report_failures=report_failures,
+                **failure_options,
             )
 
             if plans is None:
@@ -766,6 +813,7 @@ class ConnectorWorker:
         )
         ready_event = self._device_mod.Event()
         ready_event.record(self._device_mod.current_stream())
+        source_reads = []
 
         for save_req in meta.to_save_requests:
             num_blocks = len(save_req.manager_block_idxes)
@@ -794,19 +842,45 @@ class ConnectorWorker:
             else:
                 multi_result = MultiResult(len(chunks), done_cb)
                 for task_idx, chunk in enumerate(chunks):
-                    self._backend.submit(
-                        self._backend.save_task,
-                        multi_result,
-                        task_idx,
-                        *chunk,
-                        ready_event,
-                    )
+                    if self._whole_page_mode:
+                        source_read = threading.Event()
+                        task = self._backend.submit(
+                            self._backend.save_task,
+                            multi_result,
+                            task_idx,
+                            *chunk,
+                            ready_event,
+                            source_read_done=source_read,
+                        )
+                        task.add_done_callback(lambda _, event=source_read: event.set())
+                        source_reads.append((source_read, task))
+                    else:
+                        self._backend.submit(
+                            self._backend.save_task,
+                            multi_result,
+                            task_idx,
+                            *chunk,
+                            ready_event,
+                        )
             if self._tp_rank == 0:
                 # One session in flight; the coordinator's completion event
                 # for this req decrements it (see get_finished).
                 self._pending_saves[save_req.req_id] = (
                     self._pending_saves.get(save_req.req_id, 0) + 1
                 )
+
+        # Whole-page hand-offs are valid on this step. Drain the source
+        # reads before a later forward can recycle the underlying pages.
+        staging_start = time.monotonic()
+        for source_read, task in source_reads:
+            source_read.wait()
+            if task.done():
+                task.result()
+        if source_reads:
+            logger.debug(
+                "waited %.3fs for whole-page source reads",
+                time.monotonic() - staging_start,
+            )
 
     def on_save_finished(
         self, write_session_id: str, save_context: SaveContext
@@ -936,7 +1010,13 @@ class ConnectorWorker:
         with_ids = getattr(
             self._coordinator_server, "get_finished_tasks_with_ids", None
         )
-        if with_ids is None:
+        if self._whole_page_mode:
+            finished_saving_tasks, finished_load_ids, self.failed_recving = (
+                self._coordinator_server.get_finished_tasks_with_failures()
+            )
+            self._last_finished_load_ids = set(finished_load_ids)
+            finished_loading_tasks = [item.request_id for item in finished_load_ids]
+        elif with_ids is None:
             finished_saving_tasks, finished_loading_tasks = (
                 self._coordinator_server.get_finished_tasks()
             )
@@ -963,7 +1043,7 @@ class ConnectorWorker:
         return set(finished_saving), set(finished_loading_tasks)
 
     def get_block_ids_with_load_errors(self) -> set:
-        if self._tp_rank != 0:
+        if self._tp_rank != 0 or self._whole_page_mode:
             return set()
         failed = self._coordinator_server.get_failed_loading_block_idxs()
         if failed:

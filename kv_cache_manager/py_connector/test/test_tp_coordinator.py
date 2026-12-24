@@ -15,6 +15,7 @@ from kv_cache_manager.py_connector.common.tp_coordinator import (
     CoordinateMessage,
     CoordinateMsgSerializer,
     LoadBlockFinishedEvent,
+    LoadRequestFinishedEvent,
     RunningId,
     SendBlockFinishedEvent,
     SendBlockStartEvent,
@@ -633,6 +634,27 @@ class TestLoadFailureAggregation(unittest.TestCase):
                 return failed
             time.sleep(0.01)
         return set()
+
+    def test_request_failure_drains_with_last_rank_completion(self):
+        for rank, failed in [(1, True), (0, False)]:
+            event = LoadRequestFinishedEvent("req-load", rank, 7, failed)
+            self.client.send(
+                CoordinateMsgSerializer.dumps(CoordinateMessage(time.time(), event))
+            )
+        expected = RunningId("7", "req-load")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            _, loading, failed = self.server.get_finished_tasks_with_failures()
+            if loading:
+                break
+            self.assertFalse(failed)
+            time.sleep(0.01)
+        self.assertEqual(loading, [expected])
+        self.assertEqual(failed, {"req-load"})
+        self.assertEqual(self.server.get_failed_loading_block_idxs(), set())
+        self.assertEqual(
+            self.server.get_finished_tasks_with_failures(), ([], [], set())
+        )
 
     def test_failures_survive_later_success_event(self):
         # rank 0 fails blocks 3 and 5, then rank 1's all-success event

@@ -40,6 +40,7 @@ from kv_cache_manager.py_connector.vllm.transfer_backend import (
 from kv_cache_manager.py_connector.vllm.transfer_types import (
     AttentionTransferGroup,
     KVCacheInfo,
+    PageTransferGroup,
     TransferGroup,
 )
 
@@ -263,6 +264,26 @@ class DataTransferManager(BlockVerdicts):
             buffers.append(buf)
         return buffers
 
+    @staticmethod
+    def _copy_pages(
+        group: PageTransferGroup,
+        buffer: torch.Tensor,
+        block_ids: List[int],
+        valid: List[int],
+        *,
+        load: bool,
+    ) -> None:
+        for out_idx, block_idx in enumerate(valid):
+            offset = out_idx * group.per_block_bytes
+            for pages in group.block_view_tensors:
+                page = pages[block_ids[block_idx]]
+                host = buffer[offset : offset + page.numel()]
+                if load:
+                    page.copy_(host, non_blocking=True)
+                else:
+                    host.copy_(page, non_blocking=True)
+                offset += page.numel()
+
     # ------------------------------------------------------------------ #
     # Save
     # ------------------------------------------------------------------ #
@@ -276,6 +297,8 @@ class DataTransferManager(BlockVerdicts):
         block_ids: Optional[List[int]],
         manager_block_ids: Optional[Sequence[int]] = None,
         ready_event: Any = None,
+        *,
+        source_read_done: Optional[threading.Event] = None,
     ) -> None:
         """Gather one group's manager blocks from HBM and save them.
 
@@ -312,6 +335,7 @@ class DataTransferManager(BlockVerdicts):
                     ready_event,
                     valid,
                     ok_mask,
+                    source_read_done=source_read_done,
                 )
         except Exception:
             # Fail the whole task: partially transferred blocks are unknown, so
@@ -323,6 +347,9 @@ class DataTransferManager(BlockVerdicts):
                 n,
             )
             ok_mask = [False] * n
+        finally:
+            if source_read_done is not None:
+                source_read_done.set()
         multi_result.submit_result(task_idx, ok_mask)
 
     def _save_valid_blocks(
@@ -334,22 +361,20 @@ class DataTransferManager(BlockVerdicts):
         ready_event: Any,
         valid: List[int],
         ok_mask: List[Optional[bool]],
+        *,
+        source_read_done: Optional[threading.Event] = None,
     ) -> None:
         uris = [remote_uris[i] for i in valid]
         assert all(uri is not None for uri in uris), (
             f"group {group.spec_name}: save batch contains a block without a "
             f"location; _save_dispositions must have failed it"
         )
-        # Wait for the engine's forward pass *before* taking a pool slot:
-        # the slot is needed only for the gather + SDK transfer, so holding
-        # it while the model still runs only extends the pool occupancy and
-        # queues concurrent loads behind a save that is not even staging.
-        ready_event.wait()
         pool = self._pools[group.spec_name]
         start = pool.acquire(len(valid))
         try:
             cpu_buffer = pool.cpu_view(start, len(valid))
             with self._device_mod.stream(self._save_stream):
+                ready_event.wait()
                 # Gather straight into the pinned host slot: the kernel
                 # (attention) and copy_ (state) write host pinned memory
                 # directly over PCIe; no device-side staging copy exists.
@@ -372,22 +397,15 @@ class DataTransferManager(BlockVerdicts):
                         local_block_size=group.kernel_block_size,
                     )
                 else:
-                    # State tasks always carry block ids and state views
-                    # (see _iter_task_chunks).
-                    for out_i, i in enumerate(valid):
-                        for layer_idx in range(group.layer_num):
-                            dst = (
-                                out_i * group.layer_num + layer_idx
-                            ) * group.page_size_bytes  # ty: ignore[unresolved-attribute]
-                            cpu_buffer[dst : dst + group.page_size_bytes].copy_(  # ty: ignore[unresolved-attribute]
-                                group.block_view_tensors[layer_idx][  # ty: ignore[unresolved-attribute]
-                                    block_ids[i]  # ty: ignore[not-subscriptable]
-                                ],
-                                non_blocking=True,
-                            )
+                    assert (
+                        isinstance(group, PageTransferGroup) and block_ids is not None
+                    )
+                    self._copy_pages(group, cpu_buffer, block_ids, valid, load=False)
                 done = self._device_mod.Event()
                 done.record(self._save_stream)
             done.synchronize()
+            if source_read_done is not None:
+                source_read_done.set()
 
             buffers = self._make_block_buffers(
                 cpu_buffer.data_ptr(), group.per_block_bytes, len(valid)
@@ -508,19 +526,11 @@ class DataTransferManager(BlockVerdicts):
                             local_block_size=group.kernel_block_size,
                         )
                     else:
-                        # State tasks always carry block ids and state views
-                        # (see _iter_task_chunks).
-                        for out_i, i in enumerate(valid):
-                            for layer_idx in range(group.layer_num):
-                                src = (
-                                    out_i * group.layer_num + layer_idx
-                                ) * group.page_size_bytes  # ty: ignore[unresolved-attribute]
-                                group.block_view_tensors[layer_idx][  # ty: ignore[unresolved-attribute]
-                                    block_ids[i]  # ty: ignore[not-subscriptable]
-                                ].copy_(
-                                    cpu_buffer[src : src + group.page_size_bytes],  # ty: ignore[unresolved-attribute]
-                                    non_blocking=True,
-                                )
+                        assert (
+                            isinstance(group, PageTransferGroup)
+                            and block_ids is not None
+                        )
+                        self._copy_pages(group, cpu_buffer, block_ids, valid, load=True)
                     done = self._device_mod.Event()
                     done.record(self._load_stream)
                 done.synchronize()

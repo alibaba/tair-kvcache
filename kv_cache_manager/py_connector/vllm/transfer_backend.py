@@ -40,11 +40,12 @@ from kv_cache_manager.py_connector.common.tp_coordinator import (
     CoordinateMessage,
     CoordinateMsgSerializer,
     LoadBlockFinishedEvent,
+    LoadRequestFinishedEvent,
     SendBlockFinishedEvent,
     TpCoordinatorClient,
 )
 from kv_cache_manager.py_connector.vllm.transfer_types import (
-    AttentionTransferGroup,
+    StateTransferGroup,
     TransferChunk,
     TransferGroup,
 )
@@ -213,6 +214,8 @@ class TransferBackend(Protocol):
         block_ids: Optional[List[int]],
         manager_block_ids: Optional[Sequence[int]] = None,
         ready_event: Any = None,
+        *,
+        source_read_done: Optional[threading.Event] = None,
     ) -> None:
         """Write one group's chunk of manager blocks to storage.
 
@@ -259,6 +262,8 @@ class TransferBackend(Protocol):
         block_ids: List[int],
         num_blocks: int,
         report_failures: bool = True,
+        *,
+        report_request_failure: bool = False,
     ) -> Callable[[List[Optional[bool]]], None]:
         """Build the callback receiving all of a load request's task verdicts;
         it reports finished ranks and, where vLLM can consume them, the
@@ -351,18 +356,13 @@ class BlockVerdicts:
         block_ids: List[int],
         num_blocks: int,
         report_failures: bool = True,
+        *,
+        report_request_failure: bool = False,
     ) -> Callable[[List[Optional[bool]]], None]:
-        """A block was restored only if every group that had data for it
-        succeeded; ``block_ids`` turns the failed blocks into the ids vLLM can
-        act on.
+        """Report a load verdict after every participating group completes.
 
-        vLLM's invalid-block recovery unpacks a single-group block table
-        (https://github.com/vllm-project/vllm/blob/releases/v0.26.0/vllm/v1/core/sched/scheduler.py#L2693,
-        "TODO (davidb): add support for hybrid memory allocator"), so a
-        multi-group (hybrid) connector passes ``report_failures=False``: the
-        failure is logged and the request keeps its partially loaded KV -- the
-        contained alternative to an engine-wide crash. See
-        ``ConnectorWorker.start_load_kv`` for the full trade-off.
+        Newer engines recover multi-group loads by request ID. Older engines
+        expect a flat list of physical block IDs for a single block table.
         """
         self._prepare_done_callback(req_id, num_blocks)
 
@@ -371,6 +371,11 @@ class BlockVerdicts:
             # A block no group loaded anything for was not restored, so it
             # counts as failed: a load either restores the block or it does not.
             restored = [bool(ok) for ok in mask]
+            if report_request_failure:
+                self._send(
+                    LoadRequestFinishedEvent(req_id, tp_rank, epoch, not all(restored))
+                )
+                return
             failed: List[int] = []
             if not all(restored):
                 if report_failures:
@@ -432,8 +437,13 @@ class BlockVerdicts:
 
         Attention KV is never sparse, so a missing location simply fails.
         """
-        if isinstance(group, AttentionTransferGroup):
-            failed = {i for i in range(n) if remote_uris[i] is None}
+        if not isinstance(group, StateTransferGroup):
+            failed = {
+                i
+                for i in range(n)
+                if remote_uris[i] is None
+                or (block_ids is not None and block_ids[i] == 0)
+            }
             if failed:
                 logger.warning(
                     "save group %s: %d/%d attention blocks have no "
@@ -491,7 +501,7 @@ class BlockVerdicts:
         target with nothing published -- is a genuine failure: the request would
         run on an unwritten state.
         """
-        if isinstance(group, AttentionTransferGroup):
+        if not isinstance(group, StateTransferGroup):
             missing = sum(uri is None for uri in remote_uris)
             if missing:
                 logger.warning(

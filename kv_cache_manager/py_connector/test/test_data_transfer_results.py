@@ -21,7 +21,10 @@ from kv_cache_manager.py_connector.test import vllm_stubs  # noqa: F401 (stubs)
 import torch
 from kv_cache_manager.py_connector.vllm.data_transfer import DataTransferManager
 from kv_cache_manager.py_connector.vllm.transfer_backend import MultiResult
-from kv_cache_manager.py_connector.vllm.transfer_types import KVLayout
+from kv_cache_manager.py_connector.vllm.transfer_types import (
+    KVLayout,
+    PageTransferGroup,
+)
 from kv_cache_manager.py_connector.common.tp_coordinator import CoordinateMsgSerializer
 from kv_cache_manager.py_connector.common.logger import logger as kvcm_logger
 
@@ -137,6 +140,17 @@ class TestLoadDoneCallback(unittest.TestCase):
         self.assertEqual(evt.epoch, 7)
         # blocks 1 and 2 each failed in one group -> report their table ids.
         self.assertEqual(evt.failed_block_idxs, [20, 30])
+
+    def test_whole_page_failure_reports_request_verdict(self):
+        dtm = _make_dtm()
+        cb = dtm.create_load_done_callback(
+            "req", 2, epoch=4, block_ids=[], num_blocks=2, report_request_failure=True
+        )
+        cb([True, True, False, None])
+        event = _sent_event(dtm)
+        self.assertEqual(event.type, "LoadRequestFinishedEvent")
+        self.assertEqual((event.request_id, event.tp_rank, event.epoch), ("req", 2, 4))
+        self.assertTrue(event.failed)
 
     def test_all_success_reports_empty(self):
         dtm = _make_dtm()
@@ -563,3 +577,42 @@ class TestPoolByteCap(unittest.TestCase):
     def test_byte_cap_can_only_shrink_not_grow(self):
         # A configured count below the byte cap is authoritative.
         self.assertEqual(self._f(256, 128, 917_504, 2**30), 256)
+
+
+@unittest.skipIf("torch" in vllm_stubs.STUBBED, "requires real CPU tensors")
+class TestSaveSourceFence(unittest.TestCase):
+    def test_source_fence_precedes_sdk_save_and_pool_release(self):
+        backend = _make_dtm()
+        backend._device_mod = MagicMock()
+        backend._save_stream = MagicMock()
+        backend._transfer_client = MagicMock()
+        backend._make_block_buffers = MagicMock()
+        pool = backend._pools = {"page": MagicMock()}
+        stage = torch.empty(4, dtype=torch.uint8)
+        pool["page"].cpu_view.return_value = stage
+        pages = torch.tensor([[0, 0, 0, 0], [1, 2, 3, 4]], dtype=torch.uint8)
+        group = PageTransferGroup(0, "page", ["qsa"], 16, 4, 1, [pages])
+        ready_event = MagicMock()
+        source_read_done = threading.Event()
+
+        def persist(*args):
+            self.assertTrue(source_read_done.is_set())
+            pool["page"].release.assert_not_called()
+            self.assertTrue(torch.equal(stage, pages[1]))
+            return (0,)
+
+        backend._transfer_client.SaveKvCaches.side_effect = persist
+        results = []
+        backend.save_task(
+            MultiResult(1, results.extend),
+            0,
+            group,
+            ["uri"],
+            None,
+            [1],
+            ready_event=ready_event,
+            source_read_done=source_read_done,
+        )
+        ready_event.wait.assert_called_once_with()
+        self.assertEqual(results, [True])
+        pool["page"].release.assert_called_once()

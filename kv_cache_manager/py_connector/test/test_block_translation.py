@@ -8,12 +8,15 @@ brute-force reference implementation, token by token.
 """
 
 import unittest
+from unittest.mock import MagicMock
 from typing import Any, Dict
 
 from kv_cache_manager.py_connector.test.vllm_stubs import make_connector
 from kv_cache_manager.py_connector.vllm.transfer_types import (
     AttentionTransferGroup,
+    KVCacheInfo,
     KVLayout,
+    PageTransferGroup,
     StateTransferGroup,
 )
 
@@ -167,6 +170,42 @@ class TestStateBlockIds(unittest.TestCase):
         group = _make_group(group_bs=16, is_attention=False)
         self.assertEqual(conn._state_block_ids(group, [0, 1], [7, 3]), [7, 3])
         self.assertEqual(conn._state_block_ids(group, [2], [7, 3]), [0])
+
+
+class TestWholePagePlan(unittest.TestCase):
+    def test_short_table_and_missing_locations_fail_the_whole_plan(self):
+        worker = make_connector()
+        worker._whole_page_mode = True
+        group = PageTransferGroup(0, "kv", ["qsa"], 16, 8, 1)
+        state = StateTransferGroup(1, "state", ["gdn"], 16, 8, 1)
+        worker._kvcache_info = MagicMock(spec=KVCacheInfo, groups=[group, state])
+        locations = [
+            {"location_specs": [{"name": "kv", "uri": "kv0"}]},
+            {
+                "location_specs": [
+                    {"name": "kv", "uri": "kv1"},
+                    {"name": "state", "uri": "state1"},
+                ]
+            },
+        ]
+        self.assertIsNotNone(
+            worker._plan_group_transfers(
+                locations, [0, 1], [[9, 10], [0, 11]], require_state_tip=True
+            )
+        )
+        for tables in ([[9], [0, 11]], [[9, 0], [0, 11]], [[9, 10], [0]], [[9, 10]]):
+            with self.subTest(tables=tables):
+                self.assertIsNone(
+                    worker._plan_group_transfers(
+                        locations, [0, 1], tables, require_state_tip=True
+                    )
+                )
+        locations[0]["location_specs"][0].pop("uri")
+        self.assertIsNone(
+            worker._plan_group_transfers(
+                locations, [0, 1], [[9, 10], [0, 11]], require_state_tip=True
+            )
+        )
 
 
 if __name__ == "__main__":
