@@ -390,7 +390,7 @@ class LocationQueryFanoutTest(unittest.TestCase):
         self.assertIsNone(lqm.get_locations_for_query(self.req, 0))  # expired: miss
         self._gate(1).set()
         self._await_answer(lqm, 0)  # re-answered fresh
-        self.assertEqual(lqm.consume_locations("r1"), (["loc0", "loc1"], 0))
+        self.assertEqual(lqm.consume_locations("r1")[:2], (["loc0", "loc1"], 0))
 
     # ------------------------------------------------------------------ #
     # Expiry budget: three retries, then resume local computation.
@@ -425,7 +425,7 @@ class LocationQueryFanoutTest(unittest.TestCase):
         self.assertEqual(lqm.stale_supersede_count, 3)
         self.assertEqual(lqm.stale_miss_count, 1)
         self.assertEqual(lqm._expired_streaks, {})
-        self.assertEqual(lqm.consume_locations("r1"), ([], 0))
+        self.assertEqual(lqm.consume_locations("r1")[:2], ([], 0))
         self.assertFalse(scheduler._waiting_to_load_requests)
 
     def test_slow_inline_query_never_serves_stale_locations(self):
@@ -444,7 +444,7 @@ class LocationQueryFanoutTest(unittest.TestCase):
             self.assertEqual(lqm.get_locations_for_query(self.req, 0), [])
             rpc.assert_called_once()
         self.assertEqual(lqm.stale_miss_count, 1)
-        self.assertEqual(lqm.consume_locations("r1"), ([], 0))
+        self.assertEqual(lqm.consume_locations("r1")[:2], ([], 0))
 
     def test_real_slow_manager_fresh_answer_resets_expiry_streak(self):
         lqm = self._manager()
@@ -504,7 +504,7 @@ class LocationQueryFanoutTest(unittest.TestCase):
         self.assertEqual(lqm._expired_streaks, {key: 1})
         self._gate(1).set()
         self._await_landing(lqm)
-        self.assertEqual(lqm.consume_locations("r1"), (["loc0", "loc1"], 0))
+        self.assertEqual(lqm.consume_locations("r1")[:2], (["loc0", "loc1"], 0))
         self.assertEqual(lqm._expired_streaks, {})
 
         self.assertIsNone(lqm.get_locations_for_query(self.req, 0))
@@ -533,7 +533,7 @@ class LocationQueryFanoutTest(unittest.TestCase):
             self.assertEqual(lqm.get_locations_for_query(self.req, 0), [])
         self.assertEqual(self.client.calls, 1, "an empty miss must not re-query")
         self.assertEqual(lqm.stale_supersede_count, 0)
-        self.assertEqual(lqm.consume_locations("r1"), ([], 0))
+        self.assertEqual(lqm.consume_locations("r1")[:2], ([], 0))
 
     def test_nonempty_answer_at_the_same_latency_is_still_refetched(self):
         # The control for the test above: identical >1s latency, but the
@@ -565,15 +565,18 @@ class LocationQueryFanoutTest(unittest.TestCase):
     # ------------------------------------------------------------------ #
     # Consume / store / invalidate
     # ------------------------------------------------------------------ #
-    def test_consume_returns_answers_and_empties(self):
+    def test_consume_returns_answer_with_original_rpc_start(self):
         lqm = self._manager()
-        self.assertIsNone(lqm.get_locations_for_query(self.req, 0))  # submit
-        self._gate(0).set()
-        self.assertEqual(self._await_answer(lqm, 0), ["loc0", "loc1"])
-        # The hook clamps the answer before the allocation consumes it.
-        lqm.store_result("r1", ["loc0"])
-        self.assertEqual(lqm.consume_locations("r1"), (["loc0"], 0))
-        self.assertIsNone(lqm.consume_locations("r1"))
+        clock = FakeClock()
+        with patch.object(location_query_manager, "time", clock):
+            self.assertIsNone(lqm.get_locations_for_query(self.req, 0))
+            self._gate(0).set()
+            self.assertEqual(self._await_answer(lqm, 0), ["loc0", "loc1"])
+            exposure_start = clock.now
+            clock.advance(0.1)
+            lqm.store_result("r1", ["loc0"])
+            self.assertEqual(lqm.consume_locations("r1"), (["loc0"], 0, exposure_start))
+            self.assertIsNone(lqm.consume_locations("r1"))
 
     def test_consumed_slot_discards_the_inflight_answer(self):
         # consume pops even an in-flight slot; the late answer must not

@@ -11,17 +11,21 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import MagicMock
+from contextlib import nullcontext
+from dataclasses import replace
+from unittest.mock import MagicMock, patch
 
 # vllm_stubs must be imported before torch: in the open-source CI (no torch
 # installed) it registers the MagicMock stand-in that the bare `import torch`
 # below then resolves to.
-from kv_cache_manager.py_connector.test import vllm_stubs  # noqa: F401 (stubs)
+from kv_cache_manager.py_connector.test import vllm_stubs
 
 import torch
 from kv_cache_manager.py_connector.vllm.data_transfer import (
     DataTransferManager,
     MultiResult,
+    _StagingPool,
+    kvcm_py_client,
 )
 from kv_cache_manager.py_connector.vllm.transfer_types import KVLayout
 from kv_cache_manager.py_connector.common.tp_coordinator import CoordinateMsgSerializer
@@ -564,3 +568,174 @@ class TestPoolByteCap(unittest.TestCase):
     def test_byte_cap_can_only_shrink_not_grow(self):
         # A configured count below the byte cap is authoritative.
         self.assertEqual(self._f(256, 128, 917_504, 2**30), 256)
+
+
+class TestTransferBudget(unittest.TestCase):
+    def setUp(self):
+        self.dtm = _make_dtm()
+        self.dtm._extra_config = vllm_stubs.make_extra_config(
+            sdk_get_timeout_ms=2000, sdk_put_timeout_ms=1000
+        )
+        self.dtm._save_stream = MagicMock()
+        self.dtm._load_stream = MagicMock()
+        self.dtm._device_mod = MagicMock()
+        self.dtm._device_mod.stream.side_effect = lambda _: nullcontext()
+        self.dtm._transfer_client = MagicMock()
+        self.dtm._stage_save = MagicMock()
+        self.dtm._copy_pages = MagicMock()
+        self.group = TestNullStateBlocks._state_group()
+        self.pool = _StagingPool(
+            torch.device("cpu"), self.group.per_block_bytes, 1, self.group.spec_name
+        )
+        self.dtm._pools = {self.group.spec_name: self.pool}
+        self.clock = 100.0
+        clock = patch.object(time, "monotonic", side_effect=lambda: self.clock)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def _block_sdk(self, result):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def call(*_args):
+            entered.set()
+            if not release.wait(timeout=5):
+                raise RuntimeError("test did not release SDK stub")
+            return result
+
+        return call, entered, release
+
+    def test_writer_holds_slots_until_reader_budget_runs_out(self):
+        sdk = self.dtm._transfer_client
+        sdk.SaveKvCaches.side_effect, entered, release = self._block_sdk(
+            (kvcm_py_client.ClientErrorCode.ER_OK,)
+        )
+        saved, loaded = [], []
+        with ThreadPoolExecutor(max_workers=1) as writer:
+            future = writer.submit(
+                self.dtm.save_task,
+                MultiResult(1, saved.extend),
+                0,
+                self.group,
+                ["put"],
+                None,
+                [1],
+                MagicMock(),
+                deadline=130.0,
+            )
+            try:
+                self.assertTrue(entered.wait(timeout=5))
+
+                def expire(*, timeout):
+                    self.assertEqual(timeout, 3.0)
+                    self.clock = 103.0
+
+                with (
+                    patch.object(self.pool._cond, "wait", side_effect=expire) as wait,
+                    patch(
+                        "kv_cache_manager.py_connector.vllm.data_transfer.logger.warning"
+                    ) as warning,
+                ):
+                    self.dtm.load_task(
+                        MultiResult(1, loaded.extend),
+                        0,
+                        self.group,
+                        ["get"],
+                        None,
+                        [1],
+                        deadline=105.0,
+                    )
+                wait.assert_called_once()
+                warning.assert_called_once()
+                self.assertEqual(
+                    warning.call_args.args[1:], (self.group.spec_name, 1, 1, 1)
+                )
+                sdk.LoadKvCaches.assert_not_called()
+                self.assertEqual(loaded, [False])
+            finally:
+                release.set()
+            future.result(timeout=5)
+        self.assertEqual(saved, [True])
+        self.assertEqual(self.pool.try_acquire(1), 0)
+        self.pool.release(0, 1)
+
+    def test_read_queue_delay_expires_staged_write(self):
+        sdk = self.dtm._transfer_client
+        sdk.LoadKvCaches.side_effect, entered, release = self._block_sdk(
+            kvcm_py_client.ClientErrorCode.ER_OK
+        )
+        write_group = replace(self.group, spec_name="write")
+        write_pool = _StagingPool(torch.device("cpu"), write_group.per_block_bytes, 1)
+        self.dtm._pools[write_group.spec_name] = write_pool
+        saved, loaded = [], []
+        with ThreadPoolExecutor(max_workers=1) as io:
+            self.dtm._io_executor = io
+            self.dtm._io_progress = threading.Condition()
+            self.dtm._io_inflight = 0
+            self.dtm.submit_task(
+                self.dtm.load_task,
+                MultiResult(1, loaded.extend),
+                0,
+                self.group,
+                ["get"],
+                None,
+                [1],
+            )
+            try:
+                self.assertTrue(entered.wait(timeout=5))
+                self.dtm.stage_page_save(
+                    MultiResult(1, saved.extend),
+                    0,
+                    write_group,
+                    ["put"],
+                    None,
+                    [1],
+                    MagicMock(),
+                    deadline=106.0,
+                )
+                self.dtm._stage_save.assert_called_once()
+                self.assertEqual(saved, [])
+                self.clock = 104.0
+            finally:
+                release.set()
+        self.assertEqual(loaded, [True])
+        self.assertEqual(saved, [False])
+        sdk.SaveKvCaches.assert_not_called()
+        self.assertEqual(write_pool.try_acquire(1), 0)
+        write_pool.release(0, 1)
+
+    def test_late_sdk_read_does_not_scatter(self):
+        def overrun(*_args):
+            self.clock = 103.0
+            return kvcm_py_client.ClientErrorCode.ER_OK
+
+        self.dtm._transfer_client.LoadKvCaches.side_effect = overrun
+        loaded = []
+        self.dtm.load_task(
+            MultiResult(1, loaded.extend),
+            0,
+            self.group,
+            ["get"],
+            None,
+            [1],
+            deadline=103.0,
+        )
+        self.assertEqual(loaded, [False])
+        self.dtm._copy_pages.assert_not_called()
+
+    def test_contiguous_slot_warning_is_rate_limited(self):
+        self.assertEqual(self.pool.try_acquire(1), 0)
+        with patch(
+            "kv_cache_manager.py_connector.vllm.data_transfer.logger.warning"
+        ) as warning:
+            for _ in range(5):
+                self.assertIsNone(self.pool.try_acquire(1))
+            other_pool = _StagingPool(torch.device("cpu"), 1, 1, "other")
+            self.assertEqual(other_pool.try_acquire(1), 0)
+            self.assertIsNone(other_pool.try_acquire(1))
+            other_pool.release(0, 1)
+        self.assertEqual(
+            [call.args[-1] for call in warning.call_args_list], [1, 2, 4, 1]
+        )
+        self.assertEqual(warning.call_args.args[1], "other")
+        self.pool.release(0, 1)

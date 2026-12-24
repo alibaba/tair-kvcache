@@ -16,6 +16,7 @@ speak the vllm_common vocabulary.
 """
 
 import threading
+import time
 from dataclasses import dataclass, field
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
@@ -39,6 +40,8 @@ from kv_cache_manager.py_connector.vllm.metadata import (
     SavePinCompletions,
     SaveRequest,
     TairKvCacheConnectorMetadata,
+    deadline_reached,
+    monotonic_clock_domain,
 )
 from kv_cache_manager.py_connector.vllm.vllm_common import (
     ATTN_ONLY_SPEC_GROUP,
@@ -115,6 +118,16 @@ class ConnectorScheduler:
         coordinator_client: TpCoordinatorClient,
     ) -> None:
         self._extra_config = extra_config
+        self._clock_domain = monotonic_clock_domain()
+        if (
+            extra_config.write_timeout_seconds
+            <= extra_config.write_transfer_reserve_seconds
+        ):
+            logger.warning(
+                "write lease of %ss cannot cover the %.3fs transfer and finish reserve; skipping saves",
+                extra_config.write_timeout_seconds,
+                extra_config.write_transfer_reserve_seconds,
+            )
         self._group_metas = group_metas
         self._whole_page_mode = any(
             isinstance(meta, PageGroupMeta) for meta in group_metas
@@ -170,6 +183,7 @@ class ConnectorScheduler:
         self._waiting_to_finish_requests: List[FinishRequest] = []
         self._canceled_save_request_ids_lock = threading.Lock()
         self._canceled_save_request_ids: List[Tuple[str, Optional[int]]] = []
+        self._pending_write_cancellations: List[str] = []
         self._kv_cache_manager: Optional["KVCacheManager"] = None
         self._next_save_pin_id = 0
         self._pinned_saves: Dict[int, List[int]] = {}
@@ -554,6 +568,18 @@ class ConnectorScheduler:
         if need_load_locations is None:
             return None, False
 
+        if (
+            need_load_locations
+            and self._extra_config.location_reclaim_window_seconds is not None
+        ):
+            deadline = self._load_deadline(
+                self._location_query_manager.exposure_start(req_id)
+            )
+            if self._clock_domain is None or deadline_reached(
+                deadline, self._extra_config.sdk_get_timeout_ms / 1000
+            ):
+                need_load_locations = []
+
         need_load_locations = self._safe_external_prefix(
             req_id, need_load_locations, num_computed_tokens, request.num_tokens
         )
@@ -629,6 +655,13 @@ class ConnectorScheduler:
             )
         return locations[:keep]
 
+    def _load_deadline(self, exposure_start: Optional[float]) -> Optional[float]:
+        window = self._extra_config.location_reclaim_window_seconds
+        if window is None:
+            return None
+        # A budgeted hit without the query timestamp cannot be used safely.
+        return exposure_start + window if exposure_start is not None else float("-inf")
+
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ) -> None:
@@ -668,7 +701,7 @@ class ConnectorScheduler:
                 f"did not answer, or its answer was consumed/invalidated "
                 f"before this allocation"
             )
-        locations, computed_blocks = consumed
+        locations, computed_blocks, exposure_start = consumed
         if (
             self._whole_page_mode
             and num_external_tokens != len(locations) * self._manager_block_size
@@ -689,6 +722,7 @@ class ConnectorScheduler:
                 manager_block_idxes=list(range(computed_blocks, total_remote_blocks)),
                 need_load_locations=locations,
                 all_block_ids=[list(b) for b in ledger.block_ids_per_group],
+                deadline=self._load_deadline(exposure_start),
             )
         )
 
@@ -740,7 +774,7 @@ class ConnectorScheduler:
         with self._metadata_lock:
             if self._closing:
                 raise RuntimeError("KV cache scheduler is shutting down")
-            meta = TairKvCacheConnectorMetadata(self._epoch)
+            meta = TairKvCacheConnectorMetadata(self._epoch, self._clock_domain)
             self._epoch += 1
 
             for req_id in getattr(scheduler_output, "preempted_req_ids", None) or ():
@@ -996,13 +1030,23 @@ class ConnectorScheduler:
                     "request %s is not tracked, skip saving", save_req.req_id
                 )
                 continue
+            if save_req.deadline is not None and deadline_reached(
+                save_req.deadline, self._extra_config.write_transfer_reserve_seconds
+            ):
+                logger.warning(
+                    "req:%s write budget exhausted before handoff", save_req.req_id
+                )
+                self._record_canceled_save(
+                    save_req.req_id, save_req.pin_id, save_req.write_session_id
+                )
+                continue
             # Snapshot before registration: no worker can access these pages yet.
             if not save_req.all_block_ids:
                 save_req.all_block_ids = [list(b) for b in ledger.block_ids_per_group]
             candidates.append((save_req, ledger))
 
         accepted = self._register_saves([save_req for save_req, _ in candidates])
-        for (save_req, ledger), handed_off in zip(candidates, accepted):
+        for (save_req, ledger), handed_off in zip(candidates, accepted, strict=True):
             if handed_off:
                 if save_req.pin_id is not None:
                     self._ensure_drain_watcher()
@@ -1048,19 +1092,6 @@ class ConnectorScheduler:
         self._http_executor.submit(
             self._cancel_write_session, save_req.write_session_id
         )
-
-    def _cancel_write_session(self, write_session_id: str) -> None:
-        try:
-            self._manager_client.finish_write_cache(
-                {
-                    "trace_id": "finish_%s" % write_session_id[:8],
-                    "instance_id": self._extra_config.instance_id,
-                    "write_session_id": write_session_id,
-                    "success_blocks": {"bool_masks": {"offset": 0}},
-                }
-            )
-        except Exception:
-            logger.exception("could not cancel write session %s", write_session_id)
 
     def _collect_finish_instructions(self, meta: TairKvCacheConnectorMetadata) -> None:
         """Flush retirements queued since the last step. Runs last on purpose:
@@ -1122,9 +1153,12 @@ class ConnectorScheduler:
                     target_save_num,
                 )
         write_session_id = None
-        handed_off = False
+        queued_for_handoff = False
         try:
-            if self._closing:
+            if self._closing or (
+                self._extra_config.write_timeout_seconds
+                <= self._extra_config.write_transfer_reserve_seconds
+            ):
                 return
             if self._hybrid_explicit_block_keys:
                 keys = manager_block_keys(token_ids, self._manager_block_size)
@@ -1138,6 +1172,7 @@ class ConnectorScheduler:
                 request["token_ids"] = (
                     token_ids if isinstance(token_ids, list) else list(token_ids)
                 )
+            deadline = time.monotonic() + self._extra_config.write_timeout_seconds
             response = self._manager_client.start_write_cache(request)
             write_session_id = response["write_session_id"]
             locations = response["locations"]
@@ -1148,6 +1183,11 @@ class ConnectorScheduler:
             ):
                 raise ValueError("invalid write locations")
             if not locations:
+                return
+            if deadline_reached(
+                deadline, self._extra_config.write_transfer_reserve_seconds
+            ):
+                logger.warning("req:%s write budget exhausted during admission", req_id)
                 return
             need_block_idx = self.parse_block_mask_to_save_indices(
                 response, target_save_num
@@ -1170,26 +1210,49 @@ class ConnectorScheduler:
                 write_session_id,
                 block_tables or [],
                 pin_id,
+                deadline,
             )
             with self._waiting_to_save_requests_lock:
                 if not self._closing:
                     self._waiting_to_save_requests.append(save_req)
-                    handed_off = True
+                    queued_for_handoff = True
         except Exception as exc:
             logger.warning(
                 "req:%s start_write_cache failed, skip saving: %s", req_id, exc
             )
         finally:
-            if not handed_off:
-                if isinstance(write_session_id, str) and write_session_id:
-                    self._cancel_write_session(write_session_id)
-                with self._canceled_save_request_ids_lock:
-                    self._canceled_save_request_ids.append((req_id, pin_id))
+            if not queued_for_handoff:
+                self._record_canceled_save(req_id, pin_id, write_session_id)
+
+    def _record_canceled_save(
+        self, req_id: str, pin_id: Optional[int], write_session_id: Optional[str]
+    ) -> None:
+        with self._canceled_save_request_ids_lock:
+            self._canceled_save_request_ids.append((req_id, pin_id))
+            if isinstance(write_session_id, str) and write_session_id:
+                self._pending_write_cancellations.append(write_session_id)
+
+    def _cancel_write_session(self, write_session_id: str) -> None:
+        try:
+            self._manager_client.finish_write_cache(
+                {
+                    "trace_id": "finish_%s" % write_session_id[:8],
+                    "instance_id": self._extra_config.instance_id,
+                    "write_session_id": write_session_id,
+                    "success_blocks": {"bool_masks": {"offset": 0}},
+                }
+            )
+        except Exception:
+            logger.exception(
+                "finish_write_cache failed for session %s", write_session_id
+            )
 
     def handle_canceled_save_req(self) -> None:
         with self._canceled_save_request_ids_lock:
             canceled = self._canceled_save_request_ids
             self._canceled_save_request_ids = []
+            write_cancellations = self._pending_write_cancellations
+            self._pending_write_cancellations = []
         for req_id, pin_id in canceled:
             self._release_save_pin(pin_id)
             # Cancellations come from http_executor threads; the request may
@@ -1204,6 +1267,15 @@ class ConnectorScheduler:
                 and ledger.scheduled_saving_count == ledger.sent_saving_count
             ):
                 self._retire_request(req_id)
+
+        # Submit HTTP cleanup after this step's admissions have returned.
+        # An expired lease must not hold up the handoff of its peers.
+        for write_session_id in write_cancellations:
+            if self._closing:
+                # Shutdown drains late admissions after joining the HTTP pool.
+                self._cancel_write_session(write_session_id)
+            else:
+                self._http_executor.submit(self._cancel_write_session, write_session_id)
 
     def get_finished_count(self) -> int:
         # Only rank0 reports finished requests.

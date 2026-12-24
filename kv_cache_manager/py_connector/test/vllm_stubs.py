@@ -229,6 +229,20 @@ from kv_cache_manager.py_connector.vllm.connector_scheduler import ConnectorSche
 from kv_cache_manager.py_connector.vllm.connector_worker import ConnectorWorker  # noqa: E402
 
 
+from kv_cache_manager.py_connector.vllm.config import TairKvCacheConnectorExtraConfig  # noqa: E402
+from kv_cache_manager.py_connector.vllm.metadata import monotonic_clock_domain  # noqa: E402
+
+
+def make_extra_config(**kwargs: Any) -> TairKvCacheConnectorExtraConfig:
+    kwargs.setdefault("instance_id", "inst")
+    return TairKvCacheConnectorExtraConfig(
+        manager_uri="http://manager.invalid",
+        instance_group="test",
+        coordinator_base_port=12345,
+        **kwargs,
+    )
+
+
 def _make_group_metas(num_groups: int, num_state_groups: int, block_size: int) -> list:
     """Attention groups first, then mamba-style state groups; group_idx is the
     vLLM group index (what block tables are indexed by)."""
@@ -279,6 +293,9 @@ def make_connector(
     conn._load_errors = set()
     conn._failed_receives = set()
     conn._save_pin_ids = {}
+    conn._save_deadlines = {}
+    conn._clock_domain = monotonic_clock_domain()
+    conn._extra_config = make_extra_config()
     conn._finished_save_pins = set()
     conn._pending_saves = {}
     conn._finish_pending = {}
@@ -315,11 +332,15 @@ class FakeLocationQueries:
         self.in_flight = locations is None
         self._stored: Any = None
         self.last_computed_blocks = 0
+        self.rpc_start = None
 
     def get_locations_for_query(self, request: Any, computed_blocks: int) -> Any:
         self.last_computed_blocks = computed_blocks
         # list(self.locations) is only reached when not in flight.
         return None if self.in_flight else list(self.locations)  # ty: ignore[invalid-argument-type]
+
+    def exposure_start(self, req_id):
+        return self.rpc_start
 
     def store_result(self, req_id, locations):
         self._stored = list(locations)
@@ -328,7 +349,7 @@ class FakeLocationQueries:
         if self.in_flight or self._stored is None:
             return None
         result, self._stored = self._stored, None
-        return result, self.last_computed_blocks
+        return result, self.last_computed_blocks, self.rpc_start
 
     def invalidate(self, req_id):
         self._stored = None
@@ -352,6 +373,8 @@ def make_connector_scheduler(
 
     core = ConnectorScheduler.__new__(ConnectorScheduler)
     core._manager_block_size = manager_block_size
+    core._clock_domain = monotonic_clock_domain()
+    core._extra_config = make_extra_config()
     core._vllm_block_size = vllm_block_size or manager_block_size
     core._tp_size = tp_size
     core._group_metas = _make_group_metas(
@@ -385,6 +408,7 @@ def make_connector_scheduler(
     core._waiting_to_finish_requests = []
     core._canceled_save_request_ids_lock = threading.Lock()
     core._canceled_save_request_ids = []
+    core._pending_write_cancellations = []
     core._http_executor = MagicMock()
     core._manager_client = MagicMock()
     core._coordinator_client = MagicMock()

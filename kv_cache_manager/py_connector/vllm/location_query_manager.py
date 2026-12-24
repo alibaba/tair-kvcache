@@ -289,6 +289,12 @@ class LocationQueryManager:
             q.locations = locations
             return locations
 
+    def exposure_start(self, req_id: str) -> Optional[float]:
+        """Return the RPC start of the query just matched by the scheduler."""
+        with self._lock:
+            q = self._queries.get(req_id)
+            return q.exposure_start if q is not None else None
+
     def store_result(self, req_id: str, locations: List[dict]) -> None:
         """Overwrite the cached answer (the match hook clamps it to a
         vLLM-safe prefix before the allocation consumes it). The slot is
@@ -299,17 +305,17 @@ class LocationQueryManager:
             if q is not None:
                 q.locations = locations
 
-    def consume_locations(self, req_id: str) -> Optional[Tuple[List[dict], int]]:
-        """Pop the request's answered query: (locations, computed_blocks),
-        or None when nothing is cached (no query was issued / still in
-        flight / already consumed)."""
+    def consume_locations(
+        self, req_id: str
+    ) -> Optional[Tuple[List[dict], int, Optional[float]]]:
+        """Pop an answered query with its offset and original RPC start."""
         with self._lock:
             q = self._queries.pop(req_id, None)
             if q is not None:
                 self._expired_streaks.pop(q.key, None)
             if q is None or q.locations is None:
                 return None
-            return q.locations, q.key.computed_blocks
+            return q.locations, q.key.computed_blocks, q.exposure_start
 
     def invalidate(self, req_id: str) -> None:
         """Drop the request's query: it is going away, and any answer still

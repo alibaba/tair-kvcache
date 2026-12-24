@@ -38,6 +38,7 @@ from kv_cache_manager.py_connector.common.tp_coordinator import (
 )
 from kv_cache_manager.py_connector.common.logger import logger
 from kv_cache_manager.py_connector.vllm.config import TairKvCacheConnectorExtraConfig
+from kv_cache_manager.py_connector.vllm.metadata import deadline_reached
 from kv_cache_manager.py_connector.vllm.transfer_types import (
     AttentionTransferGroup,
     KVCacheInfo,
@@ -75,21 +76,27 @@ class _StagingPool:
     and the kernel's gather/scatter target: the strided kernel and plain
     ``copy_`` read/write host pinned memory directly over PCIe (UVA
     zero-copy), so the pool needs no device-side mirror and the connector
-    reserves zero HBM. An exhausted pool blocks the acquiring task --
-    backpressure -- instead of failing. Slots are handed out as *contiguous*
-    runs because the kernel view needs one piece of memory.
+    reserves zero HBM. Waits for contiguous runs provide backpressure and
+    stop at the supplied transfer deadline. Whole-page saves reserve slots
+    without waiting because they stage live device pages within the step.
 
     Only successful or explicitly buffer-safe transfers return their slots.
     A batch that may still be in use is permanently removed from circulation.
     """
 
     def __init__(
-        self, device: torch.device, per_block_bytes: int, max_blocks: int
+        self,
+        device: torch.device,
+        per_block_bytes: int,
+        max_blocks: int,
+        spec_name: str = "",
     ) -> None:
         if max_blocks <= 0:
             raise ValueError("staging pool must have at least one block slot")
         self.block_bytes = per_block_bytes
         self.max_blocks = max_blocks
+        self._spec_name = spec_name
+        self._no_contiguous_slots = 0
         self._cond = threading.Condition()
         total = max_blocks * per_block_bytes
         # Pinned host memory needs a CUDA context; on other devices (tests,
@@ -118,21 +125,51 @@ class _StagingPool:
                 f"staging task of {n} blocks exceeds valid range 1..{self.max_blocks}"
             )
 
-    def acquire(self, n: int) -> int:
-        """Block until a contiguous run of slots is free."""
+    def _record_no_contiguous_slots(self, n: int) -> None:
+        self._no_contiguous_slots += 1
+        misses = self._no_contiguous_slots
+        if misses & (misses - 1) == 0:
+            logger.warning(
+                "staging pool %s: no contiguous slots (requested=%d capacity=%d misses=%d)",
+                self._spec_name,
+                n,
+                self.max_blocks,
+                misses,
+            )
+
+    def acquire(self, n: int, *, deadline: Optional[float] = None) -> Optional[int]:
+        """Wait for a contiguous run until the optional monotonic deadline."""
         self._validate_count(n)
         with self._cond:
-            while (start := self._take_run(n)) is None:
+            waited = False
+            while True:
+                remaining = (
+                    deadline - time.monotonic() if deadline is not None else None
+                )
+                if remaining is not None and remaining <= 0:
+                    if waited:
+                        self._record_no_contiguous_slots(n)
+                    return None
+                start = self._take_run(n)
+                if start is not None:
+                    return start
                 if n > self._max_reusable_run:
                     raise RuntimeError("staging quarantine prevents a contiguous batch")
-                self._cond.wait()
-            return start
+                waited = True
+                self._cond.wait(
+                    timeout=min(remaining, threading.TIMEOUT_MAX)
+                    if remaining is not None
+                    else None
+                )
 
     def try_acquire(self, n: int) -> Optional[int]:
         """Reserve a contiguous run without waiting for an outstanding I/O."""
         self._validate_count(n)
         with self._cond:
-            return self._take_run(n)
+            start = self._take_run(n)
+            if start is None:
+                self._record_no_contiguous_slots(n)
+            return start
 
     def quarantine(self, start: int, n: int, client: Any) -> None:
         """Keep an SDK-owned batch reserved and wake impossible waiters."""
@@ -282,7 +319,7 @@ class DataTransferManager:
                     extra_config.staging_pool_max_bytes_per_group,
                 )
             self._pools[g.spec_name] = _StagingPool(
-                self._device, g.per_block_bytes, blocks
+                self._device, g.per_block_bytes, blocks, g.spec_name
             )
         for name, pool in self._pools.items():
             logger.info(
@@ -380,6 +417,8 @@ class DataTransferManager:
         block_token_indices: Optional[List[List[int]]],
         block_ids: Optional[List[int]],
         ready_event: Any,
+        *,
+        deadline: Optional[float] = None,
     ) -> None:
         """Gather one group's manager blocks from HBM and save them.
 
@@ -416,6 +455,7 @@ class DataTransferManager:
                     ready_event,
                     valid,
                     ok_mask,
+                    deadline,
                 )
         except Exception:
             # Fail the whole task: partially transferred blocks are unknown, so
@@ -616,6 +656,11 @@ class DataTransferManager:
                     start, count, self._transfer_client
                 )
 
+    def _write_start_deadline(self, deadline: Optional[float]) -> Optional[float]:
+        if deadline is None:
+            return None
+        return deadline - self._extra_config.write_transfer_reserve_seconds
+
     def _write_staged_blocks(
         self,
         group: TransferGroup,
@@ -624,13 +669,20 @@ class DataTransferManager:
         remote_uris: List[Optional[str]],
         valid: List[int],
         ok_mask: List[Optional[bool]],
+        deadline: Optional[float],
     ) -> None:
         uris = [remote_uris[i] for i in valid]
         assert all(uri is not None for uri in uris)
         buffers = self._make_block_buffers(
             cpu_buffer.data_ptr(), group.per_block_bytes, len(valid)
         )
+        if deadline_reached(self._write_start_deadline(deadline)):
+            return
         ok = self._transfer_batch(group, start, uris, buffers, load=False)
+        if ok and deadline is not None:
+            ok = not deadline_reached(
+                deadline, self._extra_config.request_timeout_seconds
+            )
         for i in valid:
             ok_mask[i] = ok
 
@@ -643,15 +695,23 @@ class DataTransferManager:
         ready_event: Any,
         valid: List[int],
         ok_mask: List[Optional[bool]],
+        deadline: Optional[float] = None,
     ) -> None:
+        start_by = self._write_start_deadline(deadline)
+        if deadline_reached(start_by):
+            return
         ready_event.wait(self._save_stream)
         pool = self._pools[group.spec_name]
-        start = pool.acquire(len(valid))
+        start = pool.acquire(len(valid), deadline=start_by)
+        if start is None:
+            return
         try:
+            if deadline_reached(start_by):
+                return
             cpu_buffer = pool.cpu_view(start, len(valid))
             self._stage_save(group, cpu_buffer, block_token_indices, block_ids, valid)
             self._write_staged_blocks(
-                group, start, cpu_buffer, remote_uris, valid, ok_mask
+                group, start, cpu_buffer, remote_uris, valid, ok_mask, deadline
             )
         finally:
             pool.release(start, len(valid))
@@ -665,6 +725,8 @@ class DataTransferManager:
         block_token_indices: Optional[List[List[int]]],
         block_ids: Optional[List[int]],
         ready_event: Any,
+        *,
+        deadline: Optional[float] = None,
     ) -> None:
         """Read sources this step, then queue only host-buffer persistence."""
         n = len(remote_uris)
@@ -676,34 +738,35 @@ class DataTransferManager:
             skipped, failed = self._save_dispositions(group, remote_uris, block_ids, n)
             valid = [i for i in range(n) if i not in skipped and i not in failed]
             ok_mask = [None if i in skipped else False for i in range(n)]
-            if valid:
+            start_by = self._write_start_deadline(deadline)
+            if valid and not deadline_reached(start_by):
                 start = pool.try_acquire(len(valid))
-                if start is None:
-                    logger.debug(
-                        "skip whole-page save for %s: no staging slots", group.spec_name
-                    )
-                else:
+                if start is not None and not deadline_reached(start_by):
                     ready_event.wait(self._save_stream)
                     cpu_buffer = pool.cpu_view(start, len(valid))
                     self._stage_save(
                         group, cpu_buffer, block_token_indices, block_ids, valid
                     )
-                    self.submit_task(
-                        self._persist_page_save,
-                        multi_result,
-                        task_idx,
-                        group,
-                        remote_uris,
-                        valid,
-                        ok_mask,
-                        pool,
-                        start,
-                        cpu_buffer,
-                    )
-                    return
+                    if not deadline_reached(start_by):
+                        self.submit_task(
+                            self._persist_page_save,
+                            multi_result,
+                            task_idx,
+                            group,
+                            remote_uris,
+                            valid,
+                            ok_mask,
+                            pool,
+                            start,
+                            cpu_buffer,
+                            deadline,
+                        )
+                        start = None  # The persistence task now owns the slots.
+                        return
         except Exception:
             logger.exception("could not stage whole-page save for %s", group.spec_name)
             ok_mask = [False] * n
+        finally:
             if start is not None:
                 pool.release(start, len(valid))
         multi_result.submit_result(task_idx, ok_mask)
@@ -719,10 +782,11 @@ class DataTransferManager:
         pool: _StagingPool,
         start: int,
         cpu_buffer: torch.Tensor,
+        deadline: Optional[float],
     ) -> None:
         try:
             self._write_staged_blocks(
-                group, start, cpu_buffer, remote_uris, valid, ok_mask
+                group, start, cpu_buffer, remote_uris, valid, ok_mask, deadline
             )
         except Exception:
             logger.exception(
@@ -785,6 +849,8 @@ class DataTransferManager:
         remote_uris: List[Optional[str]],
         block_token_indices: Optional[List[List[int]]],
         block_ids: Optional[List[int]],
+        *,
+        deadline: Optional[float] = None,
     ) -> None:
         """Load one group's manager blocks from storage into HBM.
 
@@ -810,7 +876,7 @@ class DataTransferManager:
             ok_mask = [None if i in skipped else False for i in range(n)]
             if valid:
                 ok = self._load_valid_blocks(
-                    group, remote_uris, block_token_indices, block_ids, valid
+                    group, remote_uris, block_token_indices, block_ids, valid, deadline
                 )
                 for i in valid:
                     ok_mask[i] = ok
@@ -830,9 +896,17 @@ class DataTransferManager:
         block_token_indices: Optional[List[List[int]]],
         block_ids: Optional[List[int]],
         valid: List[int],
+        deadline: Optional[float],
     ) -> bool:
+        start_by = (
+            deadline - self._extra_config.sdk_get_timeout_ms / 1000
+            if deadline is not None
+            else None
+        )
         pool = self._pools[group.spec_name]
-        start = pool.acquire(len(valid))
+        start = pool.acquire(len(valid), deadline=start_by)
+        if start is None:
+            return False
         try:
             cpu_buffer = pool.cpu_view(start, len(valid))
             buffers = self._make_block_buffers(
@@ -843,7 +917,11 @@ class DataTransferManager:
                 f"group {group.spec_name}: load batch contains a block without a "
                 f"location; load_task must have failed it"
             )
+            if deadline_reached(start_by):
+                return False
             ok = self._transfer_batch(group, start, uris, buffers, load=True)
+            if deadline_reached(deadline):
+                return False
             if ok:
                 with self._device_mod.stream(self._load_stream):
                     # Scatter straight out of the pinned host slot: the

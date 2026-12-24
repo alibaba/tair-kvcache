@@ -19,7 +19,7 @@ import socket
 import threading
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -27,11 +27,14 @@ from typing import TYPE_CHECKING, Any, Dict, cast
 from unittest.mock import MagicMock, patch
 
 from kv_cache_manager.py_connector.common.tp_coordinator import (
+    CoordinateMsgSerializer,
     EventDeliveryError,
     EventRejected,
+    LoadBlockFinishedEvent,
     LoadCompletion,
     LoadId,
     RunningId,
+    SaveContext,
     TpCoordinatorClient,
     TpCoordinatorServer,
 )
@@ -39,12 +42,16 @@ from kv_cache_manager.py_connector.test.vllm_stubs import (
     STUBBED,
     make_connector,
     make_connector_scheduler,
+    make_extra_config,
 )
 from kv_cache_manager.py_connector.vllm.connector_scheduler import RequestLedger
 from kv_cache_manager.py_connector.vllm.data_transfer import (
     DataTransferManager,
     _StagingPool,
     kvcm_py_client,
+)
+from kv_cache_manager.py_connector.vllm.location_query_manager import (
+    LocationQueryManager,
 )
 from kv_cache_manager.py_connector.vllm.transfer_types import (
     KVCacheInfo,
@@ -590,9 +597,6 @@ class TestStartWriteCacheSpecGroups(unittest.TestCase):
 
     def _conn(self, num_state_groups):
         conn = make_scheduler_connector(mbs=16, num_state_groups=num_state_groups)
-        conn._extra_config = SimpleNamespace(
-            instance_id="inst", write_timeout_seconds=30
-        )
         conn._manager_client = MagicMock()
         conn._manager_client.start_write_cache.return_value = {
             "locations": [],
@@ -638,6 +642,41 @@ class TestStartWriteCacheSpecGroups(unittest.TestCase):
         conn = self._conn(num_state_groups=0)
         conn.start_save_kvcache_async("r0", list(range(32)), 2, [True, True])
         self.assertNotIn("location_spec_group_names", self._request_sent(conn))
+
+    def test_slow_write_admission_cancels_known_session(self):
+        conn = self._conn(num_state_groups=0)
+        clock = [100.0]
+
+        def start_write(_request):
+            clock[0] += 30.0
+            return {
+                "write_session_id": "slow",
+                "locations": [{}],
+                "block_mask": {"offset": 0},
+            }
+
+        conn._manager_client.start_write_cache.side_effect = start_write
+        with patch.object(time, "monotonic", side_effect=lambda: clock[0]):
+            conn.start_save_kvcache_async("req", list(range(16)), 1, [True])
+
+        conn._coordinator_client.register_saves.assert_not_called()
+        self.assertEqual(conn._waiting_to_save_requests, [])
+        self.assertEqual(conn._canceled_save_request_ids, [("req", None)])
+        conn._manager_client.finish_write_cache.assert_not_called()
+        conn.handle_canceled_save_req()
+        cancel, *cancel_args = conn._http_executor.submit.call_args.args
+        cancel(*cancel_args)
+        finish = conn._manager_client.finish_write_cache.call_args.args[0]
+        self.assertEqual(finish["write_session_id"], "slow")
+        self.assertEqual(finish["success_blocks"], {"bool_masks": {"offset": 0}})
+
+    def test_impossible_write_budget_never_starts_a_lease(self):
+        conn = self._conn(num_state_groups=0)
+        conn._extra_config = make_extra_config(write_timeout_seconds=16)
+        conn.start_save_kvcache_async("req", list(range(16)), 1, [True])
+        conn._manager_client.start_write_cache.assert_not_called()
+        conn._manager_client.finish_write_cache.assert_not_called()
+        self.assertEqual(conn._canceled_save_request_ids, [("req", None)])
 
     def test_mask_length_is_checked(self):
         conn = self._conn(num_state_groups=1)
@@ -1182,6 +1221,41 @@ class TestWorkerLoadLifetime(unittest.TestCase):
         self.assertEqual(self.worker.get_finished({"r"}, followup), (set(), set()))
         self.server.publish_finished_saving.assert_called_with({"r"})
 
+    def test_load_refuses_deadline_from_a_different_clock_domain(self):
+        worker = make_connector()
+        worker._clock_domain = "worker"
+        worker._data_transfer = DataTransferManager.__new__(DataTransferManager)
+        coordinator = MagicMock()
+        worker._data_transfer._coordinator_client = coordinator
+        worker._data_transfer.submit_task = MagicMock()
+        meta = TairKvCacheConnectorMetadata(1, "scheduler")
+        meta.add_load_request(LoadRequest("req", [0], make_locations(1), [[7]], 120.0))
+        with patch.object(time, "monotonic", return_value=100.0):
+            worker.start_load_kv(MagicMock(), meta)
+
+        worker._data_transfer.submit_task.assert_not_called()
+        event = CoordinateMsgSerializer.loads(
+            coordinator.send.call_args.args[0]
+        ).content
+        assert isinstance(event, LoadBlockFinishedEvent)
+        self.assertEqual(event.failed_block_idxs, [7])
+        self.assertEqual(event.epoch, 1)
+
+    def test_finalizer_cancels_when_tp_results_consume_write_budget(self):
+        worker = make_connector(tp_size=2)
+        worker._manager_client = MagicMock()
+        meta = TairKvCacheConnectorMetadata(1, worker._clock_domain)
+        meta.add_save_request(SaveRequest("req", [{}], [0], "session", deadline=110.0))
+        worker._account_saves(meta)
+        context = SaveContext([{}], {0: [True], 1: [True]})
+        with patch.object(time, "monotonic", return_value=109.0):
+            worker.on_save_finished("session", context)
+        self.assertEqual(worker._save_deadlines, {})
+        call = worker._manager_client.finish_write_cache.call_args
+        self.assertEqual(call.kwargs["deadline"], 110.0)
+        finish = call.args[0]
+        self.assertEqual(finish["success_blocks"], {"bool_masks": {"values": [False]}})
+
     def test_deferred_save_is_counted_before_draft_finalizes_it(self):
         self.meta.add_save_request(SaveRequest("another", [], [], "s1"))
         self.meta.add_finish_request(FinishRequest("another"))
@@ -1321,7 +1395,7 @@ class TestWorkerLoadLifetime(unittest.TestCase):
     def test_worker_drains_local_io_before_rank_receipt(self):
         worker = self.worker
         client = worker._coordinator_client = MagicMock()
-        worker._extra_config = MagicMock(
+        worker._extra_config = make_extra_config(
             sdk_get_timeout_ms=3000, sdk_put_timeout_ms=9000
         )
         worker._data_transfer = MagicMock()
@@ -1369,9 +1443,7 @@ class TestWholePageSaveLifetime(unittest.TestCase):
         scheduler = make_scheduler_connector(num_state_groups=1, tp_size=2)
         scheduler._whole_page_mode = True
         scheduler._group_metas[0] = PageGroupMeta(0, ["a"], 16, 4, (4,))
-        scheduler._extra_config = MagicMock(
-            instance_id="offline", write_timeout_seconds=10
-        )
+        scheduler._extra_config = make_extra_config(instance_id="offline")
         scheduler._coordinator_client = client
         cache_manager = MagicMock()
         scheduler.bind_kv_cache_manager(cache_manager)
@@ -1379,7 +1451,9 @@ class TestWholePageSaveLifetime(unittest.TestCase):
         self.addCleanup(scheduler._http_executor.shutdown)
 
         rank0._manager_client = scheduler._manager_client
-        rank0._extra_config = MagicMock(instance_id="offline", block_per_save_task=1)
+        rank0._extra_config = make_extra_config(
+            instance_id="offline", block_per_save_task=1
+        )
         uris = {
             "location_specs": [
                 {
@@ -1431,13 +1505,14 @@ class TestWholePageSaveLifetime(unittest.TestCase):
             worker._tp_rank = rank
             worker._whole_page_mode = True
             worker._coordinator_client = client
-            worker._extra_config = MagicMock(
+            worker._extra_config = make_extra_config(
                 instance_id="offline", block_per_save_task=1
             )
             worker._device_mod = MagicMock()
             worker._device_mod.stream.side_effect = lambda _: nullcontext()
             dtm = DataTransferManager.__new__(DataTransferManager)
             worker._data_transfer = dtm
+            dtm._extra_config = worker._extra_config
             dtm._save_stream = MagicMock()
             dtm._device_mod = worker._device_mod
             dtm._coordinator_client = client
@@ -1669,9 +1744,6 @@ class TestBuildConnectorMeta(unittest.TestCase):
             )
         )
         args = conn._http_executor.submit.call_args.args
-        conn._extra_config = SimpleNamespace(
-            instance_id="inst", write_timeout_seconds=30
-        )
         conn._manager_client.start_write_cache.side_effect = RuntimeError("refused")
         args[0](*args[1:])
         conn.handle_canceled_save_req()
@@ -1700,9 +1772,6 @@ class TestBuildConnectorMeta(unittest.TestCase):
                 conn = make_scheduler_connector(mbs=self.MBS, num_state_groups=1)
                 cache_manager = MagicMock()
                 conn.bind_kv_cache_manager(cache_manager)
-                conn._extra_config = SimpleNamespace(
-                    instance_id="inst", write_timeout_seconds=30
-                )
                 req = FakeRequest("r0", list(range(32)))
                 tables = [[100, 101], [50, 51]]
                 alloc(conn, req, 0, tables)
@@ -1729,10 +1798,163 @@ class TestBuildConnectorMeta(unittest.TestCase):
                 self.assertEqual(
                     list(cache_manager.free_block_ids.call_args.args[0]), [77, 101, 100]
                 )
-                if not malformed:
-                    cancel, session = conn._http_executor.submit.call_args.args
-                    cancel(session)
+                cancel, *cancel_args = conn._http_executor.submit.call_args.args
+                cancel(*cancel_args)
                 conn._manager_client.finish_write_cache.assert_called_once()
+
+    def test_slow_sibling_admission_expires_only_the_earlier_lease(self):
+        conn = make_scheduler_connector(mbs=self.MBS, num_state_groups=1)
+        conn._whole_page_mode = True
+        conn._group_metas[0] = PageGroupMeta(0, ["a"], self.MBS, 4, (4,))
+        cache_manager = MagicMock()
+        conn.bind_kv_cache_manager(cache_manager)
+        clock = [100.0]
+
+        def start_write(request):
+            req_id = request["trace_id"].split("_")[0]
+            if req_id == "later":
+                clock[0] = 115.0
+            return {
+                "write_session_id": req_id,
+                "locations": [{}],
+                "block_mask": {"offset": 0},
+            }
+
+        write_calls = []
+
+        def submit(fn, *args):
+            if fn == conn.start_save_kvcache_async:
+                write_calls.append(args[0])
+                if args[0] == "later":
+                    clock[0] = 110.0
+            future = Future()
+            future.set_result(fn(*args))
+            return future
+
+        conn._http_executor.submit.side_effect = submit
+        conn._manager_client.start_write_cache.side_effect = start_write
+        tables = {"early": [[1], [2]], "later": [[3], [4]]}
+        for req_id, table in tables.items():
+            alloc(conn, FakeRequest(req_id, list(range(self.MBS))), 0, table)
+        with patch.object(time, "monotonic", side_effect=lambda: clock[0]):
+            meta = conn.build_connector_meta(
+                fake_scheduler_output(
+                    num_scheduled={req_id: self.MBS for req_id in tables},
+                    block_state=block_state(
+                        {
+                            req_id: [(1, table[1][0], self.MBS)]
+                            for req_id, table in tables.items()
+                        },
+                        tables,
+                    ),
+                )
+            )
+
+        self.assertEqual(write_calls, ["early", "later"])
+        self.assertEqual([save.req_id for save in meta.to_save_requests], ["later"])
+        self.assertEqual(meta.to_save_requests[0].deadline, 140.0)
+        register = conn._coordinator_client.register_saves
+        register.assert_called_once()
+        self.assertEqual(
+            [event.write_session_id for event in register.call_args.args[0]], ["later"]
+        )
+        cancel = conn._manager_client.finish_write_cache.call_args.args[0]
+        self.assertEqual(cancel["write_session_id"], "early")
+        self.assertEqual(set(conn._pinned_saves), {meta.to_save_requests[0].pin_id})
+        self.assertEqual(conn._tracked["early"].sent_saving_count, 1)
+
+    def test_expired_admission_cleanup_does_not_block_sibling_handoff(self):
+        conn = make_scheduler_connector(mbs=self.MBS)
+        conn._whole_page_mode = True
+        conn._group_metas[0] = PageGroupMeta(0, ["a"], self.MBS, 4, (4,))
+        conn.bind_kv_cache_manager(MagicMock())
+        clock = [100.0]
+        cleanup_started = threading.Event()
+        release_cleanup = threading.Event()
+
+        def start_write(request):
+            req_id = request["trace_id"].split("_")[0]
+            if req_id == "early":
+                clock[0] = 115.0
+            return {
+                "write_session_id": req_id,
+                "locations": [{}],
+                "block_mask": {"offset": 0},
+            }
+
+        def finish_write(_request):
+            cleanup_started.set()
+            if not release_cleanup.wait(timeout=5):
+                raise RuntimeError("test did not release cleanup")
+
+        conn._manager_client.start_write_cache.side_effect = start_write
+        conn._manager_client.finish_write_cache.side_effect = finish_write
+        tables = {"early": [[1]], "later": [[2]]}
+        for req_id, table in tables.items():
+            req = FakeRequest(
+                req_id, list(range(self.MBS)), num_computed_tokens=self.MBS
+            )
+            alloc(conn, req, 0, table)
+        out = fake_scheduler_output(block_state=block_state({}, tables))
+        with (
+            patch.object(time, "monotonic", side_effect=lambda: clock[0]),
+            ThreadPoolExecutor(max_workers=1) as http,
+            ThreadPoolExecutor(max_workers=1) as engine,
+        ):
+            conn._http_executor = http
+            try:
+                meta = engine.submit(conn.build_connector_meta, out).result(timeout=3)
+                self.assertTrue(cleanup_started.wait(timeout=3))
+                self.assertEqual(
+                    [req.req_id for req in meta.to_save_requests], ["later"]
+                )
+                self.assertEqual(conn._tracked["early"].sent_saving_count, 1)
+                self.assertEqual(
+                    set(conn._pinned_saves), {meta.to_save_requests[0].pin_id}
+                )
+            finally:
+                release_cleanup.set()
+
+    def test_fresh_read_without_budget_matches_locally(self):
+        conn = make_scheduler_connector(mbs=self.MBS)
+        conn._extra_config = make_extra_config(location_reclaim_window_seconds=15.25)
+        conn._location_query_manager = LocationQueryManager(
+            conn._manager_client,
+            conn._http_executor,
+            "inst",
+            False,
+        )
+        clock = [100.0]
+
+        def get_locations(_request):
+            clock[0] = 100.5
+            return {"locations": make_locations(1)}
+
+        conn._manager_client.get_cache_location.side_effect = get_locations
+        req = FakeRequest("load", list(range(2 * self.MBS)))
+        with patch.object(time, "monotonic", side_effect=lambda: clock[0]):
+            self.assertEqual(conn.get_num_new_matched_tokens(req, 0), (0, False))
+        conn._manager_client.get_cache_location.assert_called_once()
+        self.assertEqual(conn._location_query_manager.stale_miss_count, 0)
+
+    def test_read_deadline_uses_rpc_start_and_is_optional(self):
+        for window in (None, 20.0):
+            with self.subTest(window=window):
+                conn = make_scheduler_connector(
+                    mbs=self.MBS, locations=make_locations(1)
+                )
+                conn._extra_config = make_extra_config(
+                    location_reclaim_window_seconds=window
+                )
+                conn._location_query_manager.rpc_start = 100.0
+                req = FakeRequest("load", list(range(2 * self.MBS)))
+                with patch.object(time, "monotonic", return_value=100.5):
+                    matched, _ = conn.get_num_new_matched_tokens(req, 0)
+                alloc(conn, req, matched, [[1, 2]])
+                meta = conn.build_connector_meta(fake_scheduler_output())
+                self.assertEqual(
+                    meta.to_load_requests[0].deadline, None if window is None else 120.0
+                )
 
     def test_load_request_emitted_after_alloc(self):
         conn = make_scheduler_connector(mbs=self.MBS)
@@ -1984,9 +2206,6 @@ class TestBuildConnectorMeta(unittest.TestCase):
 class TestSchedulerWriteOwnership(unittest.TestCase):
     def setUp(self):
         self.scheduler = make_scheduler_connector()
-        self.scheduler._extra_config = SimpleNamespace(
-            instance_id="inst", write_timeout_seconds=10
-        )
         cache_manager = MagicMock()
         self.released = []
         cache_manager.free_block_ids.side_effect = lambda blocks: self.released.extend(

@@ -1,10 +1,26 @@
+import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import List, Optional
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorWorkerMetadata,
 )
+
+
+def monotonic_clock_domain() -> Optional[str]:
+    """Identify processes that can compare absolute Linux monotonic timestamps."""
+    try:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii")
+        time_namespace = Path("/proc/self/ns/time").stat().st_ino
+    except OSError:
+        return None
+    return f"{boot_id.strip()}:{time_namespace}"
+
+
+def deadline_reached(deadline: Optional[float], reserve_seconds: float = 0.0) -> bool:
+    return deadline is not None and time.monotonic() >= deadline - reserve_seconds
 
 
 @dataclass
@@ -22,6 +38,8 @@ class SaveRequest:
     # only place it exists. The worker keeps no request mirror.
     all_block_ids: List[List[int]] = field(default_factory=list)
     pin_id: Optional[int] = None
+    # Monotonic expiry of the manager write lease.
+    deadline: Optional[float] = None
 
 
 @dataclass
@@ -33,6 +51,8 @@ class LoadRequest:
     # block ids for that kv_cache_group (filled by the scheduler once vLLM
     # allocated the blocks). Length 1 for pure-attention models.
     all_block_ids: List[List[int]] = field(default_factory=list)
+    # Monotonic end of the configured backend retention window.
+    deadline: Optional[float] = None
 
 
 @dataclass
@@ -52,8 +72,9 @@ class TairKvCacheConnectorMetadata(KVConnectorMetadata):
     to_finish_requests (get_finished). Every instruction is self-contained
     -- the worker keeps no per-request mirror of scheduler state."""
 
-    def __init__(self, epoch: int) -> None:
+    def __init__(self, epoch: int, clock_domain: Optional[str] = None) -> None:
         self.epoch = epoch
+        self.clock_domain = clock_domain
         self.to_load_requests: List[LoadRequest] = []
         self.to_save_requests: List[SaveRequest] = []
         self.to_finish_requests: List[FinishRequest] = []

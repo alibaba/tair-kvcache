@@ -38,6 +38,8 @@ from kv_cache_manager.py_connector.vllm.data_transfer import (
 from kv_cache_manager.py_connector.vllm.metadata import (
     SavePinCompletions,
     TairKvCacheConnectorMetadata,
+    deadline_reached,
+    monotonic_clock_domain,
 )
 from kv_cache_manager.py_connector.vllm.transfer_types import (
     AttentionTransferGroup,
@@ -83,6 +85,7 @@ class ConnectorWorker:
         register_response: Dict[str, Any],
     ) -> None:
         self._extra_config = extra_config
+        self._clock_domain = monotonic_clock_domain()
         self._group_metas = group_metas
         self._whole_page_mode = any(
             isinstance(meta, PageGroupMeta) for meta in group_metas
@@ -111,6 +114,8 @@ class ConnectorWorker:
         self._load_errors: set[int] = set()
         self._failed_receives: set[str] = set()
         self._save_pin_ids: Dict[RunningId, Optional[int]] = {}
+        # Set before rank 0 can report and consumed by the coordinator callback.
+        self._save_deadlines: Dict[str, float] = {}
         self._finished_save_pins: set[int] = set()
         # Epoch of the last metadata whose saves were submitted. vLLM skips
         # wait_for_save on steps with no scheduled tokens
@@ -537,6 +542,18 @@ class ConnectorWorker:
             f"alignment between vLLM and this connector is broken"
         )
 
+    def _transfer_budget_exhausted(
+        self,
+        meta: TairKvCacheConnectorMetadata,
+        deadline: Optional[float],
+        reserve: float,
+    ) -> bool:
+        return deadline is not None and (
+            self._clock_domain is None
+            or self._clock_domain != meta.clock_domain
+            or deadline_reached(deadline, reserve)
+        )
+
     def start_load_kv(
         self,
         forward_context: "ForwardContext",
@@ -550,13 +567,6 @@ class ConnectorWorker:
             if self._tp_rank == 0:
                 self._active_load_epochs[load_req.req_id] = meta.epoch
             num_blocks = len(load_req.manager_block_idxes)
-            plans = self._plan_group_transfers(
-                load_req.need_load_locations,
-                load_req.manager_block_idxes,
-                load_req.all_block_ids,
-                require_state_tip=self._whole_page_mode,
-            )
-
             # Block IDs are usable for a single attention table. With multiple
             # groups, the nightly reports a failed request instead of IDs that
             # may alias between tables.
@@ -594,6 +604,20 @@ class ConnectorWorker:
                 ),
             )
 
+            if load_req.deadline is not None and self._transfer_budget_exhausted(
+                meta, load_req.deadline, self._extra_config.sdk_get_timeout_ms / 1000
+            ):
+                logger.warning(
+                    "req:%s load budget exhausted before dispatch", load_req.req_id
+                )
+                plans = None
+            else:
+                plans = self._plan_group_transfers(
+                    load_req.need_load_locations,
+                    load_req.manager_block_idxes,
+                    load_req.all_block_ids,
+                    require_state_tip=self._whole_page_mode,
+                )
             if plans is None:
                 # Nothing submitted; report the whole load as failed.
                 mr = MultiResult(1, done_cb)
@@ -606,7 +630,11 @@ class ConnectorWorker:
             multi_result = MultiResult(len(chunks), done_cb)
             for task_idx, chunk in enumerate(chunks):
                 self._data_transfer.submit_task(
-                    self._data_transfer.load_task, multi_result, task_idx, *chunk
+                    self._data_transfer.load_task,
+                    multi_result,
+                    task_idx,
+                    *chunk,
+                    deadline=load_req.deadline,
                 )
 
     def wait_for_layer_load(self, layer_name: str) -> None:
@@ -630,6 +658,8 @@ class ConnectorWorker:
             if save_id in self._save_pin_ids:
                 continue
             self._save_pin_ids[save_id] = save_req.pin_id
+            if save_req.deadline is not None:
+                self._save_deadlines[save_req.write_session_id] = save_req.deadline
             self._pending_saves[save_req.req_id] = (
                 self._pending_saves.get(save_req.req_id, 0) + 1
             )
@@ -645,16 +675,25 @@ class ConnectorWorker:
 
         for save_req in meta.to_save_requests:
             num_blocks = len(save_req.manager_block_idxes)
-            plans = self._plan_group_transfers(
-                save_req.target_locations,
-                save_req.manager_block_idxes,
-                save_req.all_block_ids,
-            )
-
             done_cb = self._data_transfer.create_save_done_callback(
                 save_req.req_id, self._tp_rank, save_req.write_session_id, num_blocks
             )
 
+            if save_req.deadline is not None and self._transfer_budget_exhausted(
+                meta,
+                save_req.deadline,
+                self._extra_config.write_transfer_reserve_seconds,
+            ):
+                logger.warning(
+                    "req:%s write budget exhausted before dispatch", save_req.req_id
+                )
+                plans = None
+            else:
+                plans = self._plan_group_transfers(
+                    save_req.target_locations,
+                    save_req.manager_block_idxes,
+                    save_req.all_block_ids,
+                )
             if plans is None:
                 mr = MultiResult(1, done_cb)
                 mr.submit_result(0, [False] * num_blocks * self._num_groups)
@@ -667,7 +706,11 @@ class ConnectorWorker:
             for task_idx, chunk in enumerate(chunks):
                 if self._whole_page_mode:
                     self._data_transfer.stage_page_save(
-                        multi_result, task_idx, *chunk, ready_event
+                        multi_result,
+                        task_idx,
+                        *chunk,
+                        ready_event,
+                        deadline=save_req.deadline,
                     )
                 else:
                     self._data_transfer.submit_task(
@@ -676,6 +719,7 @@ class ConnectorWorker:
                         task_idx,
                         *chunk,
                         ready_event,
+                        deadline=save_req.deadline,
                     )
 
     def on_save_finished(
@@ -690,6 +734,16 @@ class ConnectorWorker:
             )
             for block_idx in range(len(save_context.locations))
         ]
+        deadline = self._save_deadlines.pop(write_session_id, None)
+        if (
+            deadline is not None
+            and any(success_mask)
+            and deadline_reached(deadline, self._extra_config.request_timeout_seconds)
+        ):
+            logger.warning(
+                "write budget exhausted before finishing session %s", write_session_id
+            )
+            success_mask[:] = [False] * len(save_context.locations)
         logger.debug(
             "finish_write_cache mask:%s session:%s", success_mask, write_session_id
         )
@@ -699,7 +753,8 @@ class ConnectorWorker:
                 "instance_id": self._extra_config.instance_id,
                 "write_session_id": write_session_id,
                 "success_blocks": {"bool_masks": {"values": success_mask}},
-            }
+            },
+            deadline=deadline,
         )
 
     def _queue_peer_retirements(self, request_ids: set[str]) -> None:

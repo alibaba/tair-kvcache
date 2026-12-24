@@ -2,6 +2,7 @@
 
 import gc
 import threading
+import time
 import unittest
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -61,7 +62,7 @@ class TestStagingOwnership(unittest.TestCase):
         self.addCleanup(self.io._io_executor.shutdown)
         self.io.submit_task = MagicMock(side_effect=lambda fn, *args: fn(*args))
 
-    def transfer(self, mode, count=1):
+    def transfer(self, mode, count=1, *, deadline=None):
         results = []
         uris: list[str | None] = ["u"] * count
         args = (
@@ -73,9 +74,9 @@ class TestStagingOwnership(unittest.TestCase):
             [1] * count,
         )
         if mode == "load":
-            self.io.load_task(*args)
+            self.io.load_task(*args, deadline=deadline)
         else:
-            getattr(self.io, mode)(*args, MagicMock())
+            getattr(self.io, mode)(*args, MagicMock(), deadline=deadline)
         self.assertEqual(len(results), 1)
         return results[0]
 
@@ -150,6 +151,34 @@ class TestStagingOwnership(unittest.TestCase):
         self.assertEqual(self.transfer("stage_page_save"), [False])
         self.io._transfer_client.SaveKvCaches.assert_not_called()
         self.assertEqual(self.pool.try_acquire(2), 0)
+
+    def test_deadline_does_not_override_sdk_ownership(self):
+        self.io._extra_config = MagicMock(
+            sdk_get_timeout_ms=1000,
+            write_transfer_reserve_seconds=2.0,
+            request_timeout_seconds=1.0,
+        )
+        for mode in ("load", "save_task", "stage_page_save"):
+            for code in (0, 119, 100):
+                with self.subTest(mode=mode, code=code):
+                    pool = self.io._pools["g"] = make_pool(2)
+                    client = self.io._transfer_client = MagicMock()
+                    with patch.object(time, "monotonic", return_value=10.0) as clock:
+
+                        def finish(*_):
+                            clock.return_value = 20.0
+                            return code if mode == "load" else (code, ["u"])
+
+                        rpc = (
+                            client.LoadKvCaches
+                            if mode == "load"
+                            else client.SaveKvCaches
+                        )
+                        rpc.side_effect = finish
+                        self.assertEqual(self.transfer(mode, deadline=20.0), [False])
+                        rpc.assert_called_once()
+                    self.copy_pages.assert_not_called()
+                    self.assertEqual(pool.try_acquire(2), None if code == 100 else 0)
 
     def test_quarantine_wakes_waiter_across_permanent_gap(self):
         pool = make_pool(5)

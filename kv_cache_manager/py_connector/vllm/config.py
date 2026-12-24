@@ -6,7 +6,9 @@ defaulting)."""
 
 from typing import Any, Dict, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from kv_cache_manager.py_connector.common.logger import logger
 
 
 class TairKvCacheConnectorExtraConfig(BaseModel):
@@ -23,13 +25,13 @@ class TairKvCacheConnectorExtraConfig(BaseModel):
     storage_configs: Dict[str, Any] = Field(default_factory=dict)
 
     # --- Write sessions ---
-    write_timeout_seconds: int = 30
+    write_timeout_seconds: int = Field(default=30, gt=0)
 
     # --- Transfer SDK ---
     sdk_thread_num: int = 32
     sdk_queue_size: int = 1000
-    sdk_get_timeout_ms: int = 15000
-    sdk_put_timeout_ms: int = 15000
+    sdk_get_timeout_ms: int = Field(default=15000, gt=0)
+    sdk_put_timeout_ms: int = Field(default=15000, gt=0)
     read_iov_block_size: int = 0
     write_iov_block_size: int = 0
     hf3fs_concurrent_io_block_count: int = 32
@@ -74,11 +76,12 @@ class TairKvCacheConnectorExtraConfig(BaseModel):
     # For managers that validate group counts before deriving keys from tokens.
     hybrid_explicit_block_keys: bool = False
     # How long a cached GetCacheLocation answer may be served, measured
-    # from RPC start; an older hit is a miss and re-fetched. Keep this
-    # plus one scheduling step plus the load transfer duration under the
-    # manager's delay_before_delete_ms -- the reclaimer may delete the
-    # pointed-to blocks that late.
+    # from RPC start; an older hit is a miss and re-fetched.
     location_query_max_age_seconds: float = 1.0
+    # Operator-supplied minimum time a returned location remains valid.
+    location_reclaim_window_seconds: Optional[float] = Field(
+        default=None, gt=0, allow_inf_nan=False
+    )
 
     # --- Leader discovery / HTTP ---
     auto_discover_leader: bool = False
@@ -86,7 +89,7 @@ class TairKvCacheConnectorExtraConfig(BaseModel):
     leader_retry_base_interval_seconds: float = 0.005
     discovery_refresh_interval_seconds: int = 30
     min_discover_interval_seconds: int = 1
-    request_timeout_seconds: float = 1.0
+    request_timeout_seconds: float = Field(default=1.0, gt=0, allow_inf_nan=False)
 
     log_level: str = ""
 
@@ -97,3 +100,18 @@ class TairKvCacheConnectorExtraConfig(BaseModel):
     force_hybrid_support: bool = False
 
     model_config = {"extra": "forbid"}
+
+    @property
+    def write_transfer_reserve_seconds(self) -> float:
+        """Allow one SDK PUT and one Manager HTTP attempt before lease expiry."""
+        return self.sdk_put_timeout_ms / 1000 + self.request_timeout_seconds
+
+    @field_validator("write_timeout_seconds")
+    @classmethod
+    def _normalize_write_timeout(cls, seconds: int) -> int:
+        if seconds > 1800:
+            logger.warning(
+                "write_timeout_seconds=%d clamped to Manager limit of 1800", seconds
+            )
+            return 1800
+        return seconds
