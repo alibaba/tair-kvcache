@@ -1,9 +1,13 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -160,6 +164,29 @@ std::vector<ErrorCode> SubmitReplicaBatch_stub(void * /*obj*/,
     return std::vector<ErrorCode>(g_requests.size(), EC_OK);
 }
 } // namespace replication_capture_stub
+
+namespace concurrent_prepare_stub {
+struct State {
+    std::mutex mutex;
+    std::condition_variable cv;
+    int entered = 0;
+    bool release = false;
+    std::vector<int64_t> keys;
+};
+State *state = nullptr;
+std::vector<ErrorCode> Submit(void *,
+                              const std::string &,
+                              std::vector<MigrationManager::MigrationRequest> requests,
+                              const MigrationManager::CopyConcurrencyLimit &) {
+    std::unique_lock<std::mutex> lock(state->mutex);
+    for (const auto &request : requests)
+        state->keys.push_back(request.block_key);
+    ++state->entered;
+    state->cv.notify_all();
+    state->cv.wait(lock, [] { return state->release; });
+    return std::vector<ErrorCode>(requests.size(), EC_OK);
+}
+} // namespace concurrent_prepare_stub
 
 std::string MakeBackendUri(int64_t block_key, uint16_t node_id, uint64_t size = 1024) {
     return "dummy://" + std::string(kStorage) + "/" + std::to_string(block_key) + "?size=" + std::to_string(size) +
@@ -1196,4 +1223,41 @@ TEST_F(ReplicationTriggerTest, TestUnderscoreEnvFallback) {
     trigger_ = std::make_shared<ReplicationTrigger>(migration_manager_, data_storage_manager_, metrics_registry_);
     ASSERT_TRUE(trigger_->enabled_);
     ASSERT_EQ(64, trigger_->max_concurrency_);
+}
+
+TEST_F(ReplicationTriggerTest, ParallelPreparationMakesProgressAndStopJoinsEverySubmission) {
+    ScopedEnv enabled("kvcm.replication.enabled", "true");
+    ScopedEnv workers("kvcm.replication.prepare_workers", "2");
+    ScopedEnv batch("kvcm.replication.batch_size", "1");
+    MakeTrigger(true, TimestampUtil::GetCurrentTimeMs() + 600000);
+    Serve({1, 2}, {MakeLocation("one", MakeBackendUri(1, 3)), MakeLocation("two", MakeBackendUri(2, 3))});
+    trigger_->running_.store(false, std::memory_order_release);
+    concurrent_prepare_stub::State state;
+    concurrent_prepare_stub::state = &state;
+    Stub stub;
+    stub.set(ADDR(MigrationManager, SubmitReplicaBatch), concurrent_prepare_stub::Submit);
+    trigger_->Start();
+    {
+        std::unique_lock<std::mutex> lock(state.mutex);
+        EXPECT_TRUE(state.cv.wait_for(lock, std::chrono::seconds(2), [&] { return state.entered == 2; }));
+    }
+    std::promise<void> stopped;
+    auto completion = stopped.get_future();
+    std::thread stopper([&] {
+        trigger_->Stop();
+        stopped.set_value();
+    });
+    EXPECT_EQ(completion.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.release = true;
+    }
+    state.cv.notify_all();
+    EXPECT_EQ(completion.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    stopper.join();
+    concurrent_prepare_stub::state = nullptr;
+    std::sort(state.keys.begin(), state.keys.end());
+    EXPECT_EQ(state.keys, (std::vector<int64_t>{1, 2}));
+    EXPECT_TRUE(trigger_->queue_.empty());
+    EXPECT_FALSE(trigger_->IsRunning());
 }
