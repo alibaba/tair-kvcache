@@ -4326,6 +4326,252 @@ TEST_F(MetaSearcherTest, TestAdoptReplicaAbsentTargetWithAdoptedSourceIsIdempote
     EXPECT_FALSE(results[0].modifier_applied);
     EXPECT_EQ(0u, results[0].rewritten_spec_count);
     EXPECT_EQ(2u, results[0].source_spec_count);
+    // 幂等路径也必须给出证据：调用方据此做权威读回证明，证据为空会被判为未解决。
+    ASSERT_EQ(1u, results[0].adopted_specs.size());
+    EXPECT_EQ("TP1", results[0].adopted_specs[0].name());
+    EXPECT_EQ(DrainUri(key, 9), results[0].adopted_specs[0].uri());
+}
+
+// 收敛写入：跳过分类，按证据直接写出交换后的一对行。对未交换的一侧完成收敛，
+// 对已交换的一侧幂等。分类式重放只能修「热落后」方向；「热超前」方向下分类判为
+// DONE 而空操作，永远修不好另一侧，故收敛必须强制写入。
+TEST_F(MetaSearcherTest, TestAdoptReplicaForceSwapConvergesBothDirections) {
+    const KeyType key = 10044;
+    const int64_t create_time = 4321;
+    const auto source =
+        MakeDrainLocation("src_44",
+                          CLS_SERVING,
+                          {{"TP0", DrainUri(key, 1)}, {"TP1", DrainUri(key, 2)}, {"TP2", DrainUri(key, 3)}},
+                          create_time);
+    const auto replica = MakeDrainLocation("dst_44", CLS_WRITING, {{"TP1", DrainUri(key, 9)}}, 9999);
+    CacheLocationMapVector initial(1);
+    initial.front().emplace("src_44", source);
+    initial.front().emplace("dst_44", replica);
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {key}, initial, properties).ec);
+
+    MetaSearcher::AdoptReplicaTask task;
+    task.src_location_id = "src_44";
+    task.dst_location_id = "dst_44";
+    task.src_create_time = create_time;
+    task.moved_specs = {LocationSpec("TP1", DrainUri(key, 2))};
+    task.force_swap = true;
+    task.replacement_specs = {LocationSpec("TP1", DrainUri(key, 9))};
+
+    std::vector<MetaSearcher::AdoptReplicaResult> results;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchAdoptReplicaSpecs(request_context_.get(), {key}, {task}, results));
+    ASSERT_EQ(1u, results.size());
+    EXPECT_EQ(EC_OK, results[0].ec);
+    EXPECT_TRUE(results[0].modifier_applied);
+    EXPECT_EQ(1u, results[0].rewritten_spec_count);
+    ASSERT_EQ(1u, results[0].adopted_specs.size());
+    EXPECT_EQ(DrainUri(key, 9), results[0].adopted_specs[0].uri());
+
+    std::vector<CacheLocationMap> after;
+    BlockMask mask;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), {key}, mask, after));
+    ASSERT_EQ(2u, after[0].size());
+    const CacheLocation &adopted = *after[0].at("src_44");
+    ASSERT_EQ(3u, adopted.SpecCount());
+    EXPECT_EQ(create_time, adopted.create_time());
+    EXPECT_EQ(CLS_SERVING, adopted.status());
+    EXPECT_EQ(DrainUri(key, 1), adopted.SpecUriString(0));
+    EXPECT_EQ(DrainUri(key, 9), adopted.SpecUriString(1));
+    EXPECT_EQ(DrainUri(key, 3), adopted.SpecUriString(2));
+    const CacheLocation &tombstone = *after[0].at("dst_44");
+    EXPECT_EQ(CLS_DELETING, tombstone.status());
+    ASSERT_EQ(1u, tombstone.SpecCount());
+    EXPECT_EQ(DrainUri(key, 2), tombstone.SpecUriString(0));
+
+    // 再写一次：已交换的一对行保持不变，收敛写入幂等。
+    std::vector<MetaSearcher::AdoptReplicaResult> replay;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchAdoptReplicaSpecs(request_context_.get(), {key}, {task}, replay));
+    ASSERT_EQ(1u, replay.size());
+    EXPECT_EQ(EC_OK, replay[0].ec);
+    std::vector<CacheLocationMap> again;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), {key}, mask, again));
+    ASSERT_EQ(2u, again[0].size());
+    EXPECT_EQ(adopted.ToJsonString(), again[0].at("src_44")->ToJsonString());
+    EXPECT_EQ(tombstone.ToJsonString(), again[0].at("dst_44")->ToJsonString());
+}
+
+// 收敛写入的证据必须与 moved_specs 一一对应，且每个被搬名字都存在于源上。
+// 证据缺失或名字对不上时拒绝整批，不得写出半个交换。
+TEST_F(MetaSearcherTest, TestAdoptReplicaForceSwapRejectsMismatchedEvidence) {
+    const KeyType key = 10045;
+    const auto source =
+        MakeDrainLocation("src_45", CLS_SERVING, {{"TP0", DrainUri(key, 1)}, {"TP1", DrainUri(key, 2)}}, 4321);
+    const auto replica = MakeDrainLocation("dst_45", CLS_WRITING, {{"TP1", DrainUri(key, 9)}}, 9999);
+    CacheLocationMapVector initial(1);
+    initial.front().emplace("src_45", source);
+    initial.front().emplace("dst_45", replica);
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {key}, initial, properties).ec);
+
+    MetaSearcher::AdoptReplicaTask task;
+    task.src_location_id = "src_45";
+    task.dst_location_id = "dst_45";
+    task.src_create_time = 4321;
+    task.moved_specs = {LocationSpec("TP1", DrainUri(key, 2))};
+    task.force_swap = true;
+
+    // 证据为空。
+    std::vector<MetaSearcher::AdoptReplicaResult> empty_evidence;
+    meta_searcher_->BatchAdoptReplicaSpecs(request_context_.get(), {key}, {task}, empty_evidence);
+    ASSERT_EQ(1u, empty_evidence.size());
+    EXPECT_NE(EC_OK, empty_evidence[0].ec);
+
+    // 证据名字不在源上。
+    task.replacement_specs = {LocationSpec("TP7", DrainUri(key, 9))};
+    std::vector<MetaSearcher::AdoptReplicaResult> foreign_name;
+    meta_searcher_->BatchAdoptReplicaSpecs(request_context_.get(), {key}, {task}, foreign_name);
+    ASSERT_EQ(1u, foreign_name.size());
+    EXPECT_NE(EC_OK, foreign_name[0].ec);
+
+    std::vector<CacheLocationMap> after;
+    BlockMask mask;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), {key}, mask, after));
+    ASSERT_EQ(2u, after[0].size());
+    EXPECT_EQ(DrainUri(key, 2), after[0].at("src_45")->SpecUriString(1));
+    EXPECT_EQ(CLS_WRITING, after[0].at("dst_45")->status());
+}
+
+// 状态必须与分类一并锁定。入口放宽到 WRITING||DELETING 只是为了让 DONE 重放能过；
+// 并发 trim 或整 key 删除会把仍持新地址的目标翻成 DELETING。若分类不锁状态，这种目标
+// 会被判为 PENDING 而采纳进源，而那条删除流水线随后会物理释放源刚引用的新地址。
+TEST_F(MetaSearcherTest, TestAdoptReplicaRejectsDeletingTargetStillHoldingNewAddresses) {
+    const KeyType key = 10046;
+    const auto source =
+        MakeDrainLocation("src_46", CLS_SERVING, {{"TP0", DrainUri(key, 1)}, {"TP1", DrainUri(key, 2)}}, 4321);
+    // 目标已被他人翻成 DELETING，但仍持有新地址（尚未物理删除）。
+    const auto claimed = MakeDrainLocation("dst_46", CLS_DELETING, {{"TP1", DrainUri(key, 9)}}, 9999);
+    CacheLocationMapVector initial(1);
+    initial.front().emplace("src_46", source);
+    initial.front().emplace("dst_46", claimed);
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {key}, initial, properties).ec);
+
+    MetaSearcher::AdoptReplicaTask task;
+    task.src_location_id = "src_46";
+    task.dst_location_id = "dst_46";
+    task.src_create_time = 4321;
+    task.moved_specs = {LocationSpec("TP1", DrainUri(key, 2))};
+
+    std::vector<MetaSearcher::AdoptReplicaResult> classified;
+    meta_searcher_->BatchAdoptReplicaSpecs(request_context_.get(), {key}, {task}, classified);
+    ASSERT_EQ(1u, classified.size());
+    EXPECT_EQ(EC_MISMATCH, classified[0].ec);
+    EXPECT_FALSE(classified[0].modifier_applied);
+
+    // 收敛写入同样不得从被他人改写的目标采纳。
+    task.force_swap = true;
+    task.replacement_specs = {LocationSpec("TP1", DrainUri(key, 9))};
+    std::vector<MetaSearcher::AdoptReplicaResult> forced;
+    meta_searcher_->BatchAdoptReplicaSpecs(request_context_.get(), {key}, {task}, forced);
+    ASSERT_EQ(1u, forced.size());
+    EXPECT_EQ(EC_MISMATCH, forced[0].ec);
+    EXPECT_FALSE(forced[0].modifier_applied);
+
+    std::vector<CacheLocationMap> after;
+    BlockMask mask;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), {key}, mask, after));
+    ASSERT_EQ(2u, after[0].size());
+    EXPECT_EQ(DrainUri(key, 2), after[0].at("src_46")->SpecUriString(1));
+    EXPECT_EQ(DrainUri(key, 9), after[0].at("dst_46")->SpecUriString(0));
+}
+
+// 收敛写入也不得把已被合法写入更新到第三个地址的源覆盖回证据里的地址。
+TEST_F(MetaSearcherTest, TestAdoptReplicaForceSwapRejectsSourceAdvancedPastEvidence) {
+    const KeyType key = 10047;
+    const auto source =
+        MakeDrainLocation("src_47", CLS_SERVING, {{"TP0", DrainUri(key, 1)}, {"TP1", DrainUri(key, 7)}}, 4321);
+    const auto tombstone = MakeDrainLocation("dst_47", CLS_DELETING, {{"TP1", DrainUri(key, 2)}}, 9999);
+    CacheLocationMapVector initial(1);
+    initial.front().emplace("src_47", source);
+    initial.front().emplace("dst_47", tombstone);
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {key}, initial, properties).ec);
+
+    MetaSearcher::AdoptReplicaTask task;
+    task.src_location_id = "src_47";
+    task.dst_location_id = "dst_47";
+    task.src_create_time = 4321;
+    task.moved_specs = {LocationSpec("TP1", DrainUri(key, 2))};
+    task.force_swap = true;
+    task.replacement_specs = {LocationSpec("TP1", DrainUri(key, 9))};
+    std::vector<MetaSearcher::AdoptReplicaResult> results;
+    meta_searcher_->BatchAdoptReplicaSpecs(request_context_.get(), {key}, {task}, results);
+    ASSERT_EQ(1u, results.size());
+    EXPECT_EQ(EC_MISMATCH, results[0].ec);
+
+    std::vector<CacheLocationMap> after;
+    BlockMask mask;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), {key}, mask, after));
+    EXPECT_EQ(DrainUri(key, 7), after[0].at("src_47")->SpecUriString(1));
+}
+
+// 目标缺失分支必须校验被搬名字确实存在于源上。名字整体缺失时无从证明它被搬过，
+// 而且源此时不覆盖整个 block；按已采纳报成功会释放去重标记并留下缺分片的 block。
+TEST_F(MetaSearcherTest, TestAdoptReplicaAbsentTargetRequiresMovedNameOnSource) {
+    const KeyType key = 10048;
+    // 源只有 TP0：被搬名字 TP1 根本不在源上。
+    const auto source = MakeDrainLocation("src_48", CLS_SERVING, {{"TP0", DrainUri(key, 1)}}, 4321);
+    CacheLocationMapVector initial(1);
+    initial.front().emplace("src_48", source);
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {key}, initial, properties).ec);
+
+    MetaSearcher::AdoptReplicaTask task;
+    task.src_location_id = "src_48";
+    task.dst_location_id = "dst_48"; // 从不存在
+    task.src_create_time = 4321;
+    task.moved_specs = {LocationSpec("TP1", DrainUri(key, 2))};
+    std::vector<MetaSearcher::AdoptReplicaResult> results;
+    meta_searcher_->BatchAdoptReplicaSpecs(request_context_.get(), {key}, {task}, results);
+    ASSERT_EQ(1u, results.size());
+    EXPECT_EQ(EC_NOENT, results[0].ec);
+    EXPECT_FALSE(results[0].already_adopted);
+    EXPECT_TRUE(results[0].adopted_specs.empty());
+    std::vector<CacheLocationMap> after;
+    BlockMask mask;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), {key}, mask, after));
+    ASSERT_EQ(1u, after.size());
+    EXPECT_EQ(1u, after[0].size());
+}
+
+// 收敛写入必须自行校验用量中性：它原样沿用两侧的 validated 总量，不能依赖证据
+// 曾经通过过普通 PENDING 路径的字节数校验。
+TEST_F(MetaSearcherTest, TestAdoptReplicaForceSwapRejectsSizeMismatch) {
+    const KeyType key = 10049;
+    const auto source =
+        MakeDrainLocation("src_49", CLS_SERVING, {{"TP0", DrainUri(key, 1)}, {"TP1", DrainUri(key, 2)}}, 4321);
+    const std::string bigger = "tair_mempool://pace_01/" + std::to_string(key) + "?size=2048&node_id=9";
+    const auto replica = MakeDrainLocation("dst_49", CLS_WRITING, {{"TP1", bigger}}, 9999);
+    CacheLocationMapVector initial(1);
+    initial.front().emplace("src_49", source);
+    initial.front().emplace("dst_49", replica);
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {key}, initial, properties).ec);
+
+    MetaSearcher::AdoptReplicaTask task;
+    task.src_location_id = "src_49";
+    task.dst_location_id = "dst_49";
+    task.src_create_time = 4321;
+    task.moved_specs = {LocationSpec("TP1", DrainUri(key, 2))};
+    task.force_swap = true;
+    task.replacement_specs = {LocationSpec("TP1", bigger)};
+    std::vector<MetaSearcher::AdoptReplicaResult> results;
+    meta_searcher_->BatchAdoptReplicaSpecs(request_context_.get(), {key}, {task}, results);
+    ASSERT_EQ(1u, results.size());
+    EXPECT_EQ(EC_MISMATCH, results[0].ec);
+    EXPECT_FALSE(results[0].modifier_applied);
+
+    std::vector<CacheLocationMap> after;
+    BlockMask mask;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), {key}, mask, after));
+    ASSERT_EQ(2u, after[0].size());
+    EXPECT_EQ(DrainUri(key, 2), after[0].at("src_49")->SpecUriString(1));
+    EXPECT_EQ(CLS_WRITING, after[0].at("dst_49")->status());
 }
 
 TEST_F(MetaSearcherTest, TestBatchDeleteFinalLocationsReclaimsDuplicateKeyOnce) {

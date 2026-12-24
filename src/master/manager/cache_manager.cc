@@ -897,6 +897,21 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
     // instance-group property (IsTieredMigrationEnabled), never expressed via pointer nullness.
     assert(migration_manager_ != nullptr);
 
+    // 删除准入的活跃复制围栏。必须在任何 Start 之前设置：worker 一旦运行就会读它。
+    // 源与目标都要围栏——副本复制就地改写源的分片地址，热视图快照不足以授权删除。
+    // 按 weak_ptr 捕获：MigrationManager 持有 executor 的 shared_ptr，强捕获会成环，
+    // 两者都永不析构。
+    schedule_plan_executor_->SetReplicaSwapFence(
+        [weak_migration_manager = std::weak_ptr<MigrationManager>(migration_manager_)](
+            const std::string &instance_id, int64_t block_key, const std::string &location_id) {
+            const auto migration_manager = weak_migration_manager.lock();
+            if (!migration_manager) {
+                return false;
+            }
+            return migration_manager->HasActiveCopyTargetLocation(instance_id, block_key, location_id) ||
+                   migration_manager->HasActiveCopySourceLocation(instance_id, block_key, location_id);
+        });
+
     // 副本复制触发器同样无条件构造，开关由 kvcm.replication.enabled 决定（关闭时 Start 直接返回，
     // 读热路径钩子只付一次 relaxed load）。它依赖 migration_manager_ 提交，构造顺序不可颠倒。
     replication_trigger_ = std::make_shared<ReplicationTrigger>(
@@ -1061,17 +1076,19 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
             // 有界等待：running/cancelling 任务由 monitor 在 copy future 完成后清理；快照中的
             // preparing 任务则已被置为 kPrepareCancelling，由提交线程在下一安全边界回滚。
             // draining gate 与锁内 reservation 保证快照不漏掉已准入任务，故无需重复 Cancel。
+            // 未解决交换的围栏不参与等待：取消对它返回 busy，等它收敛会拖到超时。它在
+            // indexer 摘除之后放弃——在那之前放弃会让 orphan-WRITING 淘汰释放活地址。
             constexpr int kDrainTimeoutMs = 5000;
             constexpr int kPollIntervalMs = 50;
             int waited_ms = 0;
             while (waited_ms < kDrainTimeoutMs) {
-                if (migration_manager_->GetActiveBlockKeysForInstance(instance_id).empty()) {
+                if (!migration_manager_->HasDrainableCopyTask(instance_id)) {
                     break;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(kPollIntervalMs));
                 waited_ms += kPollIntervalMs;
             }
-            if (!migration_manager_->GetActiveBlockKeysForInstance(instance_id).empty()) {
+            if (migration_manager_->HasDrainableCopyTask(instance_id)) {
                 KVCM_LOG_WARN("[%s] RemoveInstance drain timeout (%dms) for instance %s",
                               trace_id.c_str(),
                               kDrainTimeoutMs,
@@ -1126,6 +1143,14 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
     }
     if (!meta_indexer) {
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_ERROR, "remove instance failed: extract meta indexer");
+    }
+
+    // indexer 已摘除：reclaim 与 GC 再也取不到它，不可能按 orphan-WRITING 资格释放目标
+    // 持有的地址。此时放弃未解决交换的围栏才是安全的；在摘除之前放弃会开一个活地址被
+    // 物理释放的窗口，且 BeginRemoveInstance 失败时该窗口会长期存在。放弃必须早于下面的
+    // trim：trim 走同一个受围栏约束的准入，围栏仍在会让这些行被跳过而泄漏。
+    if (migration_manager_ != nullptr) {
+        migration_manager_->AbandonUnresolvedReplicaSwaps(instance_id);
     }
 
     // Storage removal and replacement remain excluded while trim runs.
@@ -6705,13 +6730,15 @@ SubmitDelReqFunc CacheManager::GetSubmitDelReqFunc(const std::string &instance_i
         request.location_ids = loc_ids;
         request.expected_location_values = expected_location_values;
         request.metadata_only = metadata_only;
-        // prune 的目标都是早已建立的行，按权威（持久）视图筛选。期望值快照取自服务读用的
-        // 热视图，而热镜像在主写失败时会被跳过、落后于持久视图；若按热视图比对，陈旧快照
-        // 会与陈旧热行完全一致而通过校验，CAS 又把热行内容写回持久视图，覆盖掉已采纳新
-        // 地址的源行并释放活 GA。按权威视图比对即可让这种陈旧 prune 被拒绝。
+        // prune 的目标都是早已建立的行，按权威（持久）视图筛选。默认异步路由下分歧方向是
+        // 「热超前、持久落后」：主写入队即返回 EC_OK 并立即施加热镜像，flush 可能稍后失败。
+        // 「热落后」只出现在同步持久提交成功而回包丢失的配置下。预读本身挡不住准入竞态——
+        // 预读在提交之前、CAS 在提交之后时，陈旧热行仍会通过比较。真正关闭该窗口的是
+        // 活跃复制围栏（SetReplicaSwapFence）：源行在任务活跃期间一律拒绝删除准入。
         request.authoritative_read = true;
         if (reclaimer_task_supervisor_) {
-            reclaimer_task_supervisor_->Submit(instance_id, std::move(request));
+            // 准入含持久预读与 Sync，不能在请求线程执行；投递到有界后台准入。
+            reclaimer_task_supervisor_->SubmitDeferred(instance_id, std::move(request));
             KVCM_LOG_DEBUG("meta data del request submitted to reclaimer supervisor");
         } else {
             KVCM_LOG_WARN("meta data del request dropped: reclaimer supervisor is unavailable");

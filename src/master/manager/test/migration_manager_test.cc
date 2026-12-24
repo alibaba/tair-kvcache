@@ -42,11 +42,17 @@ namespace {
 class FailNextUpsertBackend : public MetaLocalBackend {
 public:
     void ArmFailNextUpsert() { fail_next_ = true; }
+    // 丢弃写入并持续报错：交换永远不落地，用于构造无法收敛的未解决状态。
+    void ArmDropAllUpserts() { drop_all_ = true; }
+    void DisarmDropAllUpserts() { drop_all_ = false; }
 
     std::vector<ErrorCode> Upsert(RequestContext *request_context,
                                   const KeyTypeVec &keys,
                                   const CacheLocationMapVector &locations,
                                   const PropertyMapVector &properties) noexcept override {
+        if (drop_all_) {
+            return std::vector<ErrorCode>(keys.size(), EC_ERROR);
+        }
         auto results = MetaLocalBackend::Upsert(request_context, keys, locations, properties);
         if (fail_next_) {
             fail_next_ = false;
@@ -59,6 +65,7 @@ public:
 
 private:
     bool fail_next_ = false;
+    bool drop_all_ = false;
 };
 
 std::vector<LocationSpec> CopySourceSpecs(const CacheLocation &location) {
@@ -2242,11 +2249,10 @@ TEST_F(MigrationManagerTest, TestReplicaCompletionReplayDoesNotRewriteSource) {
     EXPECT_EQ(usage_after, indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY));
 }
 
-// 门控测试：采纳写已提交但报 EC_ERROR，权威判别为已落地；重放读到已交换的一对行，
-// 分类为 DONE 而返回 MA_SKIP（不写，但每槽仍是 EC_OK）。MA_SKIP 绝不能被当成写确认：
-// 否则在 memory_primary 且持久备份被丢弃的情形下，会退休 tombstone 并释放去重键，
-// 使新 GA 无任何持久行引用。因此必须不退休、不释放，用量保持两份分配之和。
-TEST_F(MigrationManagerTest, TestReplicaAdoptNoOpReplayWithholdsRetirementAndMarkRelease) {
+// 采纳写已提交但报 EC_ERROR（回包丢失）。退休必须先取得权威读回证明：Sync 之后读回
+// {源, tombstone} 两行，确认源持新地址、tombstone 为持旧地址的 DELETING，才允许退休。
+// 证明成立即收敛完成：tombstone 退休、用量只扣减一次、去重键释放一次。
+TEST_F(MigrationManagerTest, TestReplicaAdoptAmbiguousWriteRetiresOnlyAfterDurableProof) {
     ASSERT_TRUE(CreateMetaIndexer(kInstance));
     auto faulty = ReplaceWithFailNextUpsertBackend();
     ASSERT_NE(nullptr, faulty);
@@ -2286,18 +2292,141 @@ TEST_F(MigrationManagerTest, TestReplicaAdoptNoOpReplayWithholdsRetirementAndMar
     const uint64_t usage_inflight = indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY);
     ASSERT_EQ(usage_before + 4, usage_inflight);
 
-    // 采纳写提交后报 EC_ERROR；重放成功但读到已交换的行 → DONE → MA_SKIP，不写。
     faulty->ArmFailNextUpsert();
     mgr.OnTaskSuccess(kInstance, block_key);
 
-    // 交换确实落地：源持新地址，目标为持旧地址的 DELETING tombstone。
-    ASSERT_EQ(2u, LocationCount(block_key));
+    // 交换已落地并被权威读回证明：源持新地址，tombstone 已退休，用量回到搬迁前。
+    ASSERT_EQ(1u, LocationCount(block_key));
     EXPECT_EQ(new_uri, GetLocation(block_key, src_loc)->SpecUriString(1));
-    ASSERT_EQ(CLS_DELETING, GetLocationStatus(block_key, dst_loc));
-    EXPECT_EQ(src_location->SpecUriString(1), GetLocation(block_key, dst_loc)->SpecUriString(0));
-    // 门控生效：tombstone 未退休，用量仍是两份分配之和，去重键未释放。
+    EXPECT_EQ(usage_before, indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY));
+    EXPECT_EQ(1u, release_calls);
+    EXPECT_FALSE(mgr.HasMigrationTask(kInstance, block_key));
+}
+
+// 采纳写被丢弃且持续失败：交换在两个视图都不落地，收敛写入也失败。此时必须保留活跃围栏
+// 与粘性去重标记——移除围栏会让 reclaim 按 orphan-WRITING 资格物理释放目标持有的新地址。
+// 取消也不得把围栏当成在途拷贝：MarkCancelling 返回 busy，条目留在表内。
+TEST_F(MigrationManagerTest, TestUnresolvedReplicaSwapRetainsFenceAndMark) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    auto faulty = ReplaceWithFailNextUpsertBackend();
+    ASSERT_NE(nullptr, faulty);
+    ASSERT_TRUE(CreateDummyStorage("pace_01", GetPrivateTestRuntimeDataPath() + "replication_unresolved/"));
+
+    const int64_t block_key = 914;
+    const std::string src_loc = CreateMultiSpecReplicationSource(block_key, "pace_01", 2, "unresolved");
+    ASSERT_FALSE(src_loc.empty());
+    const auto src_location = GetLocation(block_key, src_loc);
+    ASSERT_NE(nullptr, src_location);
+    const auto indexer = meta_manager_->GetMetaIndexer(kInstance);
+    const uint64_t usage_before = indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY);
+
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
+    mgr.DebugEnableCopySubmissionsForTest();
+    size_t release_calls = 0;
+    mgr.SetReplicaMarkReleaseCallback(
+        [&release_calls](const std::string &, int64_t, const std::string &, uint64_t) { ++release_calls; });
+
+    MigrationManager::MigrationRequest request;
+    request.instance_id = kInstance;
+    request.block_key = block_key;
+    request.src_location_id = src_loc;
+    request.src_storage_name = "pace_01";
+    request.dst_storage_name = "pace_01";
+    request.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+    request.src_specs = {src_location->CopyLocationSpec(1)};
+    request.src_create_time = src_location->create_time();
+    const auto results =
+        mgr.SubmitReplicaBatch("replication", {request}, MigrationManager::CopyConcurrencyLimit("", 4));
+    ASSERT_EQ(1u, results.size());
+    ASSERT_EQ(ErrorCode::EC_OK, results[0]);
+    const std::string dst_loc = mgr.GetActiveTaskDstLocation(kInstance, block_key);
+    ASSERT_FALSE(dst_loc.empty());
+    const uint64_t usage_inflight = indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY);
+    // 源围栏自准入占位起即生效：副本复制会就地改写源的分片地址。
+    EXPECT_TRUE(mgr.HasActiveCopySourceLocation(kInstance, block_key, src_loc));
+    EXPECT_FALSE(mgr.HasActiveCopySourceLocation(kInstance, block_key, dst_loc));
+    EXPECT_FALSE(mgr.HasActiveCopySourceLocation(kInstance, block_key, ""));
+    EXPECT_FALSE(mgr.HasActiveCopySourceLocation(kInstance, block_key + 1, src_loc));
+
+    faulty->ArmDropAllUpserts();
+    mgr.OnTaskSuccess(kInstance, block_key);
+
+    // 未解决：源仍持旧地址，目标仍是 WRITING，围栏与标记都保留。
+    EXPECT_EQ(2u, LocationCount(block_key));
+    EXPECT_EQ(src_location->SpecUriString(1), GetLocation(block_key, src_loc)->SpecUriString(1));
+    EXPECT_EQ(CLS_WRITING, GetLocationStatus(block_key, dst_loc));
     EXPECT_EQ(usage_inflight, indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY));
     EXPECT_EQ(0u, release_calls);
+    ASSERT_TRUE(mgr.HasMigrationTask(kInstance, block_key));
+    // 活跃围栏仍保护源与目标，取消不得把围栏标成可物理清理的 cancelling。
+    EXPECT_TRUE(mgr.HasActiveCopySourceLocation(kInstance, block_key, src_loc));
+    EXPECT_TRUE(mgr.HasActiveCopyTargetLocation(kInstance, block_key, dst_loc));
+    const auto cancel_ecs = mgr.BatchCancel(kInstance, {block_key});
+    ASSERT_EQ(1u, cancel_ecs.size());
+    EXPECT_TRUE(mgr.HasMigrationTask(kInstance, block_key));
+    EXPECT_EQ(CLS_WRITING, GetLocationStatus(block_key, dst_loc));
+
+    // 恢复写入后由后台收敛推进：交换落地、tombstone 退休、标记释放、围栏移除。
+    faulty->DisarmDropAllUpserts();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (mgr.HasMigrationTask(kInstance, block_key) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_FALSE(mgr.HasMigrationTask(kInstance, block_key));
+    EXPECT_FALSE(mgr.HasActiveCopySourceLocation(kInstance, block_key, src_loc));
+    EXPECT_EQ(1u, LocationCount(block_key));
+    EXPECT_EQ(usage_before, indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY));
+    EXPECT_EQ(1u, release_calls);
+}
+
+// 放弃未解决的交换：instance 即将整体消失，收敛已无意义。放弃必须在 BatchCancel 之前，
+// 否则围栏会被标成 cancelling 并由取消收尾物理删除 tombstone。
+TEST_F(MigrationManagerTest, TestAbandonUnresolvedReplicaSwapsClearsFenceWithoutDelete) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    auto faulty = ReplaceWithFailNextUpsertBackend();
+    ASSERT_NE(nullptr, faulty);
+    ASSERT_TRUE(CreateDummyStorage("pace_01", GetPrivateTestRuntimeDataPath() + "replication_abandon/"));
+
+    const int64_t block_key = 915;
+    const std::string src_loc = CreateMultiSpecReplicationSource(block_key, "pace_01", 2, "abandon");
+    ASSERT_FALSE(src_loc.empty());
+    const auto src_location = GetLocation(block_key, src_loc);
+    ASSERT_NE(nullptr, src_location);
+
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
+    mgr.DebugEnableCopySubmissionsForTest();
+    size_t release_calls = 0;
+    mgr.SetReplicaMarkReleaseCallback(
+        [&release_calls](const std::string &, int64_t, const std::string &, uint64_t) { ++release_calls; });
+
+    MigrationManager::MigrationRequest request;
+    request.instance_id = kInstance;
+    request.block_key = block_key;
+    request.src_location_id = src_loc;
+    request.src_storage_name = "pace_01";
+    request.dst_storage_name = "pace_01";
+    request.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+    request.src_specs = {src_location->CopyLocationSpec(1)};
+    request.src_create_time = src_location->create_time();
+    const auto results =
+        mgr.SubmitReplicaBatch("replication", {request}, MigrationManager::CopyConcurrencyLimit("", 4));
+    ASSERT_EQ(1u, results.size());
+    ASSERT_EQ(ErrorCode::EC_OK, results[0]);
+    const std::string dst_loc = mgr.GetActiveTaskDstLocation(kInstance, block_key);
+    ASSERT_FALSE(dst_loc.empty());
+
+    faulty->ArmDropAllUpserts();
+    mgr.OnTaskSuccess(kInstance, block_key);
+    ASSERT_TRUE(mgr.HasMigrationTask(kInstance, block_key));
+
+    mgr.AbandonUnresolvedReplicaSwaps(kInstance);
+    EXPECT_FALSE(mgr.HasMigrationTask(kInstance, block_key));
+    EXPECT_TRUE(mgr.GetActiveBlockKeysForInstance(kInstance).empty());
+    // 放弃只清围栏，不动元数据、不释放去重键：整个 instance 随后被删除。
+    EXPECT_EQ(2u, LocationCount(block_key));
+    EXPECT_EQ(CLS_WRITING, GetLocationStatus(block_key, dst_loc));
+    EXPECT_EQ(0u, release_calls);
+    faulty->DisarmDropAllUpserts();
 }
 
 // 副本复制跨 storage 的请求必须逐项拒绝：本入口只服务同一 storage 内的副本复制，

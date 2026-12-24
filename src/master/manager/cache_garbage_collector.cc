@@ -989,6 +989,12 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
                 ToIndex(storage_type) >= ToIndex(DataStorageType::COUNT)) {
                 continue;
             }
+            // 副本复制就地改写源的分片地址：任务活跃期间跳过，既避免陈旧快照授权删除，
+            // 也省掉对围栏内源的 Exist 探测扇出。
+            if (migration_manager_ &&
+                migration_manager_->HasActiveCopySourceLocation(instance_id, batch.keys[i], location_id)) {
+                continue;
+            }
 
             if (IsEventReportStorageType(storage_type)) {
                 if (!event_report_cleanup_enabled) {

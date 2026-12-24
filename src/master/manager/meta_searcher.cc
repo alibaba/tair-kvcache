@@ -3269,21 +3269,29 @@ ErrorCode MetaSearcher::BatchAdoptReplicaSpecs(RequestContext *request_context,
             if (get_ecs[1] != ErrorCode::EC_NOENT) {
                 return fail(get_ecs[1]);
             }
-            // 目标行已不在：必须正面证明交换确已落地，即每个被搬名字在源上都已不再
+            // 目标行已不在：必须正面证明交换确已落地，即每个被搬名字都存在于源上、且已不再
             // 持有旧地址。仅凭目标缺失推断采纳是错的：目标也可能从未建成或已被回滚删除。
+            // 名字不在源上同样不能算已采纳——无从证明它被搬过，而且源此时不覆盖整个 block。
+            std::vector<LocationSpec> idempotent_evidence;
+            idempotent_evidence.reserve(task.moved_specs.size());
             for (const auto &moved : task.moved_specs) {
-                bool still_old = false;
+                size_t src_at = SIZE_MAX;
                 for (size_t i = 0; i < source.SpecCount(); ++i) {
-                    if (source.SpecNameId(i) == moved.name_id() && source.SpecUriString(i) == moved.uri()) {
-                        still_old = true;
-                        break;
+                    if (source.SpecNameId(i) != moved.name_id()) {
+                        continue;
                     }
+                    if (src_at != SIZE_MAX) {
+                        return fail(ErrorCode::EC_MISMATCH); // 源上重名，身份不唯一
+                    }
+                    src_at = i;
                 }
-                if (still_old) {
+                if (src_at == SIZE_MAX || source.SpecUriString(src_at) == moved.uri()) {
                     return fail(ErrorCode::EC_NOENT);
                 }
+                idempotent_evidence.push_back(source.CopyLocationSpec(src_at));
             }
             out_results[key_index].already_adopted = true;
+            out_results[key_index].adopted_specs = std::move(idempotent_evidence);
             return {MA_SKIP, {ErrorCode::EC_OK, ErrorCode::EC_OK}};
         }
         if (!locs[1]) {
@@ -3293,6 +3301,129 @@ ErrorCode MetaSearcher::BatchAdoptReplicaSpecs(RequestContext *request_context,
         // WRITING = 尚未交换；DELETING = 交换已落地、tombstone 待退休。两者都可继续。
         if (target.status() != CLS_WRITING && target.status() != CLS_DELETING) {
             return fail(ErrorCode::EC_MISMATCH);
+        }
+        if (task.force_swap) {
+            // 收敛写入：不分类，按证据写出交换后的一对行。对已交换的一侧幂等，
+            // 对未交换的一侧完成收敛。源的分片个数与顺序保持不变。
+            if (task.replacement_specs.empty() || task.replacement_specs.size() != task.moved_specs.size() ||
+                task.moved_specs.empty() || target.SpecCount() != task.moved_specs.size()) {
+                return fail(ErrorCode::EC_BADARGS);
+            }
+            // 跳过分类不等于跳过校验。两行必须整体处于交换前或交换后的形状之一：
+            //   交换前 —— 目标 WRITING 持新地址、源持旧地址；
+            //   交换后 —— 目标 DELETING 持被放弃的旧地址、源持新地址。
+            // 并发 trim 或整 key 删除把仍持新地址的目标翻成 DELETING，以及源已被合法写入
+            // 更新到第三个地址，都落在两种形状之外，一律拒绝：绝不从被他人改写的行采纳，
+            // 也绝不把更新的合法写入覆盖回证据里的地址。
+            bool force_all_pre = true;
+            bool force_all_post = true;
+            for (const auto &moved : task.moved_specs) {
+                const auto replacement =
+                    std::find_if(task.replacement_specs.begin(),
+                                 task.replacement_specs.end(),
+                                 [&moved](const LocationSpec &spec) { return spec.name_id() == moved.name_id(); });
+                if (replacement == task.replacement_specs.end()) {
+                    return fail(ErrorCode::EC_MISMATCH);
+                }
+                size_t src_at = SIZE_MAX;
+                size_t dst_at = SIZE_MAX;
+                for (size_t i = 0; i < source.SpecCount(); ++i) {
+                    if (source.SpecNameId(i) == moved.name_id()) {
+                        if (src_at != SIZE_MAX) {
+                            return fail(ErrorCode::EC_MISMATCH);
+                        }
+                        src_at = i;
+                    }
+                }
+                for (size_t d = 0; d < target.SpecCount(); ++d) {
+                    if (target.SpecNameId(d) == moved.name_id()) {
+                        if (dst_at != SIZE_MAX) {
+                            return fail(ErrorCode::EC_MISMATCH);
+                        }
+                        dst_at = d;
+                    }
+                }
+                if (src_at == SIZE_MAX || dst_at == SIZE_MAX) {
+                    return fail(ErrorCode::EC_MISMATCH);
+                }
+                const std::string src_uri = source.SpecUriString(src_at);
+                const std::string dst_uri = target.SpecUriString(dst_at);
+                const bool pre =
+                    target.status() == CLS_WRITING && src_uri == moved.uri() && dst_uri == replacement->uri();
+                const bool post =
+                    target.status() == CLS_DELETING && src_uri == replacement->uri() && dst_uri == moved.uri();
+                if (!pre && !post) {
+                    return fail(ErrorCode::EC_MISMATCH);
+                }
+                if (pre) {
+                    // 交换必须用量中性。本分支原样沿用两侧的 validated 总量，因此必须自行
+                    // 校验同名分片字节数相等，不能依赖证据曾经通过过普通路径的校验。
+                    std::string force_scratch;
+                    std::uint64_t src_size = 0;
+                    std::uint64_t dst_size = 0;
+                    if (!source.TryGetSpecSize(src_at, src_size)) {
+                        src_size = 0;
+                        StandardUri::ExtractValidParamAs<std::uint64_t>(
+                            source.SpecUriView(src_at, force_scratch), "size", src_size);
+                    }
+                    if (!target.TryGetSpecSize(dst_at, dst_size)) {
+                        dst_size = 0;
+                        StandardUri::ExtractValidParamAs<std::uint64_t>(
+                            target.SpecUriView(dst_at, force_scratch), "size", dst_size);
+                    }
+                    if (src_size == 0 || src_size != dst_size) {
+                        return fail(ErrorCode::EC_MISMATCH);
+                    }
+                }
+                force_all_pre &= pre;
+                force_all_post &= post;
+            }
+            if (!force_all_pre && !force_all_post) {
+                return fail(ErrorCode::EC_MISMATCH); // 混合形状说明有并发写入
+            }
+            std::uint64_t force_source_total = 0;
+            const bool force_source_validated = source.GetValidatedTotalSize(force_source_total);
+            std::vector<LocationSpec> forced_specs;
+            forced_specs.reserve(source.SpecCount());
+            std::vector<LocationSpec> forced_adopted;
+            for (size_t i = 0; i < source.SpecCount(); ++i) {
+                const std::uint32_t name_id = source.SpecNameId(i);
+                const auto it = std::find_if(task.replacement_specs.begin(),
+                                             task.replacement_specs.end(),
+                                             [name_id](const LocationSpec &spec) { return spec.name_id() == name_id; });
+                if (it == task.replacement_specs.end()) {
+                    forced_specs.push_back(source.CopyLocationSpec(i));
+                    continue;
+                }
+                forced_adopted.push_back(*it);
+                forced_specs.push_back(*it);
+            }
+            if (forced_adopted.size() != task.replacement_specs.size()) {
+                return fail(ErrorCode::EC_MISMATCH);
+            }
+            auto forced_source = std::make_shared<CacheLocation>(source.CloneMetadataWithoutSpecs());
+            forced_source->set_location_specs(std::move(forced_specs));
+            forced_source->set_spec_size(forced_source->SpecCount());
+            if (force_source_validated) {
+                forced_source->set_validated_total_size(force_source_total);
+            }
+            std::uint64_t force_target_total = 0;
+            const bool force_target_validated = target.GetValidatedTotalSize(force_target_total);
+            auto forced_tombstone = std::make_shared<CacheLocation>(target.CloneMetadataWithoutSpecs());
+            forced_tombstone->set_location_specs(std::vector<LocationSpec>(task.moved_specs));
+            forced_tombstone->set_spec_size(forced_tombstone->SpecCount());
+            if (force_target_validated) {
+                forced_tombstone->set_validated_total_size(force_target_total);
+            }
+            forced_tombstone->set_status(CLS_DELETING);
+            locs[0] = std::move(forced_source);
+            locs[1] = std::move(forced_tombstone);
+            out_results[key_index].rewritten_spec_count = forced_adopted.size();
+            out_results[key_index].adopted_specs = std::move(forced_adopted);
+            out_results[key_index].modifier_applied = true;
+            out_results[key_index].tombstone_type = target.type();
+            out_results[key_index].tombstone_bytes = GetLocationSpecsSize(target);
+            return {MA_OK, {ErrorCode::EC_OK, ErrorCode::EC_OK}};
         }
         if (task.moved_specs.empty() || target.SpecCount() != task.moved_specs.size()) {
             return fail(ErrorCode::EC_BADARGS);
@@ -3331,8 +3462,12 @@ ErrorCode MetaSearcher::BatchAdoptReplicaSpecs(RequestContext *request_context,
             }
         }
 
-        // 逐 spec 分类：PENDING = 源仍持旧地址、目标持新地址；DONE = 交换已落地
-        // （源持新地址、目标持被放弃的旧地址）。混合状态说明有并发写入，拒绝整批。
+        // 逐 spec 分类：PENDING = 目标仍为 WRITING、源仍持旧地址、目标持新地址；
+        // DONE = 交换已落地（目标为 DELETING、源持新地址、tombstone 持被放弃的旧地址）。
+        // 状态必须一并锁定：入口放宽到 WRITING||DELETING 只是为了让 DONE 重放能过。
+        // 并发 trim 或整 key 删除会把仍持新地址的目标翻成 DELETING，若不锁状态就会被判为
+        // PENDING 而采纳进源，而那条删除流水线随后会物理释放源刚引用的新地址。
+        // 混合状态说明有并发写入，拒绝整批。
         bool all_pending = true;
         bool all_done = true;
         std::string scratch;
@@ -3340,10 +3475,10 @@ ErrorCode MetaSearcher::BatchAdoptReplicaSpecs(RequestContext *request_context,
             const std::string &old_uri = task.moved_specs[m].uri();
             const std::string src_uri = source.SpecUriString(src_index[m]);
             const std::string dst_uri = target.SpecUriString(dst_index[m]);
-            const bool pending = src_uri == old_uri && dst_uri != old_uri;
+            const bool pending = target.status() == CLS_WRITING && src_uri == old_uri && dst_uri != old_uri;
             // 交换已落地：源持新地址（不等于旧地址），tombstone 持被放弃的旧地址。
             // 两者本就不同，不能要求它们相等。
-            const bool done = src_uri != old_uri && dst_uri == old_uri;
+            const bool done = target.status() == CLS_DELETING && src_uri != old_uri && dst_uri == old_uri;
             if (!pending && !done) {
                 return fail(ErrorCode::EC_MISMATCH);
             }
@@ -3372,6 +3507,12 @@ ErrorCode MetaSearcher::BatchAdoptReplicaSpecs(RequestContext *request_context,
             out_results[key_index].already_adopted = true;
             out_results[key_index].tombstone_type = target.type();
             out_results[key_index].tombstone_bytes = GetLocationSpecsSize(target);
+            std::vector<LocationSpec> done_evidence;
+            done_evidence.reserve(moved_count);
+            for (size_t m = 0; m < moved_count; ++m) {
+                done_evidence.push_back(source.CopyLocationSpec(src_index[m]));
+            }
+            out_results[key_index].adopted_specs = std::move(done_evidence);
             return {MA_SKIP, {ErrorCode::EC_OK, ErrorCode::EC_OK}};
         }
         if (!all_pending) {

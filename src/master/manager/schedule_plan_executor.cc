@@ -856,6 +856,7 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
     std::vector<int64_t> batch_cas_block_keys;
     std::vector<std::vector<MetaSearcher::LocationCASTask>> batch_cas_tasks;
     std::unordered_map<std::string, bool> deferred_by_storage;
+    size_t fenced_locations = 0;
     for (size_t block_key_idx = 0; block_key_idx < block_keys.size(); ++block_key_idx) {
         std::vector<MetaSearcher::LocationCASTask> cas_tasks;
         for (const CacheLocationMap::value_type &loc_kv : location_maps[block_key_idx]) {
@@ -866,6 +867,13 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
                 HandleErrorPromise(promise, EC_ERROR, "Storage still opening during instance cleanup");
                 return future;
             }
+            // 本入口同时服务客户端 RemoveCache 与 instance 清理，不是纯拆除路径，
+            // 因此同样受活跃复制围栏约束：源的分片地址正被就地改写，目标正被写入，
+            // 两者的热视图快照都不足以授权删除。逐槽跳过，兄弟行照常准入。
+            if (replica_swap_fence_ && replica_swap_fence_(task.instance_id, block_keys[block_key_idx], loc_kv.first)) {
+                ++fenced_locations;
+                continue;
+            }
             cas_tasks.push_back({loc_kv.first, loc_kv.second->status(), CLS_DELETING});
         }
         if (cas_tasks.empty()) {
@@ -873,6 +881,12 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
         }
         batch_cas_block_keys.emplace_back(block_keys[block_key_idx]);
         batch_cas_tasks.emplace_back(std::move(cas_tasks));
+    }
+    if (fenced_locations > 0) {
+        KVCM_INTERVAL_LOG_WARN(10,
+                               "meta delete fenced by active copy, instance[%s] fenced_locations[%zu]",
+                               task.instance_id.c_str(),
+                               fenced_locations);
     }
 
     if (batch_cas_block_keys.empty()) {
@@ -1174,6 +1188,7 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
     std::vector<std::vector<MetaSearcher::LocationCASTask>> batch_cas_tasks;
     std::vector<const CacheLocationMap *> batch_snapshots;
     size_t deferred_locations = 0;
+    size_t fenced_locations = 0;
     std::unordered_map<std::string, bool> deferred_by_storage;
     const bool trim = reservation && reservation->source == DeleteSource::Trim;
     // A null target list represents CacheMetaDelRequest and selects every non-deleting location.
@@ -1214,6 +1229,14 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                 continue;
             }
             if (target_location_ids != nullptr && target_ids.find(location.id()) == target_ids.end()) {
+                continue;
+            }
+            // 活跃复制围栏：源行的分片地址正被就地改写，目标行正被写入。两者的热视图快照
+            // 都不足以授权删除。逐槽跳过而不改 get_ecs，聚合码保持 EC_OK，兄弟行照常准入。
+            // 仅 trim 例外：它自有 generation/cancel 收敛，围栏会搁死整页。
+            // SubmitMetaDelete 不是纯拆除路径（客户端 RemoveCache 也走它），另有同样的围栏。
+            if (!trim && replica_swap_fence_ && replica_swap_fence_(instance_id, block_key, location.id())) {
+                ++fenced_locations;
                 continue;
             }
             if (ShouldDeferDelete(location, deferred_by_storage, trim, reservation)) {
@@ -1266,6 +1289,14 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                                "admitted_blocks[%zu]",
                                instance_id.c_str(),
                                deferred_locations,
+                               batch_cas_tasks.size());
+    }
+    if (fenced_locations > 0) {
+        KVCM_INTERVAL_LOG_WARN(10,
+                               "location delete fenced by active copy, instance[%s] fenced_locations[%zu] "
+                               "admitted_blocks[%zu]",
+                               instance_id.c_str(),
+                               fenced_locations,
                                batch_cas_tasks.size());
     }
     if (batch_cas_block_keys.empty()) {
@@ -1453,13 +1484,14 @@ AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const CacheMetaDelRequ
     return SubmitDeleteTaskAsync(task.delay, [this, task]() { return PrepareDeleteTask(task); });
 }
 
-AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const CacheLocationDelRequest &task) {
+AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const CacheLocationDelRequest &task,
+                                                          ScheduleTaskClass admission_class) {
     KVCM_LOG_DEBUG("Submitting async location delete task for instance_id: %s, block_keys count: %zu",
                    task.instance_id.c_str(),
                    task.block_keys.size());
 
     return SubmitDeleteTaskAsync(
-        task.delay, [this, task]() { return PrepareDeleteTask(task); }, task.reservation);
+        task.delay, [this, task]() { return PrepareDeleteTask(task); }, task.reservation, admission_class);
 }
 
 AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const EventReportMetadataDelRequest &task) {
@@ -1700,13 +1732,16 @@ PlanExecuteResult SchedulePlanExecutor::DoEventReportMetadataDelTask(const Event
 
 AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitDeleteTaskAsync(std::chrono::microseconds delay,
                                                                     std::function<LocationDelAdmissionResult()> prepare,
-                                                                    std::shared_ptr<DeleteReservation> reservation) {
+                                                                    std::shared_ptr<DeleteReservation> reservation,
+                                                                    ScheduleTaskClass admission_class) {
     auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
     auto future = promise->get_future();
     auto ready = std::make_shared<std::atomic<bool>>(false);
     auto completion = std::make_shared<PromiseCompletion>(promise, ready, reservation);
-    const auto task_class = reservation && reservation->source == DeleteSource::Trim ? ScheduleTaskClass::kSystem
-                                                                                     : ScheduleTaskClass::kReclaim;
+    // 队列下标即优先级，kReclaim 高于 kSystem。准入若与回收同队会被回收压住，
+    // 因此调用方可指定准入类别；trim 仍固定 kSystem。
+    const auto task_class =
+        reservation && reservation->source == DeleteSource::Trim ? ScheduleTaskClass::kSystem : admission_class;
     auto admission_task = [this, completion, delay, task_class, prepare = std::move(prepare)]() {
         RunDeleteAdmission(completion, delay, prepare, task_class);
     };

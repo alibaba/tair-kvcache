@@ -1816,6 +1816,32 @@ TEST_F(FreeBusyDeleteTest, TrimSkipsChangedLocationsAndDeletesTheRestOfThePage) 
     EXPECT_EQ(0u, executor->Deletes().resources->reserved.load());
 }
 
+// trim 不受活跃复制围栏约束：拆除路径自有 generation/cancel 收敛，围栏会搁死整页。
+TEST_F(FreeBusyDeleteTest, TrimIsExemptFromTheReplicaSwapFence) {
+    DeleteLimits limits;
+    limits.reclaimer_per_group_type.locations = 2;
+    executor =
+        std::make_unique<SchedulePlanExecutor>(1, meta_manager_, data_storage_manager_, metrics_registry_, 1, limits);
+    auto backend = Backend("t", {{ScriptedReply::kSuccess}, {ScriptedReply::kSuccess}});
+    CacheMetaDelRequest page{kTestInstanceName, {1, 2}};
+    for (auto key : page.block_keys) {
+        SetLocation(key, "target", type, {"pace://t/" + std::to_string(key)});
+    }
+    size_t fence_calls = 0;
+    executor->SetReplicaSwapFence([&](const std::string &, int64_t, const std::string &) {
+        ++fence_calls;
+        return true;
+    });
+    auto on_submit = [&](std::future<PlanExecuteResult> future) {
+        EXPECT_EQ(EC_OK, future.get().status);
+        return true;
+    };
+    EXPECT_EQ(EC_OK, executor->SubmitTrimPage(&context, page, indexer, executor->Deletes().Generation(), on_submit));
+    EXPECT_EQ(0u, fence_calls);
+    EXPECT_TRUE(Locations(1).empty());
+    EXPECT_TRUE(Locations(2).empty());
+}
+
 TEST_F(FreeBusyDeleteTest, OrdinaryMetaDeleteBypassesFullClusterAdmission) {
     DeleteLimits limits;
     limits.reclaimer_per_group_type = {1, 10};
@@ -2986,6 +3012,111 @@ TEST_F(SchedulePlanExecutorTest, TestMultipleLocationsPerBlockKey) {
     ASSERT_TRUE(result.status == ErrorCode::EC_OK || result.status == ErrorCode::EC_PARTIAL_OK)
         << "Error message: " << result.error_message;
 }
+// 活跃复制围栏逐槽拒绝：被围栏的行保持 SERVING，兄弟行照常准入，聚合码仍为 EC_OK。
+// 围栏不得改成 get_ecs 上的硬错误——那会把整批（含 trim 页）判成失败。
+TEST_F(SchedulePlanExecutorTest, ReplicaSwapFenceSkipsOnlyFencedSlot) {
+    CreateMetaIndexer(kTestInstanceName, "local");
+    CreateDataStorage();
+    SchedulePlanExecutor executor(1, meta_manager_, data_storage_manager_, metrics_registry_);
+    auto request_context = std::make_shared<RequestContext>("test_trace_id");
+    MetaSearcher meta_searcher(meta_manager_->GetMetaIndexer(kTestInstanceName));
+
+    const auto fenced = SchedulePlanExecutorTestHelper::CreateCacheLocation(
+        DataStorageType::DATA_STORAGE_TYPE_NFS,
+        1,
+        {SchedulePlanExecutorTestHelper::CreateLocationSpec("TP0", "nfs://nfs_01/fenced")});
+    const auto sibling = SchedulePlanExecutorTestHelper::CreateCacheLocation(
+        DataStorageType::DATA_STORAGE_TYPE_NFS,
+        1,
+        {SchedulePlanExecutorTestHelper::CreateLocationSpec("TP0", "nfs://nfs_01/sibling")});
+    std::vector<std::string> fenced_ids;
+    std::vector<std::string> sibling_ids;
+    ASSERT_EQ(ErrorCode::EC_OK,
+              BatchAddLocationForTest(&meta_searcher, request_context.get(), {401}, {fenced}, fenced_ids));
+    ASSERT_EQ(ErrorCode::EC_OK,
+              BatchAddLocationForTest(&meta_searcher, request_context.get(), {401}, {sibling}, sibling_ids));
+    ASSERT_EQ(1u, fenced_ids.size());
+    ASSERT_EQ(1u, sibling_ids.size());
+
+    executor.SetReplicaSwapFence([&](const std::string &instance_id, int64_t block_key, const std::string &id) {
+        return instance_id == kTestInstanceName && block_key == 401 && id == fenced_ids[0];
+    });
+
+    std::vector<CacheLocationMap> before;
+    BlockMask empty_mask;
+    ASSERT_EQ(ErrorCode::EC_OK, meta_searcher.BatchGetLocation(request_context.get(), {401}, empty_mask, before));
+    const auto fenced_status_before = before[0].at(fenced_ids[0])->status();
+
+    CacheLocationDelRequest request;
+    request.instance_id = kTestInstanceName;
+    request.block_keys = {401};
+    request.location_ids = {{fenced_ids[0], sibling_ids[0]}};
+    request.delay = std::chrono::milliseconds(1000);
+    auto future = executor.Submit(request);
+
+    std::vector<CacheLocationMap> maps;
+    ASSERT_EQ(ErrorCode::EC_OK, meta_searcher.BatchGetLocation(request_context.get(), {401}, empty_mask, maps));
+    ASSERT_EQ(1u, maps.size());
+    ASSERT_EQ(2u, maps[0].size());
+    EXPECT_EQ(fenced_status_before, maps[0].at(fenced_ids[0])->status());
+    EXPECT_EQ(CacheLocationStatus::CLS_DELETING, maps[0].at(sibling_ids[0])->status());
+
+    const auto result = future.get();
+    EXPECT_TRUE(result.status == ErrorCode::EC_OK || result.status == ErrorCode::EC_PARTIAL_OK)
+        << "Error message: " << result.error_message;
+}
+
+// SubmitMetaDelete 同时服务客户端 RemoveCache，不是纯拆除路径，因此同样受围栏约束。
+TEST_F(SchedulePlanExecutorTest, ReplicaSwapFenceAlsoGuardsMetaDelete) {
+    CreateMetaIndexer(kTestInstanceName, "local");
+    CreateDataStorage();
+    SchedulePlanExecutor executor(1, meta_manager_, data_storage_manager_, metrics_registry_);
+    auto request_context = std::make_shared<RequestContext>("test_trace_id");
+    MetaSearcher meta_searcher(meta_manager_->GetMetaIndexer(kTestInstanceName));
+
+    const auto fenced = SchedulePlanExecutorTestHelper::CreateCacheLocation(
+        DataStorageType::DATA_STORAGE_TYPE_NFS,
+        1,
+        {SchedulePlanExecutorTestHelper::CreateLocationSpec("TP0", "nfs://nfs_01/meta_fenced")});
+    const auto sibling = SchedulePlanExecutorTestHelper::CreateCacheLocation(
+        DataStorageType::DATA_STORAGE_TYPE_NFS,
+        1,
+        {SchedulePlanExecutorTestHelper::CreateLocationSpec("TP0", "nfs://nfs_01/meta_sibling")});
+    std::vector<std::string> fenced_ids;
+    std::vector<std::string> sibling_ids;
+    ASSERT_EQ(ErrorCode::EC_OK,
+              BatchAddLocationForTest(&meta_searcher, request_context.get(), {402}, {fenced}, fenced_ids));
+    ASSERT_EQ(ErrorCode::EC_OK,
+              BatchAddLocationForTest(&meta_searcher, request_context.get(), {402}, {sibling}, sibling_ids));
+
+    std::vector<CacheLocationMap> before;
+    BlockMask empty_mask;
+    ASSERT_EQ(ErrorCode::EC_OK, meta_searcher.BatchGetLocation(request_context.get(), {402}, empty_mask, before));
+    const auto fenced_status_before = before[0].at(fenced_ids[0])->status();
+
+    executor.SetReplicaSwapFence([&](const std::string &instance_id, int64_t block_key, const std::string &id) {
+        return instance_id == kTestInstanceName && block_key == 402 && id == fenced_ids[0];
+    });
+
+    CacheMetaDelRequest request{
+        .instance_id = kTestInstanceName,
+        .block_keys = {402},
+        .delay = std::chrono::milliseconds(1000),
+    };
+    auto future = executor.Submit(request);
+
+    std::vector<CacheLocationMap> maps;
+    ASSERT_EQ(ErrorCode::EC_OK, meta_searcher.BatchGetLocation(request_context.get(), {402}, empty_mask, maps));
+    ASSERT_EQ(1u, maps.size());
+    ASSERT_EQ(2u, maps[0].size());
+    EXPECT_EQ(fenced_status_before, maps[0].at(fenced_ids[0])->status());
+    EXPECT_EQ(CacheLocationStatus::CLS_DELETING, maps[0].at(sibling_ids[0])->status());
+
+    const auto result = future.get();
+    EXPECT_TRUE(result.status == ErrorCode::EC_OK || result.status == ErrorCode::EC_PARTIAL_OK)
+        << "Error message: " << result.error_message;
+}
+
 // 测试存储删除功能
 TEST_F(SchedulePlanExecutorTest, TestStorageDelete) {
     // 创建 NFS 存储配置

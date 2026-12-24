@@ -187,6 +187,13 @@ public:
                                   DeleteLimits delete_limits = {});
     ~SchedulePlanExecutor();
     DeleteAdmission &Deletes() const { return *delete_admission_; }
+    // 删除准入的活跃复制围栏。副本复制就地改写源 location 的分片地址，因此源行内容在任务
+    // 活跃期间可变；按热视图快照授权的删除会把陈旧地址写回并覆盖已采纳的源。围栏在准入的
+    // 同一受锁比较前逐槽拒绝这些行。用 std::function 而非直接依赖 MigrationManager，避免
+    // executor -> migration 的头文件环（migration_manager.h 已包含本头）。
+    // 只在 CacheManager 装配期、Start 之前设置一次。
+    using ReplicaSwapFence = std::function<bool(const std::string &, int64_t, const std::string &)>;
+    void SetReplicaSwapFence(ReplicaSwapFence fence) { replica_swap_fence_ = std::move(fence); }
     ErrorCode SubmitTrimPage(RequestContext *context,
                              const CacheMetaDelRequest &page,
                              const std::shared_ptr<MetaIndexer> &indexer,
@@ -205,7 +212,8 @@ public:
                                                  const AsyncCopyOptions &options);
     ErrorCode RequestCancelAsyncCopy(const std::string &storage_name, const std::string &operation_id);
     AsyncDeleteSubmitResult SubmitAsync(const CacheMetaDelRequest &task);
-    AsyncDeleteSubmitResult SubmitAsync(const CacheLocationDelRequest &task);
+    AsyncDeleteSubmitResult SubmitAsync(const CacheLocationDelRequest &task,
+                                        ScheduleTaskClass admission_class = ScheduleTaskClass::kReclaim);
     AsyncDeleteSubmitResult SubmitAsync(const EventReportMetadataDelRequest &task);
 
     bool SubmitNonBlocking(const CacheMetaDelRequest &req, ScheduleTaskClass task_class = ScheduleTaskClass::kSystem);
@@ -232,6 +240,7 @@ private:
     const std::shared_ptr<DeleteAdmission> delete_admission_;
     std::shared_ptr<MetaIndexerManager> meta_manager_;
     std::shared_ptr<DataStorageManager> data_storage_manager_;
+    ReplicaSwapFence replica_swap_fence_;
     std::shared_ptr<MetricsRegistry> metrics_registry_;
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_;
@@ -292,7 +301,8 @@ private:
                             ScheduleTaskClass task_class);
     AsyncDeleteSubmitResult SubmitDeleteTaskAsync(std::chrono::microseconds delay,
                                                   std::function<LocationDelAdmissionResult()> prepare,
-                                                  std::shared_ptr<DeleteReservation> reservation = {});
+                                                  std::shared_ptr<DeleteReservation> reservation = {},
+                                                  ScheduleTaskClass admission_class = ScheduleTaskClass::kReclaim);
     std::future<PlanExecuteResult> SubmitMetaDelete(const CacheMetaDelRequest &task,
                                                     ScheduleTaskClass task_class,
                                                     std::shared_ptr<MetaIndexer> indexer);

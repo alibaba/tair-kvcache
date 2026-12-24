@@ -1792,46 +1792,303 @@ bool MigrationManager::RetireReplicaTombstone(MetaSearcher &meta_searcher,
     return false;
 }
 
-MigrationManager::ReplicaSwapVerdict MigrationManager::DiscriminateReplicaSwap(
-    const std::shared_ptr<MetaIndexer> &indexer, RequestContext *request_context, const CopyTaskContext &ctx) {
+namespace {
+// 源是否已持有全部新地址、且不再持有任何被放弃的旧地址。按 (name_id, uri) 精确比对。
+bool SourceHoldsAdoptedSpecs(const CacheLocation &source,
+                             const std::vector<LocationSpec> &adopted,
+                             const std::vector<LocationSpec> &abandoned) {
+    for (const auto &spec : adopted) {
+        bool found = false;
+        for (size_t i = 0; i < source.SpecCount(); ++i) {
+            if (source.SpecNameId(i) == spec.name_id() && source.SpecUriString(i) == spec.uri()) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    for (const auto &old : abandoned) {
+        for (size_t i = 0; i < source.SpecCount(); ++i) {
+            if (source.SpecNameId(i) == old.name_id() && source.SpecUriString(i) == old.uri()) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool TombstoneHoldsAbandonedSpecs(const CacheLocation &tombstone, const std::vector<LocationSpec> &abandoned) {
+    if (tombstone.status() != CLS_DELETING || tombstone.SpecCount() != abandoned.size()) {
+        return false;
+    }
+    for (const auto &old : abandoned) {
+        bool found = false;
+        for (size_t i = 0; i < tombstone.SpecCount(); ++i) {
+            if (tombstone.SpecNameId(i) == old.name_id() && tombstone.SpecUriString(i) == old.uri()) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace
+
+bool MigrationManager::ReplicaSwapProven(const std::shared_ptr<MetaIndexer> &indexer,
+                                         RequestContext *request_context,
+                                         const CopyTaskContext &ctx,
+                                         const MetaSearcher::AdoptReplicaResult &evidence,
+                                         bool &tombstone_present) {
+    tombstone_present = false;
+    // 证据必须与被搬名字一一对应。偏短的证据会让下面的逐项比对空过缺失的名字，
+    // 从而为一个不覆盖整个 block 的源出具证明。证明不依赖产出方的完整性。
+    if (evidence.adopted_specs.empty() || evidence.adopted_specs.size() != ctx.moved_specs.size()) {
+        return false;
+    }
+    // Sync 只等待已入队的写；它不能证明入队，但能确保已入队的写落地，随后的权威读回
+    // 才是正面证明。两行一次读回，避免看到撕裂对。
+    if (!indexer->Sync({ctx.block_key})) {
+        return false;
+    }
     CacheLocationMapVector maps;
     const auto read = indexer->GetLocationsFromPrimary(request_context, {ctx.block_key}, maps);
     if (read.ec != EC_OK || maps.empty()) {
-        return ReplicaSwapVerdict::kIndeterminate;
+        return false;
     }
     const auto &map = maps[0];
     const auto src_it = map.find(ctx.src_location_id);
     if (src_it == map.end() || !src_it->second || src_it->second->status() != CLS_SERVING ||
         src_it->second->create_time() != ctx.src_create_time) {
-        return ReplicaSwapVerdict::kIndeterminate;
+        return false;
     }
-    const CacheLocation &source = *src_it->second;
-    bool all_new = true;
-    bool all_old = true;
-    for (const auto &moved : ctx.moved_specs) {
-        bool found = false;
-        for (size_t i = 0; i < source.SpecCount(); ++i) {
-            if (source.SpecNameId(i) != moved.name_id()) {
-                continue;
-            }
-            found = true;
-            const bool is_old = source.SpecUriString(i) == moved.uri();
-            all_new &= !is_old;
-            all_old &= is_old;
-            break;
-        }
-        if (!found) {
-            return ReplicaSwapVerdict::kIndeterminate;
-        }
-    }
-    if (all_new) {
-        return ReplicaSwapVerdict::kLanded;
+    if (!SourceHoldsAdoptedSpecs(*src_it->second, evidence.adopted_specs, ctx.moved_specs)) {
+        return false;
     }
     const auto dst_it = map.find(ctx.dst_location_id);
-    if (all_old && dst_it != map.end() && dst_it->second && dst_it->second->status() == CLS_WRITING) {
-        return ReplicaSwapVerdict::kNotLanded;
+    if (dst_it == map.end() || !dst_it->second) {
+        return true; // tombstone 已退休
     }
-    return ReplicaSwapVerdict::kIndeterminate;
+    tombstone_present = true;
+    return TombstoneHoldsAbandonedSpecs(*dst_it->second, ctx.moved_specs);
+}
+
+bool MigrationManager::HotReplicaSwapConverged(const std::shared_ptr<MetaIndexer> &indexer,
+                                               RequestContext *request_context,
+                                               const CopyTaskContext &ctx,
+                                               const MetaSearcher::AdoptReplicaResult &evidence) {
+    if (evidence.adopted_specs.empty() || evidence.adopted_specs.size() != ctx.moved_specs.size()) {
+        return false;
+    }
+    CacheLocationMapVector maps;
+    const auto read = indexer->GetLocations(request_context, {ctx.block_key}, maps);
+    if (read.ec != EC_OK || maps.empty()) {
+        return false;
+    }
+    const auto &map = maps[0];
+    const auto src_it = map.find(ctx.src_location_id);
+    if (src_it == map.end() || !src_it->second || src_it->second->status() != CLS_SERVING ||
+        src_it->second->create_time() != ctx.src_create_time) {
+        return false;
+    }
+    if (!SourceHoldsAdoptedSpecs(*src_it->second, evidence.adopted_specs, ctx.moved_specs)) {
+        return false;
+    }
+    const auto dst_it = map.find(ctx.dst_location_id);
+    // 目标已退休（不在）或为 DELETING 都算收敛。仍为 WRITING 则具备 orphan 资格，
+    // 此时移除活跃围栏会让 reclaim 物理释放持久源正在引用的地址。
+    return dst_it == map.end() || !dst_it->second || dst_it->second->status() == CLS_DELETING;
+}
+
+bool MigrationManager::ResolveReplicaSwap(MetaSearcher &meta_searcher,
+                                          const std::shared_ptr<MetaIndexer> &indexer,
+                                          RequestContext *request_context,
+                                          const CopyTaskContext &ctx,
+                                          const MetaSearcher::AdoptReplicaResult &evidence) {
+    if (evidence.adopted_specs.empty() || evidence.adopted_specs.size() != ctx.moved_specs.size()) {
+        return false;
+    }
+    constexpr int kMaxConvergeAttempts = 3;
+    for (int attempt = 0; attempt <= kMaxConvergeAttempts; ++attempt) {
+        bool tombstone_present = false;
+        const bool proven = ReplicaSwapProven(indexer, request_context, ctx, evidence, tombstone_present);
+        const bool hot_converged = HotReplicaSwapConverged(indexer, request_context, ctx, evidence);
+        if (proven && hot_converged) {
+            if (!tombstone_present) {
+                return true; // 已退休，无需再删
+            }
+            return RetireReplicaTombstone(meta_searcher, indexer, request_context, ctx, evidence);
+        }
+        if (attempt == kMaxConvergeAttempts) {
+            break;
+        }
+        // 未收敛或未证明：按证据强制写出交换后的一对行。分类式重放只修「热落后」方向；
+        // 「热超前」方向下分类会判为 DONE 而空操作，永远修不好另一侧，故必须强制写入。
+        MetaSearcher::AdoptReplicaTask force;
+        force.src_location_id = ctx.src_location_id;
+        force.dst_location_id = ctx.dst_location_id;
+        force.src_create_time = ctx.src_create_time;
+        force.moved_specs = ctx.moved_specs;
+        force.force_swap = true;
+        force.replacement_specs = evidence.adopted_specs;
+        std::vector<MetaSearcher::AdoptReplicaResult> results;
+        meta_searcher.BatchAdoptReplicaSpecs(request_context, {ctx.block_key}, {force}, results);
+        // 写结果不确定时不中断：下一轮重新读回判别，可能已落地。
+    }
+    return false;
+}
+
+void MigrationManager::RetainUnresolvedReplicaLocked(const CopyTaskContext &ctx) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    auto inst_it = active_tasks_by_instance_.find(ctx.instance_id);
+    if (inst_it != active_tasks_by_instance_.end()) {
+        auto task_it = inst_it->second.find(ctx.block_key);
+        if (task_it != inst_it->second.end()) {
+            task_it->second.state = CopyTaskState::kUnresolvedReplica;
+            task_it->second.replica_swap_unresolved = true;
+            task_it->second.replica_evidence = ctx.replica_evidence;
+            task_it->second.next_resolve_attempt = deadline;
+            // 重新标记未解决即开启一轮新的收敛生命周期。
+            task_it->second.replica_resolve_in_flight = false;
+            task_it->second.replica_resolve_attempts = 0;
+            return;
+        }
+    }
+    CopyTaskContext retained = ctx;
+    retained.state = CopyTaskState::kUnresolvedReplica;
+    retained.replica_swap_unresolved = true;
+    retained.next_resolve_attempt = deadline;
+    InsertActiveTaskLocked(std::move(retained));
+}
+
+void MigrationManager::ScheduleUnresolvedReplicaResolution() {
+    if (schedule_plan_executor_ == nullptr) {
+        return;
+    }
+    // 收敛涉及 Sync 与持久读回，放在 monitor 线程会头阻塞复制完成回调；投递到 executor
+    // 的 system 类 worker，与目标清理走同一机制。
+    schedule_plan_executor_->SubmitTask(
+        ScheduleTaskClass::kSystem, [this]() { ProcessUnresolvedReplicaSwaps(); }, std::chrono::milliseconds(200));
+}
+
+void MigrationManager::ProcessUnresolvedReplicaSwaps() {
+    std::vector<CopyTaskContext> due;
+    {
+        std::lock_guard<std::mutex> lock(task_mutex_);
+        const auto now = std::chrono::steady_clock::now();
+        for (auto &instance_pair : active_tasks_by_instance_) {
+            for (auto &task_pair : instance_pair.second) {
+                CopyTaskContext &task = task_pair.second;
+                if (!task.replica_swap_unresolved || task.replica_resolve_in_flight ||
+                    task.next_resolve_attempt > now) {
+                    continue;
+                }
+                if (task.replica_resolve_attempts >= 5) {
+                    task.next_resolve_attempt = now + std::chrono::seconds(5);
+                } else {
+                    task.next_resolve_attempt = now + std::chrono::milliseconds(200);
+                }
+                ++task.replica_resolve_attempts;
+                task.replica_resolve_in_flight = true;
+                due.push_back(task);
+            }
+        }
+    }
+    bool any_left = false;
+    std::vector<CopyTaskContext> resolved_tasks;
+    for (const auto &ctx : due) {
+        auto indexer = GetIndexer(ctx.instance_id);
+        if (!indexer) {
+            // instance 已消失：围栏无对象可保护，直接收回。
+            std::lock_guard<std::mutex> lock(task_mutex_);
+            auto inst_it = active_tasks_by_instance_.find(ctx.instance_id);
+            if (inst_it != active_tasks_by_instance_.end()) {
+                auto task_it = inst_it->second.find(ctx.block_key);
+                if (task_it != inst_it->second.end() && task_it->second.replica_swap_unresolved &&
+                    task_it->second.src_location_id == ctx.src_location_id &&
+                    task_it->second.dst_location_id == ctx.dst_location_id) {
+                    RemoveActiveTaskLocked(ctx.instance_id, ctx.block_key);
+                }
+            }
+            continue;
+        }
+        MetaSearcher meta_searcher(indexer);
+        auto rc = std::make_shared<RequestContext>("replica_swap_resolve");
+        const bool resolved = ResolveReplicaSwap(meta_searcher, indexer, rc.get(), ctx, ctx.replica_evidence);
+        const bool hot_converged = HotReplicaSwapConverged(indexer, rc.get(), ctx, ctx.replica_evidence);
+        std::lock_guard<std::mutex> lock(task_mutex_);
+        auto inst_it = active_tasks_by_instance_.find(ctx.instance_id);
+        if (inst_it == active_tasks_by_instance_.end()) {
+            continue;
+        }
+        auto task_it = inst_it->second.find(ctx.block_key);
+        if (task_it == inst_it->second.end() || !task_it->second.replica_swap_unresolved) {
+            continue;
+        }
+        // 同一 (instance, block) 可能已被放弃并重新准入了另一次复制。身份不符即不动它。
+        if (task_it->second.src_location_id != ctx.src_location_id ||
+            task_it->second.dst_location_id != ctx.dst_location_id) {
+            continue;
+        }
+        if (resolved || hot_converged) {
+            // 完全解决，或至少热视图已收敛（目标不再具 orphan 资格）：移除围栏。
+            // 未获持久证明时 tombstone 与粘性标记保留，属已文档化的残留。
+            RemoveActiveTaskLocked(ctx.instance_id, ctx.block_key);
+            if (resolved) {
+                resolved_tasks.push_back(ctx);
+            }
+        } else {
+            task_it->second.replica_resolve_in_flight = false;
+        }
+    }
+    for (const auto &ctx : resolved_tasks) {
+        NotifyReplicaMarkRelease(ctx);
+    }
+    {
+        std::lock_guard<std::mutex> lock(task_mutex_);
+        for (const auto &instance_pair : active_tasks_by_instance_) {
+            for (const auto &task_pair : instance_pair.second) {
+                if (task_pair.second.replica_swap_unresolved) {
+                    any_left = true;
+                }
+            }
+        }
+    }
+    if (any_left) {
+        ScheduleUnresolvedReplicaResolution();
+    }
+}
+
+void MigrationManager::AbandonUnresolvedReplicaSwaps(const std::string &instance_id) {
+    std::vector<CopyTaskContext> abandoned;
+    {
+        std::lock_guard<std::mutex> lock(task_mutex_);
+        auto inst_it = active_tasks_by_instance_.find(instance_id);
+        if (inst_it == active_tasks_by_instance_.end()) {
+            return;
+        }
+        for (const auto &task_pair : inst_it->second) {
+            if (task_pair.second.replica_swap_unresolved) {
+                abandoned.push_back(task_pair.second);
+            }
+        }
+        for (const auto &ctx : abandoned) {
+            RemoveActiveTaskLocked(instance_id, ctx.block_key);
+        }
+    }
+    for (const auto &ctx : abandoned) {
+        LogReplicationAudit(
+            "replica_swap_abandoned", ctx.instance_id, ctx.block_key, "", [&](ReplicationAuditWriter &writer) {
+                AuditString(writer, "src_location_id", ctx.src_location_id);
+                AuditString(writer, "tombstone_location_id", ctx.dst_location_id);
+                writer.Key("tombstone_bytes");
+                writer.Uint64(ctx.replica_evidence.tombstone_bytes);
+            });
+    }
 }
 
 void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
@@ -1839,8 +2096,10 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
     bool publication_unconfirmed = false;
     bool replica_adopted = false;
     bool replica_retired = false;
-    bool replica_ambiguous = false;
-    bool replica_adopt_confirmed = false;
+    bool replica_resolved = false;
+    bool replica_hot_converged = false;
+    bool replica_fence_retained = false;
+    MetaSearcher::AdoptReplicaResult replica_evidence;
     auto indexer = GetIndexer(ctx.instance_id);
     if (indexer) {
         MetaSearcher meta_searcher(indexer);
@@ -1857,61 +2116,24 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
             std::vector<MetaSearcher::AdoptReplicaResult> results;
             meta_searcher.BatchAdoptReplicaSpecs(rc.get(), {ctx.block_key}, {adopt_task}, results);
             if (results.size() == 1) {
-                auto adopt = results[0];
-                bool adopt_confirmed = adopt.ec == EC_OK;
-                if (adopt_confirmed) {
+                const auto adopt = results[0];
+                replica_evidence = adopt;
+                // 写被受理（EC_OK），或写过而结果不确定：两种情形都不授权物理清理目标。
+                // 默认路由下主写异步返回 EC_OK 即入队、热镜像立即生效、flush 可能稍后失败，
+                // 因此分歧方向是「热超前、持久落后」。仅凭持久视图判「未落地」就清理，会
+                // 释放热源已放弃、而持久源仍引用的旧地址。不确定的情形一律走收敛写入。
+                const bool write_uncertain =
+                    adopt.modifier_applied &&
+                    (adopt.ec == EC_TIMEOUT || adopt.ec == EC_ERROR || adopt.ec == EC_IO_ERROR);
+                if (adopt.ec == EC_OK || write_uncertain) {
                     replica_adopted = true;
-                } else if (adopt.modifier_applied &&
-                           (adopt.ec == EC_TIMEOUT || adopt.ec == EC_ERROR || adopt.ec == EC_IO_ERROR)) {
-                    // 写结果不确定：交换可能已落地。按权威视图判别，绝不直接走物理清理——
-                    // 那会释放持久源已引用的活 GA。判不出来就按发布未确认收尾，不清理。
-                    const auto verdict = DiscriminateReplicaSwap(indexer, rc.get(), ctx);
-                    if (verdict == ReplicaSwapVerdict::kLanded) {
-                        replica_adopted = true;
-                        // 交换已落地，但热镜像可能落后于持久视图：cached 模式下主写失败时
-                        // 镜像被跳过，热视图仍是交换前的一对行。若不收敛，退休会因状态 fence
-                        // 读到 WRITING 而失败，且 reclaim 的 orphan-WRITING 淘汰与 prune 都会
-                        // 按陈旧热行授权 CAS 与物理释放，伤及持久源已引用的活 GA。
-                        // 重放采纳即可收敛：热视图仍是交换前状态时分类为 PENDING，重写同一对
-                        // 交换后的行（对持久视图幂等）；已收敛时分类为 DONE，MA_SKIP 不写。
-                        // 只有「真正写过且返回 EC_OK」才算确认：MA_SKIP 也返回 EC_OK，若把它
-                        // 当确认，就会在 memory_primary 下把「热视图已交换、持久备份被丢弃」
-                        // 洗成已确认，进而退休 tombstone，使新 GA 无任何持久行引用。
-                        constexpr int kMaxReconcileAttempts = 2;
-                        for (int attempt = 0; attempt < kMaxReconcileAttempts && !adopt_confirmed; ++attempt) {
-                            std::vector<MetaSearcher::AdoptReplicaResult> reconcile_results;
-                            meta_searcher.BatchAdoptReplicaSpecs(
-                                rc.get(), {ctx.block_key}, {adopt_task}, reconcile_results);
-                            if (reconcile_results.size() == 1) {
-                                auto &replayed = reconcile_results[0];
-                                // 重放若在早期 fence 失败，其证据字段为空。交换已由权威读取
-                                // 证明落地，故保留首次采纳的证据供审计与补偿扣减使用。
-                                if (replayed.tombstone_type == DataStorageType::DATA_STORAGE_TYPE_UNKNOWN) {
-                                    replayed.tombstone_type = adopt.tombstone_type;
-                                    replayed.tombstone_bytes = adopt.tombstone_bytes;
-                                }
-                                if (replayed.adopted_specs.empty()) {
-                                    replayed.adopted_specs = adopt.adopted_specs;
-                                }
-                                adopt = std::move(replayed);
-                                adopt_confirmed = adopt.ec == EC_OK && adopt.rewritten_spec_count > 0;
-                            }
-                        }
-                        if (!adopt_confirmed) {
-                            publication_unconfirmed = true;
-                        }
-                    } else if (verdict == ReplicaSwapVerdict::kIndeterminate) {
-                        replica_ambiguous = true;
-                    }
-                }
-                if (replica_adopted) {
-                    // 只有在采纳写被确认（EC_OK）且 flush 成功后才退休。Sync 只等待已入队的写，
-                    // 不能证明备份曾入队；memory_primary 且 force_deleting_async_enqueue=false 时
-                    // HSET 可能被丢弃而 HDEL 落地，那会让新 GA 无人引用。未确认即保留 tombstone。
-                    if (adopt_confirmed && indexer->Sync({ctx.block_key})) {
-                        replica_retired = RetireReplicaTombstone(meta_searcher, indexer, rc.get(), ctx, adopt);
-                    } else {
-                        publication_unconfirmed = true;
+                    // 退休前必须取得权威读回证明，且热视图已收敛。两者缺一即保留 tombstone、
+                    // 保留活跃围栏与粘性去重标记，交由后台收敛工作继续推进。
+                    replica_resolved = ResolveReplicaSwap(meta_searcher, indexer, rc.get(), ctx, adopt);
+                    replica_hot_converged = HotReplicaSwapConverged(indexer, rc.get(), ctx, adopt);
+                    replica_retired = replica_resolved;
+                    publication_unconfirmed = !replica_resolved;
+                    if (!replica_resolved) {
                         LogReplicationAudit(
                             "replica_target_retire_pending",
                             ctx.instance_id,
@@ -1922,8 +2144,9 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
                                 AuditString(writer, "tombstone_location_id", ctx.dst_location_id);
                                 writer.Key("tombstone_bytes");
                                 writer.Uint64(adopt.tombstone_bytes);
-                                AuditString(
-                                    writer, "reason", adopt_confirmed ? "adopt_sync_unconfirmed" : "adopt_unconfirmed");
+                                AuditString(writer, "reason", "replica_swap_unresolved");
+                                writer.Key("hot_converged");
+                                writer.Bool(replica_hot_converged);
                             });
                     }
                     LogReplicationAudit("replica_specs_adopted",
@@ -1947,7 +2170,6 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
                                             AuditSpecs(writer, "adopted_specs", adopt.adopted_specs);
                                             AuditSpecs(writer, "abandoned_specs", ctx.moved_specs);
                                         });
-                    replica_adopt_confirmed = adopt_confirmed;
                 }
             }
         } else {
@@ -1962,16 +2184,11 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
     }
     // 交换或提升已落地，即元数据已生效；后续 Sync 只影响持久备份的确认。
     const bool effective = promoted || replica_adopted;
-    if (replica_adopted && replica_adopt_confirmed) {
-        // 源已换入新地址、不再引用排空节点：释放去重键，让同一窗口内第二批排空能产生任务。
-        // 必须门控在「已确认」上：仅持久视图落地而热服务视图仍指向排空节点时释放，会让
-        // 每次读都重新准入同一源的任务，每轮又留下一个无人清扫的 tombstone。保持粘性是
-        // 安全方向——抑制重入队，直到热视图收敛或切主重新加载持久视图。
+    if (replica_adopted && replica_resolved) {
+        // 源已换入新地址、不再引用排空节点，且权威视图已证明、tombstone 已退休：释放去重键，
+        // 让同一窗口内第二批排空能产生任务。门控在「完全解决」上而非仅「写被受理」：Sync 成功
+        // 与权威读回证明缺一即保持粘性，抑制重入队，直到后台收敛完成或切主重新加载持久视图。
         NotifyReplicaMarkRelease(ctx);
-    }
-    if (replica_ambiguous) {
-        // 判别不出交换是否落地：既不能记成功，也绝不能物理清理目标。
-        publication_unconfirmed = true;
     }
     // 副本路径已在退休前 Sync 过，这里只补普通迁移路径的发布确认。
     if (!replica_adopted && (effective || publication_unconfirmed) && !indexer->Sync({ctx.block_key})) {
@@ -2015,10 +2232,21 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
 
     ReleaseAsyncCopyCredit(ctx);
 
-    // 最后移除活跃任务。
+    // 最后移除活跃任务。热视图未收敛时不移除：该 entry 是 tombstone 的活跃围栏，
+    // 移除会让 reclaim 与 GC 按 orphan-WRITING 资格物理释放持久源仍引用的旧地址。
     {
         std::lock_guard<std::mutex> lock(task_mutex_);
-        RemoveActiveTaskLocked(ctx.instance_id, ctx.block_key);
+        if (replica_adopted && !replica_hot_converged) {
+            CopyTaskContext retained = ctx;
+            retained.replica_evidence = replica_evidence;
+            RetainUnresolvedReplicaLocked(retained);
+            replica_fence_retained = true;
+        } else {
+            RemoveActiveTaskLocked(ctx.instance_id, ctx.block_key);
+        }
+    }
+    if (replica_fence_retained) {
+        ScheduleUnresolvedReplicaResolution();
     }
     stat_copy_completed_.fetch_add(1, std::memory_order_relaxed);
     const int64_t duration_ms =
@@ -2786,8 +3014,11 @@ MigrationManager::ClaimResult MigrationManager::ClaimForCompletionLocked(const s
         out_ctx = task; // 交由 CompleteCancelledTask 收尾（删 WRITING 目标、不 promote）
         return ClaimResult::kWasCancelling;
     }
-    if (task.state == CopyTaskState::kCompleting) {
-        return ClaimResult::kBusyCompleting; // 防御：完成路径仅单一 monitor 线程，正常不会重入
+    if (task.state == CopyTaskState::kCompleting || task.state == CopyTaskState::kUnresolvedReplica) {
+        // kCompleting：完成路径仅单一 monitor 线程，正常不会重入。
+        // kUnresolvedReplica：本条目已是收敛围栏而非在途拷贝，重入会重复结算指标；
+        // 收敛只由 ProcessUnresolvedReplicaSwaps 推进。
+        return ClaimResult::kBusyCompleting;
     }
     task.state = CopyTaskState::kCompleting; // 认领：此后并发 Cancel 走 busy 分支
     out_ctx = task;
@@ -2811,6 +3042,12 @@ MigrationManager::CancelResult MigrationManager::MarkCancellingLocked(const std:
     }
     if (task.state == CopyTaskState::kCompleting) {
         return CancelResult::kBusyCompleting; // 完成中，取消太晚
+    }
+    if (task.state == CopyTaskState::kUnresolvedReplica) {
+        // 交换尚未在两个视图收敛：此 entry 是保护 tombstone 不被 orphan-WRITING 淘汰的
+        // 活跃围栏，不是可取消的在途拷贝。落到下面的默认分支会把它标成 kCancelling，
+        // 随后由取消收尾物理删除目标，释放持久源仍引用的旧地址。
+        return CancelResult::kBusyCompleting;
     }
     if (task.state == CopyTaskState::kPrepareCancelling || task.state == CopyTaskState::kCancelling) {
         return CancelResult::kAlreadyCancelling; // 幂等
@@ -2849,6 +3086,25 @@ bool MigrationManager::HasActiveCopyTargetLocation(const std::string &instance_i
         return true;
     }
     return task.dst_location_id == location_id;
+}
+
+bool MigrationManager::HasActiveCopySourceLocation(const std::string &instance_id,
+                                                   int64_t block_key,
+                                                   const std::string &location_id) const {
+    if (location_id.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(task_mutex_);
+    auto instance_iter = active_tasks_by_instance_.find(instance_id);
+    if (instance_iter == active_tasks_by_instance_.end()) {
+        return false;
+    }
+    auto task_iter = instance_iter->second.find(block_key);
+    if (task_iter == instance_iter->second.end()) {
+        return false;
+    }
+    // 不按状态过滤：表内条目一律处于活跃态（含 kUnresolvedReplica 收敛围栏）。
+    return task_iter->second.src_location_id == location_id;
 }
 
 size_t MigrationManager::ActiveTaskCountUnsafe() const {
@@ -2922,6 +3178,20 @@ std::vector<int64_t> MigrationManager::GetActiveBlockKeysForInstance(const std::
         keys.push_back(entry.first);
     }
     return keys;
+}
+
+bool MigrationManager::HasDrainableCopyTask(const std::string &instance_id) const {
+    std::lock_guard<std::mutex> lock(task_mutex_);
+    auto instance_iter = active_tasks_by_instance_.find(instance_id);
+    if (instance_iter == active_tasks_by_instance_.end()) {
+        return false;
+    }
+    for (const auto &entry : instance_iter->second) {
+        if (!entry.second.replica_swap_unresolved) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void MigrationManager::BeginDrainingInstance(const std::string &instance_id) {

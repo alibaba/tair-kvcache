@@ -1781,6 +1781,12 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
             const bool is_orphaned_writing =
                 loc.status() == CacheLocationStatus::CLS_WRITING && write_location_manager_ != nullptr &&
                 !write_location_manager_->HasLocationId(loc.id()) && !is_active_copy_target;
+            // 副本复制就地改写源的分片地址：任务活跃期间源行的热快照不足以授权删除。
+            // 这里只是选择期过滤，准入侧的围栏才是正确性保证。
+            if (loc.status() == CacheLocationStatus::CLS_SERVING && migration_manager_ != nullptr &&
+                migration_manager_->HasActiveCopySourceLocation(ins_id, block_key, loc.id())) {
+                continue;
+            }
             if (loc.status() == CacheLocationStatus::CLS_SERVING || is_orphaned_writing) {
                 bool selected_by_water_level = false;
                 if (in_storage_type_eviction_zone) {
