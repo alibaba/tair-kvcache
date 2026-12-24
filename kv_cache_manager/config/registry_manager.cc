@@ -664,6 +664,9 @@ size_t RegistryManager::RecoverStorageUnsafe(RetiredStorages &retired) {
         KVCM_LOG_WARN("load registry storage backend failed, will retry later");
         return 1;
     }
+    // Reserve for the whole pass before exporting any reference, so the hand-off cannot
+    // allocate while mutex_ is held. A throw here leaves nothing owned.
+    retired.reserve(retired.size() + value_map.size());
     for (const auto &[id, val] : value_map) {
         StorageConfig storage_config;
         if (!storage_config.FromJsonString(val)) {

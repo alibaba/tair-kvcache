@@ -126,7 +126,9 @@ ErrorCode DataStorageManager::RegisterStorage(RequestContext *request_context,
     // here, and its destructor can block forever in third-party teardown.
     RetiredStorages local_retired;
     RetiredStorages &sink = retired != nullptr ? *retired : local_retired;
-    std::shared_ptr<DataStorageBackend> storage_backend;
+    // Reserve before taking ownership of anything. A throw here leaves nothing to
+    // destroy, and the hand-off below then cannot allocate while a lock is held.
+    sink.reserve(sink.size() + 1);
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     const std::string &trace_id = request_context->trace_id();
     {
@@ -138,29 +140,31 @@ ErrorCode DataStorageManager::RegisterStorage(RequestContext *request_context,
     }
     // DoOpen initializes third-party SDKs, starts thread pools and performs network
     // I/O, and on failure destroys those objects again. None of it may run under
-    // rw_lock_, which every business reader takes shared.
-    storage_backend = CreateStorageBackend(storage_config.type());
-    if (storage_backend == nullptr) {
+    // rw_lock_, which every business reader takes shared. The backend sits in the sink
+    // from creation onward, so a throwing Open leaves it there too.
+    sink.push_back(CreateStorageBackend(storage_config.type()));
+    if (sink.back() == nullptr) {
+        sink.pop_back();
         KVCM_LOG_WARN("RegisterStorage failed, name: %s, type: %d, create storage backend failed",
                       name.c_str(),
                       static_cast<uint8_t>(storage_config.type()));
         return EC_ERROR;
     }
-    const auto ec = storage_backend->Open(storage_config, trace_id);
+    const auto ec = sink.back()->Open(storage_config, trace_id);
     if (ec != EC_OK) {
         KVCM_LOG_WARN("RegisterStorage failed, name: %s, type: %d, open storage backend failed with error code: %d",
                       name.c_str(),
                       static_cast<uint8_t>(storage_config.type()),
                       ec);
-        sink.push_back(std::move(storage_backend));
         return ec;
     }
     {
         std::unique_lock<std::shared_mutex> lock(rw_lock_);
         // lifecycle_mutex_ excludes every other Register/UnRegister/DoCleanup, so the
         // slot checked above is still free.
-        storage_map_[name] = std::move(storage_backend);
+        storage_map_[name] = std::move(sink.back());
     }
+    sink.pop_back();
     KVCM_LOG_INFO("RegisterStorage success, name: %s", name.c_str());
     return EC_OK;
 }
@@ -183,6 +187,9 @@ ErrorCode DataStorageManager::UnRegisterStorage(const std::string &name, Retired
             KVCM_LOG_WARN("UnRegisterStorage failed, name: %s not exist", name.c_str());
             return EC_NOENT;
         }
+        // Reserve before detaching the reference. A throw here leaves the map intact
+        // and nothing owned, so the hand-off below cannot allocate under any lock.
+        sink.reserve(sink.size() + 1);
         retiring = iter->second;
         const auto ec = retiring->Close();
         if (ec != EC_OK) {
@@ -214,6 +221,9 @@ ErrorCode DataStorageManager::DoCleanup(RetiredStorages *retired) {
 
     {
         std::unique_lock<std::shared_mutex> lock(rw_lock_);
+        // Reserve before the swap. A throw here leaves the map intact and the retiring
+        // container empty, so no backend is destroyed while an outer lock is held.
+        sink.reserve(sink.size() + storage_map_.size());
         retiring.swap(storage_map_);
         // clean all storage in DataStorageManager
         for (const auto &pair : retiring) {

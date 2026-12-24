@@ -151,6 +151,9 @@ void LocalMetricsReporter::ReportInterval() {
         }
 
         const auto storage_names = data_storage_manager->GetAllStorageNames();
+        // Reserve before exporting any reference, so the hand-off cannot allocate while
+        // the lifecycle lock is held. A throw here leaves nothing owned.
+        retired_backends.reserve(storage_names.size());
         for (const auto &unique_name : storage_names) {
             auto storage_backend = data_storage_manager->GetDataStorageBackend(unique_name);
             if (storage_backend == nullptr) {
