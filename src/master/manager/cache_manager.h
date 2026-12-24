@@ -289,6 +289,7 @@ public:
                         std::int32_t end_ts = -1) const noexcept;
 
     void PauseReclaimer();
+    void WaitReclaimerIdle();
     void ResumeReclaimer();
     ErrorCode StartCacheGarbageCollector();
     void RequestStopCacheGarbageCollector();

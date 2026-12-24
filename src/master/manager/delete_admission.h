@@ -118,8 +118,10 @@ public:
                    DeleteBlockReason *reason = nullptr,
                    bool *fits_alone = nullptr);
     uint64_t RemainingRequests(DeleteSource source, bool adaptive = true) const;
-    std::shared_ptr<DeleteReservation>
-    TryReserve(DeleteSource source, const DeleteDemand &demand, DeleteBlockReason *reason = nullptr);
+    std::shared_ptr<DeleteReservation> TryReserve(DeleteSource source,
+                                                  const DeleteDemand &demand,
+                                                  DeleteBlockReason *reason = nullptr,
+                                                  std::optional<uint64_t> expected_generation = std::nullopt);
     // Select by the empty-window size, then wait for that entire prefix. A transient
     // shortage never fragments a page. Waiting takes place on the Trim caller.
     enum class TrimResult {

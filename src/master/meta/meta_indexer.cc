@@ -2406,6 +2406,10 @@ ErrorCode MetaIndexer::SampleReclaimKeys(RequestContext *request_context,
     return ec;
 }
 
+bool MetaIndexer::SupportsParallelReclaimSampling() const noexcept {
+    return !backend_manager_ || backend_manager_->SupportsParallelReclaimSampling();
+}
+
 bool MetaIndexer::PreferSingleTaskReclaimSampling() const noexcept {
     return backend_manager_ && backend_manager_->PreferSingleTaskReclaimSampling();
 }
@@ -2417,13 +2421,14 @@ size_t MetaIndexer::TouchKeysForMaintenance(const KeyVector &keys) const noexcep
 ErrorCode MetaIndexer::SampleReclaimCandidates(RequestContext *request_context,
                                                const int64_t count,
                                                ReclaimCandidateVector &out_candidates,
-                                               bool require_read_success) const noexcept {
+                                               bool require_read_success,
+                                               ReclaimShardPartition partition) const noexcept {
     out_candidates.clear();
     if (count > 0) {
         out_candidates.reserve(static_cast<size_t>(count));
     }
-    const ErrorCode ec =
-        backend_manager_->SampleReclaimCandidates(request_context, count, out_candidates, require_read_success);
+    const ErrorCode ec = backend_manager_->SampleReclaimCandidates(
+        request_context, count, out_candidates, require_read_success, partition);
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("instance[%s] meta indexer sample reclaim candidates failed, count[%lu] candidate size[%lu]",
                        instance_id_.c_str(),

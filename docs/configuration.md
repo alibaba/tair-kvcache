@@ -36,6 +36,15 @@ redis://[auth_token@]host:port/?db=<non-negative-integer>[&param=value...]
 
 ## KVCacheManager Server Config
 
+### 后台回收并行度
+
+| 配置 | 默认值 | 说明 |
+|---|---|---|
+| `kvcm.cache_reclaimer.cron_thread_count` | 4 | 跨 Group 驱动线程数，范围 1–32。同一 Group 每次只运行一轮。 |
+| `kvcm.cache_reclaimer.max_slices_per_group` | 4 | 单个 Local 实例的采样分区和组内初筛并行上限，范围 1–64。按可用 worker 数限制后向下取 2 的幂。 |
+
+重启生效。两项均设为 1 时，组间调度和初筛串行，采样仍使用 worker 池。详见[并行回收设计](design/cache_reclaimer_parallel.md)。
+
 ### Registry 首次初始化与升级
 
 `kvcm.startup_config` 只用于首次创建 Registry。未指定文件时使用内置示例。新库先校验配置、打开新存储并检查配额，再持久化待完成的配置、写入存储和实例组、标记完成。预检失败时可修正文件重试。待完成状态下，新主只使用持久化的配置，核对已有项并补齐缺失项，遇到同名不同内容拒绝晋升。完成后修改启动文件不会改变集群。请用 Admin 更新。即使删空也会保持为空。

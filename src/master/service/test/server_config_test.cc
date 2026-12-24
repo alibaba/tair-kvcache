@@ -717,6 +717,26 @@ TEST_F(ServerConfigTest, MetricsPrefixUsesEnvironmentPrecedence) {
     }
 }
 
+TEST_F(ServerConfigTest, TestReclaimParallelism) {
+    ServerConfig defaults;
+    ASSERT_TRUE(defaults.Parse("", {}));
+    EXPECT_EQ(4u, defaults.GetCacheReclaimerCronThreadCount());
+    EXPECT_EQ(4u, defaults.GetCacheReclaimerMaxSlicesPerGroup());
+    ServerConfig configured;
+    ASSERT_TRUE(configured.Parse(
+        "", {{"kvcm.cache_reclaimer.cron_thread_count", "1"}, {"kvcm.cache_reclaimer.max_slices_per_group", "6"}}));
+    EXPECT_EQ(1u, configured.GetCacheReclaimerCronThreadCount());
+    EXPECT_EQ(6u, configured.GetCacheReclaimerMaxSlicesPerGroup());
+    for (const auto &key : {"kvcm.cache_reclaimer.cron_thread_count", "kvcm.cache_reclaimer.max_slices_per_group"}) {
+        for (const auto &value : {"0", "-1", "1.5", "65", "2x", "18446744073709551616"}) {
+            ServerConfig invalid;
+            EXPECT_FALSE(invalid.Parse("", {{key, value}}));
+        }
+    }
+    ServerConfig invalid;
+    EXPECT_FALSE(invalid.Parse("", {{"kvcm.cache_reclaimer.cron_thread_count", "33"}}));
+}
+
 TEST_F(ServerConfigTest, TestGroupLruLimits) {
     ServerConfig defaults;
     ASSERT_TRUE(defaults.Parse("", {}));

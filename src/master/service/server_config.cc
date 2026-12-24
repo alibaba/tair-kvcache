@@ -342,6 +342,18 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->cache_reclaimer_idle_interval_ms_ = std::stol(value);
          return true;
      }},
+    {"kvcm.cache_reclaimer.cron_thread_count",
+     [](const std::string &value, ServerConfig *config) {
+         auto &count = config->cache_reclaimer_cron_thread_count_;
+         return value.find_first_not_of("0123456789") == std::string::npos &&
+                ParseUint32Setting(value, count) && count > 0 && count <= 32;
+     }},
+    {"kvcm.cache_reclaimer.max_slices_per_group",
+     [](const std::string &value, ServerConfig *config) {
+         auto &count = config->cache_reclaimer_max_slices_per_group_;
+         return value.find_first_not_of("0123456789") == std::string::npos &&
+                ParseUint32Setting(value, count) && count > 0 && count <= 64;
+     }},
     {"kvcm.cache_reclaimer.worker_size",
      [](const std::string &value, ServerConfig *config) {
          config->cache_reclaimer_worker_size_ = std::stol(value);
@@ -665,6 +677,8 @@ void ServerConfig::UpdateDefaultConfig() {
     cache_reclaimer_del_batch_size_ = 1000;
     cache_reclaimer_idle_interval_ms_ = 100;
     cache_reclaimer_worker_size_ = 16;
+    cache_reclaimer_cron_thread_count_ = 4;
+    cache_reclaimer_max_slices_per_group_ = 4;
     free_busy_initial_backoff_ms_ = 50;
     free_busy_max_backoff_ms_ = DeleteLimits::kDefaultMaxBackoffMs;
     free_busy_retry_memory_limit_bytes_ = DeleteLimits::kDefaultRetryMemoryLimitBytes;

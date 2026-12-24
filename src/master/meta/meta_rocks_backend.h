@@ -92,6 +92,8 @@ public:
                                           MaintenanceScanBatch &out) noexcept override;
     ErrorCode RandomSample(RequestContext *request_context, int64_t count, KeyVector &out_keys) noexcept override;
     ErrorCode SampleReclaimKeys(RequestContext *request_context, int64_t count, KeyVector &out_keys) noexcept override;
+    // Reservoir sampling scans the entire database once per call.
+    bool SupportsParallelReclaimSampling() const noexcept override { return false; }
     ErrorCode SampleReclaimCandidates(RequestContext *request_context,
                                       int64_t count,
                                       ReclaimCandidateVector &out_candidates,

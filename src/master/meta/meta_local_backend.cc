@@ -84,6 +84,7 @@ std::vector<std::pair<int64_t, uint32_t>>
 SelectColdestShards(const std::atomic<int64_t> *shard_oldest_access_time,
                     size_t num_shards,
                     size_t limit,
+                    ReclaimShardPartition partition,
                     const std::vector<uint32_t> *sorted_skip_shards = nullptr) {
     if (limit == 0 || num_shards == 0) {
         return {};
@@ -93,7 +94,7 @@ SelectColdestShards(const std::atomic<int64_t> *shard_oldest_access_time,
     int64_t cutoff = INT64_MAX;
     size_t skip_idx = 0;
     const size_t skip_size = sorted_skip_shards ? sorted_skip_shards->size() : 0;
-    for (uint32_t s = 0; s < num_shards; ++s) {
+    for (size_t s = partition.index; s < num_shards; s += partition.count) {
         if (skip_idx < skip_size && (*sorted_skip_shards)[skip_idx] == s) {
             ++skip_idx;
             continue;
@@ -152,15 +153,18 @@ ErrorCode VisitColdestShards(const std::atomic<int64_t> *shard_oldest_access_tim
                              size_t num_shards,
                              size_t sample_times,
                              int64_t count,
-                             VisitShardFn &&visit_shard) {
-    const size_t num_rounds = std::min({sample_times, num_shards, static_cast<size_t>(count)});
+                             VisitShardFn &&visit_shard,
+                             ReclaimShardPartition partition = {}) {
+    const size_t owned = (num_shards + partition.count - 1 - partition.index) / partition.count;
+    sample_times = (sample_times + partition.count - 1) / partition.count;
+    const size_t num_rounds = std::min({sample_times, owned, static_cast<size_t>(count)});
     if (num_rounds == 0) {
         return EC_OK;
     }
     const int64_t per_round_count = (count + static_cast<int64_t>(num_rounds) - 1) / static_cast<int64_t>(num_rounds);
-    const size_t initial_limit = std::min(num_shards, num_rounds + kColdShardSelectionBuffer);
+    const size_t initial_limit = std::min(owned, num_rounds + kColdShardSelectionBuffer);
 
-    const auto top_shards = SelectColdestShards(shard_oldest_access_time, num_shards, initial_limit);
+    const auto top_shards = SelectColdestShards(shard_oldest_access_time, num_shards, initial_limit, partition);
     if (top_shards.empty()) {
         return EC_OK;
     }
@@ -170,7 +174,7 @@ ErrorCode VisitColdestShards(const std::atomic<int64_t> *shard_oldest_access_tim
         return ec;
     }
 
-    if (remaining > 0 && top_shards.size() == initial_limit && initial_limit < num_shards) {
+    if (remaining > 0 && top_shards.size() == initial_limit && initial_limit < owned) {
         std::vector<uint32_t> skipped_shards;
         skipped_shards.reserve(top_shards.size());
         for (const auto &entry : top_shards) {
@@ -178,11 +182,11 @@ ErrorCode VisitColdestShards(const std::atomic<int64_t> *shard_oldest_access_tim
         }
         std::sort(skipped_shards.begin(), skipped_shards.end());
 
-        const size_t remaining_shards = num_shards - skipped_shards.size();
+        const size_t remaining_shards = owned - skipped_shards.size();
         const size_t fallback_limit =
             std::min(remaining_shards, static_cast<size_t>(remaining) + kColdShardSelectionBuffer);
         const auto extra_shards =
-            SelectColdestShards(shard_oldest_access_time, num_shards, fallback_limit, &skipped_shards);
+            SelectColdestShards(shard_oldest_access_time, num_shards, fallback_limit, partition, &skipped_shards);
         return VisitShardList(extra_shards, per_round_count, remaining, visit_shard);
     }
     return EC_OK;
@@ -1969,10 +1973,18 @@ ErrorCode MetaLocalBackend::SampleReclaimKeys(RequestContext * /*request_context
                               });
 }
 
-ErrorCode MetaLocalBackend::SampleReclaimCandidates(RequestContext * /*request_context*/,
+ErrorCode MetaLocalBackend::SampleReclaimCandidates(RequestContext *context,
                                                     const int64_t count,
                                                     ReclaimCandidateVector &out_candidates,
                                                     bool require_read_success) noexcept {
+    return SampleReclaimPartition(context, count, out_candidates, require_read_success, {});
+}
+
+ErrorCode MetaLocalBackend::SampleReclaimPartition(RequestContext *,
+                                                   int64_t count,
+                                                   ReclaimCandidateVector &out_candidates,
+                                                   bool require_read_success,
+                                                   ReclaimShardPartition partition) noexcept {
     out_candidates.clear();
     if (!cache_) {
         KVCM_LOG_ERROR("local backend not inited");
@@ -1992,7 +2004,8 @@ ErrorCode MetaLocalBackend::SampleReclaimCandidates(RequestContext * /*request_c
         count,
         [this, &out_candidates, require_read_success](uint32_t shard_id, size_t batch, size_t &visited) -> ErrorCode {
             return CollectOldestCandidatesFromShard(shard_id, batch, require_read_success, out_candidates, visited);
-        });
+        },
+        partition);
     if (ec != EC_OK) {
         out_candidates.clear();
     }

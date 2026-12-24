@@ -55,15 +55,6 @@
 #include "src/master/meta/meta_indexer_manager.h"
 #include "src/master/metrics/metrics_registry.h"
 
-namespace {
-
-struct KeySamplingResult {
-    kv_cache_manager::ErrorCode ec;
-    std::shared_ptr<kv_cache_manager::ReclaimCandidateVector> candidates;
-};
-
-} // namespace
-
 namespace kv_cache_manager {
 
 #define LOG_WITH_TRACE(LEVEL, format, args...)                                                                         \
@@ -198,9 +189,8 @@ const std::string CacheReclaimer::kTraceIDPrefix{"cache_reclaimer_internal_trace
 
 inline std::string CacheReclaimer::GenTraceID() {
     // generate a random 64-bit unsigned integer
-    static std::random_device rd;
-    static std::mt19937_64 rng(rd());
-    static std::uniform_int_distribution<std::uint64_t> dis;
+    thread_local std::mt19937_64 rng(std::random_device{}());
+    std::uniform_int_distribution<std::uint64_t> dis;
 
     const std::uint64_t rand_val = dis(rng);
 
@@ -289,15 +279,22 @@ std::uint64_t CacheReclaimer::GetPredictedDeletedKeys(const std::string &instanc
     return it == predicted_deleted_keys_by_group_.end() ? 0 : it->second;
 }
 
-void CacheReclaimer::AddDeleteHandlerState(const DeleteHandler &handler) noexcept {
-    pending_locations_.InsertBatch(
-        handler.ins_id_, handler.pending_locations_, [&handler](const PendingBlockLocation &pending_location) {
-            KVCM_LOG_ERROR("duplicate pending location admitted, instance[%s] block[%ld] location[%s]",
-                           handler.ins_id_.c_str(),
-                           pending_location.block_key,
-                           pending_location.location_id.c_str());
-        });
+void CacheReclaimer::AddDeleteHandlerState(std::forward_list<DeleteHandler> &staged) noexcept {
+    const auto &handler = staged.front();
+    size_t duplicates = 0;
+    pending_locations_.InsertBatch(handler.ins_id_, handler.pending_locations_, [&](const auto &) { ++duplicates; });
+    if (duplicates) {
+        KVCM_LOG_ERROR("duplicate pending locations admitted, instance [%s], group [%s], batch [%zu], duplicates [%zu]",
+                       handler.ins_id_.c_str(),
+                       handler.ins_gr_.c_str(),
+                       handler.pending_locations_.size(),
+                       duplicates);
+    }
 
+    // Publish only after all pending shards are visible. An already-ready
+    // Future can now be harvested without racing an unfinished insertion.
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    delete_handlers_.splice_after(delete_handlers_.before_begin(), staged);
     for (std::size_t idx = 0; idx < handler.bytes_by_type_.size(); ++idx) {
         const auto type = static_cast<DataStorageType>(idx);
         if (type != DataStorageType::DATA_STORAGE_TYPE_UNKNOWN &&
@@ -323,7 +320,7 @@ void CacheReclaimer::AddDeleteHandlerState(const DeleteHandler &handler) noexcep
     }
 }
 
-void CacheReclaimer::DisableCredit(DeleteHandler &handler, const char *reason) noexcept {
+void CacheReclaimer::DisableCredit(DeleteHandler &handler) noexcept {
     if (!handler.credit_enabled_) {
         return;
     }
@@ -349,27 +346,10 @@ void CacheReclaimer::DisableCredit(DeleteHandler &handler, const char *reason) n
     }
 
     handler.credit_enabled_ = false;
-    if (reason != nullptr) {
-        const auto &request_context = handler.req_ctx_;
-        const std::string &ins_id = handler.ins_id_;
-        const std::string &ins_gr = handler.ins_gr_;
-        LOG_WITH_ID(WARN,
-                    "disable in-flight delete credit, reason: [%s], block count: [%" PRIu64
-                    "], location count: [%" PRIu64 "]",
-                    reason,
-                    handler.blk_count_,
-                    handler.loc_count_);
-    }
 }
 
 void CacheReclaimer::ReleaseDeleteHandlerState(DeleteHandler &handler) noexcept {
-    if (handler.reservation_) {
-        handler.reservation_->Finish();
-    }
-
-    DisableCredit(handler, nullptr);
-
-    pending_locations_.EraseBatch(handler.ins_id_, handler.pending_locations_);
+    DisableCredit(handler);
     for (std::size_t idx = 0; idx < handler.location_counts_by_type_.size(); ++idx) {
         if (handler.location_counts_by_type_[idx] == 0 && handler.bytes_by_type_[idx] == 0) {
             continue;
@@ -410,29 +390,42 @@ void CacheReclaimer::RecordPendingLimitReject(const std::string &instance_group,
 }
 
 void CacheReclaimer::UpdateAsyncDeleteMetrics() noexcept {
-    std::uint64_t credited_bytes = 0;
-    for (const auto &[_, by_type] : credited_delete_bytes_by_group_) {
-        for (const auto bytes : by_type) {
+    // Serialize tagged reports, but keep registry operations outside state_mutex_.
+    std::lock_guard<std::mutex> report_lock(metrics_mutex_);
+    struct Usage {
+        GroupStorageTypeKey key;
+        uint64_t credit;
+        PendingQuota quota;
+    };
+    std::vector<Usage> usage;
+    std::vector<std::pair<std::string, uint64_t>> predicted;
+    uint64_t handlers, pending_bytes, oldest_age_ms = 0, credited_bytes = 0, predicted_keys = 0;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        handlers = pending_delete_handler_count_;
+        pending_bytes = pending_delete_bytes_;
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto &handler : delete_handlers_) {
+            const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(now - handler.submitted_at_).count();
+            if (age > 0)
+                oldest_age_ms = std::max(oldest_age_ms, static_cast<uint64_t>(age));
+        }
+        usage.reserve(pending_quota_by_group_type_.size());
+        for (const auto &[key, quota] : pending_quota_by_group_type_) {
+            const auto credit = credited_delete_bytes_by_group_.find(key.instance_group);
+            const auto bytes =
+                credit == credited_delete_bytes_by_group_.end() ? 0 : credit->second[ToIndex(key.storage_type)];
             credited_bytes = SaturatingAdd(credited_bytes, bytes);
+            usage.push_back({key, bytes, quota});
         }
+        predicted.assign(predicted_deleted_keys_by_group_.begin(), predicted_deleted_keys_by_group_.end());
     }
-    std::uint64_t predicted_keys = 0;
-    for (const auto &[_, keys] : predicted_deleted_keys_by_group_) {
-        predicted_keys = SaturatingAdd(predicted_keys, keys);
+    for (const auto &entry : predicted) {
+        predicted_keys = SaturatingAdd(predicted_keys, entry.second);
     }
-
-    std::uint64_t oldest_age_ms = 0;
-    const auto now = std::chrono::steady_clock::now();
-    for (const auto &handler : delete_handlers_) {
-        const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(now - handler.submitted_at_).count();
-        if (age > 0) {
-            oldest_age_ms = std::max(oldest_age_ms, static_cast<std::uint64_t>(age));
-        }
-    }
-
-    METRICS_(cache_reclaimer, pending_delete_handler_count) = static_cast<double>(pending_delete_handler_count_);
+    METRICS_(cache_reclaimer, pending_delete_handler_count) = static_cast<double>(handlers);
     METRICS_(cache_reclaimer, pending_location_count) = static_cast<double>(pending_locations_.size());
-    METRICS_(cache_reclaimer, pending_delete_bytes) = static_cast<double>(pending_delete_bytes_);
+    METRICS_(cache_reclaimer, pending_delete_bytes) = static_cast<double>(pending_bytes);
     METRICS_(cache_reclaimer, credited_delete_bytes) = static_cast<double>(credited_bytes);
     METRICS_(cache_reclaimer, predicted_deleted_key_count) = static_cast<double>(predicted_keys);
     METRICS_(cache_reclaimer, oldest_pending_request_age_ms) = static_cast<double>(oldest_age_ms);
@@ -447,31 +440,7 @@ void CacheReclaimer::UpdateAsyncDeleteMetrics() noexcept {
         return;
     }
 
-    std::set<GroupStorageTypeKey> current_group_type_keys;
-    for (const auto &[instance_group, by_type] : credited_delete_bytes_by_group_) {
-        for (std::size_t idx = 0; idx < by_type.size(); ++idx) {
-            if (by_type[idx] != 0) {
-                current_group_type_keys.insert(GroupStorageTypeKey{instance_group, static_cast<DataStorageType>(idx)});
-            }
-        }
-    }
-    for (const auto &[key, quota] : pending_quota_by_group_type_) {
-        if (quota.location_count != 0 || quota.bytes != 0) {
-            current_group_type_keys.insert(key);
-        }
-    }
-
-    auto group_type_keys_to_report = reported_group_type_metric_keys_;
-    group_type_keys_to_report.insert(current_group_type_keys.begin(), current_group_type_keys.end());
-    for (const auto &key : group_type_keys_to_report) {
-        const auto credited_it = credited_delete_bytes_by_group_.find(key.instance_group);
-        const auto type_idx = ToIndex(key.storage_type);
-        const std::uint64_t group_type_credit =
-            credited_it != credited_delete_bytes_by_group_.end() && type_idx < credited_it->second.size()
-                ? credited_it->second[type_idx]
-                : 0;
-        const auto quota_it = pending_quota_by_group_type_.find(key);
-        const PendingQuota quota = quota_it == pending_quota_by_group_type_.end() ? PendingQuota{} : quota_it->second;
+    const auto report_type = [&](const GroupStorageTypeKey &key, uint64_t group_type_credit, PendingQuota quota) {
         const MetricsTags tags{{"instance_group", key.instance_group}, {"storage_type", ToString(key.storage_type)}};
         metrics_registry_->GetGauge(METRICS_NAME_(cache_reclaimer, credited_delete_bytes), tags) =
             static_cast<double>(group_type_credit);
@@ -479,24 +448,29 @@ void CacheReclaimer::UpdateAsyncDeleteMetrics() noexcept {
             static_cast<double>(quota.location_count);
         metrics_registry_->GetGauge(METRICS_NAME_(cache_reclaimer, pending_delete_bytes), tags) =
             static_cast<double>(quota.bytes);
+    };
+    std::set<GroupStorageTypeKey> current_group_type_keys;
+    for (const auto &entry : usage) {
+        report_type(entry.key, entry.credit, entry.quota);
+        current_group_type_keys.insert(entry.key);
+    }
+    for (const auto &key : reported_group_type_metric_keys_) {
+        if (!current_group_type_keys.count(key))
+            report_type(key, 0, {});
     }
     reported_group_type_metric_keys_ = std::move(current_group_type_keys);
-
-    std::set<std::string> current_group_keys;
-    for (const auto &[instance_group, keys] : predicted_deleted_keys_by_group_) {
-        if (keys != 0) {
-            current_group_keys.insert(instance_group);
-        }
-    }
-    auto group_keys_to_report = reported_group_metric_keys_;
-    group_keys_to_report.insert(current_group_keys.begin(), current_group_keys.end());
-    for (const auto &instance_group : group_keys_to_report) {
-        const auto predicted_it = predicted_deleted_keys_by_group_.find(instance_group);
-        const std::uint64_t group_predicted_keys =
-            predicted_it == predicted_deleted_keys_by_group_.end() ? 0 : predicted_it->second;
+    const auto report_group = [&](const std::string &name, uint64_t keys) {
         metrics_registry_->GetGauge(METRICS_NAME_(cache_reclaimer, predicted_deleted_key_count),
-                                    MetricsTags{{"instance_group", instance_group}}) =
-            static_cast<double>(group_predicted_keys);
+                                    MetricsTags{{"instance_group", name}}) = static_cast<double>(keys);
+    };
+    std::set<std::string> current_group_keys;
+    for (const auto &[name, keys] : predicted) {
+        report_group(name, keys);
+        current_group_keys.insert(name);
+    }
+    for (const auto &name : reported_group_metric_keys_) {
+        if (!current_group_keys.count(name))
+            report_group(name, 0);
     }
     reported_group_metric_keys_ = std::move(current_group_keys);
 }
@@ -628,7 +602,9 @@ CacheReclaimer::~CacheReclaimer() {
 }
 
 ErrorCode CacheReclaimer::Start() noexcept {
-    if (group_lru_config_.max_sampling_size == 0 || group_lru_config_.max_delete_requests_per_round == 0 ||
+    if (group_lru_config_.cron_thread_count == 0 || group_lru_config_.cron_thread_count > 32 ||
+        group_lru_config_.max_slices_per_group == 0 || group_lru_config_.max_slices_per_group > 64 ||
+        group_lru_config_.max_sampling_size == 0 || group_lru_config_.max_delete_requests_per_round == 0 ||
         group_lru_config_.min_sampling_ratio == 0 ||
         (group_lru_config_.recover_sampling_ratio_pct != 0 && group_lru_config_.recover_sampling_ratio_pct < 100)) {
         KVCM_LOG_ERROR("Group LRU resource limits and sampling ratios are invalid");
@@ -744,53 +720,68 @@ ErrorCode CacheReclaimer::Start() noexcept {
     REGISTER_GAUGE_METRICS_FOR_CACHE_RECLAIMER(reclaim_batch_create_age_avg_us);
 
     {
-        std::unique_lock<std::mutex> lock(job_state_mutex_);
-        if (job_state_flag_
-            // there is no need to check on reclaimer_.joinable(), because
-            // under our usage model assumption, there will be no parallel
-            // calls to this->Start() and this->Stop(); any previous
-            // this->Stop() call would block the calling thread to wait for
-            // its finishing, and synchronise with the completion of the
-            // working thread
-        ) {
+        std::lock_guard<std::mutex> lock(schedule_mutex_);
+        if (job_state_flag_) {
             KVCM_LOG_ERROR("cannot start new reclaiming job; there is already a running one");
             return ErrorCode::EC_EXIST;
         }
         job_state_flag_ = true;
+        next_refresh_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(sleep_interval_ms_.load());
     }
 
-    reclaimer_ = std::thread([this]() -> void { this->ReclaimCron(); });
+    for (size_t i = 0; i < group_lru_config_.cron_thread_count; ++i) {
+        reclaim_threads_.emplace_back([this] { ReclaimCron(); });
+    }
     KVCM_LOG_INFO("cache reclaimer start OK");
     return ErrorCode::EC_OK;
 }
 
 void CacheReclaimer::Stop() noexcept {
     {
-        std::unique_lock<std::mutex> lock(job_state_mutex_);
-        if (job_state_flag_) {
-            job_state_flag_ = false;
-            cv_job_state_.notify_one();
-        }
+        std::lock_guard<std::mutex> lock(schedule_mutex_);
+        job_state_flag_ = false;
+        ++reclaim_generation_;
     }
-
-    if (reclaimer_.joinable()) {
-        reclaimer_.join();
+    cv_job_state_.notify_all();
+    cv_idle_.notify_all();
+    for (auto &driver : reclaim_threads_) {
+        driver.join();
     }
-
+    reclaim_threads_.clear();
+    WaitForIdle();
+    ready_groups_.clear();
+    slots_.clear();
     fair_rotation_by_group_.clear();
     group_lru_rotation_by_group_.clear();
-
-    KVCM_LOG_DEBUG("cache reclaimer stop OK");
 }
 
-bool CacheReclaimer::IsRunning() noexcept {
-    std::unique_lock<std::mutex> lock(job_state_mutex_);
-    return job_state_flag_;
+bool CacheReclaimer::IsRunning() noexcept { return job_state_flag_.load(); }
+
+void CacheReclaimer::Pause() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(schedule_mutex_);
+        pause_flag_ = true;
+        ready_groups_.clear();
+        ++reclaim_generation_;
+    }
+    cv_job_state_.notify_all();
+    cv_idle_.notify_all();
 }
 
-void CacheReclaimer::Pause() noexcept { pause_flag_.store(true); }
+void CacheReclaimer::WaitForIdle() noexcept {
+    std::unique_lock<std::mutex> lock(schedule_mutex_);
+    cv_idle_.wait(lock,
+                  [this] { return !active_driver_rounds_ && !in_flight_sampling_tasks_ && !active_filter_tasks_; });
+}
 
-void CacheReclaimer::Resume() noexcept { pause_flag_.store(false); }
+void CacheReclaimer::Resume() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(schedule_mutex_);
+        pause_flag_ = false;
+        next_refresh_ = {};
+    }
+    cv_job_state_.notify_all();
+}
 
 bool CacheReclaimer::IsPaused() const noexcept { return pause_flag_.load(); }
 
@@ -852,7 +843,7 @@ CacheReclaimer::GetWaterLevelExceed(const RequestContext *request_context,
                                     const InstanceGroupQuota &instance_group_quota,
                                     const std::shared_ptr<CacheReclaimStrategy> &reclaim_strategy,
                                     const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos) noexcept {
-    if (!IsRunning() || IsPaused()) {
+    if (!RoundActive()) {
         // fast exiting in the middle of one job round
         return nullptr;
     }
@@ -876,7 +867,13 @@ CacheReclaimer::GetWaterLevelExceed(const RequestContext *request_context,
         return nullptr;
     }
 
-    const auto credited_bytes = GetCreditedDeleteBytes(ins_gr);
+    BytesByStorageType credited_bytes;
+    uint64_t predicted_keys;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        credited_bytes = GetCreditedDeleteBytes(ins_gr);
+        predicted_keys = GetPredictedDeletedKeys(ins_gr);
+    }
     std::uint64_t total_credited_bytes = 0;
     for (const auto bytes : credited_bytes) {
         total_credited_bytes = SaturatingAdd(total_credited_bytes, bytes);
@@ -884,7 +881,7 @@ CacheReclaimer::GetWaterLevelExceed(const RequestContext *request_context,
     const std::uint64_t effective_group_bytes =
         SaturatingSub(static_cast<std::uint64_t>(data->grp_used_byte_sz_), total_credited_bytes);
     const std::uint64_t effective_group_keys =
-        SaturatingSub(static_cast<std::uint64_t>(data->grp_used_key_cnt_), GetPredictedDeletedKeys(ins_gr));
+        SaturatingSub(static_cast<std::uint64_t>(data->grp_used_key_cnt_), predicted_keys);
 
     // 2. generate the result water level exceeding array
     const double threshold_used_percentage = reclaim_strategy->trigger_strategy().used_percentage();
@@ -1011,7 +1008,7 @@ bool CacheReclaimer::ReclaimByLRUImpl(const std::shared_ptr<RequestContext> &req
                                       const bool use_fair_budget,
                                       const std::size_t sampling_size,
                                       const std::size_t batching_size) noexcept {
-    if (!IsRunning() || IsPaused()) {
+    if (!RoundActive()) {
         // fast exiting in the middle of one job round
         return false;
     }
@@ -1118,7 +1115,7 @@ bool CacheReclaimer::ReclaimByLFU(const std::shared_ptr<RequestContext> &request
                                   const InstanceInfoConstPtr &instance_info,
                                   const WaterLevelExceed &water_level_exceed,
                                   const std::int32_t delay_before_delete_ms) noexcept {
-    if (!IsRunning() || IsPaused()) {
+    if (!RoundActive()) {
         // fast exiting in the middle of one job round
         return false;
     }
@@ -1132,7 +1129,7 @@ bool CacheReclaimer::ReclaimByTTL(const std::shared_ptr<RequestContext> &request
                                   const InstanceInfoConstPtr &instance_info,
                                   const WaterLevelExceed &water_level_exceed,
                                   const std::int32_t delay_before_delete_ms) noexcept {
-    if (!IsRunning() || IsPaused()) {
+    if (!RoundActive()) {
         // fast exiting in the middle of one job round
         return false;
     }
@@ -1142,71 +1139,143 @@ bool CacheReclaimer::ReclaimByTTL(const std::shared_ptr<RequestContext> &request
     return ReclaimByLRU(request_context, instance_info, water_level_exceed, delay_before_delete_ms);
 }
 
+thread_local const CacheReclaimer::RoundContext *CacheReclaimer::round_ = nullptr;
+
+bool CacheReclaimer::RoundActive() const noexcept {
+    return job_state_flag_ && !IsPaused() &&
+           (!round_ || (round_->generation == reclaim_generation_ &&
+                        sched_plan_executor_->Deletes().Generation() == round_->admission_generation));
+}
+
+std::size_t CacheReclaimer::AvailableWorkers() const noexcept {
+    const auto busy = in_flight_sampling_tasks_.load() + active_filter_tasks_.load();
+    return workers_.size() - std::min(workers_.size(), busy);
+}
+
+std::size_t CacheReclaimer::Parallelism() const noexcept {
+    std::lock_guard<std::mutex> lock(schedule_mutex_);
+    const auto limit = std::min({workers_.size() / std::max<size_t>(1, active_driver_rounds_),
+                                 AvailableWorkers(),
+                                 group_lru_config_.max_slices_per_group});
+    size_t k = 1;
+    while (k * 2 <= limit) {
+        k *= 2;
+    }
+    return k;
+}
+
+std::size_t CacheReclaimer::LocalPartitions(std::size_t count) const noexcept {
+    // Amortize the dispatch and heap setup over at least 256 samples per slice.
+    size_t k = Parallelism();
+    while (k > 1 && count / k < 256) {
+        k /= 2;
+    }
+    return k;
+}
+
 void CacheReclaimer::ReclaimCron() noexcept {
-    std::uint32_t sleep_interval_ms = sleep_interval_ms_.load();
-    while (true) {
-        const std::int64_t begin_tp = TimestampUtil::GetSteadyTimeUs();
-
+    using Clock = std::chrono::steady_clock;
+    auto &admission = sched_plan_executor_->Deletes();
+    while (IsRunning()) {
+        const auto poll = std::chrono::milliseconds(std::max(1u, sleep_interval_ms_.load()));
         {
-            std::unique_lock<std::mutex> lock(job_state_mutex_);
-            if (!job_state_flag_) {
-                // prevent unnecessary sleeping
+            std::unique_lock<std::mutex> lock(schedule_mutex_);
+            if (!IsRunning())
                 break;
-            }
-
-            cv_job_state_.wait_for(
-                lock, std::chrono::milliseconds(sleep_interval_ms), [this] { return !job_state_flag_; });
-            if (!job_state_flag_) {
-                break;
+            if (IsPaused() || refreshing_) {
+                cv_job_state_.wait_for(lock, poll);
+            } else if (ready_groups_.empty() && next_refresh_ > Clock::now()) {
+                cv_job_state_.wait_until(lock, next_refresh_);
             }
         }
-
-        {
-            const std::int64_t res_begin_tp = TimestampUtil::GetSteadyTimeUs();
-            HandleDelRes();
-            METRICS_(cache_reclaimer, reclaim_res_duration_us) =
-                static_cast<double>(TimestampUtil::GetSteadyTimeUs() - res_begin_tp);
-        }
-
-        if (IsPaused()) {
-            sleep_interval_ms = sleep_interval_ms_.load();
-            continue;
-        }
-
+        if (!IsRunning())
+            break;
+        const auto begin_tp = TimestampUtil::GetSteadyTimeUs();
+        HandleDelRes();
+        METRICS_(cache_reclaimer, reclaim_res_duration_us) =
+            static_cast<double>(TimestampUtil::GetSteadyTimeUs() - begin_tp);
+        RoundContext round;
         const auto request_context = std::make_shared<RequestContext>(GenTraceID());
-
-        const auto [ec, instance_groups] = registry_manager_->ListInstanceGroup(request_context.get());
-        if (ec != ErrorCode::EC_OK) {
-            LOG_WITH_TRACE(WARN, "list instance group failed, error code: [%d]", static_cast<std::int32_t>(ec));
-            sleep_interval_ms = sleep_interval_ms_.load();
-            continue;
+        {
+            std::unique_lock<std::mutex> lock(schedule_mutex_);
+            if (!IsRunning() || IsPaused() || refreshing_)
+                continue;
+            // Share a single Registry snapshot among all ready drivers. No
+            // driver waits for a previous Group round to finish to refresh it.
+            if (ready_groups_.empty()) {
+                if (next_refresh_ > Clock::now())
+                    continue;
+                const auto generation = reclaim_generation_.load();
+                const auto admission_generation = admission.Generation();
+                refreshing_ = true;
+                lock.unlock();
+                const auto [ec, groups] = registry_manager_->ListInstanceGroup(request_context.get());
+                lock.lock();
+                refreshing_ = false;
+                if (!IsRunning() || IsPaused() || generation != reclaim_generation_ ||
+                    !admission.Accepting(admission_generation))
+                    continue;
+                const auto now = Clock::now();
+                next_refresh_ = now + poll;
+                if (ec != EC_OK) {
+                    if (now >= next_refresh_warning_) {
+                        next_refresh_warning_ = now + std::chrono::seconds(30);
+                        lock.unlock();
+                        LOG_WITH_TRACE(WARN, "list instance group failed, error code: [%d]", static_cast<int>(ec));
+                    }
+                    continue;
+                }
+                PruneFairRotationStates(groups);
+                for (const auto &group : groups) {
+                    if (!group)
+                        continue;
+                    auto &slot = slots_[group->name()];
+                    if (slot.in_flight)
+                        continue;
+                    if (slot.next_run_time > now) {
+                        next_refresh_ = std::min(next_refresh_, slot.next_run_time);
+                    } else {
+                        ready_groups_.push_back({generation, admission_generation, group});
+                    }
+                }
+                std::stable_sort(ready_groups_.begin(), ready_groups_.end(), [&](const auto &a, const auto &b) {
+                    return slots_.at(a.group->name()).next_run_time < slots_.at(b.group->name()).next_run_time;
+                });
+                if (ready_groups_.empty())
+                    continue;
+                if (ready_groups_.size() > 1)
+                    cv_job_state_.notify_all();
+            }
+            round = std::move(ready_groups_.front());
+            ready_groups_.pop_front();
+            if (round.generation != reclaim_generation_ || !admission.Accepting(round.admission_generation))
+                continue;
+            auto &slot = slots_.at(round.group->name());
+            if (slot.in_flight)
+                continue;
+            slot.in_flight = true;
+            ++active_driver_rounds_;
         }
 
-        // Only a successful full Registry snapshot can retire a Group's rotation state.
-        PruneFairRotationStates(instance_groups);
-
-        bool made_progress = false;
-        bool needs_no_progress_backoff = false;
-        for (const auto &instance_group : instance_groups) {
-            const auto result = TryReclaimOnGroup(request_context, instance_group);
-            made_progress = made_progress || result.made_progress;
-            needs_no_progress_backoff =
-                needs_no_progress_backoff || (result.water_level_exceeded && !result.made_progress);
+        round_ = &round;
+        const auto result = TryReclaimOnGroup(request_context, round.group);
+        round_ = nullptr;
+        auto delay = result.made_progress ? 0u : sleep_interval_ms_.load();
+        if (!result.made_progress && result.water_level_exceeded) {
+            delay = std::max(delay, 1u);
+            METRICS_(cache_reclaimer, reclaim_no_progress_backoff_count) += 1;
         }
-
-        if (made_progress) {
-            UpdateAsyncDeleteMetrics();
-            sleep_interval_ms = 0;
-        } else {
-            sleep_interval_ms = sleep_interval_ms_.load();
-            if (needs_no_progress_backoff) {
-                sleep_interval_ms = std::max<std::uint32_t>(sleep_interval_ms, 1);
-                METRICS_(cache_reclaimer, reclaim_no_progress_backoff_count) += 1;
-                LOG_WITH_TRACE(DEBUG,
-                               "reclaiming water level exceeded without accepted delete request; back off for [%u] ms",
-                               sleep_interval_ms);
+        {
+            std::lock_guard<std::mutex> lock(schedule_mutex_);
+            auto &slot = slots_.at(round.group->name());
+            slot.next_run_time = Clock::now() + std::chrono::milliseconds(delay);
+            slot.in_flight = false;
+            --active_driver_rounds_;
+            if (round.generation == reclaim_generation_) {
+                next_refresh_ = slots_.size() == 1 ? slot.next_run_time : std::min(next_refresh_, slot.next_run_time);
             }
         }
+        cv_idle_.notify_all();
 
         METRICS_(cache_reclaimer, reclaim_cron_duration_us) =
             static_cast<double>(TimestampUtil::GetSteadyTimeUs() - begin_tp);
@@ -1244,175 +1313,71 @@ bool CacheReclaimer::DoKeySamplingWithSize(const std::shared_ptr<RequestContext>
     if (meta_indexer->IsRecovering() && sampling_sz_per_task > 0 && recover_per_task > 0) {
         sampling_sz_per_task = std::min(sampling_sz_per_task, recover_per_task);
     }
-    if (meta_indexer->PreferSingleTaskReclaimSampling() || sampling_sz_per_task == 0 ||
-        sampling_sz_per_task > total_sampling_sz) {
+    const bool local = meta_indexer->PreferSingleTaskReclaimSampling();
+    const size_t partitions = local ? LocalPartitions(total_sampling_sz) : 1;
+    if (local || !sampling_sz_per_task || !meta_indexer->SupportsParallelReclaimSampling()) {
         sampling_sz_per_task = total_sampling_sz;
     }
-
-    auto cancelled = std::make_shared<std::atomic<bool>>(false);
-    auto sample = [this, request_context, ins_id, ins_gr, meta_indexer, cancelled, bounded_waves](
-                      const std::size_t sampling_sz, ReclaimCandidateVector &candidates) -> ErrorCode {
-        if (cancelled->load(std::memory_order_relaxed) || (bounded_waves && (!IsRunning() || IsPaused()))) {
-            return ErrorCode::EC_ERROR;
-        }
-        if (const auto ec =
-                meta_indexer->SampleReclaimCandidates(request_context.get(), sampling_sz, candidates, false);
-            ec != ErrorCode::EC_OK) {
-            LOG_WITH_ID(WARN, "reclaim candidate sampling failed, error code: [%d]", static_cast<std::int32_t>(ec));
-            return ec;
-        }
-        if (candidates.empty()) {
-            LOG_WITH_ID(DEBUG, "reclaim candidate sampling got no candidates");
-            return ErrorCode::EC_NOENT;
-        }
-        if (candidates.size() != sampling_sz) {
-            LOG_WITH_ID(DEBUG,
-                        "reclaim candidate sample size mismatch, expect: [%zu], got: [%zu]",
-                        sampling_sz,
-                        candidates.size());
-        }
-        if (cancelled->load(std::memory_order_relaxed) || (bounded_waves && (!IsRunning() || IsPaused()))) {
-            return ErrorCode::EC_ERROR;
-        }
-        return ErrorCode::EC_OK;
-    };
-
-    out_candidates.clear();
-    out_candidates.reserve(total_sampling_sz);
-    const std::size_t worker_sz = (total_sampling_sz + sampling_sz_per_task - 1) / sampling_sz_per_task;
-    if (worker_sz == 1 && !bounded_waves) {
-        return sample(total_sampling_sz, out_candidates) == ErrorCode::EC_OK;
-    }
-
-    if (bounded_waves) {
-        ReclaimCandidateVector sampled_candidates;
-        sampled_candidates.reserve(total_sampling_sz);
-
-        std::size_t sampling_sz_todo = total_sampling_sz;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(future_timeout_ms_.load());
-        while (sampling_sz_todo > 0) {
-            const std::size_t in_flight = in_flight_sampling_tasks_.load();
-            if (in_flight >= workers_.size()) {
-                LOG_WITH_ID(WARN,
-                            "skipping fair key sampling wave: [%zu] tasks still in-flight, worker pool saturated",
-                            in_flight);
-                cancelled->store(true, std::memory_order_relaxed);
-                return false;
-            }
-
-            const std::size_t available_workers = workers_.size() - in_flight;
-            const std::size_t remaining_task_count = (sampling_sz_todo - 1) / sampling_sz_per_task + 1;
-            const std::size_t wave_task_count = std::min(remaining_task_count, available_workers);
-            std::vector<std::future<SamplingResult>> futures;
-            futures.reserve(wave_task_count);
-            for (std::size_t i = 0; i != wave_task_count; ++i) {
-                const std::size_t sampling_sz = std::min(sampling_sz_per_task, sampling_sz_todo);
-                futures.emplace_back(SubmitSamplingTask([sample, sampling_sz]() {
-                    SamplingResult result;
-                    result.ec = sample(sampling_sz, result.candidates);
-                    return result;
-                }));
-                sampling_sz_todo -= sampling_sz;
-            }
-
-            bool wave_succeeded = true;
-            for (auto &future : futures) {
-                if (!future.valid()) {
-                    wave_succeeded = false;
-                    cancelled->store(true, std::memory_order_relaxed);
-                    break;
-                }
-                const auto remaining = deadline - std::chrono::steady_clock::now();
-                if (remaining <= std::chrono::milliseconds::zero() ||
-                    future.wait_for(remaining) != std::future_status::ready) {
-                    LOG_WITH_ID(WARN, "fair key sampling wave timed out, shared deadline exceeded");
-                    wave_succeeded = false;
-                    cancelled->store(true, std::memory_order_relaxed);
-                    break;
-                }
-                auto key_sampling_result = future.get();
-                if (key_sampling_result.ec != ErrorCode::EC_OK) {
-                    wave_succeeded = false;
-                    cancelled->store(true, std::memory_order_relaxed);
-                    break;
-                }
-                sampled_candidates.insert(sampled_candidates.end(),
-                                          std::make_move_iterator(key_sampling_result.candidates.begin()),
-                                          std::make_move_iterator(key_sampling_result.candidates.end()));
-            }
-            if (!wave_succeeded) {
-                cancelled->store(true, std::memory_order_relaxed);
-                out_candidates.clear();
-                return false;
-            }
-        }
-
-        out_candidates = std::move(sampled_candidates);
-        return true;
-    }
-
-    // guard: skip submitting new tasks if too many prior tasks are still
-    // in-flight (stuck on backend), to prevent worker pool exhaustion
-    if (const std::size_t in_flight = in_flight_sampling_tasks_.load(); in_flight >= workers_.size()) {
-        LOG_WITH_ID(WARN, "skipping key sampling: [%zu] tasks still in-flight, worker pool saturated", in_flight);
-        return false;
-    }
-
-    std::size_t sampling_sz_todo = total_sampling_sz;
-    std::vector<std::future<KeySamplingResult>> futures;
-    for (std::size_t i = 0; i != worker_sz; ++i) {
-        auto promise = std::make_shared<std::promise<KeySamplingResult>>();
-        futures.emplace_back(promise->get_future());
-
-        // final task do sample with left key size
-        std::size_t sampling_sz = (i == worker_sz - 1) ? sampling_sz_todo : sampling_sz_per_task;
-        in_flight_sampling_tasks_.fetch_add(1);
-        SubmitTask([this, sample, sampling_sz, promise]() {
-            ReclaimCandidateVector candidates;
-            const auto ec = sample(sampling_sz, candidates);
-            in_flight_sampling_tasks_.fetch_sub(1);
-            if (ec != ErrorCode::EC_OK) {
-                promise->set_value({ec, nullptr});
-            } else {
-                promise->set_value({ErrorCode::EC_OK, std::make_shared<ReclaimCandidateVector>(std::move(candidates))});
-            }
-        });
-        sampling_sz_todo -= sampling_sz;
-    }
-
-    bool result = true;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(future_timeout_ms_.load());
-    for (auto &fut : futures) {
-        if (fut.valid()) {
-            if (const auto remaining = deadline - std::chrono::steady_clock::now();
-                remaining <= std::chrono::milliseconds::zero() ||
-                fut.wait_for(remaining) != std::future_status::ready) {
-                LOG_WITH_ID(WARN, "key sampling task timed out, deadline exceeded");
-                result = false;
-                break; // timeout must have happened, break early
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    out_candidates.clear();
+    ReclaimCandidateVector sampled;
+    sampled.reserve(total_sampling_sz);
+    size_t remaining = total_sampling_sz;
+    uint32_t part = 0;
+    while (remaining) {
+        const auto available = AvailableWorkers();
+        std::vector<std::future<SamplingResult>> wave;
+        wave.reserve(available);
+        while (wave.size() < available && remaining) {
+            const size_t count = local ? total_sampling_sz / partitions + (part < total_sampling_sz % partitions)
+                                       : std::min(remaining, sampling_sz_per_task);
+            const ReclaimShardPartition partition{part, static_cast<uint32_t>(partitions)};
+            auto future = SubmitSamplingTask([this,
+                                              meta_indexer,
+                                              trace = request_context->trace_id(),
+                                              count,
+                                              partition,
+                                              bounded_waves,
+                                              deadline,
+                                              cancelled] {
+                SamplingResult result;
+                if (cancelled->load() || ((round_ || bounded_waves) && !RoundActive()) ||
+                    std::chrono::steady_clock::now() >= deadline) {
+                    return result;
+                }
+                RequestContext context(trace);
+                result.ec = meta_indexer->SampleReclaimCandidates(&context, count, result.candidates, false, partition);
+                return result;
+            });
+            if (!future.valid()) {
+                break;
             }
-            if (!result) {
-                // some tasks already failed, no need to extract data any further
-                continue;
+            if (local) {
+                ++part;
             }
-
-            if (auto key_sampling_res = fut.get(); key_sampling_res.ec != ErrorCode::EC_OK) {
-                result = false;
-            } else {
-                out_candidates.insert(out_candidates.end(),
-                                      std::make_move_iterator(key_sampling_res.candidates->begin()),
-                                      std::make_move_iterator(key_sampling_res.candidates->end()));
+            remaining -= count;
+            wave.emplace_back(std::move(future));
+        }
+        if (wave.empty()) {
+            return false;
+        }
+        for (auto &future : wave) {
+            if (future.wait_until(deadline) != std::future_status::ready ||
+                ((round_ || bounded_waves) && !RoundActive())) {
+                cancelled->store(true);
+                return false;
             }
-        } else {
-            result = false;
+            auto result = future.get();
+            if (result.ec != ErrorCode::EC_OK || (result.candidates.empty() && partitions == 1)) {
+                cancelled->store(true);
+                return false;
+            }
+            sampled.insert(sampled.end(), result.candidates.begin(), result.candidates.end());
         }
     }
-    if (!result) {
-        // signal cancellation so still-running tasks abort early at the
-        // next checkpoint
-        cancelled->store(true, std::memory_order_relaxed);
-    }
-    return result;
+    out_candidates = std::move(sampled);
+    return !out_candidates.empty();
 }
 
 bool CacheReclaimer::MakeBatchByLRU(const RequestContext *request_context,
@@ -1437,45 +1402,46 @@ bool CacheReclaimer::MakeBatchByLRUWithSize(const RequestContext *request_contex
         return true;
     }
 
-    const std::string &ins_id = instance_info->instance_id();
-    const std::string &ins_gr = instance_info->instance_group_name();
-
     std::vector<std::pair<std::int64_t, std::int64_t>> key_tp_vec; // vector of {key, last_access_time}
     key_tp_vec.reserve(candidates.size());
     for (const auto &candidate : candidates) {
         key_tp_vec.emplace_back(candidate.key, candidate.last_access_time_us);
     }
 
-    if (candidates.size() > batching_size) {
-        std::sort(key_tp_vec.begin(),
-                  key_tp_vec.end(),
-                  [](const std::pair<std::int64_t, std::int64_t> &a,
-                     const std::pair<std::int64_t, std::int64_t> &b) -> bool { return a.second < b.second; });
-    }
-
-    // constitute the batch to be submitted for deleting
-    // the first N timestamp would be picked out
-    const std::size_t effective_batch_size = std::min(batching_size, candidates.size());
-    std::unordered_set<std::int64_t> deduped_batch;
+    // A repeated Redis key can carry a newer timestamp in a later response.
+    // Collapse it before selecting the cold prefix.
+    std::sort(key_tp_vec.begin(), key_tp_vec.end(), [](const auto &lhs, const auto &rhs) {
+        return lhs.first != rhs.first ? lhs.first < rhs.first : lhs.second > rhs.second;
+    });
+    key_tp_vec.erase(std::unique(key_tp_vec.begin(),
+                                 key_tp_vec.end(),
+                                 [](const auto &a, const auto &b) { return a.first == b.first; }),
+                     key_tp_vec.end());
+    const auto effective_batch_size = std::min(batching_size, key_tp_vec.size());
+    std::partial_sort(key_tp_vec.begin(),
+                      key_tp_vec.begin() + effective_batch_size,
+                      key_tp_vec.end(),
+                      [](const auto &lhs, const auto &rhs) {
+                          return std::tie(lhs.second, lhs.first) < std::tie(rhs.second, rhs.first);
+                      });
+    key_tp_vec.resize(effective_batch_size);
+    out_batch.clear();
+    out_batch.reserve(effective_batch_size);
     const int64_t now_us = TimestampUtil::GetCurrentTimeUs();
     int64_t age_sum = 0;
     int64_t age_count = 0;
     for (const auto &[key, tp] : key_tp_vec) {
-        if (auto [_, r] = deduped_batch.insert(key); r) {
-            if (tp > 0) {
-                const int64_t age = now_us - tp;
-                out_lru_age_stats.min_us = std::min(out_lru_age_stats.min_us, age);
-                out_lru_age_stats.max_us = std::max(out_lru_age_stats.max_us, age);
-                age_sum += age;
-                ++age_count;
-            }
-            if (deduped_batch.size() == effective_batch_size) {
-                break;
-            }
+        out_batch.push_back(key);
+        if (tp > 0) {
+            const int64_t age = now_us - tp;
+            out_lru_age_stats.min_us = std::min(out_lru_age_stats.min_us, age);
+            out_lru_age_stats.max_us = std::max(out_lru_age_stats.max_us, age);
+            age_sum += age;
+            ++age_count;
         }
     }
 
-    if (deduped_batch.empty()) {
+    if (out_batch.empty()) {
         out_batch.clear();
         out_lru_age_stats.Clear();
         return true;
@@ -1487,29 +1453,6 @@ bool CacheReclaimer::MakeBatchByLRUWithSize(const RequestContext *request_contex
         out_lru_age_stats.Clear();
     }
 
-    if (deduped_batch.size() < batching_size) {
-        if (deduped_batch.size() != candidates.size()) {
-            // candidates contains duplicated keys, log the event
-            LOG_WITH_ID(DEBUG,
-                        "shortened batch size (likely duplicated keys sampled), final batch size: [%zu], "
-                        "candidate size: [%zu], intended batching size: [%zu]",
-                        deduped_batch.size(),
-                        candidates.size(),
-                        batching_size);
-        } else {
-            // the batch size is equal to the number of candidates;
-            // * possibility 1: not enough keys sampled
-            // * possibility 2: sampling_size_ < batching_size_
-            LOG_WITH_ID(DEBUG,
-                        "shortened batch size, final batch size: [%zu], "
-                        "candidate size: [%zu], intended batching size: [%zu]",
-                        deduped_batch.size(),
-                        candidates.size(),
-                        batching_size);
-        }
-    }
-
-    out_batch.assign(deduped_batch.begin(), deduped_batch.end());
     return true;
 }
 
@@ -1573,7 +1516,8 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         output->expected_locations.assign(batch.size(), {});
     }
     const auto group =
-        registry_manager_ ? registry_manager_->GetInstanceGroup(request_context, ins_gr).second : nullptr;
+        round_ ? round_->group
+               : (registry_manager_ ? registry_manager_->GetInstanceGroup(request_context, ins_gr).second : nullptr);
     selected.adaptive = group ? group->adaptive_reclaim_enabled() : true;
     selected.scale = ReclaimWindowScale(group.get());
     if (!eligibility_only &&
@@ -1655,8 +1599,8 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         }
         return cold_storages.count(std::string(hostname)) > 0;
     };
-    const auto pending = pending_locations_.FindInstance(ins_id);
-    const auto is_pending_location = [pending](const std::int64_t block_key, const std::string &location_id) -> bool {
+    const auto pending = pending_locations_.Snapshot(ins_id, batch);
+    const auto is_pending_location = [&pending](const std::int64_t block_key, const std::string &location_id) -> bool {
         return pending.Contains(block_key, location_id);
     };
     const auto cold_locations_cover_specs =
@@ -1704,6 +1648,7 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
     int64_t create_age_count = 0;
     KeyVector keys_to_touch;
     std::vector<std::size_t> valid_location_counts;
+    size_t pending_skips = 0;
     std::vector<DescribedCandidate> described_candidates;
     if (!eligibility_only) {
         out_loc_ids.resize(loc_maps.size());
@@ -1767,7 +1712,7 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                 continue;
             }
             if (is_pending_location(block_key, loc.id())) {
-                METRICS_(cache_reclaimer, duplicate_pending_location_filtered_count) += 1;
+                ++pending_skips;
                 continue;
             }
             // a location is eligible for eviction if:
@@ -1904,6 +1849,9 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
             }
         }
     }
+    if (pending_skips) {
+        METRICS_(cache_reclaimer, duplicate_pending_location_filtered_count) += pending_skips;
+    }
     if (!keys_to_touch.empty()) {
         if (const std::shared_ptr<MetaIndexer> indexer = meta_indexer_manager_->GetMetaIndexer(ins_id); indexer) {
             METRICS_(cache_reclaimer, maintenance_touch_key_count) += indexer->TouchKeysForMaintenance(keys_to_touch);
@@ -1925,7 +1873,7 @@ void CacheReclaimer::TryMigrateOnGroup(
     const std::shared_ptr<const InstanceGroup> &instance_group,
     const InstanceGroupQuota &quota,
     const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos) noexcept {
-    if (!IsRunning() || IsPaused()) {
+    if (!RoundActive()) {
         return;
     }
     if (instance_group == nullptr || migration_manager_ == nullptr || registry_manager_ == nullptr) {
@@ -2080,7 +2028,7 @@ bool CacheReclaimer::BuildMigrationCandidateBatch(const std::shared_ptr<RequestC
 std::vector<std::vector<std::string>>
 CacheReclaimer::SnapshotPendingLocations(const std::string &instance_id, const std::vector<std::int64_t> &batch) const {
     std::vector<std::vector<std::string>> snapshot(batch.size());
-    const auto pending = pending_locations_.FindInstance(instance_id);
+    const auto pending = pending_locations_.Snapshot(instance_id, batch);
     if (!pending) {
         return snapshot;
     }
@@ -2094,7 +2042,7 @@ bool CacheReclaimer::SubmitMigrationPrepareJob(const std::shared_ptr<RequestCont
                                                const std::shared_ptr<const InstanceInfo> &instance_info,
                                                const MigrationStrategy &strategy,
                                                const std::vector<std::int64_t> &batch) noexcept {
-    if (!IsRunning() || IsPaused()) {
+    if (!RoundActive()) {
         return false;
     }
     if (instance_info == nullptr || migration_manager_ == nullptr) {
@@ -2124,7 +2072,7 @@ bool CacheReclaimer::SubmitMigrationPrepareJob(const std::shared_ptr<RequestCont
     job.source_storage_name = src_name;
     job.target_storage_name = dst_name;
     job.block_keys = batch;
-    // pending_locations_ 由 Reclaimer cron 单线程维护。这里只复制与本 batch 相关的前缀范围；
+    // 只复制与本 batch 相关的在途 Location。
     // executor worker 不得读取 CacheReclaimer 的任何可变状态。
     job.pending_location_ids_by_block = SnapshotPendingLocations(ins_id, batch);
     job.on_dispatched = [copy_counter, mark_counter, ins_id, src_name, dst_name](
@@ -2152,7 +2100,7 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
                                   const BytesByStorageType &bytes_by_type,
                                   const CountsByStorageType &location_counts_by_type,
                                   const std::uint64_t predicted_deleted_keys) noexcept {
-    if (!IsRunning() || IsPaused()) {
+    if (!RoundActive()) {
         // fast exiting in the middle of one job round
         return false;
     }
@@ -2182,7 +2130,7 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
     pending_locations.reserve(req.block_keys.size());
     PendingLocationIndex::BlockMap request_pending_locations;
     request_pending_locations.reserve(req.block_keys.size());
-    const auto pending = pending_locations_.FindInstance(ins_id);
+    const auto pending = pending_locations_.Snapshot(ins_id, req.block_keys);
     for (std::size_t i = 0; i != req.block_keys.size(); ++i) {
         if (!req.location_ids[i].empty()) {
             const std::int64_t block_key = req.block_keys[i];
@@ -2227,7 +2175,11 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
         return false;
     }
     DeleteBlockReason reason = DeleteBlockReason::Limit;
-    final_req.reservation = sched_plan_executor_->Deletes().TryReserve(DeleteSource::Reclaimer, req.demand, &reason);
+    final_req.reservation = sched_plan_executor_->Deletes().TryReserve(
+        DeleteSource::Reclaimer,
+        req.demand,
+        &reason,
+        round_ ? std::optional<uint64_t>(round_->admission_generation) : std::nullopt);
     if (!final_req.reservation) {
         if (reason == DeleteBlockReason::Memory) {
             METRICS_(cache_reclaimer, free_busy_budget_skip_location_count) += loc_count;
@@ -2237,7 +2189,7 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
         return false;
     }
     final_req.free_busy = final_req.reservation->protocol;
-    if (IsPaused() || !IsRunning() || !final_req.reservation->Active()) {
+    if (!RoundActive() || !final_req.reservation->Active()) {
         return false;
     }
     auto submit_result = sched_plan_executor_->SubmitAsync(final_req);
@@ -2251,21 +2203,22 @@ bool CacheReclaimer::SubmitDelReq(const std::shared_ptr<RequestContext> &request
     const auto non_negative_delay = std::max(final_req.delay, std::chrono::microseconds::zero());
     const auto credit_deadline =
         submitted_at + non_negative_delay + std::chrono::milliseconds(async_delete_config_.inflight_delete_timeout_ms);
-    delete_handlers_.emplace_front(request_context,
-                                   ins_id,
-                                   ins_gr,
-                                   blk_count,
-                                   loc_count,
-                                   std::move(pending_locations),
-                                   bytes_by_type,
-                                   location_counts_by_type,
-                                   predicted_deleted_keys,
-                                   submitted_at,
-                                   credit_deadline,
-                                   std::move(submit_result.future),
-                                   std::move(submit_result.ready));
-    delete_handlers_.front().reservation_ = std::move(final_req.reservation);
-    AddDeleteHandlerState(delete_handlers_.front());
+    std::forward_list<DeleteHandler> staged;
+    staged.emplace_front(request_context,
+                         ins_id,
+                         ins_gr,
+                         blk_count,
+                         loc_count,
+                         std::move(pending_locations),
+                         bytes_by_type,
+                         location_counts_by_type,
+                         predicted_deleted_keys,
+                         submitted_at,
+                         credit_deadline,
+                         std::move(submit_result.future),
+                         std::move(submit_result.ready));
+    staged.front().reservation_ = std::move(final_req.reservation);
+    AddDeleteHandlerState(staged);
 
     METRICS_(cache_reclaimer, block_submit_count) += blk_count;
     METRICS_(cache_reclaimer, location_submit_count) += loc_count;
@@ -2328,93 +2281,84 @@ std::shared_ptr<CacheReclaimer::GroupUsageData> CacheReclaimer::GetGroupUsageDat
 }
 
 void CacheReclaimer::HandleDelRes() noexcept {
-    const auto now = std::chrono::steady_clock::now();
-    auto it_pre = delete_handlers_.before_begin();
-    auto it = delete_handlers_.begin();
-    while (it != delete_handlers_.end()) {
-        const auto &request_context = it->req_ctx_;
-        const std::string &ins_id = it->ins_id_;
-        const std::string &ins_gr = it->ins_gr_;
-
-        if (!it->fut_.valid()) {
-            if (!it->outcome_unknown_reported_) {
-                LOG_WITH_ID(WARN,
-                            "reclaim request got invalid future; preserve pending locations and hard-limit quota");
-                it->outcome_unknown_reported_ = true;
+    std::forward_list<DeleteHandler> completed;
+    struct Failure {
+        std::shared_ptr<RequestContext> context;
+        std::string instance;
+        std::string group;
+        std::string reason;
+        ErrorCode status;
+        uint64_t locations;
+    };
+    std::vector<Failure> failures;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        const auto now = std::chrono::steady_clock::now();
+        auto prev = delete_handlers_.before_begin();
+        auto it = delete_handlers_.begin();
+        while (it != delete_handlers_.end()) {
+            auto &handler = *it;
+            auto warn = [&](std::string reason, ErrorCode status = EC_ERROR) {
+                failures.push_back({handler.req_ctx_,
+                                    handler.ins_id_,
+                                    handler.ins_gr_,
+                                    std::move(reason),
+                                    status,
+                                    handler.loc_count_});
+            };
+            const auto status = handler.fut_.valid() ? PollAsyncDeleteStatus(handler.fut_, handler.ready_)
+                                                     : std::future_status::deferred;
+            if (status == std::future_status::ready) {
+                std::optional<PlanExecuteResult> outcome;
+                try {
+                    outcome = handler.fut_.get();
+                } catch (const std::exception &e) { warn(e.what()); } catch (...) {
+                    warn("unknown delete future exception, keeping pending locations and quota");
+                }
+                if (outcome) {
+                    auto &result = *outcome;
+                    METRICS_(cache_reclaimer, delete_complete_count) += 1;
+                    if (result.status == EC_OK) {
+                        METRICS_(cache_reclaimer, block_del_count) += handler.blk_count_;
+                        METRICS_(cache_reclaimer, location_del_count) += handler.loc_count_;
+                    } else {
+                        METRICS_(cache_reclaimer, delete_fail_count) += 1;
+                        if (!result.error_logged)
+                            warn(std::move(result.error_message), result.status);
+                    }
+                    ReleaseDeleteHandlerState(handler);
+                    ++it;
+                    completed.splice_after(completed.before_begin(), delete_handlers_, prev);
+                    continue;
+                }
+                handler.outcome_unknown_reported_ = true;
+                DisableCredit(handler);
+            } else if (status == std::future_status::deferred) {
+                if (!handler.outcome_unknown_reported_) {
+                    warn("invalid or deferred future, keeping pending locations and quota");
+                    handler.outcome_unknown_reported_ = true;
+                }
+                DisableCredit(handler);
+            } else if (handler.credit_enabled_ && now >= handler.credit_deadline_) {
+                METRICS_(cache_reclaimer, credit_timeout_count) += 1;
+                warn("credit deadline exceeded, keeping pending locations and quota");
+                DisableCredit(handler);
             }
-            DisableCredit(*it, "invalid future");
-            ++it_pre;
+            ++prev;
             ++it;
-            continue;
         }
-
-        const auto future_status = PollAsyncDeleteStatus(it->fut_, it->ready_);
-        if (future_status == std::future_status::ready) {
-            bool terminal = false;
-            ErrorCode result_code = ErrorCode::EC_ERROR;
-            try {
-                const auto result = it->fut_.get();
-                const auto ec = result.status;
-                terminal = true;
-                result_code = ec;
-                if (ec != ErrorCode::EC_OK) {
-                    LOG_WITH_ID(WARN,
-                                "reclaim request execute failed, error_code: [%d], error message: [%s]",
-                                static_cast<std::int32_t>(ec),
-                                result.error_message.c_str());
-                } else {
-                    METRICS_(cache_reclaimer, block_del_count) += it->blk_count_;
-                    METRICS_(cache_reclaimer, location_del_count) += it->loc_count_;
-                    LOG_WITH_ID(DEBUG,
-                                "reclaim request execute finished successfully, "
-                                "with effective cache block count: [%" PRIu64 "], "
-                                "cache location count: [%" PRIu64 "]",
-                                it->blk_count_,
-                                it->loc_count_);
-                }
-            } catch (const std::exception &e) {
-                if (!it->outcome_unknown_reported_) {
-                    LOG_WITH_ID(WARN,
-                                "reclaim request future outcome unknown: [%s]; preserve pending locations and quota",
-                                e.what());
-                    it->outcome_unknown_reported_ = true;
-                }
-            } catch (...) {
-                if (!it->outcome_unknown_reported_) {
-                    LOG_WITH_ID(WARN, "reclaim request future outcome unknown; preserve pending locations and quota");
-                    it->outcome_unknown_reported_ = true;
-                }
-            }
-
-            if (!terminal) {
-                DisableCredit(*it, "broken or exceptional future");
-                ++it_pre;
-                ++it;
-                continue;
-            }
-
-            METRICS_(cache_reclaimer, delete_complete_count) += 1;
-            if (result_code != ErrorCode::EC_OK) {
-                METRICS_(cache_reclaimer, delete_fail_count) += 1;
-            }
-            ReleaseDeleteHandlerState(*it);
-            it = delete_handlers_.erase_after(it_pre);
-            continue;
-        }
-
-        if (future_status == std::future_status::deferred) {
-            if (!it->outcome_unknown_reported_) {
-                LOG_WITH_ID(WARN,
-                            "reclaim request got deferred future; preserve pending locations and hard-limit quota");
-                it->outcome_unknown_reported_ = true;
-            }
-            DisableCredit(*it, "deferred future");
-        } else if (it->credit_enabled_ && now >= it->credit_deadline_) {
-            METRICS_(cache_reclaimer, credit_timeout_count) += 1;
-            DisableCredit(*it, "credit deadline exceeded");
-        }
-        ++it_pre;
-        ++it;
+    }
+    for (auto &handler : completed) {
+        if (handler.reservation_)
+            handler.reservation_->Finish();
+        pending_locations_.EraseBatch(handler.ins_id_, handler.pending_locations_);
+    }
+    for (const auto &[request_context, ins_id, ins_gr, reason, code, locations] : failures) {
+        LOG_WITH_ID(WARN,
+                    "reclaim request failed or delayed, locations [%zu], code [%d], reason [%s]",
+                    static_cast<size_t>(locations),
+                    static_cast<int>(code),
+                    reason.c_str());
     }
     UpdateAsyncDeleteMetrics();
 }
@@ -2744,7 +2688,7 @@ std::vector<std::size_t> CacheReclaimer::PrepareFairExecutionOrder(const std::st
         remaining_indices.emplace(plan.items[i].instance_id, i);
     }
 
-    auto &rotation = fair_rotation_by_group_[instance_group];
+    auto &rotation = FairRotation(instance_group);
     std::deque<std::string> next_ids;
     std::vector<std::size_t> execution_order;
     execution_order.reserve(plan.items.size());
@@ -2773,9 +2717,21 @@ std::vector<std::size_t> CacheReclaimer::PrepareFairExecutionOrder(const std::st
     return execution_order;
 }
 
+CacheReclaimer::FairRotationState &CacheReclaimer::FairRotation(const std::string &name) {
+    std::lock_guard<std::mutex> lock(schedule_mutex_);
+    return fair_rotation_by_group_[name];
+}
+
+CacheReclaimer::GroupLruRotationState &CacheReclaimer::GroupRotation(const std::string &name) {
+    std::lock_guard<std::mutex> lock(schedule_mutex_);
+    return group_lru_rotation_by_group_[name];
+}
+
+// Called with schedule_mutex_ held. References into the maps stay valid
+// until the corresponding driver releases its slot.
 void CacheReclaimer::PruneFairRotationStates(
     const std::vector<std::shared_ptr<const InstanceGroup>> &instance_groups) noexcept {
-    if (fair_rotation_by_group_.empty() && group_lru_rotation_by_group_.empty()) {
+    if (slots_.empty() && fair_rotation_by_group_.empty() && group_lru_rotation_by_group_.empty()) {
         return;
     }
     std::unordered_set<std::string> active_groups;
@@ -2785,27 +2741,33 @@ void CacheReclaimer::PruneFairRotationStates(
             active_groups.insert(instance_group->name());
         }
     }
-    for (auto it = fair_rotation_by_group_.begin(); it != fair_rotation_by_group_.end();) {
-        if (active_groups.find(it->first) == active_groups.end()) {
-            it = fair_rotation_by_group_.erase(it);
-        } else {
-            ++it;
+    for (auto it = slots_.begin(); it != slots_.end();) {
+        if (it->second.in_flight) {
+            active_groups.insert(it->first);
+        } else if (!active_groups.count(it->first)) {
+            it = slots_.erase(it);
+            continue;
         }
+        ++it;
     }
-    for (auto it = group_lru_rotation_by_group_.begin(); it != group_lru_rotation_by_group_.end();) {
-        if (active_groups.find(it->first) == active_groups.end()) {
-            it = group_lru_rotation_by_group_.erase(it);
-        } else {
-            ++it;
+    auto prune = [&](auto &table) {
+        for (auto it = table.begin(); it != table.end();) {
+            if (!active_groups.count(it->first)) {
+                it = table.erase(it);
+            } else {
+                ++it;
+            }
         }
-    }
+    };
+    prune(fair_rotation_by_group_);
+    prune(group_lru_rotation_by_group_);
 }
 
 CacheReclaimer::ReclaimResult
 CacheReclaimer::TryReclaimOnGroup(const std::shared_ptr<RequestContext> &request_context,
                                   const std::shared_ptr<const InstanceGroup> &instance_group) noexcept {
     ReclaimResult result;
-    if (!IsRunning() || IsPaused()) {
+    if (!RoundActive()) {
         // fast exiting in the middle of one job round
         return result;
     }
@@ -2847,25 +2809,29 @@ CacheReclaimer::TryReclaimOnGroup(const std::shared_ptr<RequestContext> &request
 
     const auto quota = GetReclaimQuota(*instance_group);
     const auto budget_policy = reclaim_strategy->instance_reclaim_budget_policy();
+    {
+        std::lock_guard<std::mutex> lock(schedule_mutex_);
+        if (budget_policy != InstanceReclaimBudgetPolicy::USAGE_PROPORTIONAL) {
+            fair_rotation_by_group_.erase(ins_gr);
+        }
+        if (budget_policy != InstanceReclaimBudgetPolicy::GROUP_LRU) {
+            group_lru_rotation_by_group_.erase(ins_gr);
+        }
+    }
     if (budget_policy == InstanceReclaimBudgetPolicy::FIXED_PER_INSTANCE) {
-        fair_rotation_by_group_.erase(ins_gr);
-        group_lru_rotation_by_group_.erase(ins_gr);
         result = TryReclaimOnGroupLegacy(request_context, instance_group, quota, instance_infos);
     } else if (budget_policy == InstanceReclaimBudgetPolicy::USAGE_PROPORTIONAL) {
-        group_lru_rotation_by_group_.erase(ins_gr);
         result = TryReclaimOnGroupFair(request_context, instance_group, quota, instance_infos);
     } else if (budget_policy == InstanceReclaimBudgetPolicy::GROUP_LRU) {
-        fair_rotation_by_group_.erase(ins_gr);
         result = TryReclaimOnGroupLru(request_context, instance_group, quota, instance_infos);
     } else {
         LOG_WITH_GR(ERROR, "invalid instance reclaim mode [%d], skip reclaim", static_cast<int>(budget_policy));
     }
 
     // Reclaim admission precedes migration preparation in the same cron round. An accepted
-    // delete is synchronously recorded in pending_locations_, so the migration job snapshot
-    // excludes that exact location before asynchronous Create/Copy starts. This only orders
-    // admission; it does not wait for physical deletion. Migration still runs independently
-    // when its lower watermark is reached before the reclaim threshold.
+    // delete is recorded before preparing the snapshot. Only Locations still in flight
+    // at snapshot time are excluded. A peer may already have harvested a terminal Future.
+    // Migration also runs independently when only its lower watermark is reached.
     if (migration_manager_ != nullptr && !cache_config->migration_strategies().empty()) {
         TryMigrateOnGroup(request_context, instance_group, quota, instance_infos);
     }
@@ -2951,7 +2917,7 @@ CacheReclaimer::TryReclaimOnGroupFair(const std::shared_ptr<RequestContext> &req
     };
 
     const auto log_water_level_unavailable = [&]() {
-        if (!IsRunning() || IsPaused()) {
+        if (!RoundActive()) {
             LOG_WITH_GR(DEBUG, "fair plan stopped because reclaimer is stopping or paused");
         } else {
             LOG_WITH_GR(WARN, "fair plan stopped because water level could not be read");
@@ -2991,7 +2957,7 @@ CacheReclaimer::TryReclaimOnGroupFair(const std::shared_ptr<RequestContext> &req
     if (execution_order.empty()) {
         return result;
     }
-    auto &rotation = fair_rotation_by_group_.at(ins_gr);
+    auto &rotation = FairRotation(ins_gr);
 
     std::uint64_t planned_batch_count = 0;
     std::uint64_t planned_sample_count = 0;
@@ -3198,7 +3164,7 @@ void CacheReclaimer::WorkerRoutine() {
             std::unique_lock<std::mutex> lock(task_queue_mutex_);
 
             if (!task_queue_.empty()) {
-                task = task_queue_.front();
+                task = std::move(task_queue_.front());
                 task_queue_.pop_front();
             }
 
@@ -3216,17 +3182,41 @@ void CacheReclaimer::WorkerRoutine() {
     }
 }
 
-void CacheReclaimer::SubmitTask(const std::function<void()> &task) {
-    if (worker_stop_) {
-        return;
+bool CacheReclaimer::SubmitTask(std::function<void()> task, bool filter) {
+    // A queued, running or overdue task occupies one physical worker slot.
+    // Never queue a second wave behind blocked I/O.
+    {
+        std::lock_guard<std::mutex> lock(schedule_mutex_);
+        if (worker_stop_ || !AvailableWorkers() || (round_ && !RoundActive())) {
+            return false;
+        }
+        ++(filter ? active_filter_tasks_ : in_flight_sampling_tasks_);
     }
-
     {
         std::lock_guard<std::mutex> lock(task_queue_mutex_);
-        task_queue_.emplace_back(task);
+        task_queue_.emplace_back([this,
+                                  filter,
+                                  task = std::move(task),
+                                  round = round_ ? std::optional<RoundContext>(*round_) : std::nullopt]() mutable {
+            round_ = round ? &*round : nullptr;
+            task();
+            round_ = nullptr;
+            task = nullptr;
+            if (filter) {
+                FinishTask(true);
+            }
+        });
     }
-
     cv_task_queue_.notify_one();
+    return true;
+}
+
+void CacheReclaimer::FinishTask(bool filter) {
+    {
+        std::lock_guard<std::mutex> lock(schedule_mutex_);
+        --(filter ? active_filter_tasks_ : in_flight_sampling_tasks_);
+    }
+    cv_idle_.notify_all();
 }
 
 } // namespace kv_cache_manager

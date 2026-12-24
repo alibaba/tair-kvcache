@@ -2756,6 +2756,42 @@ TEST_F(MetaLocalBackendTest, TestBatchedGetMethodsRecordRevisitHistogramAndHandl
     ASSERT_EQ(EC_OK, meta_storage_backend_->Close());
 }
 
+TEST_F(MetaLocalBackendTest, TestReclaimShardPartitionsAreDisjointEvenOnSparseFallback) {
+    meta_storage_backend_config_->SetStorageUri("local://?capacity=4096&num_shard_bits=10&sample_times=16");
+    ASSERT_EQ(EC_OK, meta_storage_backend_->Init("partition", meta_storage_backend_config_));
+    auto *backend = GetLocalBackend();
+    const auto shard = [&](KeyType key) {
+        return LRUCacheShard::ComputeHash(MetaLocalBackend::KeyToView(key), backend->cache_->GetHashSeed()) &
+               backend->shard_mask_;
+    };
+    // A single key per shard forces a second heap scan even with the 32 spare shards.
+    std::map<uint32_t, KeyType> keys;
+    for (KeyType key = 1; key < 20000 && keys.size() < 1024; ++key)
+        keys.emplace(shard(key), key);
+    ASSERT_EQ(1024u, keys.size());
+    for (const auto &[id, key] : keys) {
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+                  backend->Put(nullptr, {key}, CacheLocationMapVector(1), PropertyMapVector(1)));
+    }
+    ReclaimCandidateVector before;
+    ASSERT_EQ(EC_OK, backend->SampleReclaimCandidates(nullptr, 1024, before, true));
+    ASSERT_EQ(1024u, before.size());
+    for (uint32_t k : {2u, 4u, 8u}) {
+        std::map<KeyType, int64_t> seen;
+        for (uint32_t i = 0; i < k; ++i) {
+            ReclaimCandidateVector part;
+            ASSERT_EQ(EC_OK, backend->SampleReclaimPartition(nullptr, 1024 / k, part, true, {i, k}));
+            ASSERT_EQ(1024 / k, part.size());
+            for (const auto &c : part) {
+                EXPECT_EQ(i, shard(c.key) % k);
+                EXPECT_TRUE(seen.emplace(c.key, c.last_access_time_us).second);
+            }
+        }
+        for (const auto &c : before)
+            EXPECT_EQ(c.last_access_time_us, seen.at(c.key));
+    }
+}
+
 TEST_F(MetaLocalBackendTest, TestSampleReclaimTopKHeapTieBreakingAndSparseFallback) {
     meta_storage_backend_config_->SetStorageUri("local://?capacity=64&num_shard_bits=4&sample_times=3");
     ASSERT_EQ(EC_OK, meta_storage_backend_->Init("topk_sparse_fallback", meta_storage_backend_config_));

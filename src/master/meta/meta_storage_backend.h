@@ -557,6 +557,16 @@ public:
                                               ReclaimCandidateVector &out_candidates,
                                               bool require_read_success = false) noexcept = 0;
 
+    // Non-local samplers retain their existing request and recovery semantics.
+    virtual bool SupportsParallelReclaimSampling() const noexcept { return true; }
+    virtual ErrorCode SampleReclaimPartition(RequestContext *context,
+                                             int64_t count,
+                                             ReclaimCandidateVector &out,
+                                             bool strict,
+                                             ReclaimShardPartition) noexcept {
+        return SampleReclaimCandidates(context, count, out, strict);
+    }
+
     // Refresh timestamps and LRU positions for an explicit maintenance key list
     // without recording revisit observations. The caller determines eligibility;
     // unsupported backends leave keys unchanged. Returns the number touched.
