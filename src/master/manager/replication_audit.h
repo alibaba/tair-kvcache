@@ -137,14 +137,16 @@ inline void AuditSpecs(ReplicationAuditWriter &writer, const char *key, const Ca
     writer.EndArray();
 }
 
-// spec_index 是本次复制集合内的位置，不是源 location 的 spec 下标：副本只搬走排空节点上
-// 的分片后两者不再相等。spec 名称才是跨记录 join 的稳定键。
+// spec_index 是本次复制集合内的位置，不是源 location 的 spec 下标：只搬排空节点上的分片后
+// 两者不再相等。spec 名称才是跨记录 join 的稳定键。spec_names 必须与 sources/destinations
+// 同序——批量路径的 URI 对按 create_groups（以 size 为键的 unordered_map）迭代序追加，
+// 与请求序不同，传请求序的名称会把地址对记到错误的分片名下。
 inline void AuditCopyMapping(ReplicationAuditWriter &writer,
                              const std::string &source_id,
                              const std::string &destination_id,
                              const std::vector<StandardUri> &sources,
                              const std::vector<StandardUri> &destinations,
-                             const std::vector<LocationSpec> &specs) {
+                             const std::vector<std::string> &spec_names) {
     AuditString(writer, "src_location_id", source_id);
     AuditString(writer, "dst_location_id", destination_id);
     writer.Key("address_pairs");
@@ -153,8 +155,8 @@ inline void AuditCopyMapping(ReplicationAuditWriter &writer,
         writer.StartObject();
         writer.Key("spec_index");
         writer.Uint64(i);
-        if (i < specs.size()) {
-            AuditString(writer, "spec", specs[i].name());
+        if (i < spec_names.size()) {
+            AuditString(writer, "spec", spec_names[i]);
         }
         writer.Key("source");
         writer.StartObject();

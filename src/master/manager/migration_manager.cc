@@ -594,6 +594,8 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
         }
     };
 
+    // 任务级唯一标识，理由同 BatchSubmit 的 dst_key：避免重放请求到同一个后端 key。
+    const std::string task_nonce = StringUtil::GenerateRandomString(8);
     for (const auto &src_spec : src_specs) {
         DataStorageUri src_uri(src_spec.uri());
         if (!src_uri.Valid()) {
@@ -608,8 +610,8 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
         }
         const std::uint64_t spec_size = *spec_size_result;
 
-        std::string dst_key =
-            request.instance_id + "/" + src_spec.name() + "/" + StringUtil::Uint64ToHex(request.block_key);
+        std::string dst_key = request.instance_id + "/" + src_spec.name() + "/" +
+                              StringUtil::Uint64ToHex(request.block_key) + "_" + task_nonce;
         auto create_results = data_storage_manager_->Create(
             ctx.get(), request.dst_storage_name, {dst_key}, static_cast<size_t>(spec_size), nullptr);
         if (create_results.size() != 1 || create_results[0].first != EC_OK) {
@@ -802,8 +804,14 @@ ErrorCode MigrationManager::Submit(const std::string &trace_id, MigrationRequest
         return EC_ERROR;
     }
 
+    // 单条路径按请求序构建 URI 对，故名称也取请求序。
+    std::vector<std::string> mapping_spec_names;
+    mapping_spec_names.reserve(request.src_specs.size());
+    for (const auto &spec : request.src_specs) {
+        mapping_spec_names.push_back(spec.name());
+    }
     LogReplicationAudit("copy_mapping", ctx.instance_id, ctx.block_key, trace_id, [&](ReplicationAuditWriter &writer) {
-        AuditCopyMapping(writer, ctx.src_location_id, ctx.dst_location_id, src_uris, dst_uris, request.src_specs);
+        AuditCopyMapping(writer, ctx.src_location_id, ctx.dst_location_id, src_uris, dst_uris, mapping_spec_names);
     });
     // 提交 copy 任务。
     CacheLocationCopyRequest copy_req;
@@ -964,6 +972,9 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         bool async_credit_active = false;
         std::vector<DataStorageUri> src_uris;
         std::vector<DataStorageUri> dst_uris;
+        // 与 src_uris/dst_uris 同序追加的分片名。create_groups 是以 size 为键的
+        // unordered_map，迭代序与请求序不同，审计必须用这份同序名称而非 request.src_specs。
+        std::vector<std::string> spec_names;
         std::vector<LocationSpec> dst_specs;
         std::uint64_t total_bytes = 0;
         CopyTaskContext context;
@@ -1207,6 +1218,12 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             continue;
         }
         auto &req = item.request;
+        // dst_key 必须携带任务级唯一标识。否则同一 (instance, block, spec) 的第二次复制会
+        // 向后端请求同一个 key，而按 key 派生地址的后端会返回同一个 GA；单 location 模型下
+        // 源已采纳该地址，重放就会把活数据当成目标去删除。滚动排空（接收副本的节点随后排空）
+        // 正是这个重放场景。用 "_" 而非 "/" 连接：按路径派生地址的后端会把 "/" 当成目录层，
+        // 既与写路径分配的同名文件冲突，又在 Delete 后留下无法回收的空目录。
+        const std::string task_nonce = StringUtil::GenerateRandomString(8);
         item.dst_specs.reserve(req.src_specs.size());
         for (std::size_t s = 0; s < req.src_specs.size(); ++s) {
             DataStorageUri src_uri(req.src_specs[s].uri());
@@ -1220,8 +1237,8 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                 break;
             }
             const std::uint64_t spec_size = *spec_size_result;
-            std::string dst_key =
-                req.instance_id + "/" + req.src_specs[s].name() + "/" + StringUtil::Uint64ToHex(req.block_key);
+            std::string dst_key = req.instance_id + "/" + req.src_specs[s].name() + "/" +
+                                  StringUtil::Uint64ToHex(req.block_key) + "_" + task_nonce;
             create_groups[spec_size].push_back({i, s, std::move(dst_key), std::move(src_uri)});
         }
     }
@@ -1278,6 +1295,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                 item.src_uris.push_back(e.src_uri);
                 item.dst_uris.push_back(create_results[j].second);
                 const auto &src_spec = item.request.src_specs[e.spec_idx];
+                item.spec_names.push_back(src_spec.name());
                 LocationSpec dst_spec(src_spec.name_id(), create_results[j].second.ToUriString());
                 dst_spec.set_checksum(src_spec.checksum());
                 item.dst_specs.push_back(std::move(dst_spec));
@@ -1481,7 +1499,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                                      ctx.dst_location_id,
                                      item->src_uris,
                                      item->dst_uris,
-                                     item->request.src_specs);
+                                     item->spec_names);
                 });
             CacheLocationCopyRequest copy_req;
             copy_req.instance_id = ctx.instance_id;
@@ -1696,49 +1714,240 @@ void MigrationManager::FinishCopyTaskAsFailed(const CopyTaskContext &ctx,
                   fail_reason.c_str());
 }
 
+bool MigrationManager::RetireReplicaTombstone(MetaSearcher &meta_searcher,
+                                              const std::shared_ptr<MetaIndexer> &indexer,
+                                              RequestContext *request_context,
+                                              const CopyTaskContext &ctx,
+                                              const MetaSearcher::AdoptReplicaResult &adopt) {
+    // tombstone 只持有被放弃的旧地址，没有任何其他行引用它们，因此这里只做元数据删除。
+    // 走 executor 的物理删除流水线是错的：它会 Free 这些地址，而 provider 可能已把它们
+    // 复用给别的 block；且 executor 对已 DELETING 的行直接跳过，请求会变成静默 no-op。
+    constexpr int kMaxAttempts = 3;
+    ErrorCode last_ec = EC_UNKNOWN;
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        std::vector<std::vector<ErrorCode>> cad_results;
+        const auto batch_ec =
+            meta_searcher.BatchCADLocationStatus(request_context,
+                                                 {ctx.block_key},
+                                                 {{MetaSearcher::LocationCADTask{ctx.dst_location_id, CLS_DELETING}}},
+                                                 cad_results);
+        const ErrorCode slot = (cad_results.size() == 1 && cad_results[0].size() == 1) ? cad_results[0][0] : batch_ec;
+        last_ec = slot;
+        // EC_NOENT：行已不在，字节已在先前那次 CAD 扣减过，不可再扣。
+        if (slot == EC_OK || slot == EC_NOENT) {
+            return true;
+        }
+        if (slot != EC_TIMEOUT && slot != EC_ERROR && slot != EC_IO_ERROR) {
+            break; // 明确未删除（如状态被他人改掉），不可补偿扣减
+        }
+        // 结果不确定：HDEL 可能已生效但回包丢失，此时 CAD 跳过了扣减。按权威（持久）视图
+        // 读回两行判别——热视图在写失败时可能落后于持久视图，据它判别会误补偿。
+        // 任务活跃期间 GC 与 reclaim 都不会碰目标行；operator 的整 key 删除会连源一起删，
+        // 故「源仍在且已采纳」排除了整 key 删除。残留的窄竞态（trim 分批只删掉目标、
+        // 或 reclaim 并发删掉源）无法在此完全判别，见下方审计与文档说明。
+        CacheLocationMapVector maps;
+        const auto read = indexer->GetLocationsFromPrimary(request_context, {ctx.block_key}, maps);
+        if (read.ec != EC_OK || maps.empty()) {
+            continue; // 读不回来，重试 CAD
+        }
+        const auto &map = maps[0];
+        if (map.count(ctx.dst_location_id) > 0) {
+            continue; // 行还在，重试 CAD，由它扣减一次
+        }
+        const auto src_it = map.find(ctx.src_location_id);
+        const bool source_adopted = src_it != map.end() && src_it->second && src_it->second->status() == CLS_SERVING &&
+                                    src_it->second->create_time() == ctx.src_create_time;
+        if (source_adopted && adopt.tombstone_type != DataStorageType::DATA_STORAGE_TYPE_UNKNOWN) {
+            indexer->SubStorageUsageByType(adopt.tombstone_type, adopt.tombstone_bytes);
+            return true;
+        }
+        // 源不在或状态不符：无法确认是谁删掉了目标行，不补偿，留待核对。
+        LogReplicationAudit(
+            "replica_target_retire_pending", ctx.instance_id, ctx.block_key, "", [&](ReplicationAuditWriter &writer) {
+                AuditString(writer, "src_location_id", ctx.src_location_id);
+                AuditString(writer, "tombstone_location_id", ctx.dst_location_id);
+                writer.Key("tombstone_bytes");
+                writer.Uint64(adopt.tombstone_bytes);
+                AuditString(writer, "reason", "retire_ambiguous_source_absent");
+            });
+        return true;
+    }
+    // 退休未落地：tombstone 滞留为 DELETING 行。它引用的旧地址无人共享，故不会伤及活数据；
+    // 代价是一行元数据与 B_mv 的用量滞留。记审计与告警，供现场核对与后续清理。
+    LogReplicationAudit(
+        "replica_target_retire_pending", ctx.instance_id, ctx.block_key, "", [&](ReplicationAuditWriter &writer) {
+            AuditString(writer, "src_location_id", ctx.src_location_id);
+            AuditString(writer, "tombstone_location_id", ctx.dst_location_id);
+            writer.Key("tombstone_bytes");
+            writer.Uint64(adopt.tombstone_bytes);
+            writer.Key("error_code");
+            writer.Int(static_cast<int>(last_ec));
+        });
+    KVCM_LOG_WARN("replica tombstone retire pending, instance %s block_key %lld tombstone %s ec %d bytes %llu",
+                  ctx.instance_id.c_str(),
+                  static_cast<long long>(ctx.block_key),
+                  ctx.dst_location_id.c_str(),
+                  static_cast<int>(last_ec),
+                  static_cast<unsigned long long>(adopt.tombstone_bytes));
+    return false;
+}
+
+MigrationManager::ReplicaSwapVerdict MigrationManager::DiscriminateReplicaSwap(
+    const std::shared_ptr<MetaIndexer> &indexer, RequestContext *request_context, const CopyTaskContext &ctx) {
+    CacheLocationMapVector maps;
+    const auto read = indexer->GetLocationsFromPrimary(request_context, {ctx.block_key}, maps);
+    if (read.ec != EC_OK || maps.empty()) {
+        return ReplicaSwapVerdict::kIndeterminate;
+    }
+    const auto &map = maps[0];
+    const auto src_it = map.find(ctx.src_location_id);
+    if (src_it == map.end() || !src_it->second || src_it->second->status() != CLS_SERVING ||
+        src_it->second->create_time() != ctx.src_create_time) {
+        return ReplicaSwapVerdict::kIndeterminate;
+    }
+    const CacheLocation &source = *src_it->second;
+    bool all_new = true;
+    bool all_old = true;
+    for (const auto &moved : ctx.moved_specs) {
+        bool found = false;
+        for (size_t i = 0; i < source.SpecCount(); ++i) {
+            if (source.SpecNameId(i) != moved.name_id()) {
+                continue;
+            }
+            found = true;
+            const bool is_old = source.SpecUriString(i) == moved.uri();
+            all_new &= !is_old;
+            all_old &= is_old;
+            break;
+        }
+        if (!found) {
+            return ReplicaSwapVerdict::kIndeterminate;
+        }
+    }
+    if (all_new) {
+        return ReplicaSwapVerdict::kLanded;
+    }
+    const auto dst_it = map.find(ctx.dst_location_id);
+    if (all_old && dst_it != map.end() && dst_it->second && dst_it->second->status() == CLS_WRITING) {
+        return ReplicaSwapVerdict::kNotLanded;
+    }
+    return ReplicaSwapVerdict::kIndeterminate;
+}
+
 void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
     bool promoted = false;
     bool publication_unconfirmed = false;
-    bool source_trimmed = false;
-    bool source_superseded = false;
+    bool replica_adopted = false;
+    bool replica_retired = false;
+    bool replica_ambiguous = false;
+    bool replica_adopt_confirmed = false;
     auto indexer = GetIndexer(ctx.instance_id);
     if (indexer) {
         MetaSearcher meta_searcher(indexer);
         auto rc = std::make_shared<RequestContext>("migration_on_success");
         if (ctx.is_replica_request && !ctx.moved_specs.empty()) {
-            // 副本只搬走源的一部分 spec。提升副本与收窄源必须在同一次元数据写里完成：
-            // 分两次写会让读侧看到分片不全的 block（源已摘掉、副本尚未 SERVING），
-            // 而读路径不校验覆盖度，trtllm/vLLM 会据此静默部分加载。
-            MetaSearcher::PromoteReplicaTask promote_task;
-            promote_task.dst_location_id = ctx.dst_location_id;
-            promote_task.src_location_id = ctx.src_location_id;
-            promote_task.src_create_time = ctx.src_create_time;
-            promote_task.moved_specs = ctx.moved_specs;
-            std::vector<MetaSearcher::PromoteReplicaResult> results;
-            meta_searcher.BatchPromoteReplicaAndTrimSource(rc.get(), {ctx.block_key}, {promote_task}, results);
+            // 单 location 模型：一次 targeted RMW 把源与目标两行的 spec 集合交换。
+            // 源换入新 GA 地址后单独覆盖整个 block，目标成为持有被放弃旧地址的 tombstone。
+            // 必须原子：任何持久态都不能出现「两行引用同一 GA」或「新 GA 无人引用」。
+            MetaSearcher::AdoptReplicaTask adopt_task;
+            adopt_task.src_location_id = ctx.src_location_id;
+            adopt_task.dst_location_id = ctx.dst_location_id;
+            adopt_task.src_create_time = ctx.src_create_time;
+            adopt_task.moved_specs = ctx.moved_specs;
+            std::vector<MetaSearcher::AdoptReplicaResult> results;
+            meta_searcher.BatchAdoptReplicaSpecs(rc.get(), {ctx.block_key}, {adopt_task}, results);
             if (results.size() == 1) {
-                promoted = results[0].ec == EC_OK;
-                // EC_TIMEOUT 表示 modifier 已接受但发布未确认：写入可能已落地，不能删副本。
-                publication_unconfirmed = results[0].ec == EC_TIMEOUT;
-                source_superseded = results[0].source_superseded;
-                // 源被完全取代时不动源，KEEP_BOTH 契约保持不变：副本已覆盖每个 spec，
-                // 源随后由 prune/reclaim 收敛，不会让读侧缺分片。此时源仍指向排空节点，
-                // 去重键必须粘性保留，否则收敛落地前的每次读都会重复入队。
-                source_trimmed = (promoted || publication_unconfirmed) && !source_superseded;
-                if (promoted) {
-                    LogReplicationAudit("replica_source_trimmed",
+                auto adopt = results[0];
+                bool adopt_confirmed = adopt.ec == EC_OK;
+                if (adopt_confirmed) {
+                    replica_adopted = true;
+                } else if (adopt.modifier_applied &&
+                           (adopt.ec == EC_TIMEOUT || adopt.ec == EC_ERROR || adopt.ec == EC_IO_ERROR)) {
+                    // 写结果不确定：交换可能已落地。按权威视图判别，绝不直接走物理清理——
+                    // 那会释放持久源已引用的活 GA。判不出来就按发布未确认收尾，不清理。
+                    const auto verdict = DiscriminateReplicaSwap(indexer, rc.get(), ctx);
+                    if (verdict == ReplicaSwapVerdict::kLanded) {
+                        replica_adopted = true;
+                        // 交换已落地，但热镜像可能落后于持久视图：cached 模式下主写失败时
+                        // 镜像被跳过，热视图仍是交换前的一对行。若不收敛，退休会因状态 fence
+                        // 读到 WRITING 而失败，且 reclaim 的 orphan-WRITING 淘汰与 prune 都会
+                        // 按陈旧热行授权 CAS 与物理释放，伤及持久源已引用的活 GA。
+                        // 重放采纳即可收敛：热视图仍是交换前状态时分类为 PENDING，重写同一对
+                        // 交换后的行（对持久视图幂等）；已收敛时分类为 DONE，MA_SKIP 不写。
+                        // 只有「真正写过且返回 EC_OK」才算确认：MA_SKIP 也返回 EC_OK，若把它
+                        // 当确认，就会在 memory_primary 下把「热视图已交换、持久备份被丢弃」
+                        // 洗成已确认，进而退休 tombstone，使新 GA 无任何持久行引用。
+                        constexpr int kMaxReconcileAttempts = 2;
+                        for (int attempt = 0; attempt < kMaxReconcileAttempts && !adopt_confirmed; ++attempt) {
+                            std::vector<MetaSearcher::AdoptReplicaResult> reconcile_results;
+                            meta_searcher.BatchAdoptReplicaSpecs(
+                                rc.get(), {ctx.block_key}, {adopt_task}, reconcile_results);
+                            if (reconcile_results.size() == 1) {
+                                auto &replayed = reconcile_results[0];
+                                // 重放若在早期 fence 失败，其证据字段为空。交换已由权威读取
+                                // 证明落地，故保留首次采纳的证据供审计与补偿扣减使用。
+                                if (replayed.tombstone_type == DataStorageType::DATA_STORAGE_TYPE_UNKNOWN) {
+                                    replayed.tombstone_type = adopt.tombstone_type;
+                                    replayed.tombstone_bytes = adopt.tombstone_bytes;
+                                }
+                                if (replayed.adopted_specs.empty()) {
+                                    replayed.adopted_specs = adopt.adopted_specs;
+                                }
+                                adopt = std::move(replayed);
+                                adopt_confirmed = adopt.ec == EC_OK && adopt.rewritten_spec_count > 0;
+                            }
+                        }
+                        if (!adopt_confirmed) {
+                            publication_unconfirmed = true;
+                        }
+                    } else if (verdict == ReplicaSwapVerdict::kIndeterminate) {
+                        replica_ambiguous = true;
+                    }
+                }
+                if (replica_adopted) {
+                    // 只有在采纳写被确认（EC_OK）且 flush 成功后才退休。Sync 只等待已入队的写，
+                    // 不能证明备份曾入队；memory_primary 且 force_deleting_async_enqueue=false 时
+                    // HSET 可能被丢弃而 HDEL 落地，那会让新 GA 无人引用。未确认即保留 tombstone。
+                    if (adopt_confirmed && indexer->Sync({ctx.block_key})) {
+                        replica_retired = RetireReplicaTombstone(meta_searcher, indexer, rc.get(), ctx, adopt);
+                    } else {
+                        publication_unconfirmed = true;
+                        LogReplicationAudit(
+                            "replica_target_retire_pending",
+                            ctx.instance_id,
+                            ctx.block_key,
+                            "",
+                            [&](ReplicationAuditWriter &writer) {
+                                AuditString(writer, "src_location_id", ctx.src_location_id);
+                                AuditString(writer, "tombstone_location_id", ctx.dst_location_id);
+                                writer.Key("tombstone_bytes");
+                                writer.Uint64(adopt.tombstone_bytes);
+                                AuditString(
+                                    writer, "reason", adopt_confirmed ? "adopt_sync_unconfirmed" : "adopt_unconfirmed");
+                            });
+                    }
+                    LogReplicationAudit("replica_specs_adopted",
                                         ctx.instance_id,
                                         ctx.block_key,
                                         "",
                                         [&](ReplicationAuditWriter &writer) {
                                             AuditString(writer, "src_location_id", ctx.src_location_id);
-                                            AuditString(writer, "dst_location_id", ctx.dst_location_id);
-                                            writer.Key("source_superseded");
-                                            writer.Bool(source_superseded);
+                                            AuditString(writer, "tombstone_location_id", ctx.dst_location_id);
+                                            writer.Key("rewritten_spec_count");
+                                            writer.Uint64(adopt.rewritten_spec_count);
                                             writer.Key("source_spec_count");
-                                            writer.Uint64(results[0].source_spec_count);
-                                            AuditSpecs(writer, "moved_specs", ctx.moved_specs);
+                                            writer.Uint64(adopt.source_spec_count);
+                                            writer.Key("already_adopted");
+                                            writer.Bool(adopt.already_adopted);
+                                            writer.Key("tombstone_bytes");
+                                            writer.Uint64(adopt.tombstone_bytes);
+                                            writer.Key("retired");
+                                            writer.Bool(replica_retired);
+                                            // adopted 是源现在真实引用的新地址；abandoned 是被放弃的旧地址。
+                                            AuditSpecs(writer, "adopted_specs", adopt.adopted_specs);
+                                            AuditSpecs(writer, "abandoned_specs", ctx.moved_specs);
                                         });
+                    replica_adopt_confirmed = adopt_confirmed;
                 }
             }
         } else {
@@ -1751,33 +1960,53 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
             promoted = ec == EC_OK && results.size() == 1 && results[0].size() == 1 && results[0][0] == EC_OK;
         }
     }
-    if (source_trimmed) {
-        // 源已不再持有本次搬走的 spec：后续读要么判定无需搬迁，要么识别出新的排空 spec。
-        // 粘性保留会抑制同一排空窗口内第二个 provider 的搬迁，故在此释放去重键。
-        // 放在 Sync 之前：热视图已在分片栅栏内更新，发布确认与否都不影响这一结论。
+    // 交换或提升已落地，即元数据已生效；后续 Sync 只影响持久备份的确认。
+    const bool effective = promoted || replica_adopted;
+    if (replica_adopted && replica_adopt_confirmed) {
+        // 源已换入新地址、不再引用排空节点：释放去重键，让同一窗口内第二批排空能产生任务。
+        // 必须门控在「已确认」上：仅持久视图落地而热服务视图仍指向排空节点时释放，会让
+        // 每次读都重新准入同一源的任务，每轮又留下一个无人清扫的 tombstone。保持粘性是
+        // 安全方向——抑制重入队，直到热视图收敛或切主重新加载持久视图。
         NotifyReplicaMarkRelease(ctx);
     }
-    if ((promoted || publication_unconfirmed) && !indexer->Sync({ctx.block_key})) {
+    if (replica_ambiguous) {
+        // 判别不出交换是否落地：既不能记成功，也绝不能物理清理目标。
         publication_unconfirmed = true;
     }
-    if (publication_unconfirmed) {
-        // 写入已可见或可能已可见。保留两份副本，释放操作，只报一次发布未确认。
-        // 绝不清理可能已 SERVING 的目标，也不把这种元数据失败当作后端 UNKNOWN。
+    // 副本路径已在退休前 Sync 过，这里只补普通迁移路径的发布确认。
+    if (!replica_adopted && (effective || publication_unconfirmed) && !indexer->Sync({ctx.block_key})) {
+        publication_unconfirmed = true;
+    }
+    if (publication_unconfirmed && !replica_adopted) {
+        // 未确认且未证明已生效：保留目标，释放操作，只报一次发布未确认。
+        // 绝不清理可能已生效的目标，也不把这种元数据失败当作后端 UNKNOWN。
         return FinishCopyTaskAsFailed(ctx,
                                       "promotion_sync_unconfirmed",
                                       /*record_completion=*/true,
                                       /*notify_replica_failure=*/false);
     }
+    if (publication_unconfirmed) {
+        // 交换已落地（tombstone 可能尚未退休）：这不是失败。只记发布未确认，
+        // 仍走成功尾部结算指标与事件，避免把已生效的复制记成 copy_failed。
+        LogReplicationAudit(
+            "replica_publication_unconfirmed", ctx.instance_id, ctx.block_key, "", [&](ReplicationAuditWriter &writer) {
+                AuditString(writer, "src_location_id", ctx.src_location_id);
+                AuditString(writer, "tombstone_location_id", ctx.dst_location_id);
+                writer.Key("tombstone_retired");
+                writer.Bool(replica_retired);
+            });
+    }
 
-    if (!promoted) {
-        // 目标提升失败：清理目标半成品，源端保持不动（数据未受损），按失败收尾。
+    if (!effective) {
+        // 未生效：清理目标半成品。目标行此时引用的要么是尚未被采纳的新 GA（回滚应释放），
+        // 要么是已被放弃的旧 GA，两种情形物理删除都正确；源端保持不动。
         KVCM_LOG_WARN("migration promote dst location failed, block_key %ld dst_loc %s, treat as failed",
                       ctx.block_key,
                       ctx.dst_location_id.c_str());
-        return CompleteCopyTaskAsFailed(ctx, "promote_failed");
+        return CompleteCopyTaskAsFailed(ctx, ctx.is_replica_request ? "replica_adopt_failed" : "promote_failed");
     }
 
-    if (ctx.retention == MigrationRetention::MIGRATION_RETENTION_DELETE_SOURCE) {
+    if (!ctx.is_replica_request && ctx.retention == MigrationRetention::MIGRATION_RETENTION_DELETE_SOURCE) {
         SubmitSourceLocationDelete(ctx);
     }
     if (!ctx.mark_target.empty()) {
@@ -1812,7 +2041,9 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
             ctx.block_key, ctx.src_storage_name, ctx.dst_storage_name, duration_ms, ctx.total_bytes, true, "");
         event_manager_->Publish(ev);
     }
-    // Only publish success after the destination is SERVING and metadata is synced.
+    // 终态元数据写已被受理后才记成功。普通迁移是目标提升为 SERVING；副本复制是新地址
+    // 采纳进源、目标 tombstone 被退休。发布未确认时本记录仍可能发出，需与
+    // replica_publication_unconfirmed 按同一 block 关联判断。
     LogReplicationAudit("copy_completed", ctx.instance_id, ctx.block_key, "", [&](ReplicationAuditWriter &writer) {
         AuditString(writer, "src_location_id", ctx.src_location_id);
         AuditString(writer, "dst_location_id", ctx.dst_location_id);
@@ -1926,6 +2157,10 @@ void MigrationManager::SubmitTargetLocationDelete(const CopyTaskContext &ctx) {
     del_req.instance_id = ctx.instance_id;
     del_req.block_keys = {ctx.block_key};
     del_req.location_ids = {{ctx.dst_location_id}};
+    // 这里刻意不设 authoritative_read：目标行是本进程刚创建的，默认 async-Redis 配置下
+    // 持久视图可能尚未可见，权威读取会让清理变成静默 no-op 而泄漏分配。走到本函数的前提
+    // 是交换未落地（modifier 未接受，或权威判别为 kNotLanded），此时热视图与持久视图
+    // 都是交换前的一致状态，按热视图清理是安全的。交换已落地的歧义情形不会到达这里。
     if (!schedule_plan_executor_->SubmitNonBlocking(del_req, ScheduleTaskClass::kMigrationContinuation)) {
         KVCM_LOG_WARN("migration target cleanup enqueue failed: instance %s block_key %ld location %s",
                       ctx.instance_id.c_str(),

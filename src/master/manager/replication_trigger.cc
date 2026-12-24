@@ -571,9 +571,8 @@ void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
         task.deadline_ms = admission.deadline_ms;
         task.enqueue_time_ms = enqueue_ms;
         task.trace_id = trace_id;
-        // 只搬迁排空节点上的 spec，健康节点上的 spec 留在源 location。复制完成后
-        // MigrationManager 在同一次元数据写里提升副本并从源上摘掉已搬迁的 spec，
-        // 因此源与副本的 spec 并集始终完整。
+        // 只搬迁排空节点上的 spec。复制完成后 MigrationManager 在一次 targeted RMW 里把这些
+        // spec 的新 GA 地址换入源 location，源因此始终单独覆盖整个 block，分片个数不变。
         task.src_specs.reserve(admission.moved_spec_indexes.size());
         for (const std::uint32_t index : admission.moved_spec_indexes) {
             task.src_specs.push_back(candidate.location->CopyLocationSpec(index));
@@ -667,10 +666,16 @@ void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
                             admission.result == EnqueueResult::kAccepted ? "enqueued" : "queue_or_dedup_capacity");
                 writer.Key("deadline_ms");
                 writer.Int64(admission.deadline_ms);
-                // 两个集合都记：source_specs 是整个 location，moved_specs 是实搬子集，
-                // 二者之比即放大倍数，现场据此核对收窄是否生效。
+                // admission.task 已被 move 进队列，读它的 src_specs 只会得到空 vector。
+                // 用下标与仍持有的源快照重建实搬子集。两个集合都记，二者之比即放大倍数，
+                // 现场据此核对收窄是否生效。
+                std::vector<LocationSpec> moved;
+                moved.reserve(admission.moved_spec_indexes.size());
+                for (const std::uint32_t idx : admission.moved_spec_indexes) {
+                    moved.push_back(candidate.location->CopyLocationSpec(idx));
+                }
                 AuditSpecs(writer, "source_specs", *candidate.location);
-                AuditSpecs(writer, "moved_specs", admission.task.src_specs);
+                AuditSpecs(writer, "moved_specs", moved);
             });
     }
 }
