@@ -320,13 +320,15 @@ class VerifyingConnector(TairKvCacheConnector):
                                 else torch.cat(parts, dim=-1)).contiguous()
                     kv_by_layer[layer_name] = gathered.cpu()
             else:
-                # State stored once per group block; the manager block's last
-                # token selects the block (mirrors _state_block_ids). vLLM's
-                # mamba "align" mode materializes states only at segment
-                # boundaries -- interior blocks hold the null block (id 0) and
-                # carry no state to capture (the connector skips them too).
-                logical = ((manager_block_idx + 1) * mbs - 1) // group_bs
-                block_id = block_table[logical]
+                # A state is the exact group boundary at the end of the key.
+                # Sparse publications have no state page to capture there.
+                boundary = (manager_block_idx + 1) * mbs
+                for logical, page in enumerate(block_table):
+                    if (logical + 1) * group_bs == boundary:
+                        block_id = page
+                        break
+                else:
+                    continue
                 if block_id == 0:
                     continue
                 for layer_name in layer_names:

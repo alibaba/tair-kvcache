@@ -69,6 +69,7 @@ except ImportError:
 from kv_cache_manager.py_connector.vllm.config import TairKvCacheConnectorExtraConfig
 from kv_cache_manager.py_connector.vllm.connector_scheduler import ConnectorScheduler
 from kv_cache_manager.py_connector.vllm.connector_worker import ConnectorWorker
+from kv_cache_manager.py_connector.vllm.metadata import SavePinCompletions
 from kv_cache_manager.py_connector.vllm.vllm_common import (
     GroupMeta,
     attn_kv_views,
@@ -85,7 +86,7 @@ if typing.TYPE_CHECKING:
     # eras this connector supports.
     from vllm.attention import AttentionMetadata  # ty: ignore[unresolved-import]
     from vllm.v1.request import Request
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 # Compatibility re-exports: tests and the e2e harness import these from
@@ -220,7 +221,11 @@ class TairKvCacheConnector(KVConnectorBase_V1, SupportsHMA):
                 self._vllm_block_size,
                 self._tp_size,
                 self._manager_client,
-                TpCoordinatorClient(host_ip, extra_config.coordinator_base_port),
+                TpCoordinatorClient(
+                    host_ip,
+                    extra_config.coordinator_base_port,
+                    extra_config.coordinator_query_port,
+                ),
             )
             logger.warning(
                 "TairKvCacheConnector scheduler inited, extra_config: %r, "
@@ -238,13 +243,19 @@ class TairKvCacheConnector(KVConnectorBase_V1, SupportsHMA):
                 self._tp_size,
                 host_ip,
                 self._manager_client,
-                TpCoordinatorClient(host_ip, extra_config.coordinator_base_port),
+                TpCoordinatorClient(
+                    host_ip,
+                    extra_config.coordinator_base_port,
+                    extra_config.coordinator_query_port,
+                ),
                 register_response,
             )
 
     def shutdown(self) -> None:
         if self.connector_scheduler is not None:
             self.connector_scheduler.shutdown()
+        if self.connector_worker is not None:
+            self.connector_worker.shutdown()
         self._manager_client.close()
         return None
 
@@ -266,6 +277,10 @@ class TairKvCacheConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_scheduler.update_state_after_alloc(
             request, blocks, num_external_tokens
         )
+
+    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.bind_kv_cache_manager(kv_cache_manager)
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         assert self.connector_scheduler is not None
@@ -352,8 +367,27 @@ class TairKvCacheConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector_worker.get_finished(
             finished_req_ids,
             self._get_connector_metadata(),  # ty: ignore[invalid-argument-type]
+            submit_saves=not hasattr(KVConnectorBase_V1, "get_transfer_results"),
         )
 
     def get_block_ids_with_load_errors(self) -> set:
         assert self.connector_worker is not None
         return self.connector_worker.get_block_ids_with_load_errors()
+
+    @property
+    def has_unordered_loads(self) -> bool:
+        """The transfer stream writes load pages independently of the model stream."""
+        return True
+
+    def get_transfer_results(self, finished_req_ids: set[str]) -> Any:
+        # Only newer engines call this hook. Let the base class build its
+        # version of the completion envelope from our get_finished method.
+        get_results = getattr(super(), "get_transfer_results")
+        results = get_results(finished_req_ids)
+        assert self.connector_worker is not None
+        results.failed_recving.update(self.connector_worker.get_failed_receives())
+        return results
+
+    def build_connector_worker_meta(self) -> Optional[SavePinCompletions]:
+        assert self.connector_worker is not None
+        return self.connector_worker.build_connector_worker_meta()
