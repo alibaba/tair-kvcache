@@ -347,7 +347,8 @@ private:
     std::vector<ErrorCode> BatchSubmit(const std::string &trace_id,
                                        std::vector<MigrationRequest> requests,
                                        CopyConcurrencyLimit copy_limit = CopyConcurrencyLimit(),
-                                       bool lifecycle_lock_held = false);
+                                       bool lifecycle_lock_held = false,
+                                       bool replica_limit = false);
 
     // ---- 仅供测试/诊断（BUILD 通过 -fno-access-control 访问）----
     std::string GetActiveTaskDstLocation(const std::string &instance_id, int64_t block_key) const;
