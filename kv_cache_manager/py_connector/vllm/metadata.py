@@ -52,8 +52,9 @@ class TairKvCacheConnectorMetadata(KVConnectorMetadata):
     to_finish_requests (get_finished). Every instruction is self-contained
     -- the worker keeps no per-request mirror of scheduler state."""
 
-    def __init__(self, epoch: int) -> None:
+    def __init__(self, epoch: int, *, no_forward: bool = False) -> None:
         self.epoch = epoch
+        self.no_forward = no_forward
         self.to_load_requests: List[LoadRequest] = []
         self.to_save_requests: List[SaveRequest] = []
         self.to_finish_requests: List[FinishRequest] = []

@@ -8,7 +8,6 @@ shell.
 """
 
 import json
-import threading
 import typing
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
@@ -39,6 +38,7 @@ from kv_cache_manager.py_connector.vllm.metadata import (
 from kv_cache_manager.py_connector.vllm.transfer_types import (
     AttentionTransferGroup,
     KVCacheInfo,
+    PageTransferGroup,
     StateTransferGroup,
     TransferGroup,
     TransferPlan,
@@ -46,8 +46,10 @@ from kv_cache_manager.py_connector.vllm.transfer_types import (
 from kv_cache_manager.py_connector.vllm.vllm_common import (
     AttentionGroupMeta,
     GroupMeta,
+    PageGroupMeta,
     StateGroupMeta,
     attn_kv_views,
+    attention_page_view,
     spec_name,
     state_kv_view,
 )
@@ -63,6 +65,8 @@ if typing.TYPE_CHECKING:
 class ConnectorWorker:
     """State and hooks for the worker-role connector instance (one per TP rank)."""
 
+    _whole_page_mode = False
+
     def __init__(
         self,
         extra_config: TairKvCacheConnectorExtraConfig,
@@ -76,6 +80,9 @@ class ConnectorWorker:
     ) -> None:
         self._extra_config = extra_config
         self._group_metas = group_metas
+        self._whole_page_mode = any(
+            isinstance(meta, PageGroupMeta) for meta in group_metas
+        )
         self._num_groups = len(group_metas)
         self._manager_block_size = manager_block_size
         self._tp_size = tp_size
@@ -87,11 +94,6 @@ class ConnectorWorker:
         # their own block tables, independently of completion bookkeeping.
         self._pending_saves: dict = {}
         self._finish_pending: Dict[str, bool] = {}
-        self._peer_finished = threading.Condition()
-        self._peer_retirements: set[str] = set()
-        self._peer_retirement_thread: Optional[threading.Thread] = None
-        self._peer_retirement_closed = False
-        self._peer_retirement_error: Optional[Exception] = None
         # Rank 0 alone reports to vLLM. Keep failures and retirement behind the
         # barrier for the exact generation whose device writes were submitted.
         self._active_load_epochs: Dict[str, int] = {}
@@ -117,11 +119,12 @@ class ConnectorWorker:
                 port,
                 tp_size,
                 self.on_save_finished,
-                extra_config.coordinator_query_port,
             )
 
         self._self_spec_names = {
-            meta.group_idx: spec_name(self._tp_rank, meta.group_idx)
+            meta.group_idx: spec_name(
+                self._tp_rank, meta.group_idx, whole_page=self._whole_page_mode
+            )
             for meta in self._group_metas
         }
         max_group_bytes = max(m.per_block_bytes for m in self._group_metas)
@@ -211,14 +214,12 @@ class ConnectorWorker:
 
         groups: List[TransferGroup] = []
         for meta in self._group_metas:
-            if isinstance(meta, AttentionGroupMeta):
+            if isinstance(meta, PageGroupMeta):
+                groups.append(self._build_page_group(meta, kv_caches))
+            elif isinstance(meta, AttentionGroupMeta):
                 groups.append(self._build_attention_group(meta, kv_caches))
-            else:
-                # parse_groups only produces attention/state GroupMetas;
-                # ty cannot infer that the complement is StateGroupMeta.
-                groups.append(
-                    self._build_state_group(meta, kv_caches)  # ty: ignore[invalid-argument-type]
-                )
+            elif isinstance(meta, StateGroupMeta):
+                groups.append(self._build_state_group(meta, kv_caches))
 
         self._kvcache_info = KVCacheInfo(
             tp_rank=self._tp_rank,
@@ -241,6 +242,28 @@ class ConnectorWorker:
                 (g.spec_name, type(g).__name__, g.layer_num, g.per_block_bytes)
                 for g in groups
             ],
+        )
+
+    def _build_page_group(
+        self, meta: PageGroupMeta, kv_caches: Dict[str, Any]
+    ) -> PageTransferGroup:
+        kernel_sizes = getattr(kv_caches, "kernel_block_sizes", None)
+        if kernel_sizes is not None and kernel_sizes[meta.group_idx] != meta.block_size:
+            raise NotImplementedError(
+                f"group {meta.group_idx}: split kernel pages are unsupported"
+            )
+        views = [
+            attention_page_view(kv_caches[name], size)
+            for name, size in zip(meta.layer_names, meta.layer_page_bytes, strict=True)
+        ]
+        return PageTransferGroup(
+            meta.group_idx,
+            self._self_spec_names[meta.group_idx],
+            meta.layer_names,
+            meta.block_size,
+            meta.per_block_bytes,
+            len(views),
+            views,
         )
 
     def _build_attention_group(
@@ -413,6 +436,8 @@ class ConnectorWorker:
         locations: List[Dict[str, Any]],
         manager_block_idxes: Sequence[int],
         block_ids_per_group: List[List[int]],
+        *,
+        require_state_tip: bool = False,
     ) -> Optional[List[TransferPlan]]:
         """Build the per-group TransferPlans for a set of manager blocks.
 
@@ -421,8 +446,7 @@ class ConnectorWorker:
         (hybrid per-block spec coverage, see ``build_spec_groups``). Deciding
         what a hole means is the transfer task's job: for attention groups a
         hole is a failure, for state groups it must agree with the block
-        table (a null state block). Returns None only if the manager returned
-        the wrong number of locations altogether.
+        table (a null state block). Return None for an invalid transfer plan.
         """
         num_blocks = len(manager_block_idxes)
         if len(locations) != num_blocks:
@@ -434,10 +458,20 @@ class ConnectorWorker:
         # per-group extraction below then reads by name instead of rescanning
         # every location's spec list for every group.
         per_block_uri_maps = [
-            {s["name"]: s["uri"] for s in location.get("location_specs", [])}
+            {
+                spec.get("name"): spec.get("uri") or None
+                for spec in location.get("location_specs", [])
+            }
             for location in locations
         ]
-        self._check_block_table_covers(block_ids_per_group)
+        if self._whole_page_mode:
+            if not manager_block_idxes or any(
+                group.group_idx >= len(block_ids_per_group)
+                for group in self._kvcache_info.groups
+            ):
+                return None
+        else:
+            self._check_block_table_covers(block_ids_per_group)
         plans = []
         for group in self._kvcache_info.groups:
             uris = [m.get(group.spec_name) for m in per_block_uri_maps]
@@ -453,20 +487,27 @@ class ConnectorWorker:
                         ),
                     )
                 )
-            else:
-                # KVCacheInfo groups are only attention or state groups;
-                # ty cannot infer that the complement is StateTransferGroup.
-                plans.append(
-                    TransferPlan(
-                        group=group,
-                        uris=uris,
-                        block_ids=self._state_block_ids(
-                            group,  # ty: ignore[invalid-argument-type]
-                            manager_block_idxes,
-                            block_table,
-                        ),
+            elif isinstance(group, StateTransferGroup):
+                pages = self._state_block_ids(group, manager_block_idxes, block_table)
+                if require_state_tip and (not pages or pages[-1] <= 0 or not uris[-1]):
+                    logger.warning(
+                        "group %s: missing recurrent load endpoint", group.spec_name
                     )
-                )
+                    return None
+                plans.append(TransferPlan(group=group, uris=uris, block_ids=pages))
+            elif isinstance(group, PageTransferGroup):
+                if any(not 0 <= idx < len(block_table) for idx in manager_block_idxes):
+                    logger.warning(
+                        "group %s: incomplete full-prefix block table", group.spec_name
+                    )
+                    return None
+                pages = [block_table[idx] for idx in manager_block_idxes]
+                if any(page <= 0 for page in pages) or not all(uris):
+                    logger.warning(
+                        "group %s: missing full-prefix page or URI", group.spec_name
+                    )
+                    return None
+                plans.append(TransferPlan(group=group, uris=uris, block_ids=pages))
         return plans
 
     def _check_block_table_covers(self, block_ids_per_group: List[List[int]]) -> None:
@@ -492,7 +533,7 @@ class ConnectorWorker:
         **kwargs: Any,
     ) -> None:
         for load_req in meta.to_load_requests:
-            if not load_req.need_load_locations:
+            if not self._whole_page_mode and not load_req.need_load_locations:
                 continue
             if self._tp_rank == 0:
                 self._active_load_epochs[load_req.req_id] = meta.epoch
@@ -501,6 +542,7 @@ class ConnectorWorker:
                 load_req.need_load_locations,
                 load_req.manager_block_idxes,
                 load_req.all_block_ids,
+                require_state_tip=self._whole_page_mode,
             )
 
             # Block IDs are usable for a single attention table. With multiple
@@ -516,7 +558,8 @@ class ConnectorWorker:
                 None,
             )
             report_failures = (
-                len(load_req.all_block_ids) == 1
+                not self._whole_page_mode
+                and len(load_req.all_block_ids) == 1
                 and attention is not None
                 and attention.group_idx == 0
             )
@@ -607,13 +650,18 @@ class ConnectorWorker:
             )
             multi_result = MultiResult(len(chunks), done_cb)
             for task_idx, chunk in enumerate(chunks):
-                self._data_transfer.submit_task(
-                    self._data_transfer.save_task,
-                    multi_result,
-                    task_idx,
-                    *chunk,
-                    ready_event,
-                )
+                if self._whole_page_mode:
+                    self._data_transfer.stage_page_save(
+                        multi_result, task_idx, *chunk, ready_event
+                    )
+                else:
+                    self._data_transfer.submit_task(
+                        self._data_transfer.save_task,
+                        multi_result,
+                        task_idx,
+                        *chunk,
+                        ready_event,
+                    )
 
     def on_save_finished(
         self, write_session_id: str, save_context: SaveContext
@@ -645,69 +693,7 @@ class ConnectorWorker:
                 "finish_write_cache failed, session: %s, error: %s", write_session_id, e
             )
 
-    def _queue_peer_retirements(self, request_ids: set[str]) -> None:
-        with self._peer_finished:
-            if self._peer_retirement_error is not None:
-                raise RuntimeError(
-                    "TP retirement worker failed"
-                ) from self._peer_retirement_error
-            if not request_ids:
-                return
-            self._peer_retirements.update(request_ids)
-            if self._peer_retirement_thread is None:
-                self._peer_retirement_thread = threading.Thread(
-                    target=self._drain_peer_retirements, daemon=True
-                )
-                self._peer_retirement_thread.start()
-            self._peer_finished.notify()
-
-    def _drain_peer_retirements(self) -> None:
-        acknowledged: set[str] = set()
-        warned = False
-        try:
-            while True:
-                with self._peer_finished:
-                    self._peer_finished.wait_for(
-                        lambda: (
-                            self._peer_retirement_closed or bool(self._peer_retirements)
-                        )
-                    )
-                    if self._peer_retirement_closed:
-                        return
-                    request_ids = self._peer_retirements.copy()
-                if not acknowledged:
-                    reply = self._coordinator_client.finished_saves(
-                        self._tp_rank, request_ids, timeout_ms=100
-                    )
-                    if reply is not None:
-                        warned = False
-                        acknowledged = reply
-                    elif not warned:
-                        logger.warning(
-                            "TP rank %d timed out reading retirements", self._tp_rank
-                        )
-                        warned = True
-                if acknowledged and self._coordinator_client.acknowledge_finished_saves(
-                    self._tp_rank, acknowledged, timeout_ms=100
-                ):
-                    with self._peer_finished:
-                        self._peer_retirements.difference_update(acknowledged)
-                    acknowledged.clear()
-                    continue
-                with self._peer_finished:
-                    if not self._peer_retirement_closed:
-                        self._peer_finished.wait(timeout=0.02)
-        except Exception as exc:
-            logger.exception("TP rank %d could not process retirements", self._tp_rank)
-            with self._peer_finished:
-                self._peer_retirement_error = exc
-
     def shutdown(self) -> None:
-        with self._peer_finished:
-            self._peer_retirement_closed = True
-            self._peer_finished.notify_all()
-        if self._peer_retirement_thread is not None:
-            self._peer_retirement_thread.join()
         data_transfer = getattr(self, "_data_transfer", None)
         if data_transfer is not None:
             data_transfer.shutdown()
@@ -729,15 +715,16 @@ class ConnectorWorker:
         finish_write_cache). The scheduler's FinishRequest -- sent when its
         own ledger says the request is settled -- either reports immediately
         or defers until the last session lands."""
-        # Legacy no-forward steps omit wait_for_save. Newer runners may call
-        # get_finished before the draft forward and submit saves in finalize_step.
+        # A no-forward step can carry a save from a previous step but skip
+        # wait_for_save. Only a real forward may defer staging until draft ends.
         self._account_saves(meta)
-        if submit_saves:
+        if submit_saves or meta.no_forward:
             self.wait_for_save(meta)
-        finish_ids = {finish_req.req_id for finish_req in meta.to_finish_requests}
+        # Every rank submits transfers above. Only rank 0 tracks requests
+        # and reports completion after collecting all rank events.
         if self._tp_rank != 0:
-            self._queue_peer_retirements(finish_ids)
             return None, None
+        finish_ids = {finish_req.req_id for finish_req in meta.to_finish_requests}
         self._finish_pending.update(
             (finish_req.req_id, finish_req.receive_owns_retirement)
             for finish_req in meta.to_finish_requests
@@ -784,9 +771,14 @@ class ConnectorWorker:
         receive_owned = {
             req_id for req_id in retired if self._finish_pending.pop(req_id)
         }
-        aborted = retired & self._aborted_loads
+        # An engine abort can arrive without a FinishRequest. It still owns
+        # one receive completion after the load and any saves have settled.
+        aborted = (
+            self._aborted_loads
+            - self._active_load_epochs.keys()
+            - self._pending_saves.keys()
+        )
         self._aborted_loads.difference_update(aborted)
-        self._coordinator_server.publish_finished_saving(retired)
         return retired - receive_owned - aborted, finished_loading | aborted
 
     def get_block_ids_with_load_errors(self) -> set[int]:

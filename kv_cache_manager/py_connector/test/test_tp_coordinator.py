@@ -4,7 +4,6 @@ import threading
 import time
 import unittest
 
-import zmq
 import socket as socket_module
 
 
@@ -22,29 +21,9 @@ from kv_cache_manager.py_connector.common.tp_coordinator import (
 
 def _find_free_port():
     """Find a free TCP port."""
-    for _ in range(20):
-        with socket_module.socket() as event, socket_module.socket() as query:
-            event.bind(("127.0.0.1", 0))
-            port = event.getsockname()[1]
-            try:
-                query.bind(("127.0.0.1", port + 1))
-            except OSError:
-                continue
-            return port
-    raise RuntimeError("could not find adjacent coordinator ports")
-
-
-def _wait_for_server(port, timeout=5.0):
-    """Poll until server is ready to accept connections."""
-    start = time.time()
-    while time.time() - start < timeout:
-        try:
-            with socket_module.create_connection(("127.0.0.1", port), timeout=0.1):
-                time.sleep(0.05)  # Extra time for coordinator to enter recv loop
-                return True
-        except (ConnectionRefusedError, socket_module.timeout):
-            time.sleep(0.01)
-    raise TimeoutError(f"Server did not start within {timeout}s")
+    with socket_module.socket() as event:
+        event.bind(("127.0.0.1", 0))
+        return event.getsockname()[1]
 
 
 class TestTpCoordinatorNormalOrder(unittest.TestCase):
@@ -60,7 +39,6 @@ class TestTpCoordinatorNormalOrder(unittest.TestCase):
             self.callback_event.set()
 
         self.server = TpCoordinatorServer("127.0.0.1", self.port, 2, on_finished)
-        _wait_for_server(self.port)
         self.client = TpCoordinatorClient("127.0.0.1", self.port)
 
     def test_normal_order_callback_triggered(self):
@@ -125,7 +103,6 @@ class TestTpCoordinatorOutOfOrder(unittest.TestCase):
             self.callback_event.set()
 
         self.server = TpCoordinatorServer("127.0.0.1", self.port, 2, on_finished)
-        _wait_for_server(self.port)
         self.client = TpCoordinatorClient("127.0.0.1", self.port)
 
     def test_finish_before_start_no_crash(self):
@@ -233,7 +210,6 @@ class TestTpCoordinatorIdempotent(unittest.TestCase):
             self.callback_event.set()
 
         self.server = TpCoordinatorServer("127.0.0.1", self.port, 2, on_finished)
-        _wait_for_server(self.port)
         self.client = TpCoordinatorClient("127.0.0.1", self.port)
 
     def test_duplicate_finish_ignored(self):
@@ -342,7 +318,6 @@ class TestLoadFailureAggregation(unittest.TestCase):
     def setUp(self):
         self.port = _find_free_port()
         self.server = TpCoordinatorServer("127.0.0.1", self.port, 2, lambda *a: None)
-        _wait_for_server(self.port)
         self.client = TpCoordinatorClient("127.0.0.1", self.port)
 
     def _send(self, tp_rank, failed, epoch=7, load_failed=False):
@@ -425,54 +400,46 @@ class TestLoadFailureAggregation(unittest.TestCase):
         self.server.close()
 
 
-class TestRequestRetirementFanout(unittest.TestCase):
-    def test_acknowledgment_is_independent_and_unconfirmed_replies_are_replayed(self):
-        port = _find_free_port()
-        server = TpCoordinatorServer("127.0.0.1", port, 3, lambda *a: None)
-        self.addCleanup(server.close)
-        first = TpCoordinatorClient("127.0.0.1", port)
-        second = TpCoordinatorClient("127.0.0.1", port)
-        self.addCleanup(first.close)
-        self.addCleanup(second.close)
-
-        server.publish_finished_saving({"r0", "r1"})
-        self.assertEqual(first.finished_saves(1, {"r0"}), {"r0"})
-        # The first reply was abandoned. A reconnect/retry can read it again.
-        self.assertEqual(first.finished_saves(1, {"r0"}), {"r0"})
-        self.assertTrue(first.acknowledge_finished_saves(1, {"r0"}))
-        self.assertTrue(first.acknowledge_finished_saves(1, {"r0"}))
-        self.assertEqual(first.finished_saves(1, {"r0", "r1"}), {"r1"})
-        self.assertEqual(second.finished_saves(2, {"r0", "r1"}), {"r0", "r1"})
-
-    def test_in_use_event_port_rolls_back_query_listener(self):
-        port = _find_free_port()
-        with zmq.Context() as context, context.socket(zmq.PULL) as blocker:
-            blocker.linger = 0
-            blocker.bind(f"tcp://127.0.0.1:{port}")
+class TestCoordinatorEndpoint(unittest.TestCase):
+    def test_in_use_event_port_fails_startup(self):
+        with socket_module.socket() as blocker:
+            blocker.bind(("127.0.0.1", 0))
+            blocker.listen()
+            port = blocker.getsockname()[1]
             with self.assertRaisesRegex(RuntimeError, rf":{port}$"):
                 TpCoordinatorServer("127.0.0.1", port, 2, lambda *a: None)
-            with context.socket(zmq.REP) as available:
-                available.linger = 0
-                available.bind(f"tcp://127.0.0.1:{port + 1}")
 
-    def test_in_use_query_port_fails_startup(self):
-        port = _find_free_port()
-        with zmq.Context() as context, context.socket(zmq.REP) as blocker:
-            blocker.linger = 0
-            blocker.bind(f"tcp://127.0.0.1:{port + 1}")
-            with self.assertRaisesRegex(RuntimeError, rf":{port + 1}$"):
-                TpCoordinatorServer("127.0.0.1", port, 2, lambda *a: None)
-
-    def test_client_reconnects_and_distinguishes_timeout_from_empty(self):
-        port = _find_free_port()
-        peer = TpCoordinatorClient("127.0.0.1", port)
-        self.addCleanup(peer.close)
-        self.assertIsNone(peer.finished_saves(1, {"r"}, timeout_ms=20))
-        server = TpCoordinatorServer("127.0.0.1", port, 2, lambda *a: None)
-        self.addCleanup(server.close)
-        self.assertEqual(peer.finished_saves(1, {"r"}), set())
-        server.publish_finished_saving({"r"})
-        self.assertEqual(peer.finished_saves(1, {"r"}), {"r"})
+    def test_adjacent_port_can_be_in_use(self):
+        with socket_module.socket() as blocker:
+            for _ in range(20):
+                port = _find_free_port()
+                if port == 65535:
+                    continue
+                try:
+                    blocker.bind(("127.0.0.1", port + 1))
+                except OSError:
+                    continue
+                break
+            else:
+                self.fail("could not reserve the adjacent port for this test")
+            blocker.listen()
+            server = TpCoordinatorServer("127.0.0.1", port, 2, lambda *a: None)
+            self.addCleanup(server.close)
+            client = TpCoordinatorClient("127.0.0.1", port)
+            self.addCleanup(client.close)
+            for rank in (0, 1):
+                event = LoadBlockFinishedEvent("r", rank, 7)
+                client.send(
+                    CoordinateMsgSerializer.dumps(CoordinateMessage(time.time(), event))
+                )
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                _, loads = server.drain_finished_tasks()
+                if loads:
+                    self.assertEqual([item.load_id for item in loads], [LoadId("r", 7)])
+                    return
+                time.sleep(0.01)
+            self.fail("load barrier did not complete")
 
 
 if __name__ == "__main__":
