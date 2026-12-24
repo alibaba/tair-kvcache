@@ -33,7 +33,7 @@ constexpr int64_t kSnapshotLoopIntervalUs = 1000 * 1000;
 // worker 空转时的最长等待；Stop 会 notify_all 立即唤醒，因此这个值只影响空闲开销。
 constexpr auto kWorkerIdleWait = std::chrono::milliseconds(200);
 // 并发槽位满时的轮询退避：在途副本完成腾出槽位前不取任务，避免「取出即被拒丢弃」清空缓冲。
-constexpr auto kWorkerBusyBackoff = std::chrono::milliseconds(10);
+constexpr auto kWorkerBusyBackoff = std::chrono::milliseconds(1);
 
 constexpr bool kDefaultEnabled = false;
 // 高吞吐默认：大节点排空窗口内复制热块需较高并发；须与 kvcm.schedule_plan_migration_worker_budget
@@ -149,6 +149,8 @@ ReplicationTrigger::ReplicationTrigger(std::shared_ptr<MigrationManager> migrati
           "kvcm.replication.max_concurrency", "kvcm_replication_max_concurrency", kDefaultMaxConcurrency, 1, 64))
     , batch_size_(
           ReadBoundedInt32("kvcm.replication.batch_size", "kvcm_replication_batch_size", kDefaultBatchSize, 1, 1024))
+    , prepare_workers_(
+          ReadBoundedInt32("kvcm.replication.prepare_workers", "kvcm_replication_prepare_workers", 1, 1, 4))
     , min_remaining_ms_(ReadPositiveInt64(
           "kvcm.replication.min_remaining_ms", "kvcm_replication_min_remaining_ms", kDefaultMinRemainingMs))
     , fallback_grace_ms_(ReadPositiveInt64(
@@ -196,7 +198,13 @@ void ReplicationTrigger::Start() {
     RefreshDrainingSnapshot();
     snapshot_loop_ = LoopThread::CreateLoopThread(
         [this]() { RefreshDrainingSnapshot(); }, kSnapshotLoopIntervalUs, "kvcm_replication_snapshot", false);
-    worker_thread_ = std::thread([this]() { WorkerLoop(); });
+    // Preparation can wait for allocation RPCs. All workers share the existing
+    // MigrationManager admission, so parallel preparation does not enlarge the
+    // active-location limit or reserve capacity outside that admission.
+    worker_threads_.reserve(prepare_workers_);
+    for (int32_t i = 0; i < prepare_workers_; ++i) {
+        worker_threads_.emplace_back([this]() { WorkerLoop(); });
+    }
     KVCM_LOG_INFO("ReplicationTrigger started: draining_storage_count=%zu max_concurrency=%d batch_size=%d",
                   GetSnapshot()->first_seen_ms.size(),
                   max_concurrency_,
@@ -222,9 +230,11 @@ void ReplicationTrigger::Stop() {
         snapshot_loop_.reset();
     }
     queue_cv_.notify_all();
-    if (worker_thread_.joinable()) {
-        worker_thread_.join();
+    for (auto &worker : worker_threads_) {
+        if (worker.joinable())
+            worker.join();
     }
+    worker_threads_.clear();
     ResetDrainingState();
     retired_admissions_.clear();
     KVCM_LOG_INFO("ReplicationTrigger stopped");
@@ -675,9 +685,9 @@ void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
 }
 
 void ReplicationTrigger::OnCacheLocationsServed(const std::string &instance_id,
-                                          const KeyVector &query_keys,
-                                          const CacheLocationVector &cache_locations,
-                                          const std::string &trace_id) {
+                                                const KeyVector &query_keys,
+                                                const CacheLocationVector &cache_locations,
+                                                const std::string &trace_id) {
     if (!running_.load(std::memory_order_relaxed)) {
         return;
     }
@@ -861,7 +871,8 @@ bool ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
         const ErrorCode ec = i < results.size() ? results[i] : EC_ERROR;
         auto &task = submitted_tasks[i];
         if (ec == EC_OK) {
-            FinishTask(admission, task, true); // Accepted: retain this source's mark unless an async failure cleared it.
+            FinishTask(
+                admission, task, true); // Accepted: retain this source's mark unless an async failure cleared it.
             continue;
         }
         if (ec == EC_EXIST || ec == EC_OUT_OF_LIMIT) {

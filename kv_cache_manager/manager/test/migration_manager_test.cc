@@ -4786,3 +4786,41 @@ TEST_F(MigrationManagerTest, TestSubmitRejectedAfterStop) {
     ASSERT_EQ(1u, LocationCount(block_key));
     ASSERT_EQ(CLS_SERVING, GetLocationStatus(block_key, src_loc));
 }
+
+TEST_F(MigrationManagerTest, ParallelReplicaPreparationReservesBudgetAtomically) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("replica_budget", GetPrivateTestRuntimeDataPath() + "replica_budget/"));
+    const auto first_id = CreateReplicationSourceLocation(90001, "replica_budget", "first", true);
+    const auto second_id = CreateReplicationSourceLocation(90002, "replica_budget", "second", true);
+    auto request = [&](int64_t key, const std::string &id) {
+        MigrationManager::MigrationRequest req;
+        req.instance_id = kInstance;
+        req.block_key = key;
+        req.src_storage_name = req.dst_storage_name = "replica_budget";
+        req.src_location_id = id;
+        const auto source = GetLocation(key, id);
+        req.src_specs = CopySourceSpecs(*source);
+        req.src_create_time = source->create_time();
+        return req;
+    };
+    const auto first = request(90001, first_id);
+    const auto second = request(90002, second_id);
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    mgr.DebugEnableCopySubmissionsForTest();
+    submission_concurrency_stub::Reset();
+    Stub stub;
+    stub.set(ADDR(DataStorageManager, Create), submission_concurrency_stub::Create_stub);
+    auto running = std::async(std::launch::async, [&] {
+        return mgr.SubmitReplicaBatch("first", {first}, MigrationManager::CopyConcurrencyLimit("", 1));
+    });
+    const bool entered = submission_concurrency_stub::WaitForFirstCreate();
+    EXPECT_TRUE(entered);
+    if (entered) {
+        EXPECT_EQ(std::vector<ErrorCode>({EC_OUT_OF_LIMIT}),
+                  mgr.SubmitReplicaBatch("second", {second}, MigrationManager::CopyConcurrencyLimit("", 1)));
+        EXPECT_EQ(1u, mgr.ActiveReplicaCount());
+        EXPECT_EQ(1, submission_concurrency_stub::CreateCallCount());
+    }
+    submission_concurrency_stub::ReleaseFirstCreate();
+    running.get();
+}
