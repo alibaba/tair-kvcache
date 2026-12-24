@@ -952,6 +952,57 @@ class BootstrapReconciliationTest(unittest.TestCase):
         self.assertEqual(2, client.update_group_calls)
         self.assertEqual(512, client.groups[0]["max_instance_count"])
 
+    def test_cell_config_bootstrap_and_hot_reconcile(self):
+        environ = {"KVCM_PACE_STORAGE": json.dumps({
+            "unique_name": PACE_NAME, "domain": "http://pace.example", "timeout": 5})}
+        backend = "cached,rocksdb:///data/meta?rocksdb_async=false"
+        environ["KVCM_INSTANCE_GROUP"] = group_env(
+            meta_storage_backend_config=backend, cell_size=4, cell_prefer_policy="strict")
+        client = FakeAdminClient()
+        outcome = bootstrap_once(parse_environment(environ), client)
+        self.assertEqual(BootstrapOutcome.COMPLETE, outcome)
+        self.assertEqual(4, client.groups[0]["cache_config"]["cell_size"])
+        self.assertEqual("strict", client.groups[0]["cache_config"]["cell_prefer_policy"])
+
+        # Hot reconcile cell config must not query instances or request restart.
+        environ["KVCM_INSTANCE_GROUP"] = group_env(
+            meta_storage_backend_config=backend, cell_size=8, cell_prefer_policy="best_effort")
+        outcome = bootstrap_once(parse_environment(environ), client, reconcile=True)
+        self.assertEqual(BootstrapOutcome.COMPLETE, outcome)
+        self.assertEqual(0, client.list_instance_calls)
+        self.assertEqual(1, client.update_group_calls)
+        self.assertEqual(8, client.groups[0]["cache_config"]["cell_size"])
+        self.assertEqual("best_effort", client.groups[0]["cache_config"]["cell_prefer_policy"])
+        self.assertEqual([{"storage_type": "ST_TAIRMEMPOOL", "mode": "auto", "ratio": 0.9}],
+                         client.groups[0]["quota"]["quota_config"])
+        indexer = client.groups[0]["cache_config"]["meta_indexer_config"]
+        self.assertTrue(indexer["meta_storage_backend_config"]["storage_uri"].startswith("rocksdb:///data/meta?"))
+        bootstrap_once(parse_environment(environ), client, reconcile=True)
+        self.assertEqual(1, client.update_group_calls)
+
+        # Omitted default proto3 JSON fields in server response must match defaults.
+        environ["KVCM_INSTANCE_GROUP"] = group_env()
+        client = FakeAdminClient()
+        bootstrap_once(parse_environment(environ), client)
+        client.groups[0]["cache_config"].pop("cell_size", None)
+        client.groups[0]["cache_config"].pop("cell_prefer_policy", None)
+        outcome = bootstrap_once(parse_environment(environ), client, reconcile=True)
+        self.assertEqual(BootstrapOutcome.COMPLETE, outcome)
+        self.assertEqual(0, client.update_group_calls)
+
+    def test_cell_config_validation_rejects_invalid_values(self):
+        for bad_kwargs, pattern in (
+            ({"cell_size": -1}, "non-negative"),
+            ({"cell_size": 65}, "0..64"),
+            ({"cell_size": True}, "integer"),
+            ({"cell_prefer_policy": "invalid"}, "best_effort"),
+            ({"cell_prefer_policy": 123}, "string"),
+        ):
+            environ = dict(BASE_ENV)
+            environ["KVCM_INSTANCE_GROUP"] = group_env(**bad_kwargs)
+            with self.assertRaisesRegex(BootstrapError, pattern):
+                parse_environment(environ)
+
 
 if __name__ == "__main__":
     unittest.main()

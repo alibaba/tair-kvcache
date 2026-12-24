@@ -32,6 +32,10 @@ DEFAULT_SEARCH_CACHE_CAPACITY = 10 * 1024
 DEFAULT_SEARCH_CACHE_SHARD_BITS = 6
 DEFAULT_RECLAIM_POLICY = "POLICY_LRU"
 DEFAULT_RECLAIM_USED_PERCENTAGE = 0.8
+DEFAULT_CELL_SIZE = 0
+DEFAULT_CELL_PREFER_POLICY = ""
+MAX_CELL_SIZE = 64
+VALID_CELL_PREFER_POLICIES = ("", "best_effort", "strict")
 CACHE_SHARD_BITS_UPPER_BOUND = 20
 LOCAL_SIZE_T_MAX = (1 << 64) - 1
 L1P5_STORAGE_ENV = "KVCM_L1P5_STORAGE"
@@ -81,6 +85,8 @@ INSTANCE_GROUP_KEYS = {
     "search_cache_shard_bits",
     "meta_storage_backend_config",
     "metadata_backend_mode",
+    "cell_size",
+    "cell_prefer_policy",
 }
 
 POSITIVE_PASSTHROUGH_QUERY_KEYS = {
@@ -161,6 +167,8 @@ class BootstrapConfig:
         self.batch_key_size = DEFAULT_BATCH_KEY_SIZE
         self.search_cache_capacity = DEFAULT_SEARCH_CACHE_CAPACITY
         self.search_cache_shard_bits = DEFAULT_SEARCH_CACHE_SHARD_BITS
+        self.cell_size = DEFAULT_CELL_SIZE
+        self.cell_prefer_policy = DEFAULT_CELL_PREFER_POLICY
         self.redis_host = ""
         self.redis_port = 0
         self.rocksdb_path = ""
@@ -543,6 +551,25 @@ def parse_environment(environ=None):
                 "KVCM_INSTANCE_GROUP.metadata_backend_mode must be an integer in range 1..4")
         config.metadata_backend_mode = mode
 
+    config.cell_size = _integer(
+        value,
+        "cell_size",
+        DEFAULT_CELL_SIZE,
+        INSTANCE_GROUP_ENV,
+        allow_zero=True,
+    )
+    if config.cell_size > MAX_CELL_SIZE:
+        raise BootstrapError("KVCM_INSTANCE_GROUP.cell_size must be in range 0..64")
+    config.cell_prefer_policy = _optional_string(
+        value,
+        "cell_prefer_policy",
+        DEFAULT_CELL_PREFER_POLICY,
+        INSTANCE_GROUP_ENV,
+    ).strip().lower()
+    if config.cell_prefer_policy not in VALID_CELL_PREFER_POLICIES:
+        raise BootstrapError(
+            "KVCM_INSTANCE_GROUP.cell_prefer_policy must be empty, best_effort, or strict")
+
     raw_meta_storage = _required_string(
         value, "meta_storage_backend_config", INSTANCE_GROUP_ENV)
     (config.meta_storage_type, config.meta_storage_uri, config.memory_primary,
@@ -779,6 +806,8 @@ def _build_new_instance_group(config):
         data_storage_strategy=config.data_storage_strategy,
         reclaim_strategy=reclaim_strategy,
         meta_indexer_config=meta_indexer,
+        cell_size=config.cell_size,
+        cell_prefer_policy=config.cell_prefer_policy,
     )
     extra_info = ""
     if config.metadata_backend_mode is not None:
@@ -834,6 +863,8 @@ def _apply_managed_group_fields(current, config):
             updated["quota"]["quota_config"] = [entry.to_json_data() for entry in config.storage_quotas]
     cache_config = updated.setdefault("cache_config", {})
     cache_config["data_storage_strategy"] = config.data_storage_strategy
+    cache_config["cell_size"] = config.cell_size
+    cache_config["cell_prefer_policy"] = config.cell_prefer_policy
     reclaim_strategy = cache_config.setdefault("reclaim_strategy", {})
     reclaim_strategy["storage_unique_name"] = config.primary_storage_name
     reclaim_strategy["reclaim_policy"] = config.reclaim_policy
@@ -898,6 +929,16 @@ def _managed_group_view(group, config):
             "quota_config": normalized_quota,
         },
         "data_storage_strategy": cache_config.get("data_storage_strategy"),
+        "cell_size": (
+            DEFAULT_CELL_SIZE
+            if cache_config.get("cell_size") is None
+            else _as_int(cache_config.get("cell_size"))
+        ),
+        "cell_prefer_policy": (
+            DEFAULT_CELL_PREFER_POLICY
+            if cache_config.get("cell_prefer_policy") is None
+            else cache_config.get("cell_prefer_policy")
+        ),
         "reclaim_storage": reclaim_strategy.get("storage_unique_name"),
         "reclaim_policy": reclaim_strategy.get("reclaim_policy"),
         "reclaim_used_percentage": trigger_strategy.get("used_percentage"),
