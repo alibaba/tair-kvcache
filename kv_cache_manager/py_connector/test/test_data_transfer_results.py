@@ -77,6 +77,31 @@ class TestMultiResult(unittest.TestCase):
         self.assertEqual(results[0], list(range(n)))
 
 
+class TestTransferShutdown(unittest.TestCase):
+    def test_reports_io_progress_between_two_tasks_of_one_rank(self):
+        transfer = DataTransferManager.__new__(DataTransferManager)
+        transfer._io_executor = ThreadPoolExecutor(max_workers=1)
+        transfer._io_progress = threading.Condition()
+        transfer._io_inflight = 0
+        first = threading.Event()
+        second = threading.Event()
+        progress = threading.Semaphore(0)
+        transfer.submit_task(first.wait, 2)
+        transfer.submit_task(second.wait, 2)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            closing = executor.submit(transfer.shutdown, progress.release)
+            try:
+                self.assertTrue(progress.acquire(timeout=1))
+                first.set()
+                self.assertTrue(progress.acquire(timeout=1))
+                self.assertFalse(closing.done())
+            finally:
+                first.set()
+                second.set()
+            closing.result(timeout=1)
+        self.assertEqual(transfer._io_inflight, 0)
+
+
 def _make_dtm():
     """DataTransferManager with only the state the callbacks touch."""
     dtm = DataTransferManager.__new__(DataTransferManager)

@@ -27,6 +27,8 @@ from typing import TYPE_CHECKING, Any, Dict, cast
 from unittest.mock import MagicMock, patch
 
 from kv_cache_manager.py_connector.common.tp_coordinator import (
+    EventDeliveryError,
+    EventRejected,
     LoadCompletion,
     LoadId,
     RunningId,
@@ -1196,6 +1198,7 @@ class TestWorkerLoadLifetime(unittest.TestCase):
             ({"another"}, set()),
         )
 
+    @unittest.skipIf("zmq" in STUBBED, "requires loopback ZMQ")
     def test_peer_acknowledges_last_retirement_without_another_engine_step(self):
         peer = make_connector(tp_size=2)
         peer._tp_rank = 1
@@ -1245,7 +1248,7 @@ class TestWorkerLoadLifetime(unittest.TestCase):
 
     def test_engine_envelope_reports_request_failure_and_pin_once(self):
         self.worker._pending_saves["other"] = 1
-        self.worker._save_pin_ids["save-session"] = 3
+        self.worker._save_pin_ids[RunningId("save-session", "other")] = 3
         self.server.drain_finished_tasks.return_value = (
             [RunningId("save-session", "other")],
             [LoadCompletion(LoadId("r", 8), [], load_failed=True)],
@@ -1277,6 +1280,7 @@ class TestWorkerLoadLifetime(unittest.TestCase):
     def test_abort_waits_for_load_and_save_then_releases_once(self):
         server = self.server
         self.worker._pending_saves["r"] = 1
+        self.worker._save_pin_ids[RunningId("s1", "r")] = None
         self.meta.add_finish_request(FinishRequest("r"))
         server.drain_finished_tasks.return_value = [], []
         self.assertEqual(self.worker.get_finished({"r"}, self.meta), (set(), set()))
@@ -1291,6 +1295,56 @@ class TestWorkerLoadLifetime(unittest.TestCase):
         self.assertEqual(self.worker.get_finished(set(), followup), (set(), {"r"}))
         server.drain_finished_tasks.return_value = [], []
         self.assertEqual(self.worker.get_finished(set(), followup), (set(), set()))
+
+    def test_duplicate_save_completion_cannot_retire_another_pending_session(self):
+        first = RunningId("first", "r")
+        second = RunningId("second", "r")
+        self.worker._pending_saves["r"] = 2
+        self.worker._save_pin_ids.update({first: 5, second: 6})
+        self.worker._active_load_epochs.clear()
+        self.meta.add_finish_request(FinishRequest("r"))
+        self.server.drain_finished_tasks.return_value = [first, first], []
+        self.assertEqual(self.worker.get_finished(set(), self.meta), (set(), set()))
+        pins = self.worker.build_connector_worker_meta()
+        assert pins is not None
+        self.assertEqual(pins.pin_ids, {5})
+        self.assertIsNone(self.worker.build_connector_worker_meta())
+        self.server.drain_finished_tasks.return_value = [first, second, second], []
+        next_meta = TairKvCacheConnectorMetadata(epoch=10)
+        self.assertEqual(self.worker.get_finished(set(), next_meta), ({"r"}, set()))
+        pins = self.worker.build_connector_worker_meta()
+        assert pins is not None
+        self.assertEqual(pins.pin_ids, {6})
+        self.assertEqual(self.worker.get_finished(set(), next_meta), (set(), set()))
+        self.assertIsNone(self.worker.build_connector_worker_meta())
+
+    def test_worker_drains_local_io_before_rank_receipt(self):
+        worker = self.worker
+        client = worker._coordinator_client = MagicMock()
+        worker._extra_config = MagicMock(
+            sdk_get_timeout_ms=3000, sdk_put_timeout_ms=9000
+        )
+        worker._data_transfer = MagicMock()
+        lifecycle = MagicMock()
+        lifecycle.attach_mock(self.server.stop_accepting_writes, "stop_writes")
+        lifecycle.attach_mock(worker._data_transfer.shutdown, "drain_io")
+        lifecycle.attach_mock(client.rank_drained, "rank_drained")
+        lifecycle.attach_mock(self.server.close_after_workers, "close_server")
+        lifecycle.attach_mock(client.close, "close_client")
+        worker.shutdown()
+        worker.shutdown()
+        self.assertEqual(
+            [(call[0], call.args) for call in lifecycle.mock_calls],
+            [
+                ("stop_writes", ()),
+                ("drain_io", ()),
+                ("rank_drained", (0,)),
+                ("close_server", (9.0,)),
+                ("close_client", ()),
+            ],
+        )
+        with self.assertRaisesRegex(RuntimeError, "worker is shutting down"):
+            worker.get_finished(set(), self.meta)
 
 
 @unittest.skipIf(
@@ -1389,6 +1443,8 @@ class TestWholePageSaveLifetime(unittest.TestCase):
             dtm._coordinator_client = client
             dtm._transfer_client = MagicMock()
             dtm._io_executor = ThreadPoolExecutor(max_workers=1)
+            dtm._io_progress = threading.Condition()
+            dtm._io_inflight = 0
             self.addCleanup(dtm.shutdown)
             self.addCleanup(write_release.set)
             memory = torch.arange(12, dtype=torch.uint8).view(3, 4)
@@ -1660,8 +1716,8 @@ class TestBuildConnectorMeta(unittest.TestCase):
                 response = {"write_session_id": "s1"}
                 if not malformed:
                     response.update(locations=[{}], block_mask={"offset": 1})
-                    conn._coordinator_client.send.side_effect = RuntimeError(
-                        "cannot send"
+                    conn._coordinator_client.register_saves.side_effect = EventRejected(
+                        "rejected"
                     )
                 conn._manager_client.start_write_cache.return_value = response
                 args[0](*args[1:])
@@ -1673,6 +1729,9 @@ class TestBuildConnectorMeta(unittest.TestCase):
                 self.assertEqual(
                     list(cache_manager.free_block_ids.call_args.args[0]), [77, 101, 100]
                 )
+                if not malformed:
+                    cancel, session = conn._http_executor.submit.call_args.args
+                    cancel(session)
                 conn._manager_client.finish_write_cache.assert_called_once()
 
     def test_load_request_emitted_after_alloc(self):
@@ -1920,6 +1979,202 @@ class TestBuildConnectorMeta(unittest.TestCase):
         meta = conn.build_connector_meta(fake_scheduler_output())
         self.assertEqual([f.req_id for f in meta.to_finish_requests], ["r0"])
         self.assertNotIn("r0", conn._tracked)
+
+
+class TestSchedulerWriteOwnership(unittest.TestCase):
+    def setUp(self):
+        self.scheduler = make_scheduler_connector()
+        self.scheduler._extra_config = SimpleNamespace(
+            instance_id="inst", write_timeout_seconds=10
+        )
+        cache_manager = MagicMock()
+        self.released = []
+        cache_manager.free_block_ids.side_effect = lambda blocks: self.released.extend(
+            blocks
+        )
+        self.scheduler.bind_kv_cache_manager(cache_manager)
+        self.scheduler._pinned_saves.update({0: [100], 1: [101], 2: [102]})
+
+    def test_ownerless_allocation_is_cancelled_and_freed_once(self):
+        conn = self.scheduler
+        conn._http_executor.submit.side_effect = lambda fn, *args: fn(*args)
+        conn._waiting_to_save_requests.append(
+            SaveRequest("removed", [{}], [0], "s1", pin_id=0)
+        )
+        meta = TairKvCacheConnectorMetadata(epoch=0)
+        conn._collect_save_instructions(meta)
+        conn._collect_save_instructions(meta)
+        conn._coordinator_client.register_saves.assert_not_called()
+        conn._manager_client.finish_write_cache.assert_called_once()
+        payload = conn._manager_client.finish_write_cache.call_args.args[0]
+        self.assertEqual(payload["success_blocks"], {"bool_masks": {"offset": 0}})
+        self.assertEqual(self.released, [100])
+        self.assertEqual(meta.to_save_requests, [])
+
+    def test_uncertain_handoff_does_not_allow_second_finish_writer(self):
+        conn = self.scheduler
+        for idx in range(3):
+            req = FakeRequest(f"r{idx}", list(range(16)))
+            alloc(conn, req, 0, [[idx + 1]])
+            conn._waiting_to_save_requests.append(
+                SaveRequest(req.request_id, [{}], [0], f"s{idx}", pin_id=idx)
+            )
+        conn._coordinator_client.register_saves.side_effect = EventDeliveryError(True)
+        meta = TairKvCacheConnectorMetadata(epoch=0)
+        with self.assertRaises(EventDeliveryError):
+            conn._collect_save_instructions(meta)
+        conn._manager_client.finish_write_cache.assert_not_called()
+        conn._http_executor.submit.assert_not_called()
+        self.assertCountEqual(self.released, [100, 101, 102])
+        self.assertEqual(conn._waiting_to_save_requests, [])
+        self.assertFalse(meta.to_save_requests)
+        conn._coordinator_client.register_saves.assert_called_once()
+
+    def test_shutdown_cancels_queued_and_late_allocations_once(self):
+        conn = self.scheduler
+        conn._http_executor = ThreadPoolExecutor(max_workers=2)
+        self.addCleanup(conn._http_executor.shutdown)
+        conn._waiting_to_save_requests.append(
+            SaveRequest("ready", [{}], [0], "queued", pin_id=0)
+        )
+        entered = threading.Event()
+        release = threading.Event()
+        closed = threading.Event()
+
+        def start(_):
+            entered.set()
+            release.wait(timeout=2)
+            return {
+                "write_session_id": "late",
+                "locations": [{}],
+                "block_mask": {"offset": 0},
+            }
+
+        conn._manager_client.start_write_cache.side_effect = start
+        conn._location_query_manager.shutdown = closed.set
+        job = conn._http_executor.submit(
+            conn.start_save_kvcache_async, "pending", list(range(16)), 1, [], None, 1
+        )
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            try:
+                self.assertTrue(entered.wait(timeout=1))
+                closing = executor.submit(conn.shutdown)
+                self.assertTrue(closed.wait(timeout=1))
+            finally:
+                release.set()
+            closing.result(timeout=2)
+        job.result(timeout=1)
+        conn.shutdown()
+        conn._coordinator_client.register_saves.assert_not_called()
+        conn._coordinator_client.close.assert_called_once()
+        requests = [
+            call.args[0]
+            for call in conn._manager_client.finish_write_cache.call_args_list
+        ]
+        self.assertCountEqual(
+            [req["write_session_id"] for req in requests], ["queued", "late"]
+        )
+        self.assertEqual(self.released, [100, 101])
+        self.assertEqual(conn._pinned_saves, {2: [102]})
+
+    def _queue_tracked_saves(self):
+        for idx in range(3):
+            req = FakeRequest(f"r{idx}", list(range(16)))
+            alloc(self.scheduler, req, 0, [[idx + 1]])
+            self.scheduler._waiting_to_save_requests.append(
+                SaveRequest(req.request_id, [{}], [0], f"s{idx}", pin_id=idx)
+            )
+
+    def test_one_registration_batch_can_accept_and_reject_different_saves(self):
+        conn = self.scheduler
+        self._queue_tracked_saves()
+        conn._coordinator_client.register_saves.side_effect = None
+        conn._coordinator_client.register_saves.return_value = [True, False, True]
+        conn._http_executor.submit.side_effect = lambda fn, *args: fn(*args)
+        meta = conn.build_connector_meta(fake_scheduler_output())
+        conn._coordinator_client.register_saves.assert_called_once()
+        self.assertEqual(
+            [item.write_session_id for item in meta.to_save_requests], ["s0", "s2"]
+        )
+        conn._manager_client.finish_write_cache.assert_called_once()
+        self.assertEqual(
+            conn._manager_client.finish_write_cache.call_args.args[0][
+                "write_session_id"
+            ],
+            "s1",
+        )
+        self.assertEqual(self.released, [101])
+
+    def test_encoding_failure_cancels_every_unsent_lease(self):
+        conn = self.scheduler
+        self._queue_tracked_saves()
+        conn._http_executor.submit.side_effect = lambda fn, *args: fn(*args)
+        with patch.object(
+            conn._coordinator_client,
+            "register_saves",
+            side_effect=TypeError("cannot encode"),
+        ):
+            meta = conn.build_connector_meta(fake_scheduler_output())
+        self.assertEqual(meta.to_save_requests, [])
+        self.assertEqual(self.released, [100, 101, 102])
+        self.assertEqual(
+            [
+                call.args[0]["write_session_id"]
+                for call in conn._manager_client.finish_write_cache.call_args_list
+            ],
+            ["s0", "s1", "s2"],
+        )
+
+    def test_shutdown_waits_for_batch_ownership_before_closing_http_executor(self):
+        conn = self.scheduler
+        self._queue_tracked_saves()
+        conn._http_executor = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(conn._http_executor.shutdown)
+        batch_entered = threading.Event()
+        shutdown_entered = threading.Event()
+        release_batch = threading.Event()
+
+        def register(events):
+            batch_entered.set()
+            if not release_batch.wait(timeout=2):
+                raise AssertionError("test failed to release registration")
+            return [False] * len(events)
+
+        def shutdown():
+            shutdown_entered.set()
+            conn.shutdown()
+
+        conn._coordinator_client.register_saves.side_effect = register
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            build = executor.submit(conn.build_connector_meta, fake_scheduler_output())
+            try:
+                self.assertTrue(batch_entered.wait(timeout=1))
+                closing = executor.submit(shutdown)
+                self.assertTrue(shutdown_entered.wait(timeout=1))
+                self.assertFalse(closing.done())
+            finally:
+                release_batch.set()
+            self.assertEqual(build.result(timeout=1).to_save_requests, [])
+            closing.result(timeout=1)
+        self.assertEqual(self.released, [100, 101, 102])
+        self.assertEqual(conn._manager_client.finish_write_cache.call_count, 3)
+
+    def test_worker_drain_proof_returns_handed_off_pins_without_another_step(self):
+        conn = self.scheduler
+        self._queue_tracked_saves()
+        conn._ensure_drain_watcher = type(conn)._ensure_drain_watcher.__get__(conn)
+        conn._coordinator_client.ranks_drained.return_value = True
+        self.addCleanup(conn.shutdown)
+        meta = conn.build_connector_meta(fake_scheduler_output())
+        self.assertEqual([save.pin_id for save in meta.to_save_requests], [0, 1, 2])
+        self.assertTrue(conn._workers_drained.wait(timeout=1))
+        conn.shutdown()
+        conn.update_connector_output(
+            SimpleNamespace(kv_connector_worker_meta=SavePinCompletions({0, 1, 2}))
+        )
+        self.assertEqual(self.released, [100, 101, 102])
+        self.assertFalse(conn._pinned_saves)
+        conn._manager_client.finish_write_cache.assert_not_called()
 
 
 if __name__ == "__main__":

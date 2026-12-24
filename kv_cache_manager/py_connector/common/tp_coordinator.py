@@ -1,18 +1,30 @@
-import orjson
+import math
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from queue import Queue
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
+import orjson
 import zmq
 
 from kv_cache_manager.py_connector.common.logger import logger
 
 
 _LOAD_HISTORY_SIZE = 8192
+_SAVE_HISTORY_SIZE = 8192
+_MAX_WRITE_SESSIONS = 256
+_WRITE_SETTLEMENT_WORKERS = 4
+_RANK_DRAIN_GRACE_SECONDS = 3.0
+_EVENT_TIMEOUT_MS = 1000
+_REGISTRATION_TIMEOUT_MS = 100
+_DRAIN_REPLAY_SECONDS = 2 * _EVENT_TIMEOUT_MS / 1000 + 0.1
+_QUERY_DRAIN = b"drained"
+_EVENT_OK = b"ok"
+_EVENT_REJECTED = b"rejected"
 _QUERY_SAVES = b"saves:"
 _ACK_SAVES = b"ack-saves:"
 _UNSUPPORTED = b"?"
@@ -35,6 +47,12 @@ class SendBlockStartEvent:
 
 
 @dataclass
+class RegisterSavesEvent:
+    saves: List[SendBlockStartEvent]
+    type: str = "RegisterSavesEvent"
+
+
+@dataclass
 class SendBlockFinishedEvent:
     request_id: str
     tp_rank: int
@@ -54,8 +72,25 @@ class LoadBlockFinishedEvent:
     load_failed: bool = False
 
 
+@dataclass
+class RankDrainedEvent:
+    tp_rank: int
+    type: str = "RankDrainedEvent"
+
+
+@dataclass
+class RankProgressEvent:
+    tp_rank: int
+    type: str = "RankProgressEvent"
+
+
 CoordinateEventUnion = Union[
-    SendBlockFinishedEvent, LoadBlockFinishedEvent, SendBlockStartEvent
+    SendBlockFinishedEvent,
+    LoadBlockFinishedEvent,
+    SendBlockStartEvent,
+    RankDrainedEvent,
+    RankProgressEvent,
+    RegisterSavesEvent,
 ]
 
 
@@ -70,6 +105,9 @@ msg_type_mapping: Dict[str, type] = {
     "SendBlockStartEvent": SendBlockStartEvent,
     "SendBlockFinishedEvent": SendBlockFinishedEvent,
     "LoadBlockFinishedEvent": LoadBlockFinishedEvent,
+    "RankDrainedEvent": RankDrainedEvent,
+    "RankProgressEvent": RankProgressEvent,
+    "RegisterSavesEvent": RegisterSavesEvent,
 }
 
 
@@ -84,6 +122,8 @@ class CoordinateMsgSerializer:
         msg_type_str = msg_dict["content"]["type"]
         msg_type = msg_type_mapping[msg_type_str]
         content = msg_type(**msg_dict["content"])
+        if isinstance(content, RegisterSavesEvent):
+            content.saves = [SendBlockStartEvent(**item) for item in content.saves]
         return CoordinateMessage(
             send_time=msg_dict["send_time"],
             create_time=msg_dict["create_time"],
@@ -139,7 +179,7 @@ class SaveContext:
     # Manager CacheLocation dicts, one per block to save.
     locations: List[Dict[str, Any]]
     result_per_rank: Dict[int, List[bool]] = field(default_factory=dict)
-    success_mask: List[bool] = field(default_factory=list)
+    cancelled: bool = False
 
     def add_new_rank(self, tp_rank: int, is_successes: List[bool]) -> None:
         if tp_rank in self.result_per_rank:
@@ -148,6 +188,18 @@ class SaveContext:
 
     def get_size(self) -> int:
         return len(self.result_per_rank)
+
+
+class EventRejected(RuntimeError):
+    """The coordinator explicitly declined ownership of the event."""
+
+
+class EventDeliveryError(RuntimeError):
+    """Event delivery could not be confirmed."""
+
+    def __init__(self, possibly_delivered: bool) -> None:
+        super().__init__("TP coordinator event delivery could not be confirmed")
+        self.possibly_delivered = possibly_delivered
 
 
 class TpCoordinatorServer:
@@ -168,16 +220,26 @@ class TpCoordinatorServer:
         self._loading_history: OrderedDict[LoadId, None] = OrderedDict()
         self._finished_loading_lock = threading.Lock()
         self._finished_saving: List[RunningId] = []
+        self._settling: Set[RunningId] = set()
         self._finished_saving_lock = threading.Lock()
         self._save_notifications: Dict[int, Set[str]] = {
             rank: set() for rank in range(1, tp_world_size)
         }
         self._on_finished_callback = on_finished_callback
         self._closed = threading.Event()
+        self._closing = threading.Event()
+        self._rank_progress = threading.Condition()
+        self._last_rank_event = 0.0
+        self._all_ranks_drained = False
+        self._write_slots = threading.BoundedSemaphore(_MAX_WRITE_SESSIONS)
+        self._settlement = ThreadPoolExecutor(
+            max_workers=_WRITE_SETTLEMENT_WORKERS,
+            thread_name_prefix="kvcm_finish_write",
+        )
         self._listeners: List[threading.Thread] = []
         try:
             self._start_listener(zmq.REP, self._query_port, self._serve_queries)
-            self._start_listener(zmq.PULL, self._base_port, self._receive_events)
+            self._start_listener(zmq.REP, self._base_port, self._receive_events)
         except Exception:
             self.close()
             raise
@@ -196,7 +258,7 @@ class TpCoordinatorServer:
             bound = False
             try:
                 with zmq.Context() as context, context.socket(socket_kind) as socket:
-                    socket.linger = 0
+                    socket.linger = 100
                     socket.bind(endpoint)
                     ready.put(None)
                     bound = True
@@ -217,10 +279,45 @@ class TpCoordinatorServer:
                 f"could not bind TP coordinator endpoint {endpoint}"
             ) from error
 
+    def stop_accepting_writes(self) -> None:
+        self._closing.set()
+
+    def close_after_workers(self, io_timeout_seconds: float) -> None:
+        self.stop_accepting_writes()
+        started = time.monotonic()
+        idle_timeout = io_timeout_seconds + _RANK_DRAIN_GRACE_SECONDS
+        with self._rank_progress:
+            while not self._all_ranks_drained:
+                idle = time.monotonic() - max(started, self._last_rank_event)
+                if idle >= idle_timeout:
+                    break
+                self._rank_progress.wait(timeout=idle_timeout - idle)
+        if self._all_ranks_drained:
+            # Leave both endpoints available for a lost drain ACK and the
+            # scheduler's final observation of the device lifetime boundary.
+            self._closed.wait(_DRAIN_REPLAY_SECONDS)
+        self.close()
+        if not self._all_ranks_drained:
+            raise RuntimeError("TP coordinator did not receive all rank drain events")
+
     def close(self) -> None:
         self._closed.set()
         for listener in self._listeners:
             listener.join()
+        self._settlement.shutdown()
+
+    def _settle_save(self, save_id: RunningId, save_context: SaveContext) -> None:
+        try:
+            self._on_finished_callback(save_id.write_session_id, save_context)
+        except Exception:
+            logger.exception(
+                "could not finalize write session %s", save_id.write_session_id
+            )
+        finally:
+            with self._finished_saving_lock:
+                self._finished_saving.append(save_id)
+                self._settling.remove(save_id)
+                self._write_slots.release()
 
     def publish_finished_saving(self, request_ids: Set[str]) -> None:
         """Publish settled request retirements independently for each peer."""
@@ -230,6 +327,9 @@ class TpCoordinatorServer:
                     pending.update(request_ids)
 
     def _query_reply(self, command: bytes) -> bytes:
+        if command == _QUERY_DRAIN:
+            with self._rank_progress:
+                return b"yes" if self._all_ranks_drained else b"no"
         prefix, _, payload = command.partition(b":")
         verb = prefix + b":"
         if verb not in (_QUERY_SAVES, _ACK_SAVES):
@@ -257,81 +357,86 @@ class TpCoordinatorServer:
     def _receive_events(self, socket: zmq.Socket) -> None:
         running_load: Dict[LoadId, LoadContext] = {}
         running_save: Dict[RunningId, SaveContext] = {}
-        # Buffer for SendBlockFinishedEvent that arrives before SendBlockStartEvent
-        pending_save_finishes: Dict[RunningId, List[SendBlockFinishedEvent]] = {}
+        pending_save_finishes: Dict[RunningId, SaveContext] = {}
+        save_history: OrderedDict[RunningId, None] = OrderedDict()
+        drained_ranks: Set[int] = set()
 
-        def complete_save_if_ready(
-            save_id: RunningId,
-        ) -> None:
-            save_context = running_save.get(save_id)
-            if save_context is None:
-                return
-            if save_context.get_size() != self._tp_world_size:
-                return
-            save_context = running_save.pop(save_id)
-            try:
-                self._on_finished_callback(save_id.write_session_id, save_context)
-            except Exception:
-                logger.exception(
-                    "could not finalize write session %s", save_id.write_session_id
-                )
+        def settle(save_id: RunningId) -> None:
+            save_history[save_id] = None
+            if len(save_history) > _SAVE_HISTORY_SIZE:
+                save_history.popitem(last=False)
             with self._finished_saving_lock:
-                self._finished_saving.append(save_id)
+                self._settling.add(save_id)
+            self._settlement.submit(
+                self._settle_save, save_id, running_save.pop(save_id)
+            )
 
-        while not self._closed.is_set():
-            if not socket.poll(100):
-                continue
-            raw_msg = socket.recv()
-            # logger.warning("[coordinator] received msg: %s", raw_msg)
-            try:
-                msg = CoordinateMsgSerializer.loads(raw_msg)
-            except Exception as e:
-                logger.warning(
-                    "[coordinator] received msg load failed: %s, error: %s", raw_msg, e
-                )
-                continue
+        def is_settled(save_id: RunningId) -> bool:
+            if save_id in save_history:
+                return True
+            with self._finished_saving_lock:
+                return save_id in self._settling
 
-            if isinstance(msg.content, SendBlockStartEvent):
-                content: SendBlockStartEvent = msg.content
+        def register(content: SendBlockStartEvent) -> bool:
+            save_id = RunningId(content.write_session_id, content.request_id)
+            if is_settled(save_id) or save_id in running_save:
+                return True
+            if self._closing.is_set() or not self._write_slots.acquire(blocking=False):
+                return False
+            context = pending_save_finishes.pop(save_id, SaveContext([]))
+            context.locations = content.locations
+            running_save[save_id] = context
+            if context.get_size() == self._tp_world_size:
+                settle(save_id)
+            return True
+
+        def receive(content: CoordinateEventUnion) -> bytes:
+            if isinstance(content, RegisterSavesEvent):
+                accepted = [
+                    register(save) for save in content.saves[:_MAX_WRITE_SESSIONS]
+                ]
+                accepted.extend([False] * (len(content.saves) - len(accepted)))
+                return orjson.dumps(accepted)
+            if isinstance(content, SendBlockStartEvent):
+                return _EVENT_OK if register(content) else _EVENT_REJECTED
+
+            rank = content.tp_rank
+            if not 0 <= rank < self._tp_world_size:
+                return _EVENT_REJECTED
+            if isinstance(content, RankDrainedEvent):
+                self._closing.set()
+                drained_ranks.add(rank)
+                return _EVENT_OK
+            if isinstance(content, RankProgressEvent):
+                return _EVENT_OK if rank not in drained_ranks else _EVENT_REJECTED
+            if rank in drained_ranks:
+                return _EVENT_REJECTED
+
+            if isinstance(content, SendBlockFinishedEvent):
                 save_id = RunningId(content.write_session_id, content.request_id)
-                if save_id not in running_save:
-                    running_save[save_id] = SaveContext(content.locations)
-
-                # Merge any buffered finish events that arrived before this start
-                if save_id in pending_save_finishes:
-                    for finish_event in pending_save_finishes.pop(save_id):
-                        running_save[save_id].add_new_rank(
-                            finish_event.tp_rank, finish_event.is_success_list
-                        )
-
-                complete_save_if_ready(save_id)
-
-            elif isinstance(msg.content, SendBlockFinishedEvent):
-                content: SendBlockFinishedEvent = msg.content
-                save_id = RunningId(content.write_session_id, content.request_id)
-
-                if save_id not in running_save:
-                    # Start event hasn't arrived yet, buffer this finish
+                if is_settled(save_id):
+                    return _EVENT_OK
+                context = running_save.get(save_id)
+                if context is None:
                     if save_id not in pending_save_finishes:
-                        pending_save_finishes[save_id] = []
-                    pending_save_finishes[save_id].append(content)
-                else:
-                    running_save[save_id].add_new_rank(
-                        content.tp_rank, content.is_success_list
-                    )
-                    complete_save_if_ready(save_id)
-            elif isinstance(msg.content, LoadBlockFinishedEvent):
-                content: LoadBlockFinishedEvent = msg.content
-                load_id = LoadId(content.request_id, content.epoch)
-                if load_id in self._loading_history:
-                    continue
-                if load_id not in running_load:
-                    running_load[load_id] = LoadContext()
-                load_ctx = running_load[load_id]
+                        if len(pending_save_finishes) >= _MAX_WRITE_SESSIONS:
+                            return _EVENT_REJECTED
+                        pending_save_finishes[save_id] = SaveContext([])
+                    context = pending_save_finishes[save_id]
+                context.add_new_rank(rank, content.is_success_list)
+                if (
+                    save_id in running_save
+                    and context.get_size() == self._tp_world_size
+                ):
+                    settle(save_id)
+                return _EVENT_OK
+
+            load_id = LoadId(content.request_id, content.epoch)
+            if load_id not in self._loading_history:
+                load_ctx = running_load.setdefault(load_id, LoadContext())
                 load_ctx.add_new_rank(content)
                 if load_ctx.get_size() == self._tp_world_size:
-                    running_load.pop(load_id)
-
+                    del running_load[load_id]
                     with self._finished_loading_lock:
                         self._finished_loading.append(
                             LoadCompletion(
@@ -343,8 +448,40 @@ class TpCoordinatorServer:
                         self._loading_history[load_id] = None
                         if len(self._loading_history) > _LOAD_HISTORY_SIZE:
                             self._loading_history.popitem(last=False)
-            else:
-                logger.warning("[coordinator] received wrong msg: %s", msg)
+            return _EVENT_OK
+
+        while not self._closed.is_set():
+            if not socket.poll(100):
+                continue
+            raw_msg = socket.recv()
+            try:
+                msg = CoordinateMsgSerializer.loads(raw_msg)
+            except (ValueError, KeyError, TypeError):
+                logger.exception("could not decode TP coordinator event")
+                socket.send(_EVENT_REJECTED)
+                continue
+            reply = receive(msg.content)
+            if reply == _EVENT_OK and not isinstance(
+                msg.content, (SendBlockStartEvent, RegisterSavesEvent)
+            ):
+                drained = len(drained_ranks) == self._tp_world_size
+                if drained:
+                    # A drain follows local I/O and every completion exchange.
+                    for save_id in list(running_save):
+                        running_save[save_id].cancelled = True
+                        settle(save_id)
+                with self._rank_progress:
+                    self._all_ranks_drained = drained
+                    self._last_rank_event = time.monotonic()
+                    self._rank_progress.notify_all()
+            socket.send(reply)
+
+        if running_save:
+            logger.error(
+                "TP coordinator stopped with %d unresolved write leases and drained ranks %s",
+                len(running_save),
+                sorted(drained_ranks),
+            )
 
     def drain_finished_tasks(self) -> Tuple[List[RunningId], List[LoadCompletion]]:
         """Drain the barrier and its failures together with their generation."""
@@ -367,15 +504,89 @@ class TpCoordinatorClient:
         self._query_socket: Optional[zmq.Socket] = None
 
         self._zmq_context = zmq.Context()
-        # all rank need report finishing (include rank0)
-        socket = self._zmq_context.socket(zmq.PUSH)
-        socket.sndtimeo = 1000
-        socket.connect("tcp://%s:%d" % (self._host_ip, self._port))
-        self._socket = socket
+        self._event_socket: Optional[zmq.Socket] = None
+        self._completion_error: Optional[Exception] = None
 
-    def send(self, param: bytes) -> None:
+    def _exchange_event(
+        self, payload: bytes, timeout_ms: int = _EVENT_TIMEOUT_MS
+    ) -> bytes:
+        socket = self._event_socket
+        sent = False
+        deadline = time.monotonic() + timeout_ms / 1000
+        try:
+            if socket is None:
+                socket = self._zmq_context.socket(zmq.REQ)
+                socket.linger = 0
+                socket.immediate = 1
+                socket.connect(f"tcp://{self._host_ip}:{self._port}")
+                self._event_socket = socket
+            socket.sndtimeo = timeout_ms
+            socket.send(payload)
+            sent = True
+            socket.rcvtimeo = max(0, math.ceil((deadline - time.monotonic()) * 1000))
+            reply = socket.recv()
+        except zmq.ZMQError as exc:
+            if socket is not None:
+                socket.close()
+            self._event_socket = None
+            raise EventDeliveryError(possibly_delivered=sent) from exc
+        if reply == _EVENT_REJECTED:
+            raise EventRejected("TP coordinator rejected event")
+        return reply
+
+    def register_saves(self, saves: List[SendBlockStartEvent]) -> List[bool]:
+        message = CoordinateMessage(time.time(), RegisterSavesEvent(saves))
+        payload = CoordinateMsgSerializer.dumps(message)
         with self._lock:
-            self._socket.send(param)
+            reply = self._exchange_event(payload, _REGISTRATION_TIMEOUT_MS)
+        try:
+            result = orjson.loads(reply)
+        except ValueError as exc:
+            raise EventDeliveryError(possibly_delivered=True) from exc
+        if (
+            not isinstance(result, list)
+            or len(result) != len(saves)
+            or any(type(accepted) is not bool for accepted in result)
+        ):
+            raise EventDeliveryError(possibly_delivered=True)
+        return result
+
+    def _send_event(self, payload: bytes) -> None:
+        if self._exchange_event(payload) != _EVENT_OK:
+            raise EventDeliveryError(possibly_delivered=True)
+
+    def send(self, payload: bytes, *, completion: bool = False) -> None:
+        with self._lock:
+            try:
+                try:
+                    self._send_event(payload)
+                except EventDeliveryError:
+                    if not completion:
+                        raise
+                    # Completion verdicts are idempotent per rank; write
+                    # ownership transfer has a different retry contract.
+                    self._send_event(payload)
+            except (EventDeliveryError, EventRejected) as exc:
+                if completion and self._completion_error is None:
+                    self._completion_error = exc
+                    logger.exception("could not deliver TP completion")
+                raise
+
+    def raise_if_completion_failed(self) -> None:
+        error = self._completion_error
+        if error is not None:
+            raise RuntimeError("TP completion delivery failed") from error
+
+    def rank_drained(self, rank: int) -> None:
+        message = CoordinateMessage(time.time(), RankDrainedEvent(rank))
+        self.send(CoordinateMsgSerializer.dumps(message), completion=True)
+
+    def rank_progress(self, rank: int) -> None:
+        message = CoordinateMessage(time.time(), RankProgressEvent(rank))
+        self.send(CoordinateMsgSerializer.dumps(message))
+
+    def ranks_drained(self, timeout_ms: int = 100) -> bool:
+        return self._ask(_QUERY_DRAIN, timeout_ms) == b"yes"
 
     def _ask(self, command: bytes, timeout_ms: int) -> Optional[bytes]:
         with self._query_lock:
@@ -424,7 +635,9 @@ class TpCoordinatorClient:
         return True
 
     def close(self) -> None:
-        if self._query_socket is not None:
-            self._query_socket.close()
-        self._socket.close(linger=0)
-        self._zmq_context.term()
+        with self._lock, self._query_lock:
+            if self._query_socket is not None:
+                self._query_socket.close()
+            if self._event_socket is not None:
+                self._event_socket.close()
+            self._zmq_context.term()

@@ -272,6 +272,8 @@ def make_connector(
     )
     conn._tp_size = tp_size
     conn._tp_rank = 0
+    conn._closing = False
+    conn._coordinator_client = MagicMock()
     conn._active_load_epochs = {}
     conn._aborted_loads = set()
     conn._load_errors = set()
@@ -331,6 +333,9 @@ class FakeLocationQueries:
     def invalidate(self, req_id):
         self._stored = None
 
+    def shutdown(self):
+        pass
+
 
 def make_connector_scheduler(
     manager_block_size: int = 16,
@@ -358,6 +363,13 @@ def make_connector_scheduler(
         m.group_idx for m in core._group_metas if isinstance(m, StateGroupMeta)
     ]
     core._epoch = 0
+    core._closing = False
+    core._metadata_lock = threading.Lock()
+    core._drain_watcher_stop = threading.Event()
+    core._workers_drained = threading.Event()
+    core._drain_watcher = None
+    core._ensure_drain_watcher = MagicMock()
+    core._location_query_executor = MagicMock()
     core._tracked = {}
     core._load_failed = set()
     core._load_attempted = set()
@@ -368,8 +380,6 @@ def make_connector_scheduler(
     core._kv_cache_manager = None
     core._next_save_pin_id = 0
     core._pinned_saves = {}
-    import threading
-
     core._waiting_to_save_requests_lock = threading.Lock()
     core._waiting_to_save_requests = []
     core._waiting_to_finish_requests = []
@@ -378,6 +388,9 @@ def make_connector_scheduler(
     core._http_executor = MagicMock()
     core._manager_client = MagicMock()
     core._coordinator_client = MagicMock()
+    core._coordinator_client.register_saves.side_effect = lambda events: (
+        [True] * len(events)
+    )
     core._location_query_manager = (  # ty: ignore[invalid-assignment]
         FakeLocationQueries(locations)
     )

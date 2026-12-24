@@ -22,6 +22,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from kv_cache_manager.py_connector.common.logger import logger
 from kv_cache_manager.py_connector.common.manager_client import KvCacheManagerClient
 from kv_cache_manager.py_connector.common.tp_coordinator import (
+    EventDeliveryError,
+    EventRejected,
+    RunningId,
     SaveContext,
     TpCoordinatorClient,
     TpCoordinatorServer,
@@ -89,6 +92,7 @@ class ConnectorWorker:
         self._tp_size = tp_size
         self._manager_client = manager_client
         self._coordinator_client = coordinator_client
+        self._closing = False
 
         # Per-request in-flight save sessions (write_session granularity).
         # Rank 0 accounts for sessions across all peers. Instructions carry
@@ -106,7 +110,7 @@ class ConnectorWorker:
         self._aborted_loads: set[str] = set()
         self._load_errors: set[int] = set()
         self._failed_receives: set[str] = set()
-        self._save_pin_ids: Dict[str, int] = {}
+        self._save_pin_ids: Dict[RunningId, Optional[int]] = {}
         self._finished_save_pins: set[int] = set()
         # Epoch of the last metadata whose saves were submitted. vLLM skips
         # wait_for_save on steps with no scheduled tokens
@@ -539,6 +543,7 @@ class ConnectorWorker:
         meta: TairKvCacheConnectorMetadata,
         **kwargs: Any,
     ) -> None:
+        self._check_running()
         for load_req in meta.to_load_requests:
             if not self._whole_page_mode and not load_req.need_load_locations:
                 continue
@@ -621,13 +626,16 @@ class ConnectorWorker:
             return
         self._saves_accounted_epoch = meta.epoch
         for save_req in meta.to_save_requests:
-            if save_req.pin_id is not None:
-                self._save_pin_ids[save_req.write_session_id] = save_req.pin_id
+            save_id = RunningId(save_req.write_session_id, save_req.req_id)
+            if save_id in self._save_pin_ids:
+                continue
+            self._save_pin_ids[save_id] = save_req.pin_id
             self._pending_saves[save_req.req_id] = (
                 self._pending_saves.get(save_req.req_id, 0) + 1
             )
 
     def wait_for_save(self, meta: TairKvCacheConnectorMetadata) -> None:
+        self._check_running()
         self._account_saves(meta)
         if not meta.to_save_requests or self._saves_submitted_epoch == meta.epoch:
             return
@@ -673,32 +681,26 @@ class ConnectorWorker:
     def on_save_finished(
         self, write_session_id: str, save_context: SaveContext
     ) -> None:
-        for block_idx in range(len(save_context.locations)):
-            fully_saved = all(
-                save_context.result_per_rank[rank][block_idx]
-                for rank in range(self._tp_size)
+        success_mask = [
+            not save_context.cancelled
+            and save_context.get_size() == self._tp_size
+            and all(
+                block_idx < len(result) and result[block_idx]
+                for result in save_context.result_per_rank.values()
             )
-            save_context.success_mask.append(fully_saved)
+            for block_idx in range(len(save_context.locations))
+        ]
         logger.debug(
-            "finish_write_cache mask:%s session:%s",
-            save_context.success_mask,
-            write_session_id,
+            "finish_write_cache mask:%s session:%s", success_mask, write_session_id
         )
-        try:
-            self._manager_client.finish_write_cache(
-                {
-                    "trace_id": "finish_%s" % write_session_id[:8],
-                    "instance_id": self._extra_config.instance_id,
-                    "write_session_id": write_session_id,
-                    "success_blocks": {
-                        "bool_masks": {"values": save_context.success_mask}
-                    },
-                }
-            )
-        except Exception as e:
-            logger.warning(
-                "finish_write_cache failed, session: %s, error: %s", write_session_id, e
-            )
+        self._manager_client.finish_write_cache(
+            {
+                "trace_id": "finish_%s" % write_session_id[:8],
+                "instance_id": self._extra_config.instance_id,
+                "write_session_id": write_session_id,
+                "success_blocks": {"bool_masks": {"values": success_mask}},
+            }
+        )
 
     def _queue_peer_retirements(self, request_ids: set[str]) -> None:
         with self._peer_finished:
@@ -757,18 +759,49 @@ class ConnectorWorker:
             with self._peer_finished:
                 self._peer_retirement_error = exc
 
+    def _check_running(self) -> None:
+        if self._closing:
+            raise RuntimeError("TP worker is shutting down")
+        self._coordinator_client.raise_if_completion_failed()
+
+    def _report_shutdown_progress(self) -> None:
+        try:
+            self._coordinator_client.rank_progress(self._tp_rank)
+        except (EventDeliveryError, EventRejected):
+            logger.warning(
+                "could not report TP rank %d I/O drain progress", self._tp_rank
+            )
+
     def shutdown(self) -> None:
-        with self._peer_finished:
-            self._peer_retirement_closed = True
-            self._peer_finished.notify_all()
-        if self._peer_retirement_thread is not None:
-            self._peer_retirement_thread.join()
-        data_transfer = getattr(self, "_data_transfer", None)
-        if data_transfer is not None:
-            data_transfer.shutdown()
+        if self._closing:
+            return
+        self._closing = True
         if self._tp_rank == 0:
-            self._coordinator_server.close()
-        self._coordinator_client.close()
+            self._coordinator_server.stop_accepting_writes()
+        try:
+            try:
+                data_transfer = getattr(self, "_data_transfer", None)
+                if data_transfer is not None:
+                    data_transfer.shutdown(on_progress=self._report_shutdown_progress)
+                self._coordinator_client.rank_drained(self._tp_rank)
+            finally:
+                with self._peer_finished:
+                    self._peer_retirement_closed = True
+                    self._peer_finished.notify_all()
+                if self._peer_retirement_thread is not None:
+                    self._peer_retirement_thread.join()
+                if self._tp_rank == 0:
+                    io_timeout_seconds = (
+                        max(
+                            self._extra_config.sdk_get_timeout_ms,
+                            self._extra_config.sdk_put_timeout_ms,
+                        )
+                        / 1000
+                    )
+                    self._coordinator_server.close_after_workers(io_timeout_seconds)
+            self._coordinator_client.raise_if_completion_failed()
+        finally:
+            self._coordinator_client.close()
 
     def get_finished(
         self,
@@ -784,6 +817,7 @@ class ConnectorWorker:
         finish_write_cache). The scheduler's FinishRequest -- sent when its
         own ledger says the request is settled -- either reports immediately
         or defers until the last session lands."""
+        self._check_running()
         # Legacy no-forward steps omit wait_for_save. Newer runners may call
         # get_finished before the draft forward and submit saves in finalize_step.
         self._account_saves(meta)
@@ -819,7 +853,9 @@ class ConnectorWorker:
                     self._failed_receives.add(req_id)
 
         for save_id in finished_saving_tasks:
-            pin_id = self._save_pin_ids.pop(save_id.write_session_id, None)
+            if save_id not in self._save_pin_ids:
+                continue
+            pin_id = self._save_pin_ids.pop(save_id)
             if pin_id is not None:
                 self._finished_save_pins.add(pin_id)
             req_id = save_id.request_id

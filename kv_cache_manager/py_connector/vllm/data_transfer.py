@@ -296,17 +296,38 @@ class DataTransferManager:
         def _init_worker() -> None:
             self._device_mod.set_device(self._device)
 
+        self._io_progress = threading.Condition()
+        self._io_inflight = 0
         self._io_executor = ThreadPoolExecutor(
             max_workers=32, thread_name_prefix="kvcm_io_", initializer=_init_worker
         )
 
-    def shutdown(self) -> None:
+    def shutdown(self, on_progress: Optional[Callable[[], None]] = None) -> None:
+        if on_progress is not None:
+            self._io_executor.shutdown(wait=False)
+            while True:
+                with self._io_progress:
+                    pending = self._io_inflight
+                    if not pending:
+                        break
+                on_progress()
+                with self._io_progress:
+                    self._io_progress.wait_for(lambda: self._io_inflight < pending)
         self._io_executor.shutdown()
+
+    def _io_task_done(self, future: Future) -> None:
+        with self._io_progress:
+            self._io_inflight -= 1
+            self._io_progress.notify()
 
     def submit_task(
         self, func: Callable[..., Any], *args: Any, **kwargs: Any
     ) -> Future:
-        return self._io_executor.submit(func, *args, **kwargs)
+        with self._io_progress:
+            future = self._io_executor.submit(func, *args, **kwargs)
+            self._io_inflight += 1
+        future.add_done_callback(self._io_task_done)
+        return future
 
     # ------------------------------------------------------------------ #
     # BlockBuffer helper
@@ -747,7 +768,9 @@ class DataTransferManager:
                     is_success_list=is_success,
                 ),
             )
-            self._coordinator_client.send(CoordinateMsgSerializer.dumps(msg))
+            self._coordinator_client.send(
+                CoordinateMsgSerializer.dumps(msg), completion=True
+            )
 
         return cb
 
@@ -921,6 +944,8 @@ class DataTransferManager:
                     load_failed=report_request_failure and not all(merged),
                 ),
             )
-            self._coordinator_client.send(CoordinateMsgSerializer.dumps(msg))
+            self._coordinator_client.send(
+                CoordinateMsgSerializer.dumps(msg), completion=True
+            )
 
         return cb

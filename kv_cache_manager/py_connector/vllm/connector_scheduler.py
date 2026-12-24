@@ -16,7 +16,6 @@ speak the vllm_common vocabulary.
 """
 
 import threading
-import time
 from dataclasses import dataclass, field
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
@@ -24,8 +23,8 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 from kv_cache_manager.py_connector.common.logger import logger
 from kv_cache_manager.py_connector.common.manager_client import KvCacheManagerClient
 from kv_cache_manager.py_connector.common.tp_coordinator import (
-    CoordinateMsgSerializer,
-    CoordinateMessage,
+    EventDeliveryError,
+    EventRejected,
     SendBlockStartEvent,
     TpCoordinatorClient,
 )
@@ -140,6 +139,11 @@ class ConnectorScheduler:
         self._coordinator_client = coordinator_client
 
         self._epoch = 0
+        self._closing = False
+        self._metadata_lock = threading.Lock()
+        self._drain_watcher_stop = threading.Event()
+        self._workers_drained = threading.Event()
+        self._drain_watcher: Optional[threading.Thread] = None
         # Keep the existing four-way concurrency for saves and give location
         # lookups their own executor so a slow write cannot queue ahead of them.
         self._http_executor = ThreadPoolExecutor(
@@ -174,10 +178,49 @@ class ConnectorScheduler:
         self._load_attempted: set = set()
 
     def shutdown(self) -> None:
-        self._location_query_manager.shutdown()
-        self._location_query_executor.shutdown()
-        self._http_executor.shutdown()
-        self._coordinator_client.close()
+        with self._metadata_lock, self._waiting_to_save_requests_lock:
+            if self._closing:
+                return
+            self._closing = True
+            unsubmitted, self._waiting_to_save_requests = (
+                self._waiting_to_save_requests,
+                [],
+            )
+        try:
+            for save_req in unsubmitted:
+                self._discard_unsubmitted_save(save_req)
+            self._location_query_manager.shutdown()
+            self._location_query_executor.shutdown()
+            self._http_executor.shutdown()
+            self.handle_canceled_save_req()
+            self._drain_watcher_stop.set()
+            if self._drain_watcher is not None:
+                self._drain_watcher.join()
+            if self._workers_drained.is_set():
+                for pin_id in list(self._pinned_saves):
+                    self._release_save_pin(pin_id)
+            for ledger in self._tracked.values():
+                self._release_state_offers(ledger)
+        finally:
+            self._drain_watcher_stop.set()
+            self._coordinator_client.close()
+
+    def _watch_worker_drain(self) -> None:
+        try:
+            while not self._drain_watcher_stop.is_set():
+                if self._coordinator_client.ranks_drained():
+                    self._workers_drained.set()
+                    return
+                self._drain_watcher_stop.wait(timeout=0.25)
+        except Exception:
+            logger.exception("could not verify TP worker drain")
+
+    def _ensure_drain_watcher(self) -> None:
+        if self._drain_watcher is None:
+            self._drain_watcher = threading.Thread(
+                target=self._watch_worker_drain, daemon=True, name="kvcm_worker_drain"
+            )
+            self._drain_watcher.start()
 
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         if hasattr(kv_cache_manager, "touch_block_ids") and hasattr(
@@ -694,24 +737,27 @@ class ConnectorScheduler:
         settlement may retire a request within this step, so finishes flush
         last.
         """
-        meta = TairKvCacheConnectorMetadata(self._epoch)
-        self._epoch += 1
+        with self._metadata_lock:
+            if self._closing:
+                raise RuntimeError("KV cache scheduler is shutting down")
+            meta = TairKvCacheConnectorMetadata(self._epoch)
+            self._epoch += 1
 
-        for req_id in getattr(scheduler_output, "preempted_req_ids", None) or ():
-            ledger = self._tracked.get(req_id)
-            if ledger is not None:
-                self._release_state_offers(ledger)
-        if not self._whole_page_mode:
-            self._ingest_scheduled_reqs(scheduler_output)
-        self._collect_load_instructions(meta)
-        state_snapshots = self._record_state_offers(scheduler_output)
-        self._dispatch_incremental_saves(scheduler_output, state_snapshots)
-        if self._whole_page_mode:
-            for req_id in state_snapshots:
-                self._release_detached_offers(self._tracked[req_id])
-        self._collect_save_instructions(meta)
-        self._collect_finish_instructions(meta)
-        return meta
+            for req_id in getattr(scheduler_output, "preempted_req_ids", None) or ():
+                ledger = self._tracked.get(req_id)
+                if ledger is not None:
+                    self._release_state_offers(ledger)
+            if not self._whole_page_mode:
+                self._ingest_scheduled_reqs(scheduler_output)
+            self._collect_load_instructions(meta)
+            state_snapshots = self._record_state_offers(scheduler_output)
+            self._dispatch_incremental_saves(scheduler_output, state_snapshots)
+            if self._whole_page_mode:
+                for req_id in state_snapshots:
+                    self._release_detached_offers(self._tracked[req_id])
+            self._collect_save_instructions(meta)
+            self._collect_finish_instructions(meta)
+            return meta
 
     def _ingest_scheduled_reqs(self, scheduler_output: "SchedulerOutput") -> None:
         """Absorb vLLM's scheduling list into the request ledger.
@@ -941,20 +987,28 @@ class ConnectorScheduler:
         with self._waiting_to_save_requests_lock:
             new_save_reqs = self._waiting_to_save_requests
             self._waiting_to_save_requests = []
+        candidates = []
         for save_req in new_save_reqs:
             ledger = self._tracked.get(save_req.req_id)
             if ledger is None:
-                self._release_save_pin(save_req.pin_id)
+                self._discard_unsubmitted_save(save_req)
                 logger.warning(
                     "request %s is not tracked, skip saving", save_req.req_id
                 )
                 continue
-            # Snapshot the ledger for the worker: the gather translates
-            # manager blocks into physical slots through these tables, and
-            # the worker keeps no mirror of its own.
+            # Snapshot before registration: no worker can access these pages yet.
             if not save_req.all_block_ids:
                 save_req.all_block_ids = [list(b) for b in ledger.block_ids_per_group]
-            meta.add_save_request(save_req)
+            candidates.append((save_req, ledger))
+
+        accepted = self._register_saves([save_req for save_req, _ in candidates])
+        for (save_req, ledger), handed_off in zip(candidates, accepted):
+            if handed_off:
+                if save_req.pin_id is not None:
+                    self._ensure_drain_watcher()
+                meta.add_save_request(save_req)
+            else:
+                self._discard_unsubmitted_save(save_req)
             ledger.sent_saving_count += 1
             if (
                 ledger.need_report_after_saving_finished
@@ -963,6 +1017,50 @@ class ConnectorScheduler:
                 self._retire_request(save_req.req_id)
 
         self.handle_canceled_save_req()
+
+    def _register_saves(self, saves: List[SaveRequest]) -> List[bool]:
+        if not saves:
+            return []
+        events = [
+            SendBlockStartEvent(req.req_id, req.write_session_id, req.target_locations)
+            for req in saves
+        ]
+        try:
+            return self._coordinator_client.register_saves(events)
+        except EventDeliveryError as exc:
+            if exc.possibly_delivered:
+                # This step never reaches workers. Only TP may settle a lease
+                # in the batch, even when the acknowledgment did not arrive.
+                for req in saves:
+                    self._release_save_pin(req.pin_id)
+                raise
+            logger.warning("could not send TP registration for %d saves", len(saves))
+        except (EventRejected, TypeError, ValueError):
+            logger.warning(
+                "TP registration failed for %d unsubmitted saves",
+                len(saves),
+                exc_info=True,
+            )
+        return [False] * len(saves)
+
+    def _discard_unsubmitted_save(self, save_req: SaveRequest) -> None:
+        self._release_save_pin(save_req.pin_id)
+        self._http_executor.submit(
+            self._cancel_write_session, save_req.write_session_id
+        )
+
+    def _cancel_write_session(self, write_session_id: str) -> None:
+        try:
+            self._manager_client.finish_write_cache(
+                {
+                    "trace_id": "finish_%s" % write_session_id[:8],
+                    "instance_id": self._extra_config.instance_id,
+                    "write_session_id": write_session_id,
+                    "success_blocks": {"bool_masks": {"offset": 0}},
+                }
+            )
+        except Exception:
+            logger.exception("could not cancel write session %s", write_session_id)
 
     def _collect_finish_instructions(self, meta: TairKvCacheConnectorMetadata) -> None:
         """Flush retirements queued since the last step. Runs last on purpose:
@@ -1026,6 +1124,8 @@ class ConnectorScheduler:
         write_session_id = None
         handed_off = False
         try:
+            if self._closing:
+                return
             if self._hybrid_explicit_block_keys:
                 keys = manager_block_keys(token_ids, self._manager_block_size)
                 if not keys or len(keys) != target_save_num:
@@ -1071,13 +1171,10 @@ class ConnectorScheduler:
                 block_tables or [],
                 pin_id,
             )
-            message = CoordinateMessage(
-                time.time(), SendBlockStartEvent(req_id, write_session_id, locations)
-            )
-            self._coordinator_client.send(CoordinateMsgSerializer.dumps(message))
             with self._waiting_to_save_requests_lock:
-                self._waiting_to_save_requests.append(save_req)
-            handed_off = True
+                if not self._closing:
+                    self._waiting_to_save_requests.append(save_req)
+                    handed_off = True
         except Exception as exc:
             logger.warning(
                 "req:%s start_write_cache failed, skip saving: %s", req_id, exc
@@ -1085,21 +1182,7 @@ class ConnectorScheduler:
         finally:
             if not handed_off:
                 if isinstance(write_session_id, str) and write_session_id:
-                    try:
-                        self._manager_client.finish_write_cache(
-                            {
-                                "trace_id": "finish_%s" % write_session_id[:8],
-                                "instance_id": self._extra_config.instance_id,
-                                "write_session_id": write_session_id,
-                                "success_blocks": {"bool_masks": {"offset": 0}},
-                            }
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "finish_write_cache failed for session %s: %s",
-                            write_session_id,
-                            exc,
-                        )
+                    self._cancel_write_session(write_session_id)
                 with self._canceled_save_request_ids_lock:
                     self._canceled_save_request_ids.append((req_id, pin_id))
 
