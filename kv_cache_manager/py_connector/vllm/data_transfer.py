@@ -22,7 +22,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import torch
 
@@ -62,6 +62,12 @@ def _get_device_module(device: Optional[torch.device] = None) -> Any:
     return torch.cuda
 
 
+# The SDK takes raw addresses and does not retain the backing tensor. Without
+# a completion proof, even connector shutdown cannot safely release either
+# owner. Keep one pair per affected pool until the worker process exits.
+_pending_sdk_owners: List[Tuple[torch.Tensor, Any]] = []
+
+
 class _StagingPool:
     """Bounded, pre-allocated *pinned host* slots for one TransferGroup.
 
@@ -73,11 +79,8 @@ class _StagingPool:
     backpressure -- instead of failing. Slots are handed out as *contiguous*
     runs because the kernel view needs one piece of memory.
 
-    Slots are reused once their task reports. This is the historical
-    origin/main behaviour: after an SDK timeout/error a background DMA may
-    still touch the buffer for a while (the deadline contract is not
-    upstream yet), and a slot reused in that window can be scribbled on --
-    an accepted trade-off for removing the GPU staging copy.
+    Only successful or explicitly buffer-safe transfers return their slots.
+    A batch that may still be in use is permanently removed from circulation.
     """
 
     def __init__(
@@ -96,6 +99,8 @@ class _StagingPool:
         )
         # Free runs as [start, start+len) block ranges, kept sorted by start.
         self._runs = [[0, max_blocks]]
+        self._quarantined: Dict[int, int] = {}
+        self._max_reusable_run = max_blocks
 
     def _take_run(self, n: int) -> Optional[int]:
         for i, (start, length) in enumerate(self._runs):
@@ -118,6 +123,8 @@ class _StagingPool:
         self._validate_count(n)
         with self._cond:
             while (start := self._take_run(n)) is None:
+                if n > self._max_reusable_run:
+                    raise RuntimeError("staging quarantine prevents a contiguous batch")
                 self._cond.wait()
             return start
 
@@ -127,8 +134,30 @@ class _StagingPool:
         with self._cond:
             return self._take_run(n)
 
+    def quarantine(self, start: int, n: int, client: Any) -> None:
+        """Keep an SDK-owned batch reserved and wake impossible waiters."""
+        with self._cond:
+            if not self._quarantined:
+                _pending_sdk_owners.append((self._cpu, client))
+            self._quarantined[start] = n
+            # Count in-flight but reusable slots as available here. Only a
+            # permanent gap should make an otherwise valid waiter give up.
+            end = largest = 0
+            for offset, length in sorted(self._quarantined.items()):
+                largest = max(largest, offset - end)
+                end = offset + length
+            self._max_reusable_run = max(largest, self.max_blocks - end)
+            self._cond.notify_all()
+        logger.error(
+            "quarantined %d staging slots after unconfirmed SDK completion; "
+            "restart the worker to recover capacity",
+            n,
+        )
+
     def release(self, start: int, n: int) -> None:
         with self._cond:
+            if start in self._quarantined:
+                return
             pos, run = 0, [start, n]
             for pos, (s, _len) in enumerate(self._runs):
                 if s > start:
@@ -524,9 +553,52 @@ class DataTransferManager:
             self._save_stream.synchronize()
             raise
 
+    def _transfer_batch(
+        self,
+        group: TransferGroup,
+        start: int,
+        uris: List[Optional[str]],
+        buffers: List[kvcm_py_client.BlockBuffer],
+        *,
+        load: bool,
+    ) -> bool:
+        # Safety is a separate verdict from success. A timeout, a malformed
+        # reply or an exception can leave the SDK using the entire batch.
+        count = len(buffers)
+        safe = False
+        try:
+            if load:
+                code = self._transfer_client.LoadKvCaches(uris, buffers)
+            else:
+                code = self._transfer_client.SaveKvCaches(uris, buffers)[0]
+            codes = kvcm_py_client.ClientErrorCode
+            if isinstance(code, bool):
+                raise ValueError("invalid boolean SDK status")
+            if code == codes.ER_OK:
+                safe = True
+                return True
+            safe = code is not None and code in (
+                getattr(codes, "ER_SDK_TIMEOUT_BUFFER_SAFE", None),
+                getattr(codes, "ER_SDK_ERROR_BUFFER_SAFE", None),
+            )
+            logger.warning(
+                "%s task failed group=%s uris=%d result=%s",
+                "load" if load else "save",
+                group.spec_name,
+                len(uris),
+                code,
+            )
+            return False
+        finally:
+            if not safe:
+                self._pools[group.spec_name].quarantine(
+                    start, count, self._transfer_client
+                )
+
     def _write_staged_blocks(
         self,
         group: TransferGroup,
+        start: int,
         cpu_buffer: torch.Tensor,
         remote_uris: List[Optional[str]],
         valid: List[int],
@@ -537,15 +609,7 @@ class DataTransferManager:
         buffers = self._make_block_buffers(
             cpu_buffer.data_ptr(), group.per_block_bytes, len(valid)
         )
-        result = self._transfer_client.SaveKvCaches(uris, buffers)
-        ok = result[0] == kvcm_py_client.ClientErrorCode.ER_OK
-        if not ok:
-            logger.warning(
-                "save task failed group=%s uris=%d result=%s",
-                group.spec_name,
-                len(uris),
-                result,
-            )
+        ok = self._transfer_batch(group, start, uris, buffers, load=False)
         for i in valid:
             ok_mask[i] = ok
 
@@ -565,7 +629,9 @@ class DataTransferManager:
         try:
             cpu_buffer = pool.cpu_view(start, len(valid))
             self._stage_save(group, cpu_buffer, block_token_indices, block_ids, valid)
-            self._write_staged_blocks(group, cpu_buffer, remote_uris, valid, ok_mask)
+            self._write_staged_blocks(
+                group, start, cpu_buffer, remote_uris, valid, ok_mask
+            )
         finally:
             pool.release(start, len(valid))
 
@@ -634,7 +700,9 @@ class DataTransferManager:
         cpu_buffer: torch.Tensor,
     ) -> None:
         try:
-            self._write_staged_blocks(group, cpu_buffer, remote_uris, valid, ok_mask)
+            self._write_staged_blocks(
+                group, start, cpu_buffer, remote_uris, valid, ok_mask
+            )
         except Exception:
             logger.exception(
                 "could not persist whole-page save for %s", group.spec_name
@@ -752,8 +820,7 @@ class DataTransferManager:
                 f"group {group.spec_name}: load batch contains a block without a "
                 f"location; load_task must have failed it"
             )
-            result = self._transfer_client.LoadKvCaches(uris, buffers)
-            ok = result == kvcm_py_client.ClientErrorCode.ER_OK
+            ok = self._transfer_batch(group, start, uris, buffers, load=True)
             if ok:
                 with self._device_mod.stream(self._load_stream):
                     # Scatter straight out of the pinned host slot: the
@@ -787,13 +854,6 @@ class DataTransferManager:
                     done = self._device_mod.Event()
                     done.record(self._load_stream)
                 done.synchronize()
-            else:
-                logger.warning(
-                    "load task failed group=%s uris=%d result=%s",
-                    group.spec_name,
-                    len(uris),
-                    result,
-                )
             return ok
         except BaseException:
             # Drain the stream before the slots go back (as in save).
