@@ -1327,6 +1327,83 @@ TEST_F(MetaStorageBackendManagerTest, TestInitDualBackend) {
     ASSERT_EQ(EC_OK, mgr.Close());
 }
 
+TEST_F(MetaStorageBackendManagerTest, IdleReclaimSkipsRecoveryThenChecksOnlyTheRunningCache) {
+    MetaStorageBackendManager mgr;
+    auto backing = std::make_unique<ScriptedRecoverPersistentBackend>(0, 0, false);
+    auto *persistent = backing.get();
+    InitRecoveringPair(mgr, std::move(backing), true);
+    IdleReclaimScan scan;
+    bool has_keys = false;
+    bool complete = false;
+    EXPECT_NE(EC_OK, mgr.ProbeIdleReclaimKeys(nullptr, scan, has_keys, complete));
+    EXPECT_FALSE(complete);
+
+    mgr.OnRecoverComplete();
+    ASSERT_EQ(EC_OK, mgr.ProbeIdleReclaimKeys(nullptr, scan, has_keys, complete));
+    EXPECT_FALSE(has_keys);
+    EXPECT_TRUE(complete);
+    auto batch = MakeBatch({42});
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              mgr.cache_backend_->Put(
+                  request_context_.get(), batch.batch_keys, batch.batch_locations, batch.batch_properties));
+    scan = {};
+    ASSERT_EQ(EC_OK, mgr.ProbeIdleReclaimKeys(nullptr, scan, has_keys, complete));
+    EXPECT_TRUE(has_keys);
+    EXPECT_EQ(0, persistent->list_calls());
+}
+
+TEST_F(MetaStorageBackendManagerTest, IdleReclaimScansAllShardsAndStopsOnAHitOrError) {
+    struct Shards : MetaRedisBackend {
+        ErrorCode GetScanShardCount(int32_t &count) noexcept override {
+            count = 2;
+            return EC_OK;
+        }
+        ErrorCode ListKeysInShard(RequestContext *,
+                                  int32_t shard,
+                                  const std::string &cursor,
+                                  int64_t,
+                                  std::string &next,
+                                  KeyTypeVec &keys) noexcept override {
+            if (shard == 0) {
+                next = cursor == "0" ? "42" : "0";
+                return EC_OK;
+            }
+            EXPECT_EQ(1, shard);
+            EXPECT_EQ("0", cursor);
+            next = "0";
+            if (hit) {
+                keys.push_back(123);
+            }
+            return result;
+        }
+        bool hit = false;
+        ErrorCode result = EC_OK;
+    };
+    MetaStorageBackendManager mgr;
+    auto backend = std::make_unique<Shards>();
+    auto *shards = backend.get();
+    mgr.persistent_backend_ = std::move(backend);
+    mgr.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+    const auto probe = [&](ErrorCode result, bool hit) {
+        shards->hit = hit;
+        shards->result = result;
+        IdleReclaimScan scan;
+        bool has_keys = false;
+        bool complete = false;
+        for (int page = 0; page < 2; ++page) {
+            ASSERT_EQ(EC_OK, mgr.ProbeIdleReclaimKeys(nullptr, scan, has_keys, complete));
+            EXPECT_FALSE(has_keys);
+            EXPECT_FALSE(complete);
+        }
+        EXPECT_EQ(result, mgr.ProbeIdleReclaimKeys(nullptr, scan, has_keys, complete));
+        EXPECT_EQ(hit, has_keys);
+        EXPECT_EQ(result == EC_OK && !hit, complete);
+    };
+    probe(EC_OK, false);
+    probe(EC_OK, true);
+    probe(EC_TIMEOUT, false);
+}
+
 TEST_F(MetaStorageBackendManagerTest, TestSingleTaskReclaimSamplingTracksActualSourceAndRecovery) {
     MetaStorageBackendManager mgr;
     EXPECT_FALSE(mgr.PreferSingleTaskReclaimSampling());

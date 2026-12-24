@@ -117,6 +117,12 @@ class FakeAdminClient:
 
 
 class EnvironmentParsingTest(unittest.TestCase):
+    def test_idle_timeout_requires_non_negative_int64(self):
+        for value in (-1, 1 << 63, True, 1.5, "86400", None):
+            env = dict(BASE_ENV, KVCM_INSTANCE_GROUP=group_env(empty_instance_idle_timeout_seconds=value))
+            with self.subTest(value=value), self.assertRaisesRegex(BootstrapError, "idle_timeout_seconds"):
+                parse_environment(env)
+
     def test_invalid_storage_quotas_are_rejected(self):
         for entries in (None, {}, [1], [{"mode": "auto", "ratio": 0.5}],
                         [{"storage_type": "ST_TAIRMEMPOOL", "mode": "auto"}],
@@ -521,6 +527,16 @@ class ErrorReportingTest(unittest.TestCase):
 
 
 class DesiredConfigurationTest(unittest.TestCase):
+    def test_idle_timeout_on_create_preserves_omission_and_zero(self):
+        field = "empty_instance_idle_timeout_seconds"
+        original = _build_new_instance_group(parse_environment(BASE_ENV))
+        self.assertNotIn(field, original)
+        for seconds in (0, 86400, (1 << 63) - 1):
+            with self.subTest(seconds=seconds):
+                env = dict(BASE_ENV, KVCM_INSTANCE_GROUP=group_env(empty_instance_idle_timeout_seconds=seconds))
+                group = _build_new_instance_group(parse_environment(env))
+                self.assertEqual({**original, field: str(seconds)}, group)
+
     def test_pace_primary_drives_quota_reclaim_and_strategy(self):
         environ = dict(BASE_ENV)
         environ["KVCM_PACE_STORAGE"] = json.dumps({
@@ -601,6 +617,36 @@ class DesiredConfigurationTest(unittest.TestCase):
 
 
 class BootstrapReconciliationTest(unittest.TestCase):
+    def test_idle_timeout_is_only_managed_when_explicitly_reconciled(self):
+        client = FakeAdminClient()
+
+        def run(reconcile=False, **fields):
+            env = dict(BASE_ENV, KVCM_INSTANCE_GROUP=group_env(**fields))
+            outcome = bootstrap_once(parse_environment(env), client, reconcile=reconcile)
+            self.assertEqual(BootstrapOutcome.COMPLETE, outcome)
+
+        field = "empty_instance_idle_timeout_seconds"
+        run(empty_instance_idle_timeout_seconds=86400)
+        client.instances = [{"instance_id": "i-1"}]
+        client.groups[0]["extra_info"] = '{"custom":true}'
+        original = copy.deepcopy(client.groups[0])
+        run(empty_instance_idle_timeout_seconds=0)
+        self.assertEqual(original, client.groups[0])
+
+        run(reconcile=True, empty_instance_idle_timeout_seconds=0)
+        self.assertEqual({**original, field: "0", "version": 2}, client.groups[0])
+        client.groups[0][field] = 0  # Admin responses can represent int64 values as numbers or strings.
+        run(reconcile=True, empty_instance_idle_timeout_seconds=0)
+        self.assertEqual(1, client.update_group_calls)
+        self.assertEqual(0, client.update_storage_calls)
+        self.assertEqual(0, client.list_instance_calls)
+
+        run(reconcile=True, empty_instance_idle_timeout_seconds=86400, user_data="updated")
+        run(reconcile=True, user_data="changed")
+        self.assertEqual("86400", client.groups[0][field])
+        self.assertEqual("changed", client.groups[0]["user_data"])
+        self.assertEqual(3, client.update_group_calls)
+
     def test_explicit_storage_quotas_on_create_and_reconcile(self):
         client = FakeAdminClient()
         auto = {"storage_type": "ST_TAIRMEMPOOL", "mode": "auto", "ratio": 0.5}

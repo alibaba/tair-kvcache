@@ -4,6 +4,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -58,7 +59,18 @@
     ServiceCallGuard service_call_guard(                                                                               \
         cache_manager_.get(), request_context, metrics_reporter_.get(), include_access_log_payload, [this]() {         \
             DecrementRequestCount(is_leader_only);                                                                     \
-        });
+        });                                                                                                            \
+    /* Meta and Admin registrations are recorded together in CacheManager::RegisterInstance. */                        \
+    if (is_leader_only && !std::is_same_v<decltype(request), const proto::meta::RegisterInstanceRequest *> &&          \
+        cache_manager_ && !cache_manager_->RecordIdleInstanceAccess(request->instance_id())) {                         \
+        auto *header = response->mutable_header();                                                                     \
+        auto *status = header->mutable_status();                                                                       \
+        status->set_code(proto::meta::INSTANCE_NOT_EXIST);                                                             \
+        status->set_message("instance removal in progress");                                                           \
+        request_context->set_status_code(status->code());                                                              \
+        SET_SPAN_TRACER_STR_IN_HEADER(request_context);                                                                \
+        return;                                                                                                        \
+    }
 
 #define API_CALL_GUARD(api_name, is_leader_only)                                                                       \
     API_CALL_GUARD_WITH_DEBUG(api_name,                                                                                \
@@ -944,6 +956,11 @@ void MetaServiceImpl::GetClusterInfo(RequestContext *request_context,
         return;
     }
 
+    // Discovery on followers does not renew an instance. Before allowing
+    // follower reads, account for their activity and in-flight work at removal.
+    if (cache_manager_ && leader_elector_->IsLeader()) {
+        cache_manager_->RecordIdleInstanceAccess(request->instance_id(), /*allow_closing=*/true);
+    }
     std::string self_node_id = leader_elector_->GetSelfNodeID();
     std::string leader_node_id = leader_elector_->GetLeaderNodeID();
 

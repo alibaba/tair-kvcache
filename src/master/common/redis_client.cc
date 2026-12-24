@@ -80,13 +80,19 @@ private:
 
 } // namespace
 
-#define KVCM_REDIS_LOG_INFO(format, ...)                                                                               \
-    KVCM_LOG_INFO("redis client addr[%s:%ld] user[%s] " format, host_.c_str(), port_, user_info_.c_str(), ##__VA_ARGS__)
-#define KVCM_REDIS_LOG_WARN(format, ...)                                                                               \
-    KVCM_LOG_WARN("redis client addr[%s:%ld] user[%s] " format, host_.c_str(), port_, user_info_.c_str(), ##__VA_ARGS__)
-#define KVCM_REDIS_LOG_ERROR(format, ...)                                                                              \
-    KVCM_LOG_ERROR(                                                                                                    \
-        "redis client addr[%s:%ld] user[%s] " format, host_.c_str(), port_, user_info_.c_str(), ##__VA_ARGS__)
+#define KVCM_REDIS_LOG(level, format, ...)                                                                             \
+    do {                                                                                                               \
+        if (!idle_scan_timeout_ms_) {                                                                                  \
+            KVCM_LOG_##level("redis client addr[%s:%ld] user[%s] " format,                                             \
+                             host_.c_str(),                                                                            \
+                             port_,                                                                                    \
+                             user_info_.c_str(),                                                                       \
+                             ##__VA_ARGS__);                                                                           \
+        }                                                                                                              \
+    } while (0)
+#define KVCM_REDIS_LOG_INFO(...) KVCM_REDIS_LOG(INFO, __VA_ARGS__)
+#define KVCM_REDIS_LOG_WARN(...) KVCM_REDIS_LOG(WARN, __VA_ARGS__)
+#define KVCM_REDIS_LOG_ERROR(...) KVCM_REDIS_LOG(ERROR, __VA_ARGS__)
 
 RedisClient::RedisClient(const StandardUri &storage_uri, ConnectionType connection_type)
     : connection_type_(connection_type)
@@ -1133,18 +1139,61 @@ bool RedisClient::ParseClusterNodeCount(const std::string &info_output, int32_t 
     return ParseClusterNodeCountField(info_output, out_node_count) == EC_OK && out_node_count > 0;
 }
 
+ErrorCode RedisClient::RunScanCommand(const CmdArgs &cmd, std::vector<ReplyUPtr> &replies) {
+    if (!idle_scan_timeout_ms_) {
+        return CommandPipeline({cmd}, replies);
+    }
+    timeval timeout{};
+    timeout.tv_sec = idle_scan_timeout_ms_ / 1000;
+    timeout.tv_usec = (idle_scan_timeout_ms_ % 1000) * 1000;
+    if ((!IsContextOk() && !Connect()) || redisSetTimeout(context_, timeout) != REDIS_OK) {
+        Disconnect();
+        return EC_IO_ERROR;
+    }
+    // No automatic retry on a fresh connection without the timeout.
+    replies = TryExecPipeline({cmd});
+    if (replies.size() != 1 || redisSetTimeout(context_, timeval{0, 0}) != REDIS_OK) {
+        Disconnect();
+        return EC_IO_ERROR;
+    }
+    return EC_OK;
+}
+
 ErrorCode RedisClient::GetClusterNodeCount(int32_t &out_node_count) {
     out_node_count = 0;
     std::vector<ReplyUPtr> replies;
-    if (CommandPipeline({{"INFO", "cluster"}}, replies) != EC_OK || replies.size() != 1 || !replies[0] ||
+    if (RunScanCommand({"INFO", "cluster"}, replies) != EC_OK || replies.size() != 1 || !replies[0] ||
         replies[0]->type != REDIS_REPLY_STRING) {
         return EC_ERROR;
     }
     const redisReply &reply = *replies[0];
     if (!reply.str) {
-        return reply.len == 0 ? EC_OK : EC_ERROR;
+        return !idle_scan_timeout_ms_ && reply.len == 0 ? EC_OK : EC_ERROR;
     }
-    return ParseClusterNodeCountField(std::string_view(reply.str, reply.len), out_node_count);
+    const std::string_view info(reply.str, reply.len);
+    const auto ec = ParseClusterNodeCountField(info, out_node_count);
+    // A node-local SCAN cannot establish emptiness for a native cluster.
+    if (idle_scan_timeout_ms_ && ec == EC_OK && !out_node_count &&
+        info.find("cluster_enabled:0") == std::string_view::npos) {
+        return EC_UNIMPLEMENTED;
+    }
+    return ec;
+}
+
+std::string RedisClient::ScanPattern(const std::string &prefix) {
+    if (!idle_scan_timeout_ms_) {
+        return prefix + "*";
+    }
+    std::string escaped;
+    escaped.reserve(prefix.size() + 1);
+    for (char ch : prefix) {
+        if (ch == '*' || ch == '?' || ch == '[' || ch == ']' || ch == '\\') {
+            escaped += '\\';
+        }
+        escaped += ch;
+    }
+    escaped += '*';
+    return escaped;
 }
 
 ErrorCode RedisClient::IScan(int32_t shard_idx,
@@ -1153,10 +1202,10 @@ ErrorCode RedisClient::IScan(int32_t shard_idx,
                              int64_t limit,
                              std::string &out_next_cursor,
                              std::vector<std::string> &out_keys) {
-    return ExecuteScan(
-        {"ISCAN", std::to_string(shard_idx), cursor, "MATCH", matching_prefix + "*", "COUNT", std::to_string(limit)},
-        out_next_cursor,
-        out_keys);
+    const auto pattern = ScanPattern(matching_prefix);
+    return ExecuteScan({"ISCAN", std::to_string(shard_idx), cursor, "MATCH", pattern, "COUNT", std::to_string(limit)},
+                       out_next_cursor,
+                       out_keys);
 }
 
 ErrorCode RedisClient::Scan(const std::string &matching_prefix,
@@ -1164,8 +1213,9 @@ ErrorCode RedisClient::Scan(const std::string &matching_prefix,
                             const int64_t limit,
                             std::string &out_next_cursor,
                             std::vector<std::string> &out_keys) {
-    return ExecuteScan(
-        {"SCAN", cursor, "MATCH", matching_prefix + "*", "COUNT", std::to_string(limit)}, out_next_cursor, out_keys);
+    return ExecuteScan({"SCAN", cursor, "MATCH", ScanPattern(matching_prefix), "COUNT", std::to_string(limit)},
+                       out_next_cursor,
+                       out_keys);
 }
 
 ErrorCode
@@ -1173,7 +1223,7 @@ RedisClient::ExecuteScan(const CmdArgs &cmd, std::string &out_next_cursor, std::
     out_next_cursor.clear();
     out_keys.clear();
     std::vector<ReplyUPtr> scan_replies;
-    if (CommandPipeline({cmd}, scan_replies) != EC_OK || scan_replies.size() != 1) {
+    if (RunScanCommand(cmd, scan_replies) != EC_OK || scan_replies.size() != 1) {
         KVCM_REDIS_LOG_ERROR("redis scan fail, pipeline [1] != scan_replies.size[%lu]", scan_replies.size());
         return EC_ERROR;
     }

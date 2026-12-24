@@ -168,6 +168,7 @@ public:
         }
     }
     ~ScopedBatchLock() {
+        indexer_.InvalidateIdleReclaimProbe();
         if (out_lock_hold_time_us_ != nullptr) {
             *out_lock_hold_time_us_ += std::max<int64_t>(0, TimestampUtil::GetCurrentTimeUs() - lock_acquired_time_us_);
         }
@@ -2460,6 +2461,13 @@ bool MetaIndexer::SyncDeletedLocations(RequestContext *request_context,
 }
 
 bool MetaIndexer::SyncAll() noexcept { return backend_manager_->SyncAll(); }
+
+ErrorCode MetaIndexer::ProbeIdleReclaimKeys(RequestContext *request_context,
+                                            IdleReclaimScan &scan,
+                                            bool &has_keys,
+                                            bool &complete) noexcept {
+    return backend_manager_->ProbeIdleReclaimKeys(request_context, scan, has_keys, complete);
+}
 
 MetaStorageBackend::AsyncWriteStats MetaIndexer::GetAsyncWriteStats() noexcept {
     return backend_manager_->GetAsyncWriteStats();

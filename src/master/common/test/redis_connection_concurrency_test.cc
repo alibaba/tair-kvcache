@@ -5,11 +5,14 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <poll.h>
+#include <string>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 #include "src/master/common/env_util.h"
 #include "src/master/common/redis_client.h"
@@ -70,7 +73,8 @@ struct HandshakeGate {
 // Minimal PING endpoint; replies can be disabled to test handshake timeouts.
 class PingServer {
 public:
-    explicit PingServer(bool reply) : reply_(reply) {}
+    explicit PingServer(bool reply, std::string extra_replies = {})
+        : reply_(reply), extra_replies_(std::move(extra_replies)) {}
 
     bool Start() {
         listener_ = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
@@ -134,8 +138,8 @@ private:
         if (!stop_.load()) {
             char buffer[256];
             if (recv(client, buffer, sizeof(buffer), MSG_DONTWAIT) > 0 && reply_) {
-                const char reply[] = "+PONG\r\n";
-                [[maybe_unused]] const auto sent = send(client, reply, sizeof(reply) - 1, MSG_NOSIGNAL);
+                const std::string reply = "+PONG\r\n" + extra_replies_;
+                [[maybe_unused]] const auto sent = send(client, reply.data(), reply.size(), MSG_NOSIGNAL);
             }
             std::unique_lock<std::mutex> lock(mutex_);
             changed_.wait(lock, [&] { return stop_.load(); });
@@ -146,6 +150,7 @@ private:
     int listener_ = -1;
     int port_ = 0;
     bool reply_;
+    std::string extra_replies_;
     std::atomic<bool> stop_{false};
     std::mutex mutex_;
     std::condition_variable changed_;
@@ -256,6 +261,48 @@ TEST_F(RedisConnectionConcurrencyTest, RealHandshakeRestoresSteadyStateSocketTim
     EXPECT_EQ(0, timeout.tv_sec);
     EXPECT_EQ(0, timeout.tv_usec);
     ASSERT_EQ(0, getsockopt(client.context_->fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, &size));
+    EXPECT_EQ(0, timeout.tv_sec);
+    EXPECT_EQ(0, timeout.tv_usec);
+}
+
+TEST_F(RedisConnectionConcurrencyTest, ScanCommandTimeoutDropsUnresponsiveConnection) {
+    auto server = std::make_unique<PingServer>(true);
+    ASSERT_TRUE(server->Start());
+    RedisClient client(StandardUri::FromUri("redis://127.0.0.1:" + std::to_string(server->Port()) + "/?retry_count=2"));
+    ASSERT_TRUE(client.Open());
+    auto scan = std::async(std::launch::async, [&] {
+        std::string cursor;
+        std::vector<std::string> keys;
+        RedisClient::ScopedIdleScan idle_scan(40);
+        return client.Scan("instance:", "0", 256, cursor, keys);
+    });
+    const auto status = scan.wait_for(std::chrono::seconds(1));
+    server.reset(); // Release the waiter if a regression leaves the command blocked.
+    EXPECT_EQ(std::future_status::ready, status);
+    EXPECT_NE(EC_OK, scan.get());
+    EXPECT_EQ(nullptr, client.context_);
+}
+
+std::string Bulk(const std::string &s) { return "$" + std::to_string(s.size()) + "\r\n" + s + "\r\n"; }
+
+TEST_F(RedisConnectionConcurrencyTest, IdleScanKeepsLiteralPrefixesAndSkipsNativeCluster) {
+    const auto cluster = Bulk("cluster_enabled:1\r\n");
+    PingServer server(true, cluster + cluster);
+    ASSERT_TRUE(server.Start());
+    RedisClient client(StandardUri::FromUri("redis://127.0.0.1:" + std::to_string(server.Port())));
+    ASSERT_TRUE(client.Open());
+    int32_t shards = -1;
+    {
+        RedisClient::ScopedIdleScan idle_scan;
+        EXPECT_EQ(EC_UNIMPLEMENTED, client.GetClusterNodeCount(shards));
+        EXPECT_EQ(R"(id\[a\]\*\?\\*)", RedisClient::ScanPattern(R"(id[a]*?\)"));
+    }
+    EXPECT_EQ(EC_OK, client.GetClusterNodeCount(shards));
+    EXPECT_EQ(0, shards);
+    EXPECT_EQ("id[a]*?*", RedisClient::ScanPattern("id[a]*?"));
+    timeval timeout{};
+    socklen_t size = sizeof(timeout);
+    ASSERT_EQ(0, getsockopt(client.context_->fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, &size));
     EXPECT_EQ(0, timeout.tv_sec);
     EXPECT_EQ(0, timeout.tv_usec);
 }

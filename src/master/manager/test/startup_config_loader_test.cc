@@ -130,6 +130,8 @@ TEST_F(StartupConfigLoaderTest, TestLoad) {
         auto [ec, ig] = registry_manager->GetInstanceGroup(&ctx, "default");
         ASSERT_EQ(ErrorCode::EC_OK, ec);
         ASSERT_TRUE(ig);
+        EXPECT_EQ(0, ig->empty_instance_idle_timeout_seconds());
+        EXPECT_EQ("nfs_01", ig->cache_config()->reclaim_strategy()->storage_unique_name());
         ASSERT_EQ(InstanceReclaimBudgetPolicy::GROUP_LRU,
                   ig->cache_config()->reclaim_strategy()->instance_reclaim_budget_policy());
         auto [ec2, config_vec] = registry_manager->ListStorage(&ctx);

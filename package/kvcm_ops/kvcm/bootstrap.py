@@ -38,6 +38,7 @@ L1P5_STORAGE_ENV = "KVCM_L1P5_STORAGE"
 L2_STORAGE_ENV = "KVCM_L2P_STORAGE"
 PACE_STORAGE_ENV = "KVCM_PACE_STORAGE"
 INSTANCE_GROUP_ENV = "KVCM_INSTANCE_GROUP"
+IDLE_TIMEOUT_FIELD = "empty_instance_idle_timeout_seconds"
 INSTANCE_GROUP_UPDATE_RETRIES = 3
 FOLLOWER_EXIT_CODE = 2
 RESTART_REQUIRED_EXIT_CODE = 3
@@ -72,6 +73,7 @@ INSTANCE_GROUP_KEYS = {
     "quota_capacity",
     "quota_config",
     "max_instance_count",
+    IDLE_TIMEOUT_FIELD,
     "reclaim_policy",
     "reclaim_used_percentage",
     "max_key_count",
@@ -151,6 +153,7 @@ class BootstrapConfig:
         self.force_deleting_async_enqueue = True
         self.metadata_backend_mode = None
         self.max_instance_count = DEFAULT_MAX_INSTANCE_COUNT
+        self.empty_instance_idle_timeout_seconds = None
         self.quota_capacity = DEFAULT_QUOTA_CAPACITY
         self.quota_capacity_explicit = False
         self.storage_quotas = None
@@ -509,6 +512,10 @@ def parse_environment(environ=None):
         config.storage_quotas = _parse_storage_quotas(value["quota_config"])
     config.max_instance_count = _integer(
         value, "max_instance_count", DEFAULT_MAX_INSTANCE_COUNT, INSTANCE_GROUP_ENV)
+    idle_timeout = _integer(value, IDLE_TIMEOUT_FIELD, None, INSTANCE_GROUP_ENV, allow_zero=True)
+    if idle_timeout is not None and idle_timeout > (1 << 63) - 1:
+        raise BootstrapError(f"{INSTANCE_GROUP_ENV}.{IDLE_TIMEOUT_FIELD} must fit in int64")
+    config.empty_instance_idle_timeout_seconds = idle_timeout
     config.max_key_count = _integer(
         value, "max_key_count", DEFAULT_MAX_KEY_COUNT, INSTANCE_GROUP_ENV)
     config.mutex_shard_num = _integer(
@@ -790,6 +797,7 @@ def _build_new_instance_group(config):
         instance_group_quota=config.new_group_quota(),
         quota_group_name="default_quota_group",
         max_instance_count=config.max_instance_count,
+        empty_instance_idle_timeout_seconds=config.empty_instance_idle_timeout_seconds,
         cache_config=cache_config,
         user_data=config.user_data,
         version=1,
@@ -825,6 +833,8 @@ def _apply_managed_group_fields(current, config):
     updated["storage_candidates"] = [config.primary_storage_name]
     updated["event_report_storage_candidates"] = config.event_report_storage_names
     updated["max_instance_count"] = config.max_instance_count
+    if config.empty_instance_idle_timeout_seconds is not None:
+        updated[IDLE_TIMEOUT_FIELD] = str(config.empty_instance_idle_timeout_seconds)
     if "quota" not in updated or (config.quota_capacity_explicit and config.quota_capacity >= 0):
         updated["quota"] = config.new_group_quota().to_json_data()
     else:
@@ -902,6 +912,8 @@ def _managed_group_view(group, config):
         "reclaim_policy": reclaim_strategy.get("reclaim_policy"),
         "reclaim_used_percentage": trigger_strategy.get("used_percentage"),
     }
+    if config.empty_instance_idle_timeout_seconds is not None:
+        view[IDLE_TIMEOUT_FIELD] = _as_int(group.get(IDLE_TIMEOUT_FIELD))
     view.update(_meta_indexer_view(group))
     view["search_cache_capacity"] = _as_int(legacy.get("capacity"))
     view["search_cache_shard_bits"] = _as_int(legacy.get("cache_shard_bits"))
@@ -964,8 +976,14 @@ def ensure_instance_group(client, config):
             restart_required = (
                 restart_required
                 or bool(client.list_instance_info(config.instance_group_name)))
-        if _managed_group_view(current, config) == _managed_group_view(updated, config):
+        current_view = _managed_group_view(current, config)
+        updated_view = _managed_group_view(updated, config)
+        changes = {key for key in updated_view if current_view[key] != updated_view[key]}
+        if not changes:
             return restart_required, updated
+        if changes == {IDLE_TIMEOUT_FIELD}:
+            # Preserve unrelated fields exactly, including the original extra_info JSON.
+            updated = {**current, IDLE_TIMEOUT_FIELD: updated[IDLE_TIMEOUT_FIELD]}
         current_version = _as_int(current.get("version"))
         if not isinstance(current_version, int):
             raise BootstrapError("existing instance group version is invalid")

@@ -12,6 +12,7 @@
 #include "src/master/common/env_util.h"
 #include "src/master/common/error_code.h"
 #include "src/master/common/logger.h"
+#include "src/master/common/redis_client.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/standard_uri.h"
 #include "src/master/common/timestamp_util.h"
@@ -2105,6 +2106,48 @@ ErrorCode MetaStorageBackendManager::ListPersistentKeys(RequestContext *request_
                                                         std::string &out_next_cursor,
                                                         KeyTypeVec &out_keys) noexcept {
     return persistent_backend_->ListKeys(request_context, cursor, limit, out_next_cursor, out_keys);
+}
+
+ErrorCode MetaStorageBackendManager::ProbeIdleReclaimKeys(RequestContext *request_context,
+                                                          IdleReclaimScan &scan,
+                                                          bool &has_keys,
+                                                          bool &complete) noexcept {
+    has_keys = false;
+    complete = false;
+    if (GetRecoverState() != RecoverState::kRunning) {
+        return EC_MISMATCH;
+    }
+    const auto type = persistent_backend_->GetStorageType();
+    if (type != META_LOCAL_BACKEND_TYPE_STR && type != META_REDIS_BACKEND_TYPE_STR &&
+        type != META_ASYNC_REDIS_BACKEND_TYPE_STR) {
+        return EC_UNIMPLEMENTED;
+    }
+
+    // Match the running read path. A dual-backend probe intentionally ignores Redis-only keys.
+    MetaStorageBackend *source = cache_backend_ ? cache_backend_.get() : persistent_backend_.get();
+    RedisClient::ScopedIdleScan idle_scan;
+    if (scan.shard_count < 0) {
+        const auto ec = source->GetScanShardCount(scan.shard_count);
+        if (ec != EC_OK || scan.shard_count < 0) {
+            return ec == EC_OK ? EC_ERROR : ec;
+        }
+    }
+
+    KeyTypeVec keys;
+    std::string next;
+    const int64_t limit = cache_backend_ || type == META_LOCAL_BACKEND_TYPE_STR ? 1 : 256;
+    const auto ec = scan.shard_count > 0
+                        ? source->ListKeysInShard(request_context, scan.shard, scan.cursor, limit, next, keys)
+                        : source->ListKeys(request_context, scan.cursor, limit, next, keys);
+    if (ec != EC_OK || next.empty()) {
+        return ec == EC_OK ? EC_ERROR : ec;
+    }
+    has_keys = !keys.empty();
+    scan.cursor = std::move(next);
+    if (!has_keys && scan.cursor == SCAN_BASE_CURSOR) {
+        complete = scan.shard_count == 0 || ++scan.shard == scan.shard_count;
+    }
+    return EC_OK;
 }
 
 ErrorCode MetaStorageBackendManager::ScanLocationsForMaintenance(RequestContext *request_context,

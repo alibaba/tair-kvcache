@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -14,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/master/common/concurrent_hash_map.h"
 #include "src/master/common/error_code.h"
 #include "src/master/config/instance_info.h"
 #include "src/master/data_storage/data_storage_manager.h"
@@ -26,11 +28,14 @@
 #include "src/master/manager/meta_searcher.h"
 #include "src/master/manager/select_location_policy.h"
 #include "src/master/manager/write_location_manager.h"
+#include "src/master/meta/types.h"
 #include "src/master/protocol/protobuf/meta_service.pb.h"
 
 namespace kv_cache_manager {
 
 class RegistryManager;
+class InstanceGroup;
+class LoopThread;
 class MetaSearcherManager;
 class MetaIndexerManager;
 class MetaIndexer;
@@ -291,6 +296,16 @@ public:
     void PauseReclaimer();
     void ResumeReclaimer();
     ErrorCode StartCacheGarbageCollector();
+    void EnableIdleInstanceReclaim(std::function<bool()> leader_ready = {}) noexcept {
+        idle_leader_ready_ = std::move(leader_ready);
+        idle_reclaim_supported_ = true;
+    }
+    void StartIdleInstanceReclaim();
+    void AllowIdleInstanceReclaim() noexcept { idle_reclaim_running_.store(idle_reclaim_supported_); }
+    void RequestStopIdleInstanceReclaim() noexcept { idle_reclaim_running_.store(false); }
+    void JoinIdleInstanceReclaim();
+    // Returns false only for a closing instance. Discovery can still report the leader.
+    bool RecordIdleInstanceAccess(const std::string &instance_id, bool allow_closing = false);
     void RequestStopCacheGarbageCollector();
     void JoinCacheGarbageCollector();
 
@@ -319,6 +334,61 @@ public:
     void SetRevisitHistogramConfig(const std::vector<double> &boundaries);
 
 private:
+    class InstanceRemovalGuard {
+    public:
+        InstanceRemovalGuard(MetricsLifecycle &lifecycle, const std::string &instance_id);
+        ~InstanceRemovalGuard();
+
+        bool acquired() const { return acquired_; }
+
+        InstanceRemovalGuard(const InstanceRemovalGuard &) = delete;
+        InstanceRemovalGuard &operator=(const InstanceRemovalGuard &) = delete;
+
+    private:
+        MetricsLifecycle &lifecycle_;
+        std::string instance_id_;
+        bool acquired_ = false;
+    };
+
+    struct IdleInstanceActivity {
+        std::mutex mutex;
+        InstanceInfoConstPtr instance;
+        std::weak_ptr<const InstanceGroup> group;
+        std::chrono::steady_clock::time_point last_access;
+        std::chrono::steady_clock::time_point next_probe_after{};
+        uint64_t revision = 0;
+        std::atomic<bool> observing{false};
+        bool closing = false;
+    };
+
+    struct IdleInstanceProbe {
+        InstanceInfoConstPtr instance;
+        std::shared_ptr<const InstanceGroup> group;
+        std::weak_ptr<MetaIndexer> indexer;
+        uint64_t activity_revision = 0;
+        bool started = false;
+        IdleReclaimScan scan{};
+    };
+
+    bool RememberIdleInstance(const InstanceInfoConstPtr &instance);
+    std::optional<IdleInstanceProbe> StartIdleInstanceProbe(RequestContext *request_context,
+                                                            const InstanceInfoConstPtr &instance,
+                                                            const std::shared_ptr<const InstanceGroup> &group);
+    bool AdvanceIdleInstanceProbe(RequestContext *request_context);
+    void ResetIdleInstanceProbe();
+    void RunIdleInstanceReclaim();
+    void CommitIdleInstanceRemoval(RequestContext *request_context,
+                                   const IdleInstanceProbe &probe,
+                                   std::shared_ptr<MetaIndexer> expected_indexer);
+    std::function<bool()> idle_leader_ready_;
+    bool idle_reclaim_supported_ = false;
+    std::atomic<bool> idle_reclaim_running_{false};
+    std::shared_ptr<LoopThread> idle_reclaim_worker_;
+    ConcurrentHashMap<std::string, std::shared_ptr<IdleInstanceActivity>> idle_activities_;
+    // Worker-only. A new registration of the same instance never inherits an old removal's delay.
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> idle_pending_retry_after_;
+    std::optional<IdleInstanceProbe> idle_probe_;
+    std::string idle_scan_after_;
     class ReportEventProcessor;
     ErrorCode CheckFixedBlockInstance(RequestContext *request_context, const std::string &instance_id) const;
 
