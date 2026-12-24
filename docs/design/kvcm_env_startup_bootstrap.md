@@ -118,12 +118,15 @@ export KVCM_INSTANCE_GROUP='{"name":"group_test","meta_storage_backend_config":"
 | `quota_capacity` | 否 | 新建 PACE Group 且两个额度字段均省略时为 `-1`，其他新建场景为 1000000000 |
 | `quota_config` | 否 | PACE 默认按后端容量自动计算。总额有限且省略该列表时，主存储类型使用同额固定额度 |
 | `max_instance_count` | 否 | 512 |
+| `empty_instance_idle_timeout_seconds` | 否 | 新建时默认 `0`，关闭静默回收。显式同步时省略则保留原值 |
 | `reclaim_policy` | 否 | `POLICY_LRU` |
 | `reclaim_used_percentage` | 否 | 0.8 |
 | `max_key_count` | 否 | 1000000000 |
 | `mutex_shard_num` | 否 | 131072 |
 | `batch_key_size` | 否 | 1024 |
 | `metadata_backend_mode` | 否 | 新建时不写入；更新已有 Group 时移除旧值 |
+
+要为新组启用一天的[静默空实例回收](idle_empty_instance_gc.md#2-组配置与静默窗口)，可在 `KVCM_INSTANCE_GROUP` 的 JSON 中加入 `"empty_instance_idle_timeout_seconds": 86400`。该字段使用非负整数，单位为秒。普通启动跳过同名组。执行 `bootstrap --reconcile` 时，显式传 `0` 可关闭回收，省略该字段则保留现有超时。同步命令仍按原规则处理其他受管理字段。
 
 配置了 `KVCM_PACE_STORAGE` 时，新建 Group 可同时省略 `quota_capacity` 和 `quota_config`。此时 Group 总字节数不限，`ST_TAIRMEMPOOL` 使用 `mode: "auto"` 和 `ratio: 0.9`，额度随关联后端总容量变化。仅配置 EventReport 时仍使用固定额度。已有 Group 在两项都省略时保留原额度，包括执行 `--reconcile` 时。
 

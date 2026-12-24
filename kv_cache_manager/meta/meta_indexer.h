@@ -214,6 +214,17 @@ public:
     // Synchronously flush pending writes for the given keys to persistent storage.
     bool Sync(const KeyVector &keys) noexcept;
     bool SyncAll() noexcept;
+    void BeginIdleReclaimProbe() noexcept { idle_probe_valid_.store(true); }
+    void InvalidateIdleReclaimProbe() noexcept {
+        if (idle_probe_valid_.load()) {
+            idle_probe_valid_.store(false);
+        }
+    }
+    bool IsIdleReclaimProbeValid() const noexcept { return idle_probe_valid_.load(); }
+    ErrorCode ProbeIdleReclaimKeys(RequestContext *request_context,
+                                   IdleReclaimScan &scan,
+                                   bool &has_keys,
+                                   bool &complete) noexcept;
 
     // Returns async write path stats from async backend.
     MetaStorageBackend::AsyncWriteStats GetAsyncWriteStats() noexcept;
@@ -322,6 +333,9 @@ private:
     std::shared_ptr<QueryExecutor> query_executor_;
 
     std::atomic<int64_t> key_count_ = {0};
+    // A single scanner owns the probe. Only the first overlapping write
+    // needs to invalidate it, including batches already running at probe start.
+    std::atomic<bool> idle_probe_valid_{false};
     std::atomic<int64_t> location_count_ = {0};
     int64_t last_persist_metadata_time_ = 0;
     int64_t persist_metadata_interval_time_ms_ = 0;

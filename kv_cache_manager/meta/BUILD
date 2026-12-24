@@ -113,6 +113,7 @@ cc_library(
         ":utils",
         "//kv_cache_manager/common",
         "//kv_cache_manager/common:env_util",
+        "//kv_cache_manager/common:redis_client",
         "//kv_cache_manager/common:standard_uri",
         "//kv_cache_manager/common:timestamp_util",
         "//kv_cache_manager/config",

@@ -472,6 +472,8 @@ void ProtoConvert::InstanceGroupToProto(const InstanceGroup &instance_group_info
         proto_instance_group->add_event_report_storage_candidates(candidate);
     }
     proto_instance_group->set_revisit_interval_buckets(instance_group_info.revisit_interval_buckets_raw());
+    proto_instance_group->mutable_empty_instance_idle_timeout_seconds()->set_value(
+        instance_group_info.empty_instance_idle_timeout_seconds());
     proto_instance_group->set_adaptive_reclaim_locations_scale(instance_group_info.adaptive_reclaim_locations_scale());
     proto_instance_group->set_adaptive_reclaim_bytes_scale(instance_group_info.adaptive_reclaim_bytes_scale());
     proto_instance_group->set_adaptive_reclaim_decay_factor(instance_group_info.adaptive_reclaim_decay_factor());
@@ -521,6 +523,10 @@ void ProtoConvert::InstanceGroupFromProto(const proto::admin::InstanceGroup *pro
         proto_instance_group->event_report_storage_candidates().end());
     instance_group_info.set_event_report_storage_candidates(event_report_storage_candidates);
     instance_group_info.set_revisit_interval_buckets(proto_instance_group->revisit_interval_buckets());
+    if (proto_instance_group->has_empty_instance_idle_timeout_seconds()) {
+        instance_group_info.set_empty_instance_idle_timeout_seconds(
+            proto_instance_group->empty_instance_idle_timeout_seconds().value());
+    }
     instance_group_info.set_adaptive_reclaim_locations_scale(proto_instance_group->adaptive_reclaim_locations_scale());
     instance_group_info.set_adaptive_reclaim_bytes_scale(proto_instance_group->adaptive_reclaim_bytes_scale());
     instance_group_info.set_adaptive_reclaim_decay_factor(proto_instance_group->adaptive_reclaim_decay_factor());

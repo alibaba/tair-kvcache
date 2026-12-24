@@ -40,6 +40,7 @@ public:
     void StartRecoverRetryLoop();
     void StopRecoverRetryLoop();
     bool IsRecoverComplete() const;
+    bool HasRedisRegistry() const;
     ErrorCode DoCleanup();
 
 public:
@@ -81,6 +82,11 @@ public:
     RemoveInstance(RequestContext *request_context, const std::string &instance_group, const std::string &instance_id);
     // Keep a durable deletion intent until cache and persistent metadata have been reclaimed.
     ErrorCode BeginRemoveInstance(RequestContext *request_context, const std::string &instance_id);
+    ErrorCode BeginIdleInstanceRemoval(const std::shared_ptr<const InstanceInfo> &expected_instance,
+                                       const std::shared_ptr<const InstanceGroup> &expected_group,
+                                       const std::string &removal_id);
+    using IdleReclaimCandidate = std::pair<std::shared_ptr<const InstanceInfo>, std::shared_ptr<const InstanceGroup>>;
+    std::vector<IdleReclaimCandidate> ListIdleReclaimCandidates() const;
     ErrorCode CompleteRemoveInstance(const std::string &instance_id);
     bool IsInstanceRemovalRetired(const std::string &instance_id) const;
     std::shared_ptr<const InstanceInfo> GetRemovingInstanceInfo(const std::string &instance_id) const;
@@ -115,6 +121,7 @@ private:
     size_t RecoverAccountUnsafe();
     size_t RecoverInstanceGroupUnsafe();
     size_t RecoverInstanceInfoUnsafe();
+    ErrorCode BeginRemoveInstanceUnsafe(const std::string &instance_id, const std::string &idle_removal_id);
     bool HasRemovingInstanceInGroupUnsafe(const std::string &instance_group_name) const;
 
 private:
