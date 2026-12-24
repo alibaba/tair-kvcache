@@ -110,6 +110,7 @@ def havenask_repository(**overrides):
             Label("//patches/havenask:havenask.patch"),
             Label("//patches/havenask:anet.patch"),
             Label("//patches/havenask:0002-fix-Thread-create-exception-safety.patch"),
+            Label("//patches/havenask:0003-alog-reopen.patch"),
         ],
         build_file = Label("//3rdparty/havenask:havenask.BUILD"),
     )
