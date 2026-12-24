@@ -5003,3 +5003,20 @@ TEST_F(MigrationManagerTest, ParallelReplicaPreparationReservesBudgetAtomically)
     submission_concurrency_stub::ReleaseFirstCreate();
     running.get();
 }
+
+TEST_F(MigrationManagerTest, ReplicaCapacityWaitWakesWhenActiveTaskIsReleased) {
+    MigrationManager manager(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
+    {
+        std::lock_guard<std::mutex> lock(manager.task_mutex_);
+        auto &task = manager.active_tasks_by_instance_[kInstance][90001];
+        task.is_replica_request = true;
+    }
+    auto waiter =
+        std::async(std::launch::async, [&] { manager.WaitForReplicaCapacity(1, 1, std::chrono::seconds(2)); });
+    EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+    {
+        std::lock_guard<std::mutex> lock(manager.task_mutex_);
+        ASSERT_TRUE(manager.RemoveActiveTaskLocked(kInstance, 90001));
+    }
+    EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds(200)), std::future_status::ready);
+}
