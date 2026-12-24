@@ -77,6 +77,7 @@ enum class QueryType : int {
     QT_REVERSE_ROLL_SW_MATCH = 3,
     QT_PREFIX_MATCH_WITH_MAMBA = 4,
     QT_PREFIX_MATCH_WITH_SWA = 5,
+    QT_PREFIX_MATCH_WITH_MAMBA_CROSS_NODE_TP = 6,
 };
 
 struct LocationSpecUnit {

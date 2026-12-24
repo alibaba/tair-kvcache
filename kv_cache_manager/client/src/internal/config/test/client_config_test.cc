@@ -46,6 +46,21 @@ TEST_F(ClientConfigTest, TestClientConfigSwaDefaultQueryType) {
     ASSERT_NE(std::string::npos, client_config.ToJsonString().find("\"default_query_type\":5"));
 }
 
+TEST_F(ClientConfigTest, TestClientConfigCrossNodeMambaDefaultQueryType) {
+    ClientConfig client_config;
+    const std::string config = getFileContent("client_config_success.json");
+    const auto pos = config.find('{');
+    ASSERT_NE(std::string::npos, pos);
+    const auto with_type = [&](int type) {
+        std::string input = config;
+        input.insert(pos + 1, R"("default_query_type":)" + std::to_string(type) + ",");
+        return input;
+    };
+    ASSERT_TRUE(client_config.FromJsonString(with_type(6)));
+    EXPECT_EQ(QueryType::QT_PREFIX_MATCH_WITH_MAMBA_CROSS_NODE_TP, client_config.default_query_type());
+    EXPECT_FALSE(client_config.FromJsonString(with_type(7)));
+}
+
 TEST_F(ClientConfigTest, TestClientConfigLegacyQueryTypeIsIgnored) {
     ClientConfig client_config;
     std::string file_content = getFileContent("client_config_success.json");
