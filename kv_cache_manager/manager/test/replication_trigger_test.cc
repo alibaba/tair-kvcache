@@ -489,10 +489,10 @@ TEST_F(ReplicationTriggerTest, TestOnlyDrainingSpecsAreCopied) {
     EXPECT_EQ(4321, task.src_create_time);
 }
 
-// 收窄之后源 location 的 id 不变。去重键若继续粘性保留，同一排空窗口内第二个 provider
-// 的搬迁会被永久抑制；那批 spec 随节点退出后，prune 会连源上剩余的健康分片一起删掉。
-// 因此副本完成并收窄源之后必须释放去重键。
-TEST_F(ReplicationTriggerTest, TestTrimmedSourceReleasesDedupForSecondDrainWave) {
+// 交换之后源 location 的 id 与分片个数都不变，只有被搬分片的 URI 换成健康节点。
+// 去重键若继续粘性保留，同一排空窗口内第二个 provider 的搬迁会被永久抑制；那批 spec
+// 随节点退出后，prune 会连源上其余健康分片一起删掉。因此新地址换入源之后必须释放去重键。
+TEST_F(ReplicationTriggerTest, TestAdoptedSourceReleasesDedupForSecondDrainWave) {
     ScopedEnv min_remaining("kvcm.replication.min_remaining_ms", "1000");
     ASSERT_TRUE(MakeTrigger(true, 0) != nullptr);
     trigger_->RegisterReplicaMarkReleaseCallback();
@@ -511,29 +511,31 @@ TEST_F(ReplicationTriggerTest, TestTrimmedSourceReleasesDedupForSecondDrainWave)
     ASSERT_EQ(1u, GetAdmission()->marks.size()); // 受理：粘性保留
     ASSERT_TRUE(GetAdmission()->pending.empty());
 
-    // 复制完成，源被收窄为 TP0 + TP2，id 与 create_time 不变。第二波：TP2 所在节点开始排空。
-    std::vector<LocationSpec> kept;
-    kept.emplace_back("TP0", MakeBackendUri(16, 1));
-    kept.emplace_back("TP2", MakeBackendUri(16, 3));
-    auto trimmed = std::make_shared<CacheLocation>(
-        "loc_16", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, kept.size(), kept);
-    trimmed->set_create_time(4321);
-    draining_backend_->SetDeadlinePattern({0, now_ms + 60000});
+    // 复制完成：TP1 的新地址换入源，源仍是完整的三个分片，id 与 create_time 不变。
+    // 第二波：TP2 所在节点开始排空（按展平下标，pattern 的第三位非零）。
+    std::vector<LocationSpec> adopted_specs;
+    adopted_specs.emplace_back("TP0", MakeBackendUri(16, 1));
+    adopted_specs.emplace_back("TP1", MakeBackendUri(16, 9));
+    adopted_specs.emplace_back("TP2", MakeBackendUri(16, 3));
+    auto adopted = std::make_shared<CacheLocation>(
+        "loc_16", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, adopted_specs.size(), adopted_specs);
+    adopted->set_create_time(4321);
+    draining_backend_->SetDeadlinePattern({0, 0, now_ms + 60000});
 
     // 键未释放前仍被抑制——这正是要修的缺口。
-    Serve({16}, {trimmed});
+    Serve({16}, {adopted});
     ASSERT_TRUE(trigger_->queue_.empty());
     ASSERT_EQ(1u, GetAdmission()->marks.size());
 
     // 完成路径释放去重键后，同一次读即产生针对 TP2 的新任务。
-    MigrationManager::CopyTaskContext trimmed_ctx;
-    trimmed_ctx.instance_id = kInstance;
-    trimmed_ctx.block_key = 16;
-    trimmed_ctx.src_location_id = "loc_16";
-    trimmed_ctx.replica_generation = GetAdmission()->id;
-    migration_manager_->NotifyReplicaMarkRelease(trimmed_ctx);
+    MigrationManager::CopyTaskContext adopted_ctx;
+    adopted_ctx.instance_id = kInstance;
+    adopted_ctx.block_key = 16;
+    adopted_ctx.src_location_id = "loc_16";
+    adopted_ctx.replica_generation = GetAdmission()->id;
+    migration_manager_->NotifyReplicaMarkRelease(adopted_ctx);
     ASSERT_TRUE(GetAdmission()->marks.empty());
-    Serve({16}, {trimmed});
+    Serve({16}, {adopted});
     ASSERT_EQ(1u, trigger_->queue_.size());
     const auto &second = trigger_->queue_.front();
     ASSERT_EQ(1u, second.src_specs.size());
@@ -1009,7 +1011,7 @@ TEST_F(ReplicationTriggerTest, TestReplicaMarkReleaseCallbackThroughStartAndReal
 
     // 副本已存在（promotion_sync_unconfirmed）：notify_replica_failure=false，保持粘性，
     // 否则会反复重复复制。本 ctx 无 moved_specs，走旧 CAS 提升路径，成功终态同样不通知；
-    // 收窄源的成功终态由 TestTrimmedSourceReleasesDedupForSecondDrainWave 覆盖。
+    // 采纳新地址的成功终态由 TestAdoptedSourceReleasesDedupForSecondDrainWave 覆盖。
     migration_manager_->FinishCopyTaskAsFailed(
         ctx, "promotion_sync_unconfirmed", /*record_completion=*/true, /*notify_replica_failure=*/false);
     ASSERT_EQ(1u, GetAdmission()->marks.count(key));
