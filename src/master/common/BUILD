@@ -1,3 +1,4 @@
+load("//bazel:distribution_profile.bzl", "distribution_profile_cc")
 load("//bazel:version.bzl", "version_info_cc")
 
 package(default_visibility = ["//visibility:public"])
@@ -13,7 +14,21 @@ cc_library(
     hdrs = ["bounded_parallel.h"],
     deps = [
         ":common",
+        ":distribution_profile",
         "@havenask//aios/autil:thread",
+    ],
+)
+
+distribution_profile_cc(
+    name = "distribution_profile_generated",
+)
+
+cc_library(
+    name = "distribution_profile",
+    srcs = ["distribution_profile.cc"],
+    hdrs = ["distribution_profile.h"],
+    deps = [
+        ":distribution_profile_generated",
     ],
 )
 
@@ -69,7 +84,9 @@ cc_library(
     hdrs = [
         "env_util.h",
     ],
-    deps = select({
+    deps = [
+        ":distribution_profile",
+    ] + select({
         "client_only_header": [
             "@havenask//aios/autil:kvcm_client_patch_autil_header",
         ],
@@ -113,6 +130,7 @@ cc_library(
         "logger.h",
     ],
     deps = [
+        ":distribution_profile",
         ":env_util",
     ] + select({
         "client_only_header": [
@@ -137,6 +155,7 @@ cc_library(
     ],
     deps = [
         ":build_version",
+        ":distribution_profile",
     ],
 )
 

@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "src/master/common/build_version.h"
+#include "src/master/common/distribution_profile_generated.h"
 #include "src/master/common/loop_thread.h"
 #include "src/master/common/net_util.h"
 #include "src/master/common/string_util.h"
@@ -343,11 +344,21 @@ bool Server::Start() {
         KVCM_LOG_ERROR("leader_elector start failed");
         return false;
     }
-    KVCM_LOG_INFO("\n%s\nkvcm server start OK!\nversion: %s\ncommit: %s\nbuild time: %s",
-                  kKvcmArt,
-                  kKvcmFullVersion,
-                  kKvcmGitCommit,
-                  kKvcmBuildTime);
+    const char *banner = distribution::master::kUseDefaultBanner ? kKvcmArt : distribution::master::kBanner;
+    if (banner[0] != '\0') {
+        KVCM_LOG_INFO("\n%s\n%s server start OK!\nversion: %s\ncommit: %s\nbuild time: %s",
+                      banner,
+                      distribution::kShortName,
+                      kKvcmFullVersion,
+                      kKvcmGitCommit,
+                      kKvcmBuildTime);
+    } else {
+        KVCM_LOG_INFO("%s server start OK!\nversion: %s\ncommit: %s\nbuild time: %s",
+                      distribution::kShortName,
+                      kKvcmFullVersion,
+                      kKvcmGitCommit,
+                      kKvcmBuildTime);
+    }
     return true;
 }
 

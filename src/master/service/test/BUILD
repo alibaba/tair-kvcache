@@ -168,6 +168,7 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
+        "//src/master/common:distribution_profile",
         "//src/master/common:unittest",
         "//src/master/service",
     ],
@@ -183,6 +184,7 @@ cc_test(
         "testdata/server_config_simple.conf",
     ],
     deps = [
+        "//src/master/common:distribution_profile",
         "//src/master/common:unittest",
         "//src/master/service",
     ],

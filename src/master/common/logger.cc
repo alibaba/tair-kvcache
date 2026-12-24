@@ -9,6 +9,7 @@
 #include "alog/Appender.h"
 #include "alog/Configurator.h"
 #include "alog/Logger.h"
+#include "src/master/common/distribution_profile_generated.h"
 #include "src/master/common/env_util.h"
 
 namespace kv_cache_manager {
@@ -172,7 +173,7 @@ bool ApplyLogFileOverride(const std::string &kvcm_log_file) {
     auto *layout = new alog::PatternLayout();
     layout->setLogPattern("[%%d] [%%l] [%%p:%%t] %%m");
     appender->setLayout(layout);
-    const bool async = EnvUtil::GetEnv("KVCM_LOG_ASYNC", 1) == 1;
+    const bool async = EnvUtil::GetEnvWithProfile("KVCM_LOG_ASYNC", 1, distribution::CommonProfile()) == 1;
     appender->setAutoFlush(!async);
     appender->setFlushIntervalInMS(100);
     appender->setAsyncFlush(async);
@@ -210,14 +211,14 @@ bool LoggerBroker::InitLogger(const std::string &log_config_file, bool is_set_fr
         return false;
     }
 
-    const auto kvcm_log_file = EnvUtil::GetEnv("KVCM_LOG_FILE", "");
+    const auto kvcm_log_file = EnvUtil::GetEnvWithProfile("KVCM_LOG_FILE", std::string(""), distribution::CommonProfile());
     if (!kvcm_log_file.empty() && !ApplyLogFileOverride(kvcm_log_file)) {
         alog::Logger::shutdown();
         return false;
     }
 
     // 初始化logger
-    if (EnvUtil::GetEnv("KVCM_LOG_TO_CONSOLE", 0) == 1) {
+    if (EnvUtil::GetEnvWithProfile("KVCM_LOG_TO_CONSOLE", 0, distribution::CommonProfile()) == 1) {
         auto alog_console_logger = alog::Logger::getLogger("console");
         logger_.reset(new Logger(alog_console_logger));
         access_logger_.reset(new Logger(alog_console_logger));
@@ -290,7 +291,7 @@ void LoggerBroker::InitLoggerForClientOnce() {
 }
 
 void LoggerBroker::InitLogLevelFromEnv() {
-    auto env_log_level_str = EnvUtil::GetEnv("KVCM_LOG_LEVEL", "");
+    auto env_log_level_str = EnvUtil::GetEnvWithProfile("KVCM_LOG_LEVEL", std::string(""), distribution::CommonProfile());
     if (env_log_level_str.empty()) {
         return;
     }
@@ -298,7 +299,8 @@ void LoggerBroker::InitLogLevelFromEnv() {
     if (level != Logger::LEVEL_UNSET) {
         SetLogLevel(level);
     } else {
-        std::cerr << "Invalid kvcm log level env [" << env_log_level_str << "], ignored." << std::endl;
+        std::cerr << "Invalid " << distribution::kShortName << " log level env [" << env_log_level_str << "], ignored."
+                  << std::endl;
     }
 }
 
@@ -318,7 +320,7 @@ void LoggerBroker::SetLogLevel(uint32_t level) {
         std::cerr << "Invalid log level: " << level << std::endl;
         return;
     }
-    std::cout << "kv_cache_manager set log level: " << Logger::LevelToString(level) << std::endl;
+    std::cout << distribution::kProductName << " set log level: " << Logger::LevelToString(level) << std::endl;
     std::lock_guard<std::recursive_mutex> logger_guard(logger_mutex_);
     base_log_level_ = level;
     if (logger_) {
@@ -340,7 +342,7 @@ void LoggerBroker::SetLogLevel(uint32_t level) {
         std::lock_guard<std::recursive_mutex> logger_guard(logger_mutex_);                                             \
         if (!logger_) {                                                                                                \
             std::stringstream ss;                                                                                      \
-            ss << "kvcm logger not inited, try print to stderr:";                                                      \
+            ss << distribution::kShortName << " logger not inited, try print to stderr:";                              \
             ss << "file=" << file << ", line=" << line;                                                                \
             ss << ", func=" << func << ", format=" << format;                                                          \
             std::cerr << ss.str() << std::endl;                                                                        \
@@ -353,7 +355,7 @@ void LoggerBroker::SetLogLevel(uint32_t level) {
         std::lock_guard<std::recursive_mutex> logger_guard(logger_mutex_);                                             \
         if (!logger_) {                                                                                                \
             std::stringstream ss;                                                                                      \
-            ss << "kvcm logger not inited, try print to stderr:";                                                      \
+            ss << distribution::kShortName << " logger not inited, try print to stderr:";                              \
             ss << "msg=" << msg;                                                                                       \
             std::cerr << ss.str() << std::endl;                                                                        \
             return;                                                                                                    \

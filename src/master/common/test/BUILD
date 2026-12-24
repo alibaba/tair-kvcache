@@ -51,6 +51,18 @@ cc_test(
 )
 
 cc_test(
+    name = "DistributionProfileTest",
+    srcs = [
+        "distribution_profile_test.cc",
+    ],
+    deps = [
+        "//src/master/common:distribution_profile",
+        "//src/master/common:env_util",
+        "//src/master/common:unittest",
+    ],
+)
+
+cc_test(
     name = "EnvUtilTest",
     srcs = [
         "env_util_test.cc",
@@ -88,6 +100,7 @@ cc_test(
     ],
     deps = [
         "//src/master/common:crash_handler",
+        "//src/master/common:distribution_profile",
         "//src/master/common:unittest",
     ],
 )

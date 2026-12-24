@@ -36,6 +36,8 @@ public:
 
     bool IsDaemon() { return daemon_; }
 
+    bool ShouldDumpConfig() const { return dump_config_; }
+
     const std::unordered_map<std::string, std::string> &GetEnviron() const { return environ_; }
 
 private:
@@ -43,6 +45,7 @@ private:
 
 private:
     bool daemon_ = false;
+    bool dump_config_ = false;
     std::string log_config_file_;
     std::string config_file_;
     std::unordered_map<std::string, std::string> environ_;

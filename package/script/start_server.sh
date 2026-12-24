@@ -153,68 +153,74 @@ function start_server() {
 }
 
 function resolve_admin_url() {
-    local config_file=$DEFAULT_SERVER_CONFIG
-    local arg_port=""
-    local arg_value
-    local arg
-    local key
-    local value
-    local index
-    local args=("$@")
-    for ((index = 0; index < ${#args[@]}; index++)); do
-        arg=${args[index]}
-        case "$arg" in
-            -c|--config_file)
-                index=$((index + 1))
-                config_file=${args[index]}
-                ;;
-            --config_file=*) config_file=${arg#*=} ;;
-            -c?*) config_file=${arg#-c} ;;
-            -e|--env)
-                index=$((index + 1))
-                arg_value=${args[index]}
-                ;;
-            --env=*) arg_value=${arg#*=} ;;
-            -e?*) arg_value=${arg#-e} ;;
-            *) continue ;;
-        esac
-        if [[ "$arg" == -e || "$arg" == --env || "$arg" == --env=* || "$arg" == -e?* ]]; then
-            key=${arg_value%%=*}
-            value=${arg_value#*=}
-            # CommandArgs::ParseCmdLine keeps the first value for a repeated -e key.
-            if [ "$key" = "kvcm.service.admin_http_port" ] && [ -z "$arg_port" ]; then
-                arg_port=$value
-            fi
+    local port=""
+    if [ -x "$BINARY" ]; then
+        if ! port=$(set -o pipefail; "$BINARY" --dump-config -c "$DEFAULT_SERVER_CONFIG" "$@" | awk -F= '$1 == "service.admin_http_port" { sub(/^[^=]*=/, ""); port=$0 } END { print port }'); then
+            echo "ERROR: failed to resolve config via $BINARY" >&2
+            return 1
         fi
-    done
+    else
+        # Fallback for script-only tests without a built server binary.
+        local config_file=$DEFAULT_SERVER_CONFIG
+        local arg_port=""
+        local arg_value
+        local arg
+        local key
+        local value
+        local index
+        local args=("$@")
+        for ((index = 0; index < ${#args[@]}; index++)); do
+            arg=${args[index]}
+            case "$arg" in
+                -c|--config_file)
+                    index=$((index + 1))
+                    config_file=${args[index]}
+                    ;;
+                --config_file=*) config_file=${arg#*=} ;;
+                -c?*) config_file=${arg#-c} ;;
+                -e|--env)
+                    index=$((index + 1))
+                    arg_value=${args[index]}
+                    ;;
+                --env=*) arg_value=${arg#*=} ;;
+                -e?*) arg_value=${arg#-e} ;;
+                *) continue ;;
+            esac
+            if [[ "$arg" == -e || "$arg" == --env || "$arg" == --env=* || "$arg" == -e?* ]]; then
+                key=${arg_value%%=*}
+                value=${arg_value#*=}
+                if [ "$key" = "kvcm.service.admin_http_port" ] && [ -z "$arg_port" ]; then
+                    arg_port=$value
+                fi
+            fi
+        done
 
-    if [ ! -r "$config_file" ]; then
-        echo "ERROR: cannot read KVCM config file: $config_file" >&2
-        return 1
-    fi
-    local port
-    port=$(awk '
-        { sub(/#.*/, ""); split($0, setting, "=");
-          key = setting[1]; value = setting[2];
-          gsub(/^[[:space:]]+|[[:space:]]+$/, "", key);
-          gsub(/^[[:space:]]+|[[:space:]]+$/, "", value);
-          if (key == "kvcm.service.admin_http_port") port = value }
-        END { print port }
-    ' "$config_file")
-    if [ -n "$arg_port" ]; then
-        port=$arg_port
-    fi
-    local env_port
-    env_port=$(printenv 'kvcm.service.admin_http_port' 2>/dev/null || true)
-    if [ -z "$env_port" ]; then
-        env_port=${kvcm_service_admin_http_port:-}
-    fi
-    if [ -n "$env_port" ]; then
-        port=$env_port
+        if [ ! -r "$config_file" ]; then
+            echo "ERROR: cannot read KVCM config file: $config_file" >&2
+            return 1
+        fi
+        port=$(awk -F= '
+            { sub(/#.*/, ""); key=$1; value=$2;
+              gsub(/^[[:space:]]+|[[:space:]]+$/, "", key);
+              gsub(/^[[:space:]]+|[[:space:]]+$/, "", value);
+              if (key == "kvcm.service.admin_http_port") port=value }
+            END { print port }
+        ' "$config_file")
+        if [ -n "$arg_port" ]; then
+            port=$arg_port
+        fi
+        local env_port=""
+        env_port=$(printenv kvcm.service.admin_http_port 2>/dev/null || true)
+        if [ -z "$env_port" ]; then
+            env_port=$(printenv kvcm_service_admin_http_port 2>/dev/null || true)
+        fi
+        if [ -n "$env_port" ]; then
+            port=$env_port
+        fi
     fi
     port=${port//[[:space:]]/}
     if [[ ! "$port" =~ ^[0-9]+$ ]] || ((10#$port < 1 || 10#$port > 65535)); then
-        echo "ERROR: invalid kvcm.service.admin_http_port: $port" >&2
+        echo "ERROR: invalid service.admin_http_port: $port" >&2
         return 1
     fi
     printf 'http://127.0.0.1:%d\n' "$((10#$port))"

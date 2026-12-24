@@ -1,0 +1,24 @@
+{
+  "product_name": "KVCM",
+  "short_name": "kvcm",
+  "config_prefix": "kvcm",
+  "env_prefix": "KVCM",
+  "default_metrics_prefix": "kvcm",
+  "components": {
+    "master": {
+      "config_prefixes": ["kvcm"],
+      "env_prefix": "KVCM",
+      "default_metrics_prefix": "kvcm"
+    },
+    "server": {
+      "config_prefixes": ["kvcm.server"],
+      "env_prefix": "KVCM_SERVER",
+      "default_metrics_prefix": "kvcm_server"
+    },
+    "client": {
+      "config_prefixes": ["kvcm.client"],
+      "env_prefix": "KVCM_CLIENT",
+      "default_metrics_prefix": "kvcm_client"
+    }
+  }
+}

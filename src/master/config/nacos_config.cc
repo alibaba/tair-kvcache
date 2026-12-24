@@ -36,18 +36,20 @@ ErrorCode InitMasterNacosClient(NacosConfigClient &client, const StandardUri &ur
 bool CheckMasterNacosConfig(const std::string &coordination,
                             const std::string &registry,
                             int64_t ttl_ms,
-                            int64_t loop_ms) {
-    const auto check = [](const std::string &uri, const char *key) {
+                            int64_t loop_ms,
+                            std::string_view display_prefix) {
+    const auto check = [](const std::string &uri, const std::string &key) {
         if (ValidUri(StandardUri(uri), uri)) {
             return true;
         }
         fprintf(stderr,
                 "Invalid Nacos URI for %s, expected nacos://host:port?group=...&cluster_name=... "
                 "with optional namespace_id\n",
-                key);
+                key.c_str());
         return false;
     };
-    if (!check(coordination, "kvcm.coordination.uri") || !check(registry, "kvcm.registry_storage.uri")) {
+    const std::string prefix(display_prefix);
+    if (!check(coordination, prefix + ".coordination.uri") || !check(registry, prefix + ".registry_storage.uri")) {
         return false;
     }
     constexpr int64_t min_lease_ms = 30000;

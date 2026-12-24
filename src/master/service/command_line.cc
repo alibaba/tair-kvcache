@@ -12,6 +12,7 @@
 
 #include "src/master/common/build_version.h"
 #include "src/master/common/crash_handler.h"
+#include "src/master/common/distribution_profile_generated.h"
 #include "src/master/common/logger.h"
 #include "src/master/service/server_config.h"
 #include "src/master/service/worker.h"
@@ -24,6 +25,8 @@ static std::atomic<int> G_STOP_SIGNAL{0};
 static_assert(std::atomic<int>::is_always_lock_free);
 
 void CommandArgs::ParseCmdLine(int argc, char *const argv[]) {
+    constexpr int kOptDumpConfig = 1000;
+    optind = 1;
     int opt;
     const char *opt_string = "hvdl:c:e:";
     struct option long_opts[] = {{"help", 0, NULL, 'h'},
@@ -32,9 +35,13 @@ void CommandArgs::ParseCmdLine(int argc, char *const argv[]) {
                                  {"log_config_file", 1, NULL, 'l'},
                                  {"config_file", 1, NULL, 'c'},
                                  {"env", 1, NULL, 'e'},
+                                 {"dump-config", 0, NULL, kOptDumpConfig},
                                  {0, 0, 0, 0}};
     while ((opt = getopt_long(argc, argv, opt_string, long_opts, NULL)) != -1) {
         switch (opt) {
+        case kOptDumpConfig:
+            dump_config_ = true;
+            break;
         case 'h':
             PrintUsage(argv[0]);
             exit(1);
@@ -86,12 +93,14 @@ void CommandArgs::PrintUsage(char *prog_name) {
             "%s\n"
             "    -c, --config_file      config file path\n"
             "    -l, --log_config_file  config file path for logger\n"
-            "    -e, --env              set env for kv_cache_manager, e.g., -e a=1 -e b=2\n"
+            "    -e, --env              set env for %s, e.g., -e a=1 -e b=2\n"
             "    -d, --daemon           run worker as daemon\n"
+            "    --dump-config          print effective config as key=value and exit\n"
             "    -h, --help             display this help and exit\n"
             "    -v, --version          version and build time\n"
             "\n",
-            prog_name);
+            prog_name,
+            distribution::kProductName);
 }
 
 int CommandLine::RunWorker(int argc,
@@ -101,10 +110,17 @@ int CommandLine::RunWorker(int argc,
     CommandArgs args;
     args.ParseCmdLine(argc, const_cast<char **>(argv));
 
-    bool ret = config.Parse(args.GetConfigFile(), args.GetEnviron());
+    bool ret = config.Parse(args.GetConfigFile(), args.GetEnviron(), args.ShouldDumpConfig());
     if (!ret) {
         fprintf(stderr, "Parse config failed.\n");
         return -1;
+    }
+
+    if (args.ShouldDumpConfig()) {
+        const std::string dumped = config.DumpEffectiveConfig();
+        fwrite(dumped.data(), 1, dumped.size(), stdout);
+        fflush(stdout);
+        return 0;
     }
 
     if (args.IsDaemon() && !StartDaemon()) {

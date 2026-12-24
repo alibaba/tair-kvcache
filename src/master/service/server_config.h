@@ -2,11 +2,13 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "src/master/common/distribution_profile.h"
 #include "src/master/manager/delete_limits.h"
 #include "src/master/metrics/metrics_registry.h"
 
@@ -20,9 +22,13 @@ private:
 
 public:
     ServerConfig() = default;
+    explicit ServerConfig(const distribution::Profile *profile)
+        : distribution_profile_(profile ? profile : &distribution::MasterProfile())
+        , prometheus_prefix_(distribution_profile_->default_metrics_prefix) {}
     ServerConfig(int rpc_port, int http_port) : default_service_ports_(rpc_port, http_port) {}
-    bool Parse(const std::string &config_file, const EnvironMap &environ);
+    bool Parse(const std::string &config_file, const EnvironMap &environ, bool quiet_empty_file = false);
     bool Check();
+    std::string DumpEffectiveConfig() const;
     DeleteLimits GetDeleteLimits() const;
     void AddWorkerSetting(const std::string &key) { worker_settings_.emplace(key, ""); }
     const std::string &WorkerSetting(const std::string &key) const { return worker_settings_.at(key); }
@@ -128,15 +134,22 @@ public:
 
 private:
     void UpdateDefaultConfig();
-    bool ApplySetting(const std::string &key, const std::string &value, int line = 0);
-    bool ParseFromFile(const std::string &config_file);
+    bool ApplySetting(const std::string &key,
+                      const std::string &value,
+                      bool is_prefixed_key,
+                      int line = 0,
+                      const std::string &display_key = "");
+    bool ParseFromFile(const std::string &config_file, bool quiet_empty_file = false);
     bool ParseFromEnviron(const EnvironMap &environ);
-    void UpdateEnviron(EnvironMap &environ);
+    void
+    UpdateEnviron(EnvironMap &prefixed_environ, EnvironMap &unprefixed_environ, EnvironMap *display_keys = nullptr);
     bool ResolveMetricsEnvTags();
     void ResolveMetricsPrefix();
 
 private:
     static constexpr int32_t kDefaultGrpcMaxReceiveMessageBytes = 64 * 1024 * 1024;
+
+    const distribution::Profile *distribution_profile_ = &distribution::MasterProfile();
 
     std::string registry_storage_uri_;
     std::pair<int, int> default_service_ports_{0, 0};
@@ -211,7 +224,7 @@ private:
     bool redis_health_probe_enabled_ = true;
     bool enable_prometheus_ = true;
     std::string prometheus_prefix_override_;
-    std::string prometheus_prefix_ = "kvcm";
+    std::string prometheus_prefix_ = std::string(distribution::master::kDefaultMetricsPrefix);
     std::string event_publishers_configs_;
     std::string advertised_host_;
     std::string custom_info_;
@@ -221,6 +234,7 @@ private:
     using SettingFunction = std::function<bool(const std::string &, ServerConfig *config)>;
     static SettingFunction DeleteLimitSetting(const char *name);
     std::unordered_map<std::string, uint64_t> delete_limit_overrides_;
+    std::map<std::string, std::string> effective_settings_;
     static std::unordered_map<std::string, SettingFunction> kSettingsMap;
 };
 

@@ -79,6 +79,7 @@ The embedding root supplies its own compiler configuration and final linkage.
 | Service discovery | `//src/master/common:service_discovery_extension_impl` |
 | Metrics reporter | `//src/master/metrics:reporter_extension` |
 | Pre-start launcher hook | `//package:pre_start_hook` |
+| Distribution profile | `//bazel:distribution_profile` |
 
 For example, an extension project with `//extensions:process_extension` uses:
 
@@ -109,6 +110,87 @@ defaults retain their existing optional-backend configuration.
 The default C++ service discovery supports `static://`. Other schemes require
 a selected discovery extension; the default extension logs a warning and returns
 `nullptr`. A working custom extension is not logged as unsupported.
+
+## Compile-time distribution profile
+
+Downstream distributions that need custom user-facing prefixes or branding can
+supply a single JSON file through `//bazel:distribution_profile` without
+patching public sources:
+
+```json
+{
+  "product_name": "ACME",
+  "short_name": "acme",
+  "config_prefix": "acme",
+  "env_prefix": "ACME",
+  "default_metrics_prefix": "acme",
+  "banner": "",
+  "components": {
+    "master": {
+      "config_prefixes": ["acme.master"],
+      "default_metrics_prefix": "acme_master"
+    },
+    "server": {
+      "config_prefixes": ["acme.server"],
+      "default_metrics_prefix": "acme_server"
+    },
+    "client": {
+      "config_prefixes": ["acme.client"],
+      "default_metrics_prefix": "acme_client"
+    }
+  }
+}
+```
+
+Export that JSON file in the downstream workspace and select it once in
+`.bazelrc`:
+
+```text
+build --@kv_cache_manager//bazel:distribution_profile=//config:distribution_profile.json
+```
+
+At build time, `bazel/gen_distribution_profile.py` validates the profile and
+generates a single compile-time C++ header (`distribution_profile_generated.h`,
+exposing `CommonProfile()`, `MasterProfile()`, `ServerProfile()`, and
+`ClientProfile()`):
+
+- Top-level `product_name`, optional `short_name` (defaults to
+  `product_name.lower()`), `config_prefix`, `env_prefix`,
+  `default_metrics_prefix`, and optional `banner` define product-wide branding
+  and shared defaults (used by shared facilities such as `LoggerBroker`
+  environment variables, `CrashHandler` headers, CLI usage text, and OS thread
+  name prefixes). Omitting `banner` keeps the default ASCII art; setting `""`
+  suppresses it.
+- `components.{master,server,client}` allows per-role overrides of
+  `config_prefixes`, optional `display_config_prefix` (defaults to
+  `config_prefixes[0]` and must belong to `config_prefixes`), optional
+  `env_prefix` (derived from `config_prefixes[0]` when omitted), optional
+  `default_metrics_prefix`, and optional `banner`.
+- `config_prefixes` is the complete, non-empty, priority-ordered list of
+  accepted config/CLI prefixes for that component (default `["kvcm"]` for
+  `master`). When customized (for example `["acme.master"]`), `kvcm.*` is not
+  recognized unless `"kvcm"` is explicitly listed.
+- `env_prefix` and `config_prefixes` define the active environment variable
+  forms (dotted, ES-style `__` escaped uppercase, flat `_` uppercase/lowercase)
+  checked in `EnvUtil` and `ServerConfig` after any registered
+  `EnvUtil::SetEnvLookup` hook, without implicit fallback to `kvcm` names when
+  customized.
+- `kv_cache_manager_bin --dump-config` prints the effective prefix-free
+  `key=value` settings after resolving config files, `-e` overrides, and
+  environment variables under the compiled profile. `start_server.sh` uses
+  `--dump-config` directly to locate `service.admin_http_port`, and downstream
+  launchers can reuse it for any setting without duplicating parser logic.
+- The standalone default `package/etc/default_server_config.conf` retains
+  `kvcm.*` keys; downstream distributions whose `config_prefixes` exclude
+  `"kvcm"` should supply their own config file (for example via `-c` or
+  `pre_start_hook`).
+- Existing client SDK configs (`kv_cache_manager/client`) are unchanged;
+  `ServerProfile()` and `ClientProfile()` are ready for future `src/server` and
+  `src/client` adoption without adding new Bazel flags.
+
+Wire protocol package names, storage keys (Redis/Nacos/RocksDB), and C++
+namespaces are intentionally excluded to preserve upgrade and interoperability
+compatibility.
 
 ## Recording both source revisions
 

@@ -1,5 +1,8 @@
+#include <array>
 #include <fstream>
+#include <string_view>
 
+#include "src/master/common/distribution_profile.h"
 #include "src/master/common/env_util.h"
 #include "src/master/common/unittest.h"
 #include "src/master/service/server_config.h"
@@ -649,7 +652,7 @@ TEST_F(ServerConfigTest, MetricsPrefixResolvesWithBackendOverridePrecedence) {
     ServerConfig config;
     ASSERT_TRUE(config.Parse("", {}));
     EXPECT_TRUE(config.metrics_prefix().empty());
-    EXPECT_EQ("kvcm", config.prometheus_prefix());
+    EXPECT_EQ(distribution::master::kDefaultMetricsPrefix, config.prometheus_prefix());
 
     // Unified prefix applies to metrics_prefix() and Prometheus when no override is set.
     ASSERT_TRUE(config.Parse("", {{"kvcm.metrics.prefix", "kvs_master"}}));
@@ -667,10 +670,10 @@ TEST_F(ServerConfigTest, MetricsPrefixResolvesWithBackendOverridePrecedence) {
     EXPECT_EQ("kvs_master", config.metrics_prefix());
     EXPECT_EQ("kvcm", config.prometheus_prefix());
 
-    // Empty unified prefix falls back to default "kvcm" for Prometheus.
+    // Empty unified prefix falls back to distribution default for Prometheus.
     ASSERT_TRUE(config.Parse("", {{"kvcm.metrics.prefix", ""}}));
     EXPECT_TRUE(config.metrics_prefix().empty());
-    EXPECT_EQ("kvcm", config.prometheus_prefix());
+    EXPECT_EQ(distribution::master::kDefaultMetricsPrefix, config.prometheus_prefix());
 
     // Clearing a file-level prometheus_prefix override falls back to unified prefix.
     const std::string config_file = GetPrivateTestRuntimeDataPath() + "/metrics_prefix_override.conf";
@@ -691,7 +694,7 @@ TEST_F(ServerConfigTest, MetricsPrefixResolvesWithBackendOverridePrecedence) {
     // Re-parsing without prefix must not retain state from earlier Parse calls.
     ASSERT_TRUE(config.Parse("", {}));
     EXPECT_TRUE(config.metrics_prefix().empty());
-    EXPECT_EQ("kvcm", config.prometheus_prefix());
+    EXPECT_EQ(distribution::master::kDefaultMetricsPrefix, config.prometheus_prefix());
 }
 
 TEST_F(ServerConfigTest, MetricsPrefixUsesEnvironmentPrecedence) {
@@ -1123,5 +1126,160 @@ TEST_F(ServerConfigTest, RedisHealthProbeSwitch) {
     EXPECT_TRUE(config.redis_health_probe_enabled());
     for (const auto &invalid : {"", "1", "TRUE", "invalid"}) {
         EXPECT_FALSE(config.Parse("", {{"kvcm.metrics.redis_health_probe_enabled", invalid}}));
+    }
+}
+
+TEST_F(ServerConfigTest, DistributionProfileConfigAndEnvPrecedence) {
+    static constexpr std::array<std::string_view, 1> kSinglePrefix = {"acme.master"};
+    const distribution::Profile custom = {
+        "ACME",
+        "acme",
+        "acme.master",
+        "ACME_MASTER",
+        "acme_master",
+        kSinglePrefix.data(),
+        kSinglePrefix.size(),
+        false,
+        "",
+    };
+
+    // Default Prometheus prefix comes from the distribution profile.
+    {
+        ServerConfig config(&custom);
+        ASSERT_TRUE(config.Parse("", {}));
+        EXPECT_TRUE(config.metrics_prefix().empty());
+        EXPECT_EQ("acme_master", config.prometheus_prefix());
+
+        ASSERT_TRUE(config.Parse("", {{"acme.master.metrics.prefix", "custom_pref"}}));
+        EXPECT_EQ("custom_pref", config.metrics_prefix());
+        EXPECT_EQ("custom_pref", config.prometheus_prefix());
+    }
+
+    // Under a single custom prefix, unlisted kvcm.* and bare relative keys are ignored,
+    // while unprefixed worker_settings_ continue to work.
+    {
+        const std::string file_strict = GetPrivateTestRuntimeDataPath() + "/dist_strict.conf";
+        {
+            std::ofstream out(file_strict);
+            ASSERT_TRUE(out.is_open());
+            out << "kvcm.service.rpc_port=6101\n";
+            out << "service.http_port=6102\n";
+            out << "acme.master.leader_elector.lease_ms=15000\n";
+            out << "custom_worker_endpoint=static://127.0.0.1:7381\n";
+        }
+        ScopedEnv ignored_kvcm_dotted("kvcm.service.rpc_port", "6103");
+        ScopedEnv ignored_kvcm_flat("kvcm_service_rpc_port", "6104");
+        ServerConfig config(&custom);
+        config.AddWorkerSetting("custom_worker_endpoint");
+        ASSERT_TRUE(config.Parse(file_strict, {{"kvcm.service.admin_rpc_port", "6105"}, {"service.rpc_port", "6106"}}));
+        EXPECT_EQ(0, config.GetServiceRpcPort());
+        EXPECT_EQ(0, config.GetServiceHttpPort());
+        EXPECT_EQ(0, config.GetServiceAdminRpcPort());
+        EXPECT_EQ(15000, config.GetLeaderElectorLeaseMs());
+        EXPECT_EQ("static://127.0.0.1:7381", config.WorkerSetting("custom_worker_endpoint"));
+    }
+
+    // Custom prefix CLI -e and OS env vars (ES-escaped and flat uppercase).
+    {
+        ServerConfig config(&custom);
+        ASSERT_TRUE(config.Parse("", {{"acme.master.service.rpc_port", "7201"}}));
+        EXPECT_EQ(7201, config.GetServiceRpcPort());
+
+        ScopedEnv env_es("ACME_MASTER_SERVICE_RPC__PORT", "8201");
+        ASSERT_TRUE(config.Parse("", {{"acme.master.service.rpc_port", "7201"}}));
+        EXPECT_EQ(8201, config.GetServiceRpcPort());
+    }
+    {
+        ServerConfig config(&custom);
+        ScopedEnv env_flat("ACME_MASTER_SERVICE_HTTP_PORT", "8202");
+        ASSERT_TRUE(config.Parse("", {{"acme.master.service.http_port", "7202"}}));
+        EXPECT_EQ(8202, config.GetServiceHttpPort());
+    }
+    {
+        ServerConfig config(&custom);
+        EXPECT_FALSE(config.Parse("", {{"acme.master.service.rpc_port", "not_a_port"}}));
+    }
+
+    // Explicit multi-prefix profile honors declared priority regardless of order.
+    static constexpr std::array<std::string_view, 2> kMultiPrefixes = {"acme.master", "kvcm"};
+    const distribution::Profile multi = {
+        "ACME",
+        "acme",
+        "acme.master",
+        "ACME_MASTER",
+        "acme_master",
+        kMultiPrefixes.data(),
+        kMultiPrefixes.size(),
+        false,
+        "",
+    };
+    {
+        const std::string file_multi_a = GetPrivateTestRuntimeDataPath() + "/dist_multi_a.conf";
+        {
+            std::ofstream out(file_multi_a);
+            ASSERT_TRUE(out.is_open());
+            out << "acme.master.service.rpc_port=7101\n";
+            out << "kvcm.service.rpc_port=6101\n";
+        }
+        ServerConfig config(&multi);
+        ASSERT_TRUE(config.Parse(file_multi_a, {}));
+        EXPECT_EQ(7101, config.GetServiceRpcPort());
+    }
+    {
+        const std::string file_multi_b = GetPrivateTestRuntimeDataPath() + "/dist_multi_b.conf";
+        {
+            std::ofstream out(file_multi_b);
+            ASSERT_TRUE(out.is_open());
+            out << "kvcm.service.rpc_port=6102\n";
+            out << "acme.master.service.rpc_port=7102\n";
+        }
+        ServerConfig config(&multi);
+        ASSERT_TRUE(config.Parse(file_multi_b, {}));
+        EXPECT_EQ(7102, config.GetServiceRpcPort());
+    }
+    {
+        ServerConfig config(&multi);
+        ASSERT_TRUE(config.Parse("", {{"kvcm.service.rpc_port", "6201"}, {"acme.master.service.rpc_port", "7201"}}));
+        EXPECT_EQ(7201, config.GetServiceRpcPort());
+    }
+
+    // Explicit empty string from SetEnvLookup suppresses lower-priority env aliases,
+    // while an empty process env var still falls through to subsequent candidates.
+    {
+        ScopedEnv empty_es("ACME_MASTER_SERVICE_ADMIN__HTTP__PORT", "");
+        ScopedEnv flat_port("ACME_MASTER_SERVICE_ADMIN_HTTP_PORT", "8492");
+        ServerConfig config(&custom);
+        ASSERT_TRUE(config.Parse("", {{"acme.master.service.admin_http_port", "7492"}}));
+        EXPECT_EQ(8492, config.GetServiceAdminHttpPort());
+
+        EnvUtil::SetEnvLookup([](const char *key) -> const char * {
+            if (std::string_view(key) == "acme.master.service.admin_http_port") {
+                return "";
+            }
+            return nullptr;
+        });
+        ASSERT_TRUE(config.Parse("", {{"acme.master.service.admin_http_port", "7492"}}));
+        EXPECT_EQ(7492, config.GetServiceAdminHttpPort());
+        EnvUtil::SetEnvLookup(nullptr);
+    }
+
+    // DumpEffectiveConfig prints sorted prefix-free effective settings.
+    {
+        ServerConfig config(&custom);
+        config.AddWorkerSetting("custom_worker_endpoint");
+        ASSERT_TRUE(config.Parse(
+            "",
+            {
+                {"acme.master.service.admin_http_port", "7492"},
+                {"acme.master.service.rpc_port", "7381"},
+                {"acme.master.registry_storage.uri", "redis://127.0.0.1:6379?cluster_name=c1"},
+                {"custom_worker_endpoint", "static://127.0.0.1:9000"},
+            }));
+        const std::string dumped = config.DumpEffectiveConfig();
+        EXPECT_EQ("custom_worker_endpoint=static://127.0.0.1:9000\n"
+                  "registry_storage.uri=redis://127.0.0.1:6379?cluster_name=c1\n"
+                  "service.admin_http_port=7492\n"
+                  "service.rpc_port=7381\n",
+                  dumped);
     }
 }
