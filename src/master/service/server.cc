@@ -217,8 +217,7 @@ bool Server::OnBecomeLeader() {
     cache_manager_->StartMigrationManager();
     // 副本复制通过 MigrationManager 提交，必须在它之后启动。
     cache_manager_->StartReplicationTrigger();
-    cache_manager_->StartIdleInstanceReclaim(
-        [executor = request_executor_](auto cutoff) { return executor && executor->HasRequestsThrough(cutoff); });
+    cache_manager_->StartIdleInstanceReclaim();
 
     // Starting workers can join previous threads, so keep it outside the
     // elector's fast transition callback. Admission opens only for this epoch.

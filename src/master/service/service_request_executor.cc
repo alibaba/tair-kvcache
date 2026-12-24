@@ -13,17 +13,14 @@
 namespace kv_cache_manager {
 
 struct ServiceRequestExecutor::State {
-    using Clock = std::chrono::steady_clock;
     struct Entry {
         Request task;
         CompletionToken completion;
         std::chrono::steady_clock::time_point enqueued_at;
     };
 
-    State(std::size_t capacity, std::size_t worker_count)
-        : queue_capacity(capacity)
-        , finalizer_reserve(worker_count)
-        , running_enqueued_at(worker_count, Clock::time_point::max()) {}
+    State(std::size_t capacity, std::size_t finalizer_reserve)
+        : queue_capacity(capacity), finalizer_reserve(finalizer_reserve) {}
 
     std::optional<SubmitResult> RejectIfUnavailable(bool over_protocol_limit, Admission admission) {
         if (closed) {
@@ -39,6 +36,7 @@ struct ServiceRequestExecutor::State {
         return std::nullopt;
     }
 
+    using Clock = std::chrono::steady_clock;
     void AccumulateQueueDepth(Clock::time_point now) {
         queue_area_us += static_cast<long double>(queue.size()) *
                          std::chrono::duration<double, std::micro>(now - depth_updated_at).count();
@@ -69,8 +67,6 @@ struct ServiceRequestExecutor::State {
     std::deque<Entry> queue;
     const std::size_t queue_capacity;
     const std::size_t finalizer_reserve;
-    // One timestamp per worker, updated under the existing dequeue and completion locks.
-    std::vector<Clock::time_point> running_enqueued_at;
     bool closed = false;
     std::size_t running = 0;
     std::size_t waiting_workers = 0;
@@ -120,7 +116,7 @@ bool ServiceRequestExecutor::InitWithThreadFactory(std::size_t worker_count,
     workers_.reserve(worker_count);
     for (std::size_t i = 0; i < worker_count; ++i) {
         try {
-            workers_.emplace_back(start_worker([state = state_, i] { WorkerLoop(state, i); }));
+            workers_.emplace_back(start_worker([state = state_] { WorkerLoop(state); }));
         } catch (const std::system_error &error) {
             KVCM_LOG_ERROR("create service request worker failed: %s", error.what());
             CloseAdmission();
@@ -264,20 +260,7 @@ ServiceRequestExecutor::Snapshot ServiceRequestExecutor::TakeMetricsSnapshot() {
     return snapshot;
 }
 
-bool ServiceRequestExecutor::HasRequestsThrough(std::chrono::steady_clock::time_point cutoff) const {
-    if (!state_) {
-        return false;
-    }
-    std::lock_guard lock(state_->mutex);
-    if (!state_->queue.empty() && state_->queue.front().enqueued_at <= cutoff) {
-        return true;
-    }
-    return std::any_of(state_->running_enqueued_at.begin(), state_->running_enqueued_at.end(), [cutoff](auto t) {
-        return t != State::Clock::time_point::max() && t <= cutoff;
-    });
-}
-
-void ServiceRequestExecutor::WorkerLoop(const std::shared_ptr<State> &state, std::size_t worker) {
+void ServiceRequestExecutor::WorkerLoop(const std::shared_ptr<State> &state) {
     for (;;) {
         State::Clock::time_point started_at;
         {
@@ -296,7 +279,6 @@ void ServiceRequestExecutor::WorkerLoop(const std::shared_ptr<State> &state, std
                 state->AccumulateQueueDepth(started_at);
                 entry = std::move(state->queue.front());
                 state->queue.pop_front();
-                state->running_enqueued_at[worker] = entry.enqueued_at;
                 ++state->running;
                 const auto wait_us = static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(started_at - entry.enqueued_at).count());
@@ -317,7 +299,6 @@ void ServiceRequestExecutor::WorkerLoop(const std::shared_ptr<State> &state, std
         {
             std::lock_guard<std::mutex> lock(state->mutex);
             --state->running;
-            state->running_enqueued_at[worker] = State::Clock::time_point::max();
             const auto execution_us = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(State::Clock::now() - started_at).count());
             ++state->execution_time.count;

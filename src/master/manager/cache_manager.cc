@@ -935,12 +935,11 @@ CacheManager::RegisterInstance(RequestContext *request_context,
                                const std::vector<LocationSpecGroup> &location_spec_groups,
                                QueryType default_query_type) {
     SPAN_TRACER(request_context);
-    bool closing = false;
-    auto visit = TrackIdleInstanceRequest(instance_id, &closing);
-    if (closing) {
+    std::shared_lock<std::shared_mutex> lifecycle_guard(metrics_lifecycle_->mut_);
+    // Meta and Admin registration share this path. Check under the same lock as searcher creation.
+    if (!RecordIdleInstanceAccess(instance_id)) {
         return {EC_INSTANCE_NOT_EXIST, {}};
     }
-    std::shared_lock<std::shared_mutex> lifecycle_guard(metrics_lifecycle_->mut_);
     const auto &trace_id = request_context->trace_id();
     auto instance_info = registry_manager_->GetInstanceInfo(request_context, instance_id);
     if (instance_info) {
@@ -2121,13 +2120,8 @@ CacheManager::StartWriteCache(RequestContext *request_context,
         std::move(location_ids),
         std::move(write_location_spec_names),
         std::min(kMaxWriteTimeoutSeconds, write_timeout_seconds),
-        [this,
-         trace_id,
-         instance_id,
-         write_session_id,
-         idle_visit = TrackIdleInstanceRequest(instance_id, nullptr, false)](
+        [this, trace_id, instance_id, write_session_id](
             std::unique_ptr<WriteLocationManager::WriteLocationInfo> write_location_info) {
-            static_cast<void>(idle_visit);
             RequestContext temp_request_context(trace_id + "_timeout_callback");
             BlockMaskOffset succeed_block = 0;
             auto ec = this->FinishWriteCache(
@@ -5325,9 +5319,7 @@ private:
                          requested_type_ = requested_type_,
                          cleanup_backend,
                          cleanup_state,
-                         cleanup_epoch,
-                         idle_visit = manager->TrackIdleInstanceRequest(instance_id_, nullptr, false)] {
-                            static_cast<void>(idle_visit);
+                         cleanup_epoch] {
                             std::shared_lock<std::shared_mutex> cleanup_lease(cleanup_state->mutex);
                             if (!cleanup_state->accepting || cleanup_state->epoch != cleanup_epoch) {
                                 return;
@@ -5383,10 +5375,7 @@ private:
                                           requested_type_ = requested_type_,
                                           event_backend_ = event_backend_,
                                           cleanup_state,
-                                          cleanup_epoch,
-                                          idle_visit =
-                                              manager->TrackIdleInstanceRequest(instance_id_, nullptr, false)] {
-                        static_cast<void>(idle_visit);
+                                          cleanup_epoch] {
                         std::shared_lock<std::shared_mutex> cleanup_lease(cleanup_state->mutex);
                         if (!cleanup_state->accepting || cleanup_state->epoch != cleanup_epoch) {
                             return;
@@ -5785,14 +5774,9 @@ ErrorCode CacheManager::CleanupStaleSnapshotLocations(const ReporterSnapshotKey 
 
 ErrorCode CacheManager::TryCreateMetaSearcher(RequestContext *request_context, const std::string &instance_id) {
     SPAN_TRACER(request_context);
-    std::shared_ptr<void> visit;
-    if (idle_reclaim_supported_) {
-        RememberIdleInstance(registry_manager_->GetInstanceInfo(request_context, instance_id));
-        bool closing = false;
-        visit = TrackIdleInstanceRequest(instance_id, &closing, false);
-        if (closing) {
-            return EC_INSTANCE_NOT_EXIST;
-        }
+    if (idle_reclaim_supported_ &&
+        !RememberIdleInstance(registry_manager_->GetInstanceInfo(request_context, instance_id))) {
+        return EC_INSTANCE_NOT_EXIST;
     }
     const std::string &trace_id = request_context->trace_id();
     const auto check_loc_data_exist = GetCheckLocDataExistFunc(instance_id);

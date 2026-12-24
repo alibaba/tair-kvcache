@@ -340,7 +340,6 @@ protected:
         impl_ = std::make_shared<MetaServiceImpl>(
             cache_manager_, nullptr, std::move(elector), MetaServiceImpl::AccessLogOptions{});
         service_ = std::make_shared<MetaServiceGRpc>(metrics_, impl_, registry_, executor_, metrics_lifecycle_);
-        service_->SetHandler(handler_);
         service_->Init();
         grpc_reporter_ = std::make_shared<LocalMetricsReporter>();
         ASSERT_TRUE(grpc_reporter_->Init(cache_manager_, metrics_, ""));
@@ -538,7 +537,6 @@ protected:
     std::shared_ptr<RegistryManager> registry_;
     std::shared_ptr<CacheManager> cache_manager_;
     std::shared_ptr<MetaServiceImpl> impl_;
-    std::shared_ptr<AsyncMetaHandler> handler_;
     std::unique_ptr<KvMetaServiceGRpc> kv_meta_service_;
     std::shared_ptr<MetaServiceGRpc> service_;
     SyncAdmin admin_;
@@ -547,30 +545,6 @@ protected:
     std::shared_ptr<std::promise<void>> release_worker_;
     int port_ = 0;
 };
-
-TEST_P(MetaServiceGrpcDispatchTest, ForwardedCallsSkipLocalIdleAdmission) {
-    struct Forwarder final : AsyncMetaHandler {
-#define FORWARD(method, request, response)                                                                             \
-    void Handle(const proto::meta::request &, proto::meta::response &out, Deadline, Done done) override {              \
-        out.mutable_header()->set_request_id("forwarded");                                                             \
-        done(grpc::Status::OK);                                                                                        \
-    }
-        KVCM_META_METHODS(FORWARD)
-#undef FORWARD
-    };
-    handler_ = std::make_shared<Forwarder>();
-    ASSERT_NO_FATAL_FAILURE(Start(0, false, 1, nullptr, false));
-    cache_manager_->EnableIdleInstanceReclaim();
-    registry_->has_idle_reclaim_groups_.store(true);
-    auto activity = std::make_shared<CacheManager::IdleInstanceActivity>();
-    activity->observing.store(true);
-    activity->closing = true;
-    cache_manager_->idle_activities_.TryEmplace("uncached-instance", activity);
-    service_->StartAccepting();
-    const auto [status, response] = GetMissingInstance();
-    ASSERT_TRUE(status.ok());
-    EXPECT_EQ("forwarded", response.header().request_id());
-}
 
 TEST_P(MetaServiceGrpcDispatchTest, ReadCallsUseExpectedArenaThroughFinish) {
     ASSERT_NO_FATAL_FAILURE(Start());

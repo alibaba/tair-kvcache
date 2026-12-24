@@ -1,6 +1,6 @@
 # 长期静默空实例自动回收设计
 
-Instance Group 可以设置静默超时。只有 **Leader 在完整静默窗口内没有收到对应 `instance_id` 的访问、元数据确认零 key、没有在途操作** 时，才会回收实例。Leader 收到的有效心跳和带实例 ID 的 `GetClusterInfo` 都会刷新活跃度。静默回收默认关闭（`0`），按组设置正数超时后启用。
+Instance Group 可以设置静默超时。只有 **Leader 业务层在完整静默窗口内没有记录到对应 `instance_id` 的访问、元数据确认零 key、没有活跃迁移和外部 Searcher / Indexer 引用** 时，才会回收实例。Leader 处理的有效心跳和带实例 ID 的 `GetClusterInfo` 都会刷新活跃度。静默回收默认关闭（`0`），按组设置正数超时后启用。
 
 支持单进程内存协调和共享 Redis 注册表的 Redis 主备。策略按组设置，按实例独立计时，仅用于普通 block 缓存实例。
 
@@ -8,7 +8,7 @@ Instance Group 可以设置静默超时。只有 **Leader 在完整静默窗口�
 
 ## 1. 空闲时的实例流量
 
-以下是各推理引擎接入 KVCM 后的行为。表中的空闲指实例已注册、没有推理请求，且已有的缓存读写已排空。Leader 按本机收到的 Meta 请求刷新对应 `instance_id` 的活跃时间。一个部署注册多个 ID 时，各 ID 独立计时。
+以下是各推理引擎接入 KVCM 后的行为。表中的空闲指实例已注册、没有推理请求，且已有的缓存读写已排空。Leader 在业务层处理 Meta 请求时刷新对应 `instance_id` 的活跃时间。一个部署注册多个 ID 时，各 ID 独立计时。
 
 | KVCM 接入方式 | 注册时机 | 空闲时的请求 |
 | --- | --- | --- |
@@ -45,12 +45,12 @@ Admin proto 使用 `Int64Value` 区分缺省和显式 `0`。 [JSON 配置](../..
 
 | 请求 | 计时规则 |
 | --- | --- |
-| Leader 收到的带已注册实例 ID 的 Meta 请求 | HTTP 解析和 gRPC 接收后，在入队前刷新，包括读、写、缓存 miss、实例查询和 `ReportEvent`。业务层失败仍保留这次访问。 |
-| `RegisterInstance` | 新实例注册后初始化。Leader 收到携带已注册 ID 的注册请求时刷新计时。 |
+| 带已注册实例 ID 的 Meta 请求 | Leader 通过服务准入检查后，在业务执行前登记读、写、实例查询和 `ReportEvent` 等访问。缓存 miss 或后续业务失败仍算访问。 |
+| `RegisterInstance` | 新实例注册后初始化。Meta 和 Admin 的重复注册在进入 `CacheManager::RegisterInstance` 时统一刷新计时。 |
 | 带已注册实例 ID 的 `GetClusterInfo` | 仅 Leader 在本地登记。Follower 正常返回发现结果，不参与续期。 |
 | 全局探测和内部维护 | 空 ID 的 `GetClusterInfo`、健康检查、实例列表、GC 和 Reclaimer 只执行各自的操作。 |
 
-HTTP 和 gRPC 共享按实例的准入状态。存在启用组时，业务请求入队前保留当前实例的访问引用，在执行完成、取消或入队失败后释放。全部组关闭时使用[快速路径](#5-实现范围与锁粒度)。计时覆盖可归属到已注册实例的 Meta 请求入口。实例删除和后台任务通过已有的删除保护、运行时对象引用和元数据变更校验参与并发控制。业务请求使用进程内状态记录访问。 [Meta 服务实现](../../src/master/service/meta_service_impl.cc) · [服务端生命周期](../../src/master/service/server.cc)
+HTTP 和 gRPC 共用 `MetaServiceImpl` 的业务入口。请求在工作线程中按 ID 更新进程内的最近访问时间和访问序号，排队期间不续期。回收器通过已有的 Searcher 和 Indexer 引用判断是否还有操作在使用实例。排队和异步任务的边界见[已知限制](#62-known-issues)。 [Meta 服务实现](../../src/master/service/meta_service_impl.cc) · [服务端生命周期](../../src/master/service/server.cc)
 
 ### 3.1 当前 PR 的启用条件
 
@@ -109,12 +109,12 @@ flowchart LR
     G --> E
 ```
 
-1. **取候选。** 捕获实例身份、组配置和活动序号。仍有业务请求、写会话或 EventReport 已调度的元数据收尾时，引用阻止提交。单个回收线程在写屏障前开启探测。写批次在释放分片锁前使当前探测失效，覆盖探测开始前已在途的写入。没有有效探测时，写批次只读取标志。
+1. **取候选。** 捕获实例身份、组配置和活动序号。单个回收线程在写屏障前开启探测。写批次在释放分片锁前使当前探测失效，覆盖探测开始前已在途的写入。没有有效探测时，写批次只读取标志。
 2. **核实元数据。** 在后台完成写屏障和分页探测。请求可继续访问。任何活动或元数据变更使旧候选及其游标失效。这样可以把一次 Redis 前缀扫描摊开，同时缩短封住单个实例准入的时间。
-3. **提交条件删除。** Redis 主备模式下先在实例锁外复核本地 Leader 身份和租约，随后尝试取得生命周期写锁，锁忙就跳过本轮。拿到锁后在按实例的短临界区内复核访问序号和在途引用，再关闭准入，摘除对象并复核运行时代际和探测有效性。遇到仍在途的请求、写会话或后台任务就跳过本轮。释放生命周期锁后进入 Registry，在本进程内校验注册记录和组配置。访问先获得准入时刷新窗口，删除先关闭准入时阻止该代际继续写入。
+3. **提交条件删除。** Redis 主备模式下先在实例锁外复核本地 Leader 身份和租约，随后尝试取得生命周期写锁，锁忙就跳过本轮。拿到锁后在实例锁内复核访问序号。若有新访问，放弃本轮回收。否则关闭实例准入，摘除 Searcher 和 Indexer，确认对象身份和探测结果仍然有效。若还有外部持有者，恢复对象并重新开放准入。释放生命周期锁后再提交注册表。
 4. **持久化并收尾。** 在 Registry 已有临界区内检查实例仍是同一条注册记录且组版本匹配，提交 `kDeleting` 并记录自动回收原因和删除 ID。复用该状态阻止同 ID 并发注册，再复用已有的 searcher/indexer detach、owner drain、元数据 `Retire`、注册表 `CompleteRemoveInstance` 和 metrics 清理。自动回收只退役确认空的实例元数据与运行时对象，物理缓存由现有缓存回收路径处理。 [现有实例删除](../../src/master/manager/cache_manager.cc) · [删除标记和终态](../../src/master/config/registry_manager.cc) · [写会话](../../src/master/manager/write_location_manager.h)
 
-从置为 `closing` 到 Registry 提交期间，需要实例准入的 Meta 请求（含 `RegisterInstance`）可能收到 `INSTANCE_NOT_EXIST`，包括最终放弃删除的情况。这个窗口包含等待 Registry 锁和持久化写入的时间。若本次提交未进入 `pending`，恢复运行时对象后重新开放准入。 [请求准入](../../src/master/service/grpc_service/meta_service_grpc.cc) · [回收提交](../../src/master/manager/cache_manager_idle_reclaim.cc)
+从置为 `closing` 到 Registry 提交期间，需要实例准入的 Meta 请求（含 `RegisterInstance`）可能收到 `INSTANCE_NOT_EXIST`，包括最终放弃删除的情况。这个窗口包含等待 Registry 锁和持久化写入的时间。若本次提交未进入 `pending`，恢复运行时对象后重新开放准入。 [请求准入](../../src/master/service/meta_service_impl.cc) · [回收提交](../../src/master/manager/cache_manager_idle_reclaim.cc)
 
 扫描沿用现有 Leader 生命周期。停止或失锁时先关闭自动删除准入，再等扫描和已接纳的任务退出，最后清理实例对象。 [现有失锁门禁](ha_leader_elector.md#323-失锁与业务门禁) · [元数据退役](../../src/master/meta/meta_indexer.cc)
 
@@ -124,20 +124,18 @@ flowchart LR
 
 升主时，Registry 先校验并恢复完整快照，再由服务端开放请求和回收。快照不完整时升主失败，Meta 和 Admin 的注册入口保持关闭，回收器也不会启动。
 
-同一进程内用运行时对象区分实例代际，重复注册沿用当前代际。删除期间同 ID 注册沿用 pending 门禁，收尾成功后同 ID 注册创建新代际并重新计时。开启期间已跟踪的请求绑定原运行时对象，写会话和后台任务通过在途检查与已有引用排空收敛。组里有 pending 实例时，Admin 暂时拒绝组更新和删除，包括把超时改为 `0`。手工 `RemoveInstance` 沿用原有 Trim 语义。 [组更新门禁](../../src/master/config/registry_manager.cc) · [手工删除](../../src/master/manager/cache_manager.cc)
+同一进程内用运行时对象区分实例代际，重复注册沿用当前代际。删除期间同 ID 注册沿用 pending 门禁，收尾成功后同 ID 注册创建新代际并重新计时。组里有 pending 实例时，Admin 暂时拒绝组更新和删除，包括把超时改为 `0`。手工 `RemoveInstance` 沿用原有 Trim 语义。 [组更新门禁](../../src/master/config/registry_manager.cc) · [手工删除](../../src/master/manager/cache_manager.cc)
 
 注册表沿用原目录格式。正常注册和删除标记阶段的目录值均为实例 ID，自动删除只在实例详情中附加 `idle_removal_id`。退役成功后依次把目录值改为 `<id>:retired`、删除详情、移除目录项。删除 ID 用于识别自动回收和跟踪重试，存储层不校验该 ID。 [注册表收尾](../../src/master/config/registry_manager.cc)
 
 ## 5. 实现范围与锁粒度
 
-- **回收专用改动。** 组级配置、按实例的访问登记、Leader 扫描、判空和条件删除组成核心路径。回收线程及扫描提交的实现集中在 `cache_manager_idle_reclaim.cc`，由 `CacheManager` 接入实例生命周期。HTTP 和 gRPC 在既有请求入口挂接实例状态，沿用现有执行器。已观测的实例才更新活跃时间。Redis 字面前缀处理放到判空路径，普通扫描继续使用原有接口。 [回收实现](../../src/master/manager/cache_manager_idle_reclaim.cc)
-- **复用删除收尾。** 自动回收有独立条件入口，只复用删除标记、对象退役和注册表收尾。写会话、迁移和 EventReport 优先用现有状态或引用确认在途，自动候选遇忙跳过。
+- **回收专用改动。** 组级配置、按实例的访问登记、Leader 扫描、判空和条件删除组成核心路径。回收线程及扫描提交的实现集中在 `cache_manager_idle_reclaim.cc`，由 `CacheManager` 接入实例生命周期。访问登记集中在业务层，传输层和请求执行器沿用原有逻辑。Redis 字面前缀处理放到判空路径，普通扫描继续使用原有接口。 [回收实现](../../src/master/manager/cache_manager_idle_reclaim.cc)
+- **复用删除收尾。** 自动回收有独立条件入口，只复用删除标记、对象退役和注册表收尾。活跃迁移、Searcher 或 Indexer 的外部引用会阻止提交。
 - **按实例短时协调。** 请求从共享表中取得实例状态，然后在实例锁内更新时间或关闭准入。扫描器遇到活跃迁移或仍有引用时跳过。摘除对象和清理 metrics 时短时复用 `metrics_lifecycle_->mut_`。分页扫描、`SyncAll`、退役和重试在这些锁之外执行。注册表的删除标记和收尾复用已有 Registry 写锁。 [手工删除](../../src/master/manager/cache_manager.cc) · [注册表写入](../../src/master/config/registry_manager.cc) · [现有生命周期锁](../../src/master/metrics/metrics_lifecycle.h)
 - **Redis 判空超时。** 拓扑查询、分片扫描和身份复核沿用 2 秒 socket 读写超时。发生超时就放弃本次探测，后续轮次重新检查。停机还可能等待 Redis 建连、连接池、注册表写入和元数据退役。 [Redis 扫描命令](../../src/master/common/redis_client.cc)
 
-**所有组都关闭时的快速路径。** Registry 在创建、更新、删除、恢复和清理组配置时维护一个原子开关。所有组（含内置 `default` 组）的超时均为 `0` 时，HTTP 和 gRPC 入口只读一次开关，跳过回收相关的实例查表、加锁和引用计数。只关闭部分组时，入口仍保留请求引用，回收器仅选取开启组的实例。
-
-**从全关切换到开启。** 回收线程在开始新一轮观察前，检查开启时已经入队或正在执行的请求是否结束。执行器复用已有队列锁和入队时间，记录各 worker 当前处理的请求。只要旧请求还在，回收器就推迟普通候选的观察。之后入队的请求不影响这次检查。写会话和 EventReport 异步清理可能比请求活得更久，始终保留在途引用。共享回收线程仍可接续已提交的删除。 [请求执行器](../../src/master/service/service_request_executor.cc) · [回收入口](../../src/master/manager/cache_manager_idle_reclaim.cc)
+**关闭与重新开启。** 所有组的超时均为 `0` 时，扫描器检查组配置后跳过普通实例枚举，仍接续已提交的删除。支持回收的部署在业务层保留一次按 ID 的内存查表，未处于观察期的实例跳过计时。重新启用时，从扫描器首次看到新配置起等待完整窗口。 [候选枚举](../../src/master/config/registry_manager.cc) · [回收入口](../../src/master/manager/cache_manager_idle_reclaim.cc)
 
 ## 6. 可观测性与验收
 
@@ -147,11 +145,11 @@ flowchart LR
 
 | 场景 | 验收条件 |
 | --- | --- |
-| 配置与启用条件 | 缺省与显式 `0` 均关闭，正数启用，重启后配置仍生效。全关时请求跳过实例表，重新启用时等待旧请求完成并给出完整窗口。文件协调或 Redis 协调搭配本地注册表时保留实例。 |
+| 配置与启用条件 | 缺省与显式 `0` 均关闭，正数启用，重启后配置仍生效。全关时无普通回收候选，重新启用时给出完整窗口。文件协调或 Redis 协调搭配本地注册表时保留实例。 |
 | Redis 主备 | 同一窗口内，持续向 Leader 探测的 ID 保留，仅向 Follower 探测的空实例可回收。主动降级或强杀旧主后，新主为正常服务的实例重新等待完整窗口。检测到失主或租约不足时停止推进删除，保留已持久化的删除意图。 |
 | 访问归属 | 零推理但同 ID 有心跳时保留。心跳业务返回失败仍刷新已注册实例。到达 Leader 的带实例 ID 的 `GetClusterInfo` 参与续期，空 ID 探测只用于集群发现。 |
 | 判空 | 纯 Local、Redis 和双层各验证零 key。内存空但 Redis 有 key、Redis 中间页为空但游标非零、异步写失败等情况不会提前提交。 |
-| 竞争与锁粒度 | 在排队、探测结束和提交前分别注入注册、写入或 `ReportEvent`，验证访问先获得准入时保留，提交先获得准入时旧代际无法再写入。阻塞 A 的扫描、写屏障及引用排空，同时执行 B 的读写，检查 B 能继续完成请求。 |
+| 竞争与锁粒度 | 探测期间的业务访问使候选失效。分别持有 Searcher 或 Indexer，验证回收跳过该实例，释放引用后可重新回收。验证 `closing` 时业务请求被拒绝，其他实例仍可读写。 |
 | 重启与重试 | 注入删除标记结果不明、元数据退役失败和注册表收尾失败。验证进程内重试及重启接续，存活实例重新计时，同 ID 在收尾后可以注册。 |
 | RTP-LLM 灰度 | 用实际镜像按 ID 检查 `ReportEvent`、`GetClusterInfo` 和注册访问，覆盖纯远端缓存和 HBM 与远端缓存同时启用。要保留的在线 ID 在零推理跨过一个超时窗口后仍能续期。停进程并确认 key 清零后，等待自动回收并验证同 ID 重注册。 |
 | Python connector 灰度 | 对比默认配置和启用 Leader 探测时的空闲流量。周期请求稳定到达 Leader 的 ID 跨过一个超时窗口仍可续期。组已启用回收时，采用默认 connector 配置的空实例可以静默到期。回收后检查下一笔缓存请求和推理的表现。 |
@@ -162,14 +160,17 @@ flowchart LR
 
 **升级与回退。** 注册表目录和实例统计沿用主干格式。静默回收没有新增 Lua 依赖，Redis 选主仍使用原有脚本。升级后，注册表中缺少超时字段的组默认关闭，已保存的正数继续生效。此前默认 7 天的试验版本会省略值为 `604800` 的字段。如需沿用 7 天窗口，请在升级后显式设置 `604800`。灰度前请确认[判空命令](#41-判空范围)可用。旧版不会自动接续删除，更新组时也可能丢弃超时字段。回退前等待 pending 删除完成、关闭组策略，再确认没有在途删除。此前若试用过写入 `<id>:serving:…` 或 `<id>:retired:…` 的中间版本，需先核对并恢复兼容的注册表，当前版本不会迁移这些目录项。
 
-**在线的空实例也可能回收。** 组启用回收后，vLLM、SGLang 等进程即使仍在运行，若 Leader 在完整窗口内没有收到对应 ID 的实例请求，且零 key、无在途操作，仍可按同一规则回收。对需要在空闲时保留注册的部署，按 ID 核对 Leader 实际收到的请求间隔，设置超时时给请求耗时和短时失败留出余量。 [访问日志配置](../configuration.md)
+**在线的空实例也可能回收。** 组启用回收后，vLLM、SGLang 等进程即使仍在运行，若 Leader 业务层在完整窗口内没有记录到对应 ID 的访问，仍可能回收符合条件的空实例。对需要在空闲时保留注册的部署，按 ID 核对 Leader 实际收到的请求间隔，设置超时时给请求耗时和短时失败留出余量。 [访问日志配置](../configuration.md)
 
 **回收后恢复流量。** 缓存请求可能返回 `INSTANCE_NOT_EXIST`。此时 `GetClusterInfo` 仍可返回集群信息，恢复注册需要再次调用 `RegisterInstance`。现有 vLLM 默认异步查缓存遇到该状态会重查，可能持续推迟推理调度。SGLang 会把存储操作降级为 miss 或失败。为允许回收在线空实例的部署启用策略前，验证实际 connector 的恢复行为。 [vLLM 异步查询](../../kv_cache_manager/py_connector/vllm/location_query_manager.py) · [SGLang connector](../../kv_cache_manager/py_connector/sglang/connector.py)
 
 ### 6.2 Known Issues
 
-1. **仅向 Follower 探测无法保活。** Follower 收到带实例 ID 的 `GetClusterInfo` 时仍可返回 Leader 地址，但不会刷新静默时间。如果整个窗口内所有探测都落在 Follower，且 Leader 未收到该 ID 的其他访问，零 key、无在途操作的实例仍可能被回收。固定入口或负载均衡的会话保持可能让所有探测长期落到同一个 Follower。延长超时只能降低部分场景下的概率。需要保留在线空实例时，应确认心跳或其他实例请求能稳定到达 Leader。
+1. **仅向 Follower 探测无法保活。** Follower 收到带实例 ID 的 `GetClusterInfo` 时仍可返回 Leader 地址，但不会刷新静默时间。如果整个窗口内所有探测都落在 Follower，且 Leader 业务层没有记录到该 ID 的其他访问，符合条件的空实例仍可能被回收。固定入口或负载均衡的会话保持可能让所有探测长期落到同一个 Follower。延长超时只能降低部分场景下的概率。需要保留在线空实例时，应确认心跳或其他实例请求能稳定到达 Leader。
 2. **Follower 独立提供读服务前需调整回收逻辑。** 当前实例读写由 Leader 处理。若以后允许 Follower 直接响应缓存查询等请求，Leader 将看不到这些访问和仍在执行的请求，可能回收仍在使用的实例。开放此类服务前，应让这些请求参与续期和删除前的在途检查，并验证读请求与回收、切主并发的场景。在此之前，应对提供此类服务的组关闭自动回收。
 3. **切主时无法拦截旧主已发出的操作。** 新主不等待旧主的异步写入排空，`SyncAll()` 只覆盖本进程。注册表和统计 Hash 没有跨进程的任期或代际校验。旧主若在本地检查后停顿或遇到慢 I/O，切主后仍可能写入删除标记、清除同 ID 新实例的注册记录，或覆盖、删除、重建统计信息。迟到的 block 写入可能留下孤儿 key 或混入新实例。主动降级也存在这个窗口。
 
    生产建议采用天级静默窗口，减少普通实例恢复后与旧写入重叠的机会。已持久化的删除会直接接续，延长窗口无法保护这些操作。计划切主前先停止接入，等待在途删除和异步写入完成。异常切主后，确认旧进程和存储请求已排空、注册表和元数据一致，再复用相同 ID。
+
+4. **排队中的请求不续期。** HTTP 或 gRPC 已接收、尚未进入业务层的请求不会阻止回收。若回收先关闭准入，请求执行时可能收到 `INSTANCE_NOT_EXIST`。若同 ID 已重新注册，排队请求可能访问新实例。
+5. **写会话与异步任务不单独保留实例。** 已写入的 `WRITING` 条目仍算 key。若实例已无 key，写会话或排队中的 EventReport 清理任务尚未持有 Searcher 或 Indexer，且静默窗口已满，实例可能先被回收。后续回调按 ID 查找实例时可能找不到原实例。设置超时时应为排队、写会话和异步清理留足时间。

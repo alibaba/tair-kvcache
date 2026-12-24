@@ -1,7 +1,6 @@
 #pragma once
 
 #include <array>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -126,8 +125,6 @@ public:
     void Join();
 
     Snapshot GetSnapshot() const;
-    // Only queued or running callbacks count. Later arrivals never delay the caller.
-    bool HasRequestsThrough(std::chrono::steady_clock::time_point cutoff) const;
     // Atomically samples and resets window statistics. Cumulative counters and
     // the wait histogram are never reset. Call from one metrics coordinator.
     Snapshot TakeMetricsSnapshot();
@@ -135,7 +132,7 @@ public:
 private:
     using ThreadFactory = std::function<std::thread(std::function<void()>)>;
     bool InitWithThreadFactory(std::size_t worker_count, std::size_t queue_capacity, const ThreadFactory &start_worker);
-    static void WorkerLoop(const std::shared_ptr<State> &state, std::size_t worker);
+    static void WorkerLoop(const std::shared_ptr<State> &state);
 
     std::shared_ptr<State> state_;
     std::mutex join_mutex_;

@@ -299,12 +299,12 @@ public:
         idle_leader_ready_ = std::move(leader_ready);
         idle_reclaim_supported_ = true;
     }
-    void StartIdleInstanceReclaim(std::function<bool(std::chrono::steady_clock::time_point)> has_older_work = {});
+    void StartIdleInstanceReclaim();
     void AllowIdleInstanceReclaim() noexcept { idle_reclaim_running_.store(idle_reclaim_supported_); }
     void RequestStopIdleInstanceReclaim() noexcept { idle_reclaim_running_.store(false); }
     void JoinIdleInstanceReclaim();
-    std::shared_ptr<void>
-    TrackIdleInstanceRequest(const std::string &instance_id, bool *closing, bool record_activity = true);
+    // Returns false only for a closing instance. Discovery can still report the leader.
+    bool RecordIdleInstanceAccess(const std::string &instance_id, bool allow_closing = false);
     void RequestStopCacheGarbageCollector();
     void JoinCacheGarbageCollector();
 
@@ -349,8 +349,6 @@ private:
         bool acquired_ = false;
     };
 
-    // Only the table and admitted requests may hold long-lived strong references.
-    // Extra owners look like in-flight requests and prevent reclamation.
     struct IdleInstanceActivity {
         std::mutex mutex;
         InstanceInfoConstPtr instance;
@@ -371,7 +369,7 @@ private:
         std::string cursor = "0";
     };
 
-    void RememberIdleInstance(const InstanceInfoConstPtr &instance);
+    bool RememberIdleInstance(const InstanceInfoConstPtr &instance);
     std::optional<IdleInstanceProbe> StartIdleInstanceProbe(RequestContext *request_context,
                                                             const InstanceInfoConstPtr &instance,
                                                             const std::shared_ptr<const InstanceGroup> &group);
@@ -382,8 +380,6 @@ private:
                                    const IdleInstanceProbe &probe,
                                    std::shared_ptr<MetaIndexer> expected_indexer);
     std::function<bool()> idle_leader_ready_;
-    std::function<bool(std::chrono::steady_clock::time_point)> idle_has_older_work_;
-    std::chrono::steady_clock::time_point idle_drained_through_{};
     bool idle_reclaim_supported_ = false;
     std::atomic<bool> idle_reclaim_running_{false};
     std::shared_ptr<LoopThread> idle_reclaim_worker_;

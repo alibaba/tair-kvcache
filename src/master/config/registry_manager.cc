@@ -308,7 +308,6 @@ ErrorCode RegistryManager::CreateInstanceGroup(RequestContext *request_context,
     auto ec = UpsertRegistryField(kRegistryGroupKey, instance_group_name, &instance_group);
     RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, ec, "upsert instance group failed");
     instance_group_configs_[instance_group_name] = std::make_shared<InstanceGroup>(instance_group);
-    RefreshIdleReclaimGroupsUnsafe();
     PREFIX_LOG_G(INFO, "create instance group OK");
     return EC_OK;
 }
@@ -354,7 +353,6 @@ ErrorCode RegistryManager::UpdateInstanceGroup(RequestContext *request_context,
     auto ec = UpsertRegistryField(kRegistryGroupKey, instance_group_name, updated.get());
     RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, ec, "upsert instance group failed");
     iter->second = std::move(updated);
-    RefreshIdleReclaimGroupsUnsafe();
     PREFIX_LOG_G(INFO, "update instance group OK");
     return EC_OK;
 }
@@ -380,7 +378,6 @@ ErrorCode RegistryManager::RemoveInstanceGroup(RequestContext *request_context,
     auto ec = DeleteRegistryField(kRegistryGroupKey, instance_group_name);
     RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, ec, "delete instance group failed");
     instance_group_configs_.erase(iter);
-    RefreshIdleReclaimGroupsUnsafe();
     PREFIX_LOG_G(INFO, "remove instance group OK");
     return EC_OK;
 }
@@ -523,24 +520,14 @@ ErrorCode RegistryManager::BeginIdleInstanceRemoval(const std::shared_ptr<const 
     return BeginRemoveInstanceUnsafe(id, removal_id);
 }
 
-void RegistryManager::RefreshIdleReclaimGroupsUnsafe() {
-    const bool enabled = std::any_of(instance_group_configs_.begin(), instance_group_configs_.end(), [](const auto &g) {
-        return g.second->empty_instance_idle_timeout_seconds() > 0;
-    });
-    if (enabled != HasIdleReclaimGroups()) {
-        has_idle_reclaim_groups_.store(enabled, std::memory_order_relaxed);
-        idle_reclaim_enabled_at_ = enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    }
-}
-
-std::vector<RegistryManager::IdleReclaimCandidate>
-RegistryManager::ListIdleReclaimCandidates(std::chrono::steady_clock::time_point &enabled_at) const {
-    if (!HasIdleReclaimGroups()) {
-        enabled_at = {};
+std::vector<RegistryManager::IdleReclaimCandidate> RegistryManager::ListIdleReclaimCandidates() const {
+    std::shared_lock lock(mutex_);
+    // The default configuration should not walk every instance on each tick.
+    if (std::none_of(instance_group_configs_.begin(), instance_group_configs_.end(), [](const auto &entry) {
+            return entry.second->empty_instance_idle_timeout_seconds() > 0;
+        })) {
         return {};
     }
-    std::shared_lock lock(mutex_);
-    enabled_at = idle_reclaim_enabled_at_;
     std::vector<IdleReclaimCandidate> candidates;
     for (const auto &[id, instance] : instance_infos_) {
         const auto group = instance_group_configs_.find(instance->instance_group_name());
@@ -825,7 +812,6 @@ ErrorCode RegistryManager::Restore(const RegistryStorageBackend::Snapshot &snaps
     data_storage_manager_->RestoreStorages(configs);
     accounts_.swap(users);
     instance_group_configs_.swap(group_configs);
-    RefreshIdleReclaimGroupsUnsafe();
     instance_infos_.swap(instances);
     removing_instance_infos_.swap(removing);
     return EC_OK;
@@ -944,7 +930,6 @@ ErrorCode RegistryManager::DoCleanup() {
     }
     // clear config and infos
     instance_group_configs_.clear();
-    RefreshIdleReclaimGroupsUnsafe();
     instance_infos_.clear();
     removing_instance_infos_.clear();
     accounts_.clear();

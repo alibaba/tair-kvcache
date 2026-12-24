@@ -93,27 +93,6 @@ TEST(ServiceRequestExecutorTest, FinalizerReserveIsBoundedEvenAfterSuccessfulPre
     executor.Drain();
 }
 
-TEST(ServiceRequestExecutorTest, CutoffCoversQueuedAndRunningWorkButNotLaterArrivals) {
-    Gate first, second, later;
-    Executor executor;
-    ASSERT_TRUE(executor.Init(1));
-    ASSERT_EQ(Result::kAccepted, executor.TrySubmit(MakeTask([&](Token) { first.Enter(); })));
-    ASSERT_TRUE(first.WaitForArrivals(1));
-    ASSERT_EQ(Result::kAccepted, executor.TrySubmit(MakeTask([&](Token) { second.Enter(); })));
-    const auto cutoff = std::chrono::steady_clock::now();
-    EXPECT_TRUE(executor.HasRequestsThrough(cutoff));
-    first.Open();
-    ASSERT_TRUE(second.WaitForArrivals(1));
-    EXPECT_TRUE(executor.HasRequestsThrough(cutoff));
-    ASSERT_EQ(Result::kAccepted, executor.TrySubmit(MakeTask([&](Token) { later.Enter(); })));
-    second.Open();
-    ASSERT_TRUE(later.WaitForArrivals(1));
-    EXPECT_FALSE(executor.HasRequestsThrough(cutoff));
-    later.Open();
-    executor.Drain();
-    EXPECT_FALSE(executor.HasRequestsThrough(std::chrono::steady_clock::now()));
-}
-
 TEST(ServiceRequestExecutorTest, QueueWaitEndsWhenWorkerClaimsTask) {
     Gate gate;
     Executor executor;

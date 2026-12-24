@@ -1139,7 +1139,7 @@ TEST_F(CacheManagerTest, IdleReclaimChecksLeadershipBetweenRemovalStages) {
         return stop == LoseLeaseBefore::Never;
     });
     cache_manager_->AllowIdleInstanceReclaim();
-    cache_manager_->RememberIdleInstance(instance);
+    ASSERT_TRUE(cache_manager_->RememberIdleInstance(instance));
     cache_manager_->RunIdleInstanceReclaim();
     {
         std::shared_ptr<CacheManager::IdleInstanceActivity> activity;
@@ -1151,9 +1151,9 @@ TEST_F(CacheManagerTest, IdleReclaimChecksLeadershipBetweenRemovalStages) {
     cache_manager_->RunIdleInstanceReclaim();
     ASSERT_EQ(instance, registry_manager_->GetInstanceInfo(request_context_.get(), id));
     EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo(id));
-    bool closing = false;
-    EXPECT_NE(nullptr, cache_manager_->TrackIdleInstanceRequest(id, &closing, /*record_activity=*/false));
-    EXPECT_FALSE(closing);
+    std::shared_ptr<CacheManager::IdleInstanceActivity> activity;
+    ASSERT_TRUE(cache_manager_->idle_activities_.Get(id, activity));
+    EXPECT_FALSE(activity->closing);
 
     stop = LoseLeaseBefore::Retire;
     cache_manager_->RunIdleInstanceReclaim();
@@ -1162,8 +1162,8 @@ TEST_F(CacheManagerTest, IdleReclaimChecksLeadershipBetweenRemovalStages) {
     EXPECT_FALSE(pending->idle_removal_id().empty());
     EXPECT_EQ(indexer.lock(), cache_manager_->meta_indexer_manager_->GetMetaIndexer(id));
     EXPECT_FALSE(indexer.expired());
-    EXPECT_EQ(nullptr, cache_manager_->TrackIdleInstanceRequest(id, &closing));
-    EXPECT_TRUE(closing);
+    EXPECT_FALSE(cache_manager_->RecordIdleInstanceAccess(id));
+    EXPECT_TRUE(activity->closing);
 
     stop = LoseLeaseBefore::Complete;
     cache_manager_->RunIdleInstanceReclaim();
@@ -1177,7 +1177,7 @@ TEST_F(CacheManagerTest, IdleReclaimChecksLeadershipBetweenRemovalStages) {
     EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo(id));
 }
 
-TEST_F(CacheManagerTest, IdleInstanceRemovalWaitsForRequestAndAllowsRegistrationAfterCompletion) {
+TEST_F(CacheManagerTest, IdleInstanceRemovalWaitsForSearcherAndIndexerOwnersAndAllowsReregistration) {
     const std::string id = "test_instance";
     auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), id);
     ASSERT_NE(nullptr, instance);
@@ -1195,32 +1195,33 @@ TEST_F(CacheManagerTest, IdleInstanceRemovalWaitsForRequestAndAllowsRegistration
     ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), enabled, group->version()));
     cache_manager_->RunIdleInstanceReclaim();
 
-    bool closing = false;
-    auto request = cache_manager_->TrackIdleInstanceRequest(id, &closing);
-    ASSERT_NE(nullptr, request);
-    ASSERT_FALSE(closing);
-    {
-        std::shared_ptr<CacheManager::IdleInstanceActivity> activity;
-        ASSERT_TRUE(cache_manager_->idle_activities_.Get(id, activity));
-        std::lock_guard lock(activity->mutex);
-        activity->last_access -= std::chrono::seconds(2);
-    }
-    cache_manager_->RunIdleInstanceReclaim();
-    EXPECT_EQ(instance, registry_manager_->GetInstanceInfo(request_context_.get(), id));
+    std::shared_ptr<CacheManager::IdleInstanceActivity> activity;
+    ASSERT_TRUE(cache_manager_->idle_activities_.Get(id, activity));
+    activity->last_access -= std::chrono::seconds(2);
 
-    request.reset();
+    // The activity record is not a request lease. Only actual searcher/indexer owners block removal.
+    auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher(id);
+    ASSERT_NE(nullptr, searcher);
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_EQ(searcher, cache_manager_->meta_searcher_manager_->GetMetaSearcher(id));
+    EXPECT_FALSE(activity->closing);
+    searcher.reset();
+
+    auto indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer(id);
+    ASSERT_NE(nullptr, indexer);
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_EQ(indexer, cache_manager_->meta_indexer_manager_->GetMetaIndexer(id));
+    EXPECT_FALSE(activity->closing);
+    indexer.reset();
     EXPECT_EQ(nullptr, metrics_registry_->GetMetricsData("idle_instance_reclaim.result_count"));
     {
         std::shared_lock lock(cache_manager_->metrics_lifecycle_->mut_);
         auto scan = std::async(std::launch::async, [&] { cache_manager_->RunIdleInstanceReclaim(); });
         const auto status = scan.wait_for(std::chrono::seconds(2));
-        bool rejected = false;
-        auto visit = cache_manager_->TrackIdleInstanceRequest(id, &rejected, /*record_activity=*/false);
         lock.unlock();
         scan.get();
         EXPECT_EQ(std::future_status::ready, status);
-        EXPECT_FALSE(rejected);
-        EXPECT_NE(nullptr, visit);
+        EXPECT_FALSE(activity->closing);
         ASSERT_EQ(instance, registry_manager_->GetInstanceInfo(request_context_.get(), id));
     }
     cache_manager_->RunIdleInstanceReclaim();
@@ -1246,9 +1247,8 @@ TEST_F(CacheManagerTest, IdleInstanceRemovalWaitsForRequestAndAllowsRegistration
     EXPECT_NE(instance, registered_again);
 }
 
-TEST_F(CacheManagerTest, IdleReclaimSkipsAdmissionWhenAllGroupsOffAndWaitsForOlderRequestsOnEnable) {
+TEST_F(CacheManagerTest, IdleReclaimRestartsObservationWhenGroupIsReenabled) {
     const std::string id = "test_instance";
-    ASSERT_FALSE(registry_manager_->HasIdleReclaimGroups());
     auto group = *registry_manager_->GetInstanceGroupConfig("default");
     const auto set_timeout = [&](int64_t seconds) {
         const auto version = group.version();
@@ -1259,31 +1259,26 @@ TEST_F(CacheManagerTest, IdleReclaimSkipsAdmissionWhenAllGroupsOffAndWaitsForOld
     cache_manager_->EnableIdleInstanceReclaim();
     cache_manager_->AllowIdleInstanceReclaim();
     ASSERT_EQ(EC_OK, cache_manager_->DoRecoverOnce());
-    bool backlog = false;
-    int checks = 0;
-    cache_manager_->idle_has_older_work_ = [&](auto) {
-        ++checks;
-        return backlog;
-    };
+    std::shared_ptr<CacheManager::IdleInstanceActivity> activity;
+    ASSERT_TRUE(cache_manager_->idle_activities_.Get(id, activity));
     for (int i = 0; i < 2; ++i) {
         set_timeout(0);
-        ASSERT_FALSE(registry_manager_->HasIdleReclaimGroups());
-        bool closing = false;
-        EXPECT_EQ(nullptr, cache_manager_->TrackIdleInstanceRequest(id, &closing));
-        EXPECT_FALSE(closing);
-        auto session = cache_manager_->TrackIdleInstanceRequest(id, nullptr, false);
-        ASSERT_NE(nullptr, session);
-        set_timeout(1);
-        backlog = true;
         cache_manager_->RunIdleInstanceReclaim();
-        auto activity = std::static_pointer_cast<CacheManager::IdleInstanceActivity>(session);
-        EXPECT_NE(registry_manager_->GetInstanceGroupConfig("default"), activity->group.lock());
-        backlog = false;
+        const auto revision = activity->revision;
+        ASSERT_TRUE(cache_manager_->RecordIdleInstanceAccess(id));
+        EXPECT_FALSE(activity->observing.load());
+        EXPECT_EQ(revision, activity->revision);
+
+        activity->last_access -= std::chrono::seconds(120);
+        set_timeout(60);
+        const auto enabled_at = std::chrono::steady_clock::now();
         cache_manager_->RunIdleInstanceReclaim();
+        EXPECT_TRUE(activity->observing.load());
+        EXPECT_GE(activity->last_access, enabled_at);
         EXPECT_EQ(registry_manager_->GetInstanceGroupConfig("default"), activity->group.lock());
-        EXPECT_NE(nullptr, cache_manager_->TrackIdleInstanceRequest(id, &closing));
-        cache_manager_->RunIdleInstanceReclaim();
-        EXPECT_EQ(2 * (i + 1), checks);
+        ASSERT_TRUE(cache_manager_->RecordIdleInstanceAccess(id));
+        EXPECT_EQ(revision + 1, activity->revision);
+        EXPECT_NE(nullptr, registry_manager_->GetInstanceInfo(request_context_.get(), id));
     }
 }
 
@@ -1393,7 +1388,7 @@ TEST_F(CacheManagerTest, IdleInstanceRemovalDiscardsPagedProbeAfterMetadataWrite
     cache_manager_->RunIdleInstanceReclaim();
     ASSERT_TRUE(cache_manager_->idle_probe_);
     const auto before_disable = backend_ptr->pages_read;
-    // Keep request tracking active for another group while disabling this one.
+    // Changing one group must invalidate its probe even if another group remains enabled.
     auto other = enabled;
     other.set_name("other_enabled_group");
     ASSERT_EQ(EC_OK, registry_manager_->CreateInstanceGroup(request_context_.get(), other));
@@ -1405,10 +1400,10 @@ TEST_F(CacheManagerTest, IdleInstanceRemovalDiscardsPagedProbeAfterMetadataWrite
     EXPECT_FALSE(cache_manager_->idle_probe_);
     EXPECT_EQ(before_disable, backend_ptr->pages_read);
     EXPECT_FALSE(retained->IsIdleReclaimProbeValid());
-    ASSERT_TRUE(registry_manager_->HasIdleReclaimGroups());
-    auto visit = cache_manager_->TrackIdleInstanceRequest(id, nullptr);
-    ASSERT_NE(nullptr, visit);
-    EXPECT_FALSE(std::static_pointer_cast<CacheManager::IdleInstanceActivity>(visit)->observing.load());
+    ASSERT_TRUE(cache_manager_->RecordIdleInstanceAccess(id));
+    std::shared_ptr<CacheManager::IdleInstanceActivity> activity;
+    ASSERT_TRUE(cache_manager_->idle_activities_.Get(id, activity));
+    EXPECT_FALSE(activity->observing.load());
 }
 
 TEST_F(CacheManagerTest, PendingIdleRemovalBacksOffBeforeRescanButNotRegistryCompletion) {

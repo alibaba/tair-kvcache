@@ -1,7 +1,6 @@
 #pragma once
 
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -87,9 +86,7 @@ public:
                                        const std::shared_ptr<const InstanceGroup> &expected_group,
                                        const std::string &removal_id);
     using IdleReclaimCandidate = std::pair<std::shared_ptr<const InstanceInfo>, std::shared_ptr<const InstanceGroup>>;
-    bool HasIdleReclaimGroups() const noexcept { return has_idle_reclaim_groups_.load(std::memory_order_relaxed); }
-    std::vector<IdleReclaimCandidate>
-    ListIdleReclaimCandidates(std::chrono::steady_clock::time_point &enabled_at) const;
+    std::vector<IdleReclaimCandidate> ListIdleReclaimCandidates() const;
     ErrorCode CompleteRemoveInstance(const std::string &instance_id);
     bool IsInstanceRemovalRetired(const std::string &instance_id) const;
     std::shared_ptr<const InstanceInfo> GetRemovingInstanceInfo(const std::string &instance_id) const;
@@ -126,7 +123,6 @@ private:
     ErrorCode UpdateStorageAvailableStatus(const std::string &global_unique_name, bool is_available);
     ErrorCode Restore(const RegistryStorageBackend::Snapshot &snapshot);
     ErrorCode BeginRemoveInstanceUnsafe(const std::string &instance_id, const std::string &idle_removal_id);
-    void RefreshIdleReclaimGroupsUnsafe();
     bool HasRemovingInstanceInGroupUnsafe(const std::string &instance_group_name) const;
 
 private:
@@ -146,10 +142,6 @@ private:
     std::shared_ptr<DataStorageManager> data_storage_manager_;
     // 需要清理 - 在DoCleanup()中clear()
     std::unordered_map<std::string, std::shared_ptr<InstanceGroup>> instance_group_configs_;
-    // 需要清理 - 在组配置写锁内更新，随 instance_group_configs_ 一起重置。
-    std::atomic<bool> has_idle_reclaim_groups_{false};
-    // 需要清理 - 从全关切换到开启时的请求队列检查时间，受 mutex_ 保护。
-    std::chrono::steady_clock::time_point idle_reclaim_enabled_at_{};
     // 需要清理 - 在DoCleanup()中clear()
     std::unordered_map<std::string, std::shared_ptr<InstanceInfo>> instance_infos_;
     struct RemovingInstanceEntry {
