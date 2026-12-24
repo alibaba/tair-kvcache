@@ -6,7 +6,9 @@ defaulting)."""
 
 from typing import Any, Dict, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+from kv_cache_manager.py_connector.common.tp_coordinator import resolve_query_port
 
 
 class TairKvCacheConnectorExtraConfig(BaseModel):
@@ -74,7 +76,8 @@ class TairKvCacheConnectorExtraConfig(BaseModel):
     # For managers that validate group counts before deriving keys from tokens.
     hybrid_explicit_block_keys: bool = False
     # How long a cached GetCacheLocation answer may be served, measured
-    # from RPC start; an older hit is a miss and re-fetched. Keep this
+    # from RPC start. Async queries retry expired hits up to three times
+    # per key. Expired inline responses fall back immediately. Keep this
     # plus one scheduling step plus the load transfer duration under the
     # manager's delay_before_delete_ms -- the reclaimer may delete the
     # pointed-to blocks that late.
@@ -97,3 +100,8 @@ class TairKvCacheConnectorExtraConfig(BaseModel):
     force_hybrid_support: bool = False
 
     model_config = {"extra": "forbid"}
+
+    @model_validator(mode="after")
+    def validate_coordinator_ports(self) -> "TairKvCacheConnectorExtraConfig":
+        resolve_query_port(self.coordinator_base_port, self.coordinator_query_port)
+        return self

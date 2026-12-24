@@ -38,6 +38,7 @@ from kv_cache_manager.py_connector.test.vllm_stubs import (
     make_connector,
     make_connector_scheduler,
 )
+from kv_cache_manager.py_connector.vllm.config import TairKvCacheConnectorExtraConfig
 from kv_cache_manager.py_connector.vllm.connector_scheduler import RequestLedger
 from kv_cache_manager.py_connector.vllm.data_transfer import (
     DataTransferManager,
@@ -134,6 +135,7 @@ def fake_scheduler_output(
         scheduled_new_reqs=list(new_reqs),
         scheduled_cached_reqs=cached,
         num_scheduled_tokens=dict(num_scheduled or {}),
+        total_num_scheduled_tokens=sum((num_scheduled or {}).values()),
     )
     if block_state is not None:
         out.kv_connector_block_state = block_state
@@ -1098,6 +1100,23 @@ class TestSkippedGroupIndexing(unittest.TestCase):
         self.assertFalse(kwargs["report_failures"])
 
 
+class TestCoordinatorPorts(unittest.TestCase):
+    def test_query_port_must_be_distinct_and_in_range(self):
+        config = dict(
+            manager_uri="http://localhost", instance_group="g", instance_id="i"
+        )
+        for port, query in [(65535, None), (5000, 5000)]:
+            with self.subTest(port=port, query=query), self.assertRaises(ValueError):
+                TairKvCacheConnectorExtraConfig.model_validate(
+                    dict(
+                        config, coordinator_base_port=port, coordinator_query_port=query
+                    )
+                )
+        TairKvCacheConnectorExtraConfig.model_validate(
+            dict(config, coordinator_base_port=65535, coordinator_query_port=65534)
+        )
+
+
 class TestWorkerLoadLifetime(unittest.TestCase):
     def setUp(self):
         self.worker = make_connector()
@@ -1179,6 +1198,55 @@ class TestWorkerLoadLifetime(unittest.TestCase):
         self.server.drain_finished_tasks.return_value = [], []
         self.assertEqual(self.worker.get_finished({"r"}, followup), (set(), set()))
         self.server.publish_finished_saving.assert_called_with({"r"})
+
+    def test_no_forward_submits_once_and_releases_pin_after_completion(self):
+        scheduler = make_scheduler_connector()
+        scheduler.bind_kv_cache_manager(MagicMock())
+        scheduler._pinned_saves[3] = [7]
+        scheduler._tracked["saved"] = RequestLedger(
+            MagicMock(),
+            [[7]],
+            0,
+            scheduled_saving_count=1,
+            need_report_after_saving_finished=True,
+        )
+        scheduler._waiting_to_save_requests.append(
+            SaveRequest("saved", make_locations(1), [0], "s", pin_id=3)
+        )
+        meta = scheduler.build_connector_meta(fake_scheduler_output())
+        self.worker._device_mod = MagicMock()
+        self.worker._data_transfer = MagicMock()
+        self.worker._plan_group_transfers = MagicMock(return_value=None)
+        self.server.drain_finished_tasks.return_value = [], []
+        shell = TairKvCacheConnector.__new__(TairKvCacheConnector)
+        shell.connector_worker = self.worker
+        shell._connector_metadata = meta
+        with patch.object(KVConnectorBase_V1, "get_transfer_results", create=True):
+            self.assertEqual(shell.get_finished({"saved"}), (set(), set()))
+            self.worker._data_transfer.create_save_done_callback.assert_called_once_with(
+                "saved", 0, "s", 1
+            )
+            # Invalid plans must settle as a failed write, without leaking a pin.
+            self.worker._data_transfer.create_save_done_callback.return_value.assert_called_once()
+            self.assertIsNone(shell.build_connector_worker_meta())
+            shell.wait_for_save()
+            self.worker._data_transfer.create_save_done_callback.assert_called_once()
+            self.server.drain_finished_tasks.return_value = (
+                [RunningId("s", "saved")],
+                [],
+            )
+            shell._connector_metadata = scheduler.build_connector_meta(
+                fake_scheduler_output()
+            )
+            self.assertEqual(shell.get_finished(set()), ({"saved"}, set()))
+        pins = shell.build_connector_worker_meta()
+        self.assertEqual(pins, SavePinCompletions({3}))
+        scheduler.update_connector_output(
+            SimpleNamespace(kv_connector_worker_meta=pins)
+        )
+        self.assertFalse(scheduler._pinned_saves)
+        self.assertFalse(self.worker._pending_saves)
+        self.assertIsNone(shell.build_connector_worker_meta())
 
     def test_deferred_save_is_counted_before_draft_finalizes_it(self):
         self.meta.add_save_request(SaveRequest("another", [], [], "s1"))
@@ -1273,6 +1341,47 @@ class TestWorkerLoadLifetime(unittest.TestCase):
         self.assertEqual(shell.get_block_ids_with_load_errors(), set())
         self.assertEqual(shell.build_connector_worker_meta(), SavePinCompletions({3}))
         self.assertIsNone(shell.build_connector_worker_meta())
+
+    def test_nullable_failure_set_preserves_receive_and_failure(self):
+        shell = TairKvCacheConnector.__new__(TairKvCacheConnector)
+        shell.connector_worker = self.worker
+        shell._connector_metadata = self.meta
+        self.server.drain_finished_tasks.return_value = (
+            [],
+            [LoadCompletion(LoadId("r", 8), [], load_failed=True)],
+        )
+
+        def base_envelope(connector, finished):
+            sending, receiving = connector.get_finished(finished)
+            return SimpleNamespace(
+                finished_sending=sending,
+                finished_recving=receiving,
+                failed_recving=None,
+            )
+
+        with patch.object(
+            KVConnectorBase_V1, "get_transfer_results", base_envelope, create=True
+        ):
+            result = shell.get_transfer_results(set())
+            self.assertEqual(result.finished_recving, {"r"})
+            self.assertEqual(result.failed_recving, {"r"})
+            self.server.drain_finished_tasks.return_value = [], []
+            self.assertFalse(shell.get_transfer_results(set()).failed_recving)
+
+    def test_engine_abort_without_finish_instruction_clears_after_barrier(self):
+        self.server.drain_finished_tasks.return_value = [], []
+        self.assertEqual(self.worker.get_finished({"r"}, self.meta), (set(), set()))
+        self.server.drain_finished_tasks.return_value = (
+            [],
+            [LoadCompletion(LoadId("r", 8), [31], load_failed=True)],
+        )
+        self.assertEqual(self.worker.get_finished(set(), self.meta), (set(), {"r"}))
+        self.assertFalse(self.worker._aborted_loads)
+        self.assertFalse(self.worker.get_failed_receives())
+        self.assertFalse(self.worker.get_block_ids_with_load_errors())
+        self.meta.add_finish_request(FinishRequest("r", True))
+        self.server.drain_finished_tasks.return_value = [], []
+        self.assertEqual(self.worker.get_finished(set(), self.meta), (set(), set()))
 
     def test_abort_waits_for_load_and_save_then_releases_once(self):
         server = self.server

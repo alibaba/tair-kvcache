@@ -3,6 +3,7 @@
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 import zmq
 import socket as socket_module
@@ -370,6 +371,17 @@ class TestLoadFailureAggregation(unittest.TestCase):
 
     def _poll_failed(self):
         return set(self._poll_load().failed_block_idxs)
+
+    def test_query_failure_preserves_both_listeners(self):
+        self.server.publish_finished_saving({"saved"})
+        with patch.object(
+            self.server, "_query_reply", side_effect=ValueError("bad query")
+        ):
+            self.assertIsNone(self.client.finished_saves(1, {"saved"}))
+        self.assertEqual(self.client.finished_saves(1, {"saved"}), {"saved"})
+        self._send(0, [3])
+        self._send(1, [])
+        self.assertEqual(self._poll_failed(), {3})
 
     def test_failures_survive_later_success_event(self):
         # rank 0 fails blocks 3 and 5, then rank 1's all-success event

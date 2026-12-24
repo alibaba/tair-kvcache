@@ -16,9 +16,10 @@ _LOAD_HISTORY_SIZE = 8192
 _QUERY_SAVES = b"saves:"
 _ACK_SAVES = b"ack-saves:"
 _UNSUPPORTED = b"?"
+_RETRY = b"retry"
 
 
-def _query_port(event_port: int, query_port: Optional[int]) -> int:
+def resolve_query_port(event_port: int, query_port: Optional[int]) -> int:
     port = event_port + 1 if query_port is None else query_port
     if not (1 <= event_port <= 65535 and 1 <= port <= 65535 and port != event_port):
         raise ValueError("coordinator event and query ports must be distinct TCP ports")
@@ -161,7 +162,7 @@ class TpCoordinatorServer:
     ) -> None:
         self._host_ip = host_ip
         self._base_port = base_port
-        self._query_port = _query_port(base_port, query_port)
+        self._query_port = resolve_query_port(base_port, query_port)
         self._tp_world_size = tp_world_size
 
         self._finished_loading: List[LoadCompletion] = []
@@ -252,7 +253,15 @@ class TpCoordinatorServer:
     def _serve_queries(self, query: zmq.Socket) -> None:
         while not self._closed.is_set():
             if query.poll(100):
-                query.send(self._query_reply(query.recv()))
+                command = query.recv()
+                try:
+                    reply = self._query_reply(command)
+                except Exception:
+                    # REP owes a reply even when one handler fails. Keep both
+                    # listeners alive and let the peer retry without retiring IDs.
+                    logger.exception("TP coordinator could not handle query")
+                    reply = _RETRY
+                query.send(reply)
 
     def _receive_events(self, socket: zmq.Socket) -> None:
         running_load: Dict[LoadId, LoadContext] = {}
@@ -361,7 +370,7 @@ class TpCoordinatorClient:
     ) -> None:
         self._host_ip = host_ip
         self._port = port
-        self._query_port = _query_port(port, query_port)
+        self._query_port = resolve_query_port(port, query_port)
         self._lock = threading.Lock()
         self._query_lock = threading.Lock()
         self._query_socket: Optional[zmq.Socket] = None
@@ -389,7 +398,8 @@ class TpCoordinatorClient:
             socket.setsockopt(zmq.RCVTIMEO, timeout_ms)
             try:
                 socket.send(command)
-                return socket.recv()
+                reply = socket.recv()
+                return None if reply == _RETRY else reply
             except zmq.Again:
                 # A timed-out REQ socket still owes a reply.
                 socket.close()

@@ -418,7 +418,11 @@ class TairKvCacheConnector(KVConnectorBase_V1, SupportsHMA):
         get_results = getattr(super(), "get_transfer_results")
         results = get_results(finished_req_ids)
         assert self.connector_worker is not None
-        results.failed_recving.update(self.connector_worker.get_failed_receives())
+        failed = self.connector_worker.get_failed_receives()
+        if results.failed_recving is None:
+            results.failed_recving = failed
+        else:
+            results.failed_recving.update(failed)
         return results
 
     def build_connector_worker_meta(self) -> Optional[SavePinCompletions]:

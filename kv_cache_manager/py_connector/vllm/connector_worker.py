@@ -784,10 +784,10 @@ class ConnectorWorker:
         finish_write_cache). The scheduler's FinishRequest -- sent when its
         own ledger says the request is settled -- either reports immediately
         or defers until the last session lands."""
-        # Legacy no-forward steps omit wait_for_save. Newer runners may call
-        # get_finished before the draft forward and submit saves in finalize_step.
+        # A no-forward step can carry a save from a previous step but skip
+        # wait_for_save. Only a real forward may defer staging until draft ends.
         self._account_saves(meta)
-        if submit_saves:
+        if submit_saves or meta.no_forward:
             self.wait_for_save(meta)
         finish_ids = {finish_req.req_id for finish_req in meta.to_finish_requests}
         if self._tp_rank != 0:
@@ -839,7 +839,13 @@ class ConnectorWorker:
         receive_owned = {
             req_id for req_id in retired if self._finish_pending.pop(req_id)
         }
-        aborted = retired & self._aborted_loads
+        # An engine abort can arrive without a FinishRequest. It still owns
+        # one receive completion after the load and any saves have settled.
+        aborted = (
+            self._aborted_loads
+            - self._active_load_epochs.keys()
+            - self._pending_saves.keys()
+        )
         self._aborted_loads.difference_update(aborted)
         self._coordinator_server.publish_finished_saving(retired)
         return retired - receive_owned - aborted, finished_loading | aborted

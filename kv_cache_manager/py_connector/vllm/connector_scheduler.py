@@ -694,7 +694,9 @@ class ConnectorScheduler:
         settlement may retire a request within this step, so finishes flush
         last.
         """
-        meta = TairKvCacheConnectorMetadata(self._epoch)
+        meta = TairKvCacheConnectorMetadata(
+            self._epoch, no_forward=scheduler_output.total_num_scheduled_tokens == 0
+        )
         self._epoch += 1
 
         for req_id in getattr(scheduler_output, "preempted_req_ids", None) or ():
