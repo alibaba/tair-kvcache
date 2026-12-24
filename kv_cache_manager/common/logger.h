@@ -97,6 +97,21 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Optional runtime router allowing an embedding host to intercept client
+// logger initialization and log routing without modifying core sources.
+//
+// Lifetime contract: a registered ExternalLogRouter must be immutable and
+// remain alive for all concurrent log callers (typically an object with static
+// storage duration). If unregistered via LoggerBroker::SetExternalRouter(nullptr),
+// callers must ensure all in-flight log calls have quiesced before destroying
+// the router instance.
+struct ExternalLogRouter {
+    bool (*should_skip_client_init)() = nullptr;
+    bool (*try_is_level_enabled)(uint32_t level, bool *enabled) = nullptr;
+    bool (*try_log)(uint32_t level, const char *file, int line, const char *func, const char *format, va_list args) =
+        nullptr;
+};
+
 class LoggerBroker {
 public:
     struct PublisherLogSettings {
@@ -120,11 +135,21 @@ public:
     // COMPAT(legacy-json-event-log): Only used when LogEventPublisher runs with format="json".
     static void PublisherLog(int level, const std::string &msg);
     static PublisherLogSettings GetPublisherLogSettings();
-    inline static bool IsLevelEnable(uint32_t level) { return (level <= base_log_level_) ? true : false; }
+    static void SetExternalRouter(const ExternalLogRouter *router);
+    inline static bool IsLevelEnable(uint32_t level) {
+        if (const auto *router = external_router_.load(std::memory_order_acquire)) {
+            bool enabled = false;
+            if (router->try_is_level_enabled && router->try_is_level_enabled(level, &enabled)) {
+                return enabled;
+            }
+        }
+        return (level <= base_log_level_) ? true : false;
+    }
     static void InitLogLevelFromEnv();
 
 private:
     static uint32_t base_log_level_;
+    static std::atomic<const ExternalLogRouter *> external_router_;
     static std::recursive_mutex logger_mutex_;
     static std::unique_ptr<Logger> logger_;
     static std::unique_ptr<Logger> access_logger_;

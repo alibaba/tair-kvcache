@@ -146,6 +146,7 @@ def git_deps():
             "//patches/havenask:anet.patch",
             "//patches/havenask:0001-fix-PrometheusSink-need-header.patch",
             "//patches/havenask:0002-fix-Thread-create-exception-safety.patch",
+            "//patches/havenask:0003-alog-reopen.patch",
         ],
         build_file = clean_dep("//3rdparty/kmonitor:kmonitor.BUILD"),
     )

@@ -1,6 +1,7 @@
 #include "kv_cache_manager/common/logger.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -71,6 +72,7 @@ alog.appender.consoleAppender.layout.LogPattern=[%%d] [%%l] [%%p:%%t] %%m
 )";
 
 uint32_t LoggerBroker::base_log_level_ = 0;
+std::atomic<const ExternalLogRouter *> LoggerBroker::external_router_{nullptr};
 std::recursive_mutex LoggerBroker::logger_mutex_;
 std::unique_ptr<Logger> LoggerBroker::logger_;
 std::unique_ptr<Logger> LoggerBroker::access_logger_;
@@ -151,6 +153,37 @@ LoggerBroker::PublisherLogSettings ParsePublisherLogSettings(const std::string &
     }
     return settings;
 }
+
+bool ApplyLogFileOverride(const std::string &kvcm_log_file) {
+    const std::filesystem::path log_path(kvcm_log_file);
+    std::error_code ec;
+    if (std::filesystem::is_directory(log_path, ec)) {
+        std::cerr << "KVCM_LOG_FILE cannot be a directory: " << kvcm_log_file << std::endl;
+        return false;
+    }
+    const auto directory = log_path.parent_path();
+    if (!directory.empty()) {
+        std::filesystem::create_directories(directory, ec);
+        if (ec) {
+            std::cerr << "Failed to create log directory for KVCM_LOG_FILE [" << kvcm_log_file << "]: " << ec.message()
+                      << std::endl;
+            return false;
+        }
+    }
+    auto *appender = static_cast<alog::FileAppender *>(alog::FileAppender::getAppender(kvcm_log_file.c_str()));
+    auto *layout = new alog::PatternLayout();
+    layout->setLogPattern("[%%d] [%%l] [%%p:%%t] %%m");
+    appender->setLayout(layout);
+    const bool async = EnvUtil::GetEnv("KVCM_LOG_ASYNC", 1) == 1;
+    appender->setAutoFlush(!async);
+    appender->setFlushIntervalInMS(100);
+    appender->setAsyncFlush(async);
+    appender->registerAsyncFlush();
+    auto *logger = alog::Logger::getRootLogger();
+    logger->setAppender(appender);
+    logger->setInheritFlag(false);
+    return true;
+}
 } // namespace
 
 bool LoggerBroker::InitLogger(const std::string &log_config_file, bool is_set_from_env) {
@@ -179,6 +212,12 @@ bool LoggerBroker::InitLogger(const std::string &log_config_file, bool is_set_fr
         return false;
     }
 
+    const auto kvcm_log_file = EnvUtil::GetEnv("KVCM_LOG_FILE", "");
+    if (!kvcm_log_file.empty() && !ApplyLogFileOverride(kvcm_log_file)) {
+        alog::Logger::shutdown();
+        return false;
+    }
+
     // 初始化logger
     if (EnvUtil::GetEnv("KVCM_LOG_TO_CONSOLE", 0) == 1) {
         auto alog_console_logger = alog::Logger::getLogger("console");
@@ -187,7 +226,7 @@ bool LoggerBroker::InitLogger(const std::string &log_config_file, bool is_set_fr
         metrics_logger_.reset(new Logger(alog_console_logger));
         publisher_logger_.reset(new Logger(alog_console_logger));
     } else {
-        auto alog_logger = alog::Logger::getLogger("rootLogger");
+        auto alog_logger = alog::Logger::getRootLogger();
         auto alog_access_logger = alog::Logger::getLogger("access");
         auto alog_metrics_logger = alog::Logger::getLogger("metrics");
         auto alog_publisher_logger = alog::Logger::getLogger("publisher");
@@ -220,6 +259,7 @@ bool LoggerBroker::InitLoggerForClient() {
     fileAppender->setCacheLimit(1024);
     fileAppender->setHistoryLogKeepCount(5);
     fileAppender->setAsyncFlush(false);
+    fileAppender->setAutoFlush(true);
     fileAppender->setCompress(true);
     auto layout = new alog::PatternLayout();
     layout->setLogPattern("[%%d] [%%l] [%%p:%%t] %%m");
@@ -232,7 +272,16 @@ bool LoggerBroker::InitLoggerForClient() {
     return true;
 }
 
+void LoggerBroker::SetExternalRouter(const ExternalLogRouter *router) {
+    external_router_.store(router, std::memory_order_release);
+}
+
 void LoggerBroker::InitLoggerForClientOnce() {
+    if (const auto *router = external_router_.load(std::memory_order_acquire)) {
+        if (router->should_skip_client_init && router->should_skip_client_init()) {
+            return;
+        }
+    }
     static std::once_flag once_flag;
     std::call_once(once_flag, []() {
         std::cout << "init kv cache manager client logger." << std::endl;
@@ -314,6 +363,17 @@ void LoggerBroker::SetLogLevel(uint32_t level) {
     }
 
 void LoggerBroker::Log(int level, const char *file, int line, const char *func, const char *format, ...) {
+    if (const auto *router = external_router_.load(std::memory_order_acquire)) {
+        if (router->try_log) {
+            va_list args;
+            va_start(args, format);
+            const bool handled = router->try_log(static_cast<uint32_t>(level), file, line, func, format, args);
+            va_end(args);
+            if (handled) {
+                return;
+            }
+        }
+    }
     CHECK_LOGGER_INITED();
     va_list args;
     va_start(args, format);

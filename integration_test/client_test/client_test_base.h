@@ -21,7 +21,7 @@ public:
     static void SetUpTestSuite() {
         workspace_path_ = std::getenv("TEST_SRCDIR");
         workspace_path_ /= std::getenv("TEST_WORKSPACE");
-        controller_.StartServiceInSubProcess(workspace_path_);
+        ASSERT_TRUE(controller_.StartServiceInSubProcess(workspace_path_));
     }
 
     static void TearDownTestSuite() { controller_.StopService(); }
