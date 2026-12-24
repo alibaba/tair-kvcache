@@ -1,15 +1,19 @@
 """Unit tests for KvCacheManagerClient leader discovery."""
 
+import json
 import threading
 import time
 import unittest
 from unittest.mock import MagicMock, patch
 
 import requests
+from requests.adapters import BaseAdapter
 
 from kv_cache_manager.py_connector.common.manager_client import (
     KvCacheManagerClient,
+    KvCacheManagerHTTPError,
     KvCacheManagerProtocolError,
+    WriteCleanupExpired,
 )
 from kv_cache_manager.py_connector.common.service_discovery import ServiceEndpoint
 
@@ -604,6 +608,145 @@ class TestDiscoveryAlwaysUsesSeedUrl(unittest.TestCase):
             client.close()
 
 
+class _OfflineAdapter(BaseAdapter):
+    def __init__(self, respond):
+        self._respond = respond
+        self.urls = []
+
+    def send(self, request, *args, **kwargs):
+        self.urls.append(request.url)
+        status, headers, body = self._respond(request)
+        response = requests.Response()
+        response.status_code = status
+        response.headers.update(headers)
+        response.url = request.url
+        response.request = request
+        response._content = json.dumps(body).encode()
+        response._content_consumed = True
+        return response
+
+    def close(self):
+        pass
+
+
+class TestCleanupRedirects(unittest.TestCase):
+    def _mount(self, session, respond):
+        session.trust_env = False
+        adapter = _OfflineAdapter(respond)
+        session.mount("http://", adapter)
+        return adapter
+
+    def test_budgeted_posts_do_not_follow_307_or_308(self):
+        for status in (307, 308):
+            for cleanup in (False, True):
+                with self.subTest(status=status, cleanup=cleanup):
+                    now = 100.0
+
+                    def respond(request):
+                        nonlocal now
+                        if request.url == "http://manager.invalid/api/finishWriteCache":
+                            now = 103.0
+                            return (
+                                status,
+                                {"Location": "http://other.invalid/finish"},
+                                {},
+                            )
+                        return 200, {}, _ok_response_json()
+
+                    client = KvCacheManagerClient("http://manager.invalid")
+                    self.addCleanup(client.close)
+                    adapter = self._mount(client.session, respond)
+                    data = {"success_blocks": {"bool_masks": {"values": [True]}}}
+                    with patch.object(time, "monotonic", side_effect=lambda: now):
+                        with self.assertRaises(KvCacheManagerHTTPError) as error:
+                            client.finish_write_cache(
+                                data,
+                                deadline=103.0,
+                                cleanup_deadline=(lambda: 102.0) if cleanup else None,
+                            )
+                    response = error.exception.response
+                    assert response is not None
+                    self.assertEqual(response.status_code, status)
+                    self.assertEqual(
+                        adapter.urls, ["http://manager.invalid/api/finishWriteCache"]
+                    )
+
+    def test_cleanup_leader_probe_does_not_follow_307_or_308(self):
+        for status in (307, 308):
+            with self.subTest(status=status):
+                now = 100.0
+
+                def discover(request):
+                    nonlocal now
+                    if request.url.endswith("/api/getClusterInfo"):
+                        now = 103.0
+                        return status, {"Location": "http://other.invalid/leader"}, {}
+                    return 200, {}, _cluster_info_response()
+
+                client = KvCacheManagerClient("http://manager.invalid")
+                self.addCleanup(client.close)
+                client._auto_discover_leader = True
+                client._leader_retry_count = 1
+                finish = self._mount(
+                    client.session, lambda _: (200, {}, _not_leader_response())
+                )
+                with requests.Session() as discovery_session:
+                    probe = self._mount(discovery_session, discover)
+                    with (
+                        patch.object(
+                            requests, "post", side_effect=discovery_session.post
+                        ),
+                        patch.object(time, "monotonic", side_effect=lambda: now),
+                        patch.object(time, "sleep"),
+                        self.assertRaisesRegex(AssertionError, "not the leader"),
+                    ):
+                        client.finish_write_cache({}, cleanup_deadline=lambda: 102.0)
+                self.assertEqual(
+                    probe.urls, ["http://manager.invalid/api/getClusterInfo"]
+                )
+                self.assertEqual(
+                    finish.urls, ["http://manager.invalid/api/finishWriteCache"]
+                )
+
+    def test_ordinary_post_still_follows_redirects(self):
+        def respond(request):
+            if request.url.endswith("/api/registerInstance"):
+                return 307, {"Location": "http://other.invalid/register"}, {}
+            return 200, {}, _ok_response_json()
+
+        client = KvCacheManagerClient("http://manager.invalid")
+        self.addCleanup(client.close)
+        adapter = self._mount(client.session, respond)
+        self.assertEqual(client.register_instance({}), _ok_response_json())
+        self.assertEqual(
+            adapter.urls,
+            [
+                "http://manager.invalid/api/registerInstance",
+                "http://other.invalid/register",
+            ],
+        )
+
+    def test_cleanup_transport_failure_never_queues_a_deadline_free_refresh(self):
+        def disconnect(_):
+            raise requests.ConnectionError("request result unknown")
+
+        client = KvCacheManagerClient("http://manager.invalid")
+        self.addCleanup(client.close)
+        adapter = self._mount(client.session, disconnect)
+        deadline = None
+        with patch.object(client, "_refresh_thread", MagicMock()):
+            with self.assertRaises(requests.ConnectionError):
+                client.finish_write_cache({}, cleanup_deadline=lambda: deadline)
+            deadline = 102.0
+            self.assertFalse(client._refresh_event.is_set())
+            self.assertEqual(
+                adapter.urls, ["http://manager.invalid/api/finishWriteCache"]
+            )
+            with self.assertRaises(requests.ConnectionError):
+                client.register_instance({})
+            self.assertTrue(client._refresh_event.is_set())
+
+
 class TestServerNotLeaderRetry(unittest.TestCase):
     """Tests for SERVER_NOT_LEADER auto-retry in _make_api_request."""
 
@@ -645,6 +788,135 @@ class TestServerNotLeaderRetry(unittest.TestCase):
             self.assertEqual(call_count[0], 2)
         finally:
             client.close()
+
+    def test_finish_write_checks_reserve_again_after_leader_refresh(self):
+        for retry_time, expected in (
+            (108.99, [True, False]),
+            (109.0, [False, False]),
+            (111.0, [False, False]),
+        ):
+            with self.subTest(retry_time=retry_time):
+                client = KvCacheManagerClient("http://manager.invalid")
+                self.addCleanup(client.close)
+                client._auto_discover_leader = True
+                clock = [108.9]
+                masks = []
+
+                def make_request(
+                    _method, _endpoint, data, *, cleanup_deadline, allow_redirects
+                ):
+                    masks.append(data["success_blocks"]["bool_masks"]["values"])
+                    response = (
+                        _not_leader_response()
+                        if len(masks) == 1
+                        else _ok_response_json()
+                    )
+                    return _make_mock_response(response)
+
+                def refresh(*, cleanup_deadline):
+                    clock[0] = retry_time
+                    return True
+
+                payload = {"success_blocks": {"bool_masks": {"values": [True, False]}}}
+                with (
+                    patch.object(time, "monotonic", side_effect=lambda: clock[0]),
+                    patch.object(time, "sleep"),
+                    patch.object(client, "_make_request", side_effect=make_request),
+                    patch.object(client, "_refresh_manager_route", side_effect=refresh),
+                ):
+                    client.finish_write_cache(payload, deadline=110.0)
+                self.assertEqual(masks, [[True, False], expected])
+                self.assertEqual(
+                    payload["success_blocks"]["bool_masks"]["values"], [True, False]
+                )
+
+    def test_cleanup_budget_gates_initial_post_retries_and_inline_discovery(self):
+        for cutoff, expected_post, expected_discovery in (
+            ("first_post", 0, 0),
+            ("not_leader", 1, 0),
+            ("backoff", 1, 0),
+            ("route_lock", 1, 0),
+            ("discovery", 1, 1),
+            ("in_flight_ok", 1, 0),
+            ("in_flight_timeout", 1, 0),
+            ("no_cutoff", 2, 1),
+        ):
+            with self.subTest(cutoff=cutoff):
+                client = KvCacheManagerClient(
+                    "http://manager.invalid", leader_retry_base_interval_seconds=0.01
+                )
+                self.addCleanup(client.close)
+                client._auto_discover_leader = True
+                now = 100.0
+                deadline = None
+                posts = []
+
+                def expire():
+                    nonlocal now, deadline
+                    deadline = 102.0
+                    now = deadline
+
+                def post(url, **kwargs):
+                    posts.append(url)
+                    if cutoff in ("not_leader", "in_flight_ok", "in_flight_timeout"):
+                        expire()
+                    if cutoff == "in_flight_timeout":
+                        raise requests.Timeout("request already sent")
+                    if cutoff == "in_flight_ok" or len(posts) > 1:
+                        return _make_mock_response(_ok_response_json())
+                    return _make_mock_response(_not_leader_response())
+
+                def discover(*args, **kwargs):
+                    if cutoff == "discovery":
+                        expire()
+                    return _make_mock_response(_cluster_info_response())
+
+                def sleep(seconds):
+                    if cutoff == "backoff":
+                        expire()
+
+                send_request = client._make_request
+
+                def make_request(*args, **kwargs):
+                    if cutoff == "first_post":
+                        expire()
+                    return send_request(*args, **kwargs)
+
+                payload = {"success_blocks": {"bool_masks": {"values": [True]}}}
+                lock = MagicMock(wraps=client._route_lock)
+                if cutoff == "route_lock":
+                    lock.__enter__.side_effect = expire
+                with (
+                    patch.object(time, "monotonic", side_effect=lambda: now),
+                    patch.object(time, "sleep", side_effect=sleep) as backoff,
+                    patch.object(client, "_route_lock", lock),
+                    patch.object(client, "_make_request", side_effect=make_request),
+                    patch.object(client.session, "post", side_effect=post),
+                    patch.object(requests, "post", side_effect=discover) as probe,
+                ):
+
+                    def finish():
+                        return client.finish_write_cache(
+                            payload, deadline=110.0, cleanup_deadline=lambda: deadline
+                        )
+
+                    if cutoff in ("in_flight_ok", "no_cutoff"):
+                        self.assertEqual(finish(), _ok_response_json())
+                    elif cutoff == "in_flight_timeout":
+                        with self.assertRaises(requests.Timeout):
+                            finish()
+                    else:
+                        with self.assertRaises(WriteCleanupExpired):
+                            finish()
+                    if cutoff in (
+                        "first_post",
+                        "not_leader",
+                        "in_flight_ok",
+                        "in_flight_timeout",
+                    ):
+                        backoff.assert_not_called()
+                    self.assertEqual(len(posts), expected_post)
+                    self.assertEqual(probe.call_count, expected_discovery)
 
     @patch("kv_cache_manager.py_connector.common.manager_client.requests.post")
     def test_not_leader_retries_exhausted(self, mock_discovery_post):

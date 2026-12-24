@@ -1,7 +1,7 @@
 import random
 import threading
 import time
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Callable, Dict, Mapping, Optional
 
 import requests
 
@@ -23,6 +23,20 @@ class KvCacheManagerHTTPError(requests.HTTPError, AssertionError):
 
 class KvCacheManagerProtocolError(requests.RequestException, AssertionError):
     """The Manager returned HTTP 200 with a malformed API envelope."""
+
+
+class WriteCleanupExpired(RuntimeError):
+    """The local shutdown window has closed for new Manager requests."""
+
+
+def _cleanup_seconds_left(deadline: Optional[Callable[[], Optional[float]]]) -> float:
+    end = deadline() if deadline is not None else None
+    if end is None:
+        return float("inf")
+    remaining = end - time.monotonic()
+    if remaining <= 0:
+        raise WriteCleanupExpired("Manager write cleanup deadline reached")
+    return remaining
 
 
 class KvCacheManagerClient:
@@ -176,10 +190,17 @@ class KvCacheManagerClient:
         """Extract status code from a standard API response."""
         return response_data.get("header", {}).get("status", {}).get("code")
 
-    def _refresh_manager_route(self, force_service_refresh: bool = False) -> bool:
+    def _refresh_manager_route(
+        self,
+        force_service_refresh: bool = False,
+        *,
+        cleanup_deadline: Optional[Callable[[], Optional[float]]] = None,
+    ) -> bool:
         """Refresh the Manager route through service and optional leader discovery."""
+        _cleanup_seconds_left(cleanup_deadline)
         snapshot = self.base_url
         with self._route_lock:
+            _cleanup_seconds_left(cleanup_deadline)
             # Another thread already updated base_url
             if self.base_url != snapshot:
                 return True
@@ -195,21 +216,31 @@ class KvCacheManagerClient:
                         )
                         self.base_url = route_url
                     return True
-                return self._do_discover_leader(route_url)
+                return self._do_discover_leader(
+                    route_url, cleanup_deadline=cleanup_deadline
+                )
             finally:
                 self._last_route_refresh_time = time.monotonic()
 
-    def _do_discover_leader(self, url: str) -> bool:
+    def _do_discover_leader(
+        self,
+        url: str,
+        *,
+        cleanup_deadline: Optional[Callable[[], Optional[float]]] = None,
+    ) -> bool:
         """Resolve and switch to the leader. Must be called under _route_lock."""
+        payload = {
+            "trace_id": f"leader_discovery_{time.monotonic()}",
+            "instance_id": self._instance_id,
+        }
+        _cleanup_seconds_left(cleanup_deadline)
         try:
             resp = requests.post(
                 url + "/api/getClusterInfo",
-                json={
-                    "trace_id": f"leader_discovery_{time.monotonic()}",
-                    "instance_id": self._instance_id,
-                },
+                json=payload,
                 headers=self.headers,
                 timeout=_LEADER_DISCOVERY_TIMEOUT_SECONDS,
+                allow_redirects=cleanup_deadline is None,
             )
         except Exception as e:
             logger.warning("Leader discovery request to %s failed: %s", url, e)
@@ -320,16 +351,21 @@ class KvCacheManagerClient:
         method: str,
         endpoint: str,
         data: Optional[Mapping[str, Any]] = None,
+        *,
+        cleanup_deadline: Optional[Callable[[], Optional[float]]] = None,
+        allow_redirects: bool = True,
     ) -> requests.Response:
         """Helper method to make HTTP requests to the service"""
         url = self.base_url + endpoint
 
         if method == "POST":
+            _cleanup_seconds_left(cleanup_deadline)
             response = self.session.post(
                 url,
                 json=data,
                 headers=self.headers,
                 timeout=self._request_timeout_seconds,
+                allow_redirects=allow_redirects and cleanup_deadline is None,
             )
         elif method == "GET":
             response = self.session.get(
@@ -386,19 +422,31 @@ class KvCacheManagerClient:
         endpoint: str,
         data: Optional[Mapping[str, Any]] = None,
         check_response: bool = True,
+        *,
+        prepare_data: Optional[Callable[[], Mapping[str, Any]]] = None,
+        cleanup_deadline: Optional[Callable[[], Optional[float]]] = None,
     ) -> Dict[str, Any]:
-        """Helper method to make POST requests to API endpoints and optionally validate response"""
+        """POST to a Manager API, preparing per-attempt data if requested."""
         retries_left = self._leader_retry_count if self._auto_discover_leader else 0
 
         while True:
+            payload = prepare_data() if prepare_data is not None else data
             try:
-                response = self._make_request("POST", endpoint, data)
+                response = self._make_request(
+                    "POST",
+                    endpoint,
+                    payload,
+                    cleanup_deadline=cleanup_deadline,
+                    allow_redirects=prepare_data is None,
+                )
             except (requests.ConnectionError, requests.Timeout):
                 # Never retry the current request after a transport failure: without
                 # a response, the client cannot know whether Manager applied it, and
                 # the API set includes non-idempotent writes. Refresh only benefits
                 # subsequent calls.
-                if self._refresh_thread is not None:
+                # The shared refresh event cannot carry a cleanup deadline,
+                # even if shutdown has not installed that deadline yet.
+                if self._refresh_thread is not None and cleanup_deadline is None:
                     logger.warning(
                         "Transport request to %s failed, notifying route refresh",
                         self.base_url,
@@ -437,6 +485,9 @@ class KvCacheManagerClient:
                         self._leader_retry_base_interval * attempt
                         + random.uniform(0, self._leader_retry_base_interval)
                     )
+                    sleep_time = min(
+                        sleep_time, _cleanup_seconds_left(cleanup_deadline)
+                    )
                     logger.warning(
                         "Request to %s returned SERVER_NOT_LEADER, "
                         "retrying after %.3fs (retries left: %d)",
@@ -445,7 +496,7 @@ class KvCacheManagerClient:
                         retries_left,
                     )
                     time.sleep(sleep_time)
-                    if self._refresh_manager_route():
+                    if self._refresh_manager_route(cleanup_deadline=cleanup_deadline):
                         continue
                 if retries_left <= 0:
                     logger.error(
@@ -507,10 +558,42 @@ class KvCacheManagerClient:
             return self._make_api_request("/api/startWriteCache", data, check_response)
 
     def finish_write_cache(
-        self, data: Mapping[str, Any], check_response: bool = True
+        self,
+        data: Mapping[str, Any],
+        check_response: bool = True,
+        *,
+        deadline: Optional[float] = None,
+        cleanup_deadline: Optional[Callable[[], Optional[float]]] = None,
     ) -> Dict[str, Any]:
-        """Finish writing cache data"""
-        return self._make_api_request("/api/finishWriteCache", data, check_response)
+        """Finish a write, checking publication and shutdown budgets independently."""
+        if deadline is None:
+            return self._make_api_request(
+                "/api/finishWriteCache",
+                data,
+                check_response,
+                cleanup_deadline=cleanup_deadline,
+            )
+        publish_until = deadline - self._request_timeout_seconds
+
+        def prepare_data() -> Mapping[str, Any]:
+            if time.monotonic() < publish_until:
+                return data
+            success_blocks = data["success_blocks"]
+            mask = success_blocks["bool_masks"]
+            return {
+                **data,
+                "success_blocks": {
+                    **success_blocks,
+                    "bool_masks": {**mask, "values": [False] * len(mask["values"])},
+                },
+            }
+
+        return self._make_api_request(
+            "/api/finishWriteCache",
+            check_response=check_response,
+            prepare_data=prepare_data,
+            cleanup_deadline=cleanup_deadline,
+        )
 
     def remove_cache(
         self, data: Mapping[str, Any], check_response: bool = True
