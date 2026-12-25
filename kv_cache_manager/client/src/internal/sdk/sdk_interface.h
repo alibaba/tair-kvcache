@@ -1,6 +1,5 @@
 #pragma once
 
-#include <atomic>
 #include <functional>
 #include <memory>
 #include <unordered_map>
@@ -111,22 +110,12 @@ public:
     // Explicit opt-in. Never infer pre-I/O rejection from a backend error.
     virtual bool SupportsTransferRanges() const { return false; }
 
-    // Host writes reserve ReadDrainGraceMs() inside the caller budget. stop
-    // is shared by this batch only. BUFFER_SAFE describes the source alone.
-    struct SynchronousWriteResult {
-        ClientErrorCode code;
-        int64_t decision_ms = 0;
-        // Only explicit transport evidence or a known pre-submit rejection
-        // confirms that no write can still reach the destination.
-        bool destination_drained = false;
-    };
+    // Host PUT uses the same decision time and deadline as GET. The backend
+    // owns the drain. BUFFER_SAFE refers only to the caller's source buffer.
     virtual bool UsesSynchronousHostWrite(const BlockBuffers &) const { return false; }
-    virtual SynchronousWriteResult PutSynchronousHost(const std::vector<DataStorageUri> &,
-                                                      const BlockBuffers &,
-                                                      std::vector<DataStorageUri> &,
-                                                      int64_t /*io_deadline_ms*/,
-                                                      const std::shared_ptr<std::atomic<bool>> & /*stop*/) {
-        return {ER_SDK_ERROR_BUFFER_SAFE, 0, true};
+    virtual SynchronousReadResult PutSynchronousHost(const std::vector<DataStorageUri> &, const BlockBuffers &,
+                                                     std::vector<DataStorageUri> &, int64_t) {
+        return {ER_SDK_ERROR_BUFFER_SAFE};
     }
 };
 

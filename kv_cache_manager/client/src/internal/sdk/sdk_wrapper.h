@@ -83,16 +83,11 @@ private:
                                const BlockBuffers &local_buffers,
                                std::vector<SdkGroup> &groups);
 
-    struct HostWriteBatch {
-        std::vector<DataStorageUri> actual;
-        bool pending = false;
-        bool destination_drained = false;
-    };
     ClientErrorCode RunSynchronousHostIO(std::vector<SdkGroup> groups, int64_t io_deadline_ms,
                                           int64_t return_deadline_ms,
                                           const std::shared_ptr<const std::atomic<bool>> &cancelled,
                                           ReadRecovery *recovery,
-                                          HostWriteBatch *write_results = nullptr) const;
+                                          std::vector<DataStorageUri> *write_results = nullptr) const;
     std::string getOpTypeString(OpType op_type) const;
     ClientErrorCode RunWithTimeoutParallel(OpType op_type,
                                            std::vector<std::function<ClientErrorCode()>> &&tasks,
