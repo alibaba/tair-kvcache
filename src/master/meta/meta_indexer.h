@@ -237,6 +237,7 @@ public:
     bool SyncDeletedLocations(RequestContext *request_context,
                               const KeyVector &keys,
                               const LocationIdsPerKey &location_ids) noexcept;
+    bool ConfirmLocationsAbsent(RequestContext *request_context, KeyType key, const LocationIdVector &ids) noexcept;
     bool SyncAll() noexcept;
 
     // Returns async write path stats from async backend.

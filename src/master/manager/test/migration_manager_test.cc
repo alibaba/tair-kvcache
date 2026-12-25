@@ -2418,6 +2418,46 @@ TEST_F(CachedReplicaRetirementTest, ResolvesHotTombstoneWhenPrimaryAlreadyDelete
     EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT}), primary_->replies);
 }
 
+TEST_F(CachedReplicaRetirementTest, ReleasesUnresolvedSlotOnlyAfterBothOriginalRowsAreGone) {
+    manager_->DebugEnableCopySubmissionsForTest();
+    const auto generation = manager_->copy_submission_generation_.load();
+    size_t mark_releases = 0;
+    manager_->SetReplicaMarkReleaseCallback(
+        [&](const std::string &, int64_t, const std::string &, uint64_t) { ++mark_releases; });
+    copy_.copy_task_id = 1;
+    copy_.state = MigrationManager::CopyTaskState::kUnresolvedReplica;
+    copy_.replica_swap_unresolved = true;
+    copy_.replica_evidence = evidence_;
+    {
+        std::lock_guard lock(manager_->task_mutex_);
+        ASSERT_TRUE(manager_->InsertActiveTaskLocked(copy_));
+    }
+    const KeyVector keys{copy_.block_key};
+    const LocationIdsPerKey ids{{copy_.src_location_id, copy_.dst_location_id}};
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              indexer_->backend_manager_->cache_backend_->DeleteLocationsForMaintenance(&context_, keys, ids));
+    manager_->ProcessUnresolvedReplicaSwaps(generation);
+    ASSERT_TRUE(manager_->HasMigrationTask(kInstance, copy_.block_key));
+
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, primary_->Delete(&context_, keys));
+    auto fresh = std::make_shared<CacheLocation>(
+        "fresh", CLS_SERVING, kType, 1, std::vector<LocationSpec>{{"TP0", "dummy://storage/fresh?size=4"}});
+    CacheLocationMapVector maps{{{fresh->id(), fresh}}};
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, indexer_->Put(&context_, keys, maps, properties).ec);
+    {
+        std::lock_guard lock(manager_->task_mutex_);
+        manager_->active_tasks_by_instance_.at(kInstance).at(copy_.block_key).next_resolve_attempt = {};
+    }
+    manager_->ProcessUnresolvedReplicaSwaps(generation);
+    EXPECT_FALSE(manager_->HasMigrationTask(kInstance, copy_.block_key));
+    EXPECT_EQ(0u, mark_releases);
+    EXPECT_EQ(8u, indexer_->GetStorageUsageByType(kType));
+    EXPECT_TRUE(primary_->replies.empty());
+    ASSERT_EQ(1u, LocationCount(copy_.block_key));
+    EXPECT_NE(nullptr, GetLocation(copy_.block_key, fresh->id()));
+}
+
 TEST_F(CachedReplicaRetirementTest, MissingHotTombstoneDoesNotConfirmRetirement) {
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
               indexer_->backend_manager_->cache_backend_->DeleteLocationsForMaintenance(

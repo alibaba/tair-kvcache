@@ -2607,6 +2607,26 @@ bool MetaIndexer::SyncDeletedLocations(RequestContext *request_context,
     return backend_manager_->SyncDeletedLocations(request_context, keys, location_ids);
 }
 
+bool MetaIndexer::ConfirmLocationsAbsent(RequestContext *request_context,
+                                         KeyType key,
+                                         const LocationIdVector &ids) noexcept {
+    std::lock_guard lock(*mutex_shards_[GetMutexShardIndex(key)]);
+    if (IsRecovering()) {
+        return false;
+    }
+    const KeyVector keys{key};
+    const LocationIdsPerKey requested{ids};
+    if (backend_manager_->HasCacheBackend()) {
+        LocationsPerKey hot;
+        const auto results = backend_manager_->GetLocationsForMaintenance(request_context, keys, requested, hot);
+        if (!std::all_of(results.front().begin(), results.front().end(), [](auto ec) { return ec == EC_NOENT; })) {
+            return false;
+        }
+    }
+    return backend_manager_->IsMemoryPrimary() ||
+           backend_manager_->SyncDeletedLocations(request_context, keys, requested);
+}
+
 bool MetaIndexer::SyncAll() noexcept { return backend_manager_->SyncAll(); }
 
 MetaStorageBackend::AsyncWriteStats MetaIndexer::GetAsyncWriteStats() noexcept {

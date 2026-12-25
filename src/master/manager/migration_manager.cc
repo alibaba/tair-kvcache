@@ -2052,6 +2052,7 @@ void MigrationManager::ProcessUnresolvedReplicaSwaps(std::uint64_t generation) {
             if (inst_it != active_tasks_by_instance_.end()) {
                 auto task_it = inst_it->second.find(ctx.block_key);
                 if (task_it != inst_it->second.end() && task_it->second.replica_swap_unresolved &&
+                    task_it->second.copy_task_id == ctx.copy_task_id &&
                     task_it->second.src_location_id == ctx.src_location_id &&
                     task_it->second.dst_location_id == ctx.dst_location_id) {
                     RemoveActiveTaskLocked(ctx.instance_id, ctx.block_key);
@@ -2063,6 +2064,9 @@ void MigrationManager::ProcessUnresolvedReplicaSwaps(std::uint64_t generation) {
         auto rc = std::make_shared<RequestContext>("replica_swap_resolve");
         const bool resolved = ResolveReplicaSwap(meta_searcher, indexer, rc.get(), ctx, ctx.replica_evidence);
         const bool hot_converged = HotReplicaSwapConverged(indexer, rc.get(), ctx, ctx.replica_evidence);
+        const bool rows_absent =
+            !resolved && !hot_converged &&
+            indexer->ConfirmLocationsAbsent(rc.get(), ctx.block_key, {ctx.src_location_id, ctx.dst_location_id});
         std::lock_guard<std::mutex> lock(task_mutex_);
         auto inst_it = active_tasks_by_instance_.find(ctx.instance_id);
         if (inst_it == active_tasks_by_instance_.end()) {
@@ -2073,13 +2077,13 @@ void MigrationManager::ProcessUnresolvedReplicaSwaps(std::uint64_t generation) {
             continue;
         }
         // 同一 (instance, block) 可能已被放弃并重新准入了另一次复制。身份不符即不动它。
-        if (task_it->second.src_location_id != ctx.src_location_id ||
+        if (task_it->second.copy_task_id != ctx.copy_task_id ||
+            task_it->second.src_location_id != ctx.src_location_id ||
             task_it->second.dst_location_id != ctx.dst_location_id) {
             continue;
         }
-        if (resolved || hot_converged) {
-            // 完全解决，或至少热视图已收敛（目标不再具 orphan 资格）：移除围栏。
-            // 未获持久证明时 tombstone 与粘性标记保留，属已文档化的残留。
+        if (resolved || hot_converged || rows_absent) {
+            // A removed pair releases its slot, not its dedup mark.
             RemoveActiveTaskLocked(ctx.instance_id, ctx.block_key);
             if (resolved) {
                 resolved_tasks.push_back(ctx);

@@ -176,8 +176,9 @@ still WRITING would do exactly that. A background pass on the system worker clas
 proof and forced write, with a 200 ms interval for the first five attempts and 5 s thereafter.
 Resolution runs at most once at a time per `(instance, block)`. The entry is dropped once
 the swap is fully resolved or the hot view has converged. The dedup mark is released only
-on full resolution. Cancellation
-refuses a fenced entry (`kBusyCompleting`) rather than marking it for physical cleanup, and a
+on full resolution. If trim removes both original rows, absence in the hot and authoritative
+views under the shard lock releases the task slot without marking the swap as resolved.
+Cancellation refuses a fenced entry (`kBusyCompleting`) rather than marking it for physical cleanup, and a
 repeated completion callback is refused for the same reason.
 
 Each leadership term uses one scheduled resolution loop, even when several swaps need
