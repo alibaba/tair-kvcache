@@ -247,8 +247,10 @@ Generation 在获得 delta lease 时建立。参数校验、tombstone 等准入�
 
 ### 5.1 索引停写时的上报规则
 
-Group 达到索引停写水位后，Master 对 ADD 返回 `REACH_MAX_ENTITY_CAPACITY`，仍处理独立的
-DELETE、心跳和节点下线。空快照可以清空该节点的记录。通常，非空快照必须减少同一 reporter 的
+Group 达到索引停写水位后，Master 按同一 reporter 下的 `block_key + medium + spec.name`
+合并增量，对最终的 ADD 返回 `REACH_MAX_ENTITY_CAPACITY`，仍执行最终的 DELETE、心跳和节点下线。
+独立删除返回实际结果，涉及同一 spec 的重试规则见[增量事件顺序](../api/report_event.md#6-请求组合与批处理)。
+空快照可以清空该节点的记录。通常，非空快照必须减少同一 reporter 的
 `(block_key, medium)` 数量。快照提交后重置计数，增量只按成功新增或完整删除的位置调整。
 
 重启后，cached 模式在成功回填索引时按实例记录 reporter 的存储类型和节点地址，无需另写持久化记录。
