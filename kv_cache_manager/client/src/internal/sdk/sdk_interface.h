@@ -117,6 +117,8 @@ public:
                                                      std::vector<DataStorageUri> &, int64_t) {
         return {ER_SDK_ERROR_BUFFER_SAFE};
     }
+    // Only a confirmed TRANSPARENT CPU batch can use the fixed-pool reuse contract.
+    virtual bool IsTransparentHostWrite(const BlockBuffers &) const { return false; }
 };
 
 } // namespace kv_cache_manager

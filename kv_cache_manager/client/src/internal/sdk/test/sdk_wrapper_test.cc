@@ -870,6 +870,73 @@ public:
     std::shared_future<void> gate_;
 };
 
+class PushWriteFake : public FakeSdk {
+public:
+    using FakeSdk::FakeSdk;
+    SdkType Type() override { return SdkType::TAIR_MEMPOOL; }
+    bool IsTransparentHostWrite(const BlockBuffers &buffers) const override {
+        return transparent_ && buffers.at(0).iovs.at(0).type == MemoryType::CPU;
+    }
+    ClientErrorCode Put(const std::vector<DataStorageUri> &uris, const BlockBuffers &,
+                        std::shared_ptr<std::vector<DataStorageUri>> output) override {
+        ++ctrl_->put_call_count;
+        if (gate_.valid()) gate_.wait_for(std::chrono::seconds(5));
+        *output = uris;
+        return result_;
+    }
+    bool transparent_ = true;
+    ClientErrorCode result_ = ER_OK;
+    std::shared_future<void> gate_;
+};
+
+TEST_F(SdkWrapperTest, TransparentHostPutAllowsReuseWhileWorkerIsStillRunning) {
+    TransferClientImpl client;
+    client.sdk_wrapper_ = std::make_unique<SdkWrapper>();
+    auto &wrapper = *client.sdk_wrapper_;
+    ASSERT_EQ(ER_OK, wrapper.Init(MakeClientConfigWithTimeouts(300, 2000), init_params_));
+    auto ctrl = std::make_shared<FakeSdkControl>();
+    auto backend = std::make_shared<PushWriteFake>(ctrl);
+    std::promise<void> release;
+    backend->gate_ = release.get_future().share();
+    wrapper.sdk_map_["a"] = backend;
+    const BlockBuffers source{BlockBuffer{{Iov{MemoryType::CPU, init_params_.regist_span->base, 1024}}}};
+    const auto start = SteadyClockMs();
+    auto result = client.SaveKvCaches({"file://a/test?blkid=0&size=1024"}, source);
+    release.set_value();
+    EXPECT_LT(SteadyClockMs() - start, 2000);
+    EXPECT_EQ(1, ctrl->put_call_count.load());
+    EXPECT_EQ(ER_SDK_TIMEOUT_BUFFER_SAFE, result.first);
+    EXPECT_TRUE(result.second.empty());
+    wrapper.wait_task_thread_pool_->waitFinish();
+}
+
+TEST_F(SdkWrapperTest, TransparentHostPutMapsOnlyEligibleBatchFailures) {
+    SdkWrapper wrapper;
+    ASSERT_EQ(ER_OK, wrapper.Init(client_config_, init_params_));
+    auto ctrl = std::make_shared<FakeSdkControl>();
+    auto backend = std::make_shared<PushWriteFake>(ctrl);
+    wrapper.sdk_map_["a"] = backend;
+    const DataStorageUri a("file://a/test?blkid=0&size=1024"), b("file://b/test?blkid=1&size=1024");
+    const BlockBuffer host{{Iov{MemoryType::CPU, init_params_.regist_span->base, 1024}}};
+    auto output = std::make_shared<std::vector<DataStorageUri>>();
+    backend->result_ = ER_SDK_TIMEOUT;
+    EXPECT_EQ(ER_SDK_TIMEOUT_BUFFER_SAFE, wrapper.Put({a}, {host}, output));
+    backend->result_ = ER_INVALID_PARAMS;
+    EXPECT_EQ(ER_INVALID_PARAMS, wrapper.Put({a}, {host}, output));
+    backend->result_ = ER_SDKWRITE_ERROR;
+    EXPECT_EQ(ER_SDK_ERROR_BUFFER_SAFE, wrapper.Put({a}, {host}, output));
+    EXPECT_EQ(ER_SDKWRITE_ERROR, wrapper.Put({a}, {BlockBuffer{{Iov{MemoryType::GPU}}}}, output));
+    ctrl->get_result = ER_SDK_TIMEOUT;
+    EXPECT_EQ(ER_SDK_TIMEOUT, wrapper.Get({a}, {host}));
+
+    auto other = std::make_shared<PushWriteFake>(ctrl);
+    other->transparent_ = false;
+    wrapper.sdk_map_["b"] = other;
+    EXPECT_EQ(ER_SDKWRITE_ERROR, wrapper.Put({a, b}, {host, host}, output));
+    wrapper.wait_for_completion_ = true;
+    EXPECT_EQ(ER_SDKWRITE_ERROR, wrapper.Put({a}, {host}, output));
+}
+
 TEST_F(SdkWrapperTest, SaveKvCachesBoundsDrainAndDoesNotPublishLatePut) {
     using namespace std::chrono_literals;
     TransferClientImpl client;
