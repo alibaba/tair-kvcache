@@ -278,10 +278,17 @@ void BlockReceivePost(grpc::ServerInterface::RegisteredAsyncRequest *request,
 
 std::vector<int64_t> KeepMigrationActive(const MigrationManager *, const std::string &instance_id) {
     if (instance_id == "removing-instance") {
-        migration_wait_entered.store(true);
         return {42};
     }
     return {};
+}
+
+bool KeepMigrationDrainPending(const MigrationManager *, const std::string &instance_id) {
+    if (instance_id != "removing-instance") {
+        return false;
+    }
+    migration_wait_entered.store(true);
+    return true;
 }
 
 void ObserveQueuedRequestContext(MetaServiceImpl *,
@@ -726,12 +733,11 @@ TEST_P(MetaServiceGrpcDispatchTest, RemoveInstanceMigrationWaitDoesNotBlockCqOrS
     ASSERT_TRUE(registry_->Init());
     ASSERT_TRUE(cache_manager_->Init());
 
-    // Exercise the actual RemoveInstance migration-drain loop and its lifecycle
-    // write lock. A synthetic active key keeps cancellation pending until the
-    // production five-second timeout, without depending on an external backend.
+    // Exercise the real drain loop and lifecycle lock without a storage backend.
     Stub stub;
     migration_wait_entered.store(false);
     stub.set(ADDR(MigrationManager, GetActiveBlockKeysForInstance), KeepMigrationActive);
+    stub.set(ADDR(MigrationManager, HasDrainableCopyTask), KeepMigrationDrainPending);
     auto removal = std::async(std::launch::async, [this] {
         RequestContext context("remove-during-collector-lookup");
         return cache_manager_->RemoveInstance(&context, "", "removing-instance");
