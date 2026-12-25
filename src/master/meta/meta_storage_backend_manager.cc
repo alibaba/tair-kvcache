@@ -1414,6 +1414,15 @@ std::vector<ErrorCode> MetaStorageBackendManager::GetLocationsFromPrimary(
     return results;
 }
 
+std::vector<std::vector<ErrorCode>>
+MetaStorageBackendManager::GetLocationsFromPrimary(RequestContext *request_context,
+                                                   const KeyVector &keys,
+                                                   const LocationIdsPerKey &location_ids,
+                                                   LocationsPerKey &out_locations) noexcept {
+    auto &primary = memory_primary_ ? *cache_backend_ : *persistent_backend_;
+    return primary.GetLocationsForMaintenance(request_context, keys, location_ids, out_locations);
+}
+
 std::vector<ErrorCode> MetaStorageBackendManager::EnsureCacheForGc(RequestContext *request_context,
                                                                    const KeyVector &keys) noexcept {
     std::vector<ErrorCode> results(keys.size(), EC_OK);

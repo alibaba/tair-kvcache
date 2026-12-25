@@ -118,11 +118,8 @@ public:
                                            const LocationIdsPerKey &location_ids,
                                            const LocationModifierFunc &modifier,
                                            bool adjust_reclaimed_key_count,
-                                           bool fill_missing_cache) noexcept;
-    LocationResult ReadModifyWriteTrimLocations(RequestContext *request_context,
-                                                const KeyVector &keys,
-                                                const LocationIdsPerKey &location_ids,
-                                                const LocationModifierFunc &modifier) noexcept;
+                                           bool fill_missing_cache,
+                                           LocationDeleteCheck delete_check = LocationDeleteCheck::kNone) noexcept;
     LocationResult ReadModifyWriteLocationsForMaintenance(RequestContext *request_context,
                                                           const KeyVector &keys,
                                                           const LocationIdsPerKey &location_ids,
@@ -268,7 +265,7 @@ private:
                                                bool fill_missing_cache,
                                                bool maintenance_no_touch,
                                                bool allow_whole_key_delete = true,
-                                               bool verify_primary_trim = false) noexcept;
+                                               LocationDeleteCheck delete_check = LocationDeleteCheck::kNone) noexcept;
 
 private:
     int32_t GetMutexShardIndex(KeyType key) const noexcept;

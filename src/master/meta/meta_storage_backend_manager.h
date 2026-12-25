@@ -112,6 +112,10 @@ public:
     std::vector<ErrorCode> GetLocationsFromPrimary(RequestContext *request_context,
                                                    const KeyVector &keys,
                                                    CacheLocationMapVector &out_location_maps) noexcept;
+    std::vector<std::vector<ErrorCode>> GetLocationsFromPrimary(RequestContext *request_context,
+                                                                const KeyVector &keys,
+                                                                const LocationIdsPerKey &location_ids,
+                                                                LocationsPerKey &out_locations) noexcept;
     // Fill missing keys completely during Recover before an ordinary GC RMW.
     // Existing hot keys are never overwritten; Running never falls back.
     // The caller must hold the corresponding shard locks and reread hot after

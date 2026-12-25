@@ -220,22 +220,20 @@ refresh waits for queued writes and compares the complete hot and persistent loc
 under the shard lock. A divergent key is skipped so the refresh cannot publish just one row
 of a replica swap.
 
-Adoption rewrites a source row's addresses in place. Before this feature a location's spec
-content was immutable for a given location ID, so a delete expectation captured from the hot
-view could not authorize overwriting different content. That no longer holds: a stale hot row
-identical to a stale snapshot passes the expectation, and the CAS writes the old addresses
-back as CLS_DELETING over the adopted source.
+Adoption rewrites a serving source's addresses without changing its location ID. A stale
+hot row can match the delete expectation even after the primary has adopted new addresses.
+An authoritative preflight does not close that window: adoption can commit after it.
 
-An authoritative preflight alone does not close this. The preflight and the locked comparison
-are separate reads, and an adoption that commits between them defeats the preflight. The
-locked comparison itself reads hot on cached backends, and the existing maintenance read route
-also validates hot there, so it cannot be reused as a durable comparison.
+Ordinary delete admission waits for older writes under the same metadata shard lock as the
+status CAS. With a persistent primary and a hot cache, it also compares the hot rows it
+would write with the authoritative rows in a batch. It rejects a divergent key rather than writing
+a stale row back as `DELETING`. This is a pre-write check, not proof that the status write
+persists.
 
 Capacity reclaim and GC copy the relevant source and target fences under one lock per
-scan batch. These snapshots only filter candidates. Delete admission checks the current
-active-copy fence before it attempts the status CAS. It skips
-fenced source and target rows; sibling rows can still be admitted. This check does not
-share the CAS shard lock. A swap can still start after it and before the CAS takes the lock.
+scan batch. These snapshots only filter candidates. Delete admission checks the live fence
+before taking the CAS shard lock. It skips fenced rows; other rows remain eligible for the
+locked comparison.
 
 Only an exact migration cleanup request carries the identity of its copy task. It can
 pass that task's fence even if the executor processes it before completion removes the

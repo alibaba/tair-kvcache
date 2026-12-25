@@ -582,6 +582,66 @@ TEST_F(BackendGcDeleteTest, CachedTrimRequiresMatchingUnaliasedAndConfirmedPrima
     }
 }
 
+TEST_F(BackendGcDeleteTest, CachedDeleteRejectsPrimarySwapAfterPreflight) {
+    const auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
+    auto primary = std::make_unique<MetaLocalBackend>();
+    auto *persistent = primary.get();
+    auto hot = std::make_unique<MetaLocalBackend>();
+    ASSERT_EQ(EC_OK, primary->Init(kTestInstanceName, config));
+    ASSERT_EQ(EC_OK, primary->Open());
+    ASSERT_EQ(EC_OK, hot->Init(kTestInstanceName, config));
+    ASSERT_EQ(EC_OK, hot->Open());
+    auto &manager = *indexer->backend_manager_;
+    manager.persistent_backend_->Close();
+    manager.persistent_backend_ = std::move(primary);
+    manager.cache_backend_ = std::move(hot);
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+
+    const auto storage_type = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    const auto backend = AddBackend("files", storage_type);
+    const auto row = [storage_type](const std::string &id, CacheLocationStatus status, const std::string &uri) {
+        return std::make_shared<CacheLocation>(id, status, storage_type, 1, std::vector<LocationSpec>{{"tp0", uri}});
+    };
+    const std::string old_uri = "nfs://files/old?size=4";
+    const std::string new_uri = "nfs://files/new?size=4";
+    const CacheLocationMap before{{"source", row("source", CLS_SERVING, old_uri)},
+                                  {"target", row("target", CLS_WRITING, new_uri)}};
+    const CacheLocationMap after{{"source", row("source", CLS_SERVING, new_uri)},
+                                 {"target", row("target", CLS_DELETING, old_uri)}};
+    for (bool explicit_remove : {false, true}) {
+        SCOPED_TRACE(explicit_remove ? "RemoveCache" : "deferred prune");
+        const int64_t key = explicit_remove ? 51 : 50;
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, persistent->Put(&context, {key}, {before}, {{}}));
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager.cache_backend_->Put(&context, {key}, {before}, {{}}));
+        bool swapped = false;
+        executor->SetReplicaSwapFence([&](const std::string &, int64_t, const std::string &, uint64_t) {
+            if (!swapped) {
+                EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, persistent->Upsert(&context, {key}, {after}, {{}}));
+                swapped = true;
+            }
+            return false;
+        });
+        if (explicit_remove) {
+            ErrorCode admission_ec = EC_OK;
+            const auto result = executor->Submit(CacheMetaDelRequest{kTestInstanceName, {key}}, &admission_ec).get();
+            EXPECT_NE(EC_OK, admission_ec);
+            EXPECT_NE(EC_OK, result.status);
+        } else {
+            EXPECT_NE(EC_OK, Run(Request(key, {"source"}, {})).status);
+        }
+        EXPECT_TRUE(swapped);
+        EXPECT_TRUE(DeletedUris(*backend).empty());
+        CacheLocationMapVector stored;
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, persistent->GetLocations(&context, {key}, stored));
+        const auto hot_rows = Locations(key);
+        for (const auto &[id, expected] : after) {
+            EXPECT_TRUE(stored[0].at(id)->Equals(*expected));
+            EXPECT_TRUE(hot_rows.at(id)->Equals(*before.at(id)));
+        }
+        executor->SetReplicaSwapFence({});
+    }
+}
+
 TEST_F(BackendGcDeleteTest, MalformedKvMetaUriDoesNotContributeReclaimedBytes) {
     const auto type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
     auto backend = AddBackend("pace_gc", type);

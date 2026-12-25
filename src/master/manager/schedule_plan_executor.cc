@@ -936,8 +936,9 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
     }
 
     std::vector<std::vector<ErrorCode>> cas_results;
+    const auto delete_check = reject_fenced ? LocationDeleteCheck::kAdmission : LocationDeleteCheck::kNone;
     ErrorCode update_ec = meta_searcher.BatchCASLocationStatus(
-        request_context.get(), batch_cas_block_keys, batch_cas_tasks, cas_results, false);
+        request_context.get(), batch_cas_block_keys, batch_cas_tasks, cas_results, false, delete_check);
     if (update_ec != ErrorCode::EC_OK) {
         KVCM_LOG_DEBUG("Location status BatchCASLocationStatus not ok, ec: %d", update_ec);
     }
@@ -1365,12 +1366,13 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
     }
 
     std::vector<std::vector<ErrorCode>> batch_results;
-    ErrorCode update_ec = meta_searcher.BatchCASLocationStatus(request_context.get(),
-                                                               batch_cas_block_keys,
-                                                               batch_cas_tasks,
-                                                               batch_results,
-                                                               authoritative_read,
-                                                               /*verify_primary_trim=*/trim_batch != nullptr);
+    ErrorCode update_ec =
+        meta_searcher.BatchCASLocationStatus(request_context.get(),
+                                             batch_cas_block_keys,
+                                             batch_cas_tasks,
+                                             batch_results,
+                                             authoritative_read,
+                                             trim_batch ? LocationDeleteCheck::kTrim : LocationDeleteCheck::kAdmission);
     if (update_ec != ErrorCode::EC_OK) {
         KVCM_LOG_DEBUG("Location status BatchCASLocationStatus not ok, ec: %d", update_ec);
     }
