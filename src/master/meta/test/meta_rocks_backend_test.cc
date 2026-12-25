@@ -661,6 +661,7 @@ TEST_F(MetaRocksBackendTest, LastFieldRemovalMetadataAndMaintenanceShapes) {
     } while (cursor != SCAN_BASE_CURSOR);
     EXPECT_EQ((KeyVector{-1, 0, 2}), all);
     ReclaimCandidateVector candidates;
+    EXPECT_FALSE(backend.SupportsParallelReclaimSampling());
     ASSERT_EQ(EC_OK, backend.SampleReclaimCandidates(nullptr, 20, candidates, true));
     ASSERT_EQ(3u, candidates.size());
     for (const auto &candidate : candidates) {

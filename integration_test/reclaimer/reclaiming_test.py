@@ -473,6 +473,7 @@ class ReclaimingTest(abc.ABC, TestBase, unittest.TestCase):
             group["name"] = f"mode_group_{index}"
             if mode == "GROUP_LRU":
                 group["cache_config"]["reclaim_strategy"]["group_lru_location_read_batch_size"] = 1024
+                group["cache_config"]["reclaim_strategy"]["max_slices_per_group"] = 6
             if mode is not None:
                 group["cache_config"]["reclaim_strategy"]["instance_reclaim_budget_policy"] = mode
             self._admin_client.create_instance_group({"trace_id": self._trace_id, "instance_group": group})
@@ -481,6 +482,10 @@ class ReclaimingTest(abc.ABC, TestBase, unittest.TestCase):
             response = self._admin_client.get_instance_group({"trace_id": self._trace_id, "name": name})
             group = response["instance_group"]
             self.assertEqual(mode, group["cache_config"]["reclaim_strategy"]["instance_reclaim_budget_policy"])
+            strategy = group["cache_config"]["reclaim_strategy"]
+            self.assertEqual(6 if name == "mode_group_3" else 4, strategy["max_slices_per_group"])
+            if name == "mode_group_2":
+                strategy["max_slices_per_group"] = 1
             version = int(group["version"])
             group["version"] = version + 1
             group["user_data"] = "unrelated update preserves eviction mode"
@@ -488,16 +493,15 @@ class ReclaimingTest(abc.ABC, TestBase, unittest.TestCase):
                 "trace_id": self._trace_id, "instance_group": group, "current_version": version,
             })
         self.worker_manager.stop_worker(0)
-        # Reproduce an older Registry record with no policy field; leave the
-        # other records' explicit 0/1/2 values intact.
+        # Reproduce an older Registry record without the policy or slice limit.
         with open(registry_path) as registry_file:
             registry = json.load(registry_file)
         groups = json.loads(registry["instance_group"])
         # Preserve the exact Registry payload: legacy quota JSON contains
         # duplicate storage_type fields that a dict round-trip would collapse.
-        policy_field = ',"instance_reclaim_budget_policy":2'
-        self.assertEqual(1, groups["mode_group_0"].count(policy_field))
-        groups["mode_group_0"] = groups["mode_group_0"].replace(policy_field, "", 1)
+        for field in (',"instance_reclaim_budget_policy":2', ',"max_slices_per_group":4'):
+            self.assertEqual(1, groups["mode_group_0"].count(field))
+            groups["mode_group_0"] = groups["mode_group_0"].replace(field, "", 1)
         registry["instance_group"] = json.dumps(groups)
         with open(registry_path, "w") as registry_file:
             json.dump(registry, registry_file)
@@ -510,6 +514,8 @@ class ReclaimingTest(abc.ABC, TestBase, unittest.TestCase):
             self.assertEqual(mode, group["cache_config"]["reclaim_strategy"]["instance_reclaim_budget_policy"])
             self.assertEqual(1024 if name == "mode_group_3" else 256,
                              group["cache_config"]["reclaim_strategy"]["group_lru_location_read_batch_size"])
+            self.assertEqual({"mode_group_2": 1, "mode_group_3": 6}.get(name, 4),
+                             group["cache_config"]["reclaim_strategy"]["max_slices_per_group"])
 
     def test_no_progress_uses_polling_backoff(self):
         """Active writers keep a hot water level from spinning the cron."""

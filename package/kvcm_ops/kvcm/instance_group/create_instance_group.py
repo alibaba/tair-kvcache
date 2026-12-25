@@ -70,7 +70,8 @@ def create_instance_group(args) -> InstanceGroup:
                                        reclaim_policy=args.reclaim_policy,
                                        trigger_used_percentage=args.reclaim_used_percentage,
                                        instance_reclaim_budget_policy=args.instance_reclaim_budget_policy,
-                                       group_lru_location_read_batch_size=args.group_lru_location_read_batch_size)
+                                       group_lru_location_read_batch_size=args.group_lru_location_read_batch_size,
+                                       max_slices_per_group=args.max_slices_per_group)
     meta_indexer_config = MetaIndexerConfig(max_key_count=args.max_key_count,
                                             mutex_shard_num=args.mutex_shard_num,
                                             batch_key_size=args.batch_key_size,

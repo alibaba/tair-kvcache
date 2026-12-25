@@ -230,6 +230,7 @@ void ProtoConvert::CacheConfigToProto(const CacheConfig &cache_config_info,
         cache_config_info.reclaim_strategy()->instance_reclaim_budget_policy()));
     reclaim_strategy->set_group_lru_location_read_batch_size(
         cache_config_info.reclaim_strategy()->group_lru_location_read_batch_size());
+    reclaim_strategy->set_max_slices_per_group(cache_config_info.reclaim_strategy()->max_slices_per_group());
 
     // 转换data_storage_strategy (cache_prefer_strategy)
     proto_cache_config->set_data_storage_strategy(
@@ -325,6 +326,7 @@ void ProtoConvert::CacheConfigFromProto(const proto::admin::CacheConfig *proto_c
     reclaim_strategy->set_delay_before_delete_ms(proto_cache_config->reclaim_strategy().delay_before_delete_ms());
     reclaim_strategy->set_group_lru_location_read_batch_size(
         proto_cache_config->reclaim_strategy().group_lru_location_read_batch_size());
+    reclaim_strategy->set_max_slices_per_group(proto_cache_config->reclaim_strategy().max_slices_per_group());
     if (proto_cache_config->reclaim_strategy().instance_reclaim_budget_policy_presence_case() ==
         proto::admin::CacheReclaimStrategy::kInstanceReclaimBudgetPolicy) {
         reclaim_strategy->set_instance_reclaim_budget_policy(static_cast<InstanceReclaimBudgetPolicy>(

@@ -117,6 +117,7 @@ class ReclaimStrategy(JsonData):
                  delay_before_delete_ms: int = 1000,
                  instance_reclaim_budget_policy: str = "GROUP_LRU",
                  group_lru_location_read_batch_size: int = 0,
+                 max_slices_per_group: int = 0,
                  ):
         self._storage_unique_name = storage_unique_name
         self._reclaim_policy = reclaim_policy
@@ -128,6 +129,7 @@ class ReclaimStrategy(JsonData):
         self._delay_before_delete_ms = delay_before_delete_ms
         self._instance_reclaim_budget_policy = instance_reclaim_budget_policy
         self._group_lru_location_read_batch_size = group_lru_location_read_batch_size
+        self._max_slices_per_group = max_slices_per_group
         self.check()
 
     def to_json_data(self) -> dict:
@@ -146,6 +148,8 @@ class ReclaimStrategy(JsonData):
         }
         if self._group_lru_location_read_batch_size:
             data["group_lru_location_read_batch_size"] = self._group_lru_location_read_batch_size
+        if self._max_slices_per_group:
+            data["max_slices_per_group"] = self._max_slices_per_group
         return data
 
     def check(self) -> bool:
@@ -165,6 +169,8 @@ class ReclaimStrategy(JsonData):
         size = self._group_lru_location_read_batch_size
         if type(size) is not int or not 0 <= size <= 65536:
             raise RuntimeError("group_lru_location_read_batch_size must be an integer in [0, 65536]")
+        if type(self._max_slices_per_group) is not int or not 0 <= self._max_slices_per_group <= 64:
+            raise RuntimeError("max_slices_per_group must be an integer in [0, 64]")
         return True
 
     @classmethod
@@ -200,7 +206,8 @@ class ReclaimStrategy(JsonData):
             reclaim_step_percentage,
             delay_before_delete_ms,
             instance_reclaim_budget_policy,
-            json_data.get("group_lru_location_read_batch_size", 0))
+            json_data.get("group_lru_location_read_batch_size", 0),
+            json_data.get("max_slices_per_group", 0))
 
 
 def instance_reclaim_budget_policy_value(value: str) -> str:
@@ -644,6 +651,14 @@ def parse_instance_group_args(is_create: bool):
         type=int,
         default=0 if is_create else argparse.SUPPRESS,
         help="GROUP_LRU eligibility window in keys (1-65536, 0 restores 256). Omit on update to keep the current value"
+    )
+
+    parser.add_argument(
+        "--max_slices_per_group",
+        type=int,
+        default=0 if is_create else argparse.SUPPRESS,
+        help="Local sampling partitions per instance and GROUP_LRU read lanes (1-64, 0 restores 4). "
+             "Omit on update to keep the current value"
     )
 
     parser.add_argument(

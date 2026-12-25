@@ -31,6 +31,7 @@
 #include "src/master/manager/schedule_plan_executor.h"
 #include "src/master/meta/cache_location.h"
 #include "src/master/meta/types.h"
+#include "src/master/meta/utils.h"
 #include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
@@ -96,30 +97,19 @@ struct CacheReclaimerGroupLruConfig {
     // Upper bound on per-task sampling count for recovering Instances so one
     // task aligns with a single Redis RANDOMKEY batch (0 disables the cap).
     std::size_t recover_sampling_size_per_task{250};
+    std::size_t cron_thread_count{4};
 };
 
 /**
  * @brief Manages cache reclamation operations to free up memory by
  * removing the least valuable entries
  *
- * The CacheReclaimer is responsible for periodically checking and
- * removing expired or less frequently used cache entries based on
- * configured policies.  It operates in its own dedicated thread and
- * uses various strategies like LRU, LFU, and TTL for determining which
- * entries to reclaim.
+ * Drivers claim distinct InstanceGroups. Each Group has one driver that
+ * owns its budget and issues delete requests in order. Sampling tasks and
+ * parallel eligibility reads share the bounded worker pool.
  *
- * The reclaimer works by:
- * 1. Running a periodic cron job in a separate thread
- * 2. Checking if reclamation is needed based on quota usage and time
- *    thresholds
- * 3. Sampling keys from instances and identifying the least valuable
- *    ones
- * 4. Submitting deletion requests for locations in CLS_SERVING status,
- *    or CLS_WRITING locations whose write session is no longer active
- *    (i.e. orphaned after a server restart)
- *
- * @note This class is not thread-safe and should only be accessed by
- * the cache-manager thread.
+ * The owner serializes Start and Stop. Pause closes scheduling immediately.
+ * WaitForIdle drains claimed rounds and workers before metadata cleanup.
  */
 class CacheReclaimer {
 public:
@@ -215,15 +205,12 @@ public:
     /**
      * @brief Destroy the CacheReclaimer object and clean up resources
      *
-     * This will stop the reclaimer thread if it is running.
+     * Stops the drivers before shutting down the workers.
      */
     ~CacheReclaimer();
 
     /**
-     * @brief Start the execution of the working thread that performs
-     *        the reclaiming cron job
-     *
-     * There can only be 0 or 1 job existing at any given time.
+     * @brief Start the Group drivers once per reclaimer.
      *
      * @return ErrorCode indicating success or failure of the operation
      * - EC_OK: Job started successfully
@@ -234,10 +221,7 @@ public:
     ErrorCode Start() noexcept;
 
     /**
-     * @brief Stop the reclaiming cron job and wait for its finishing
-     *
-     * This method will block until the reclaimer thread has finished
-     * executing.
+     * @brief Stop the drivers and drain outstanding worker tasks.
      */
     void Stop() noexcept;
 
@@ -249,12 +233,10 @@ public:
      */
     [[nodiscard]] bool IsRunning() noexcept;
 
-    /**
-     * @brief Pause or resume the reclaiming job
-     *
-     * When paused, the reclaiming cron job will be idling
-     */
+    // While paused, drivers continue to harvest submitted delete results.
     void Pause() noexcept;
+    // Call after Pause and outside the reclaimer's drivers and workers.
+    void WaitForIdle() noexcept;
     void Resume() noexcept;
 
     /**
@@ -356,13 +338,33 @@ private:
     // Startup-only configuration; no public mutation API.
     CacheReclaimerGroupLruConfig group_lru_config_;
 
-    // represents the object of the associated working thread
-    std::thread reclaimer_;
-
-    // communicates the job status with the working thread
-    std::mutex job_state_mutex_; // the mutex to protect the condition
+    struct GroupScheduleSlot {
+        bool in_flight{false};
+        std::chrono::steady_clock::time_point next_run_time{};
+    };
+    // Bound only while a driver or a leaf task executes. Leaf tasks inherit
+    // the immutable snapshot by value, including after the collector times out.
+    struct RoundContext {
+        uint64_t generation;
+        uint64_t admission_generation;
+        std::shared_ptr<const InstanceGroup> group;
+    };
+    static thread_local const RoundContext *round_;
+    bool RoundActive() const noexcept;
+    std::size_t Parallelism(std::size_t max_slices) const noexcept;
+    std::size_t LocalPartitions(std::size_t count, std::size_t max_slices) const noexcept;
+    std::vector<std::thread> reclaim_threads_;
+    mutable std::mutex schedule_mutex_;
     std::condition_variable cv_job_state_;
-    bool job_state_flag_; // the condition, true: job running, false: job stopped
+    std::condition_variable cv_idle_;
+    std::atomic<bool> job_state_flag_;
+    std::atomic<uint64_t> reclaim_generation_{0};
+    std::map<std::string, GroupScheduleSlot> slots_;
+    std::deque<RoundContext> ready_groups_;
+    bool refreshing_{false};
+    std::chrono::steady_clock::time_point next_refresh_{};
+    std::chrono::steady_clock::time_point next_refresh_warning_{};
+    std::size_t active_driver_rounds_{0};
 
     // communicates the pause/resume status with the working thread
     std::atomic<bool> pause_flag_;
@@ -372,8 +374,7 @@ private:
     // range: [0, kSizeLimit)
     // default to 1000
     std::atomic<std::size_t> sampling_size_;
-    // sampling_size_per_task_ == 0 || sampling_size_per_task_ >= sampling_size_ means single thread key sampling
-    // else use multi thread key sampling
+    // Remote fragment budget. Local sampling uses the shard partition count.
     std::atomic<std::size_t> sampling_size_per_task_;
 
     // controls the maximum allowed key size of one del request that
@@ -400,7 +401,11 @@ private:
     std::atomic<bool> worker_stop_;
     std::vector<std::thread> workers_;
     void WorkerRoutine();
-    void SubmitTask(const std::function<void()> &task);
+    bool SubmitTask(std::function<void()> task, bool filter = false);
+    void FinishTask(bool filter);
+    std::size_t AvailableWorkers() const noexcept;
+    bool WaitForWorkerUntil(std::chrono::steady_clock::time_point deadline);
+    std::atomic<std::size_t> active_filter_tasks_{0};
 
     // tracks the number of sampling tasks currently executing on
     // workers; incremented on submit, decremented on task completion
@@ -411,10 +416,7 @@ private:
         std::string location_id;
     };
 
-    // Two-level hash index (instance_id -> block_key -> inline-1 location slot)
-    // replacing a large std::set<PendingLocationKey> RB-tree on the single-threaded
-    // ReclaimCron hot path. Most blocks have a single pending location (stored inline
-    // without allocating a vector); multi-location blocks spill into `extra`.
+    // Shard by block, retaining the inline first Location for the common case.
     class PendingLocationIndex {
     public:
         struct BlockLocations {
@@ -473,30 +475,21 @@ private:
 
         using BlockMap = std::unordered_map<std::int64_t, BlockLocations>;
 
-        // Non-owning read-only view bound to one instance's block map.
-        // Valid until the next mutation of PendingLocationIndex.
-        class InstanceView {
-        public:
-            InstanceView() = default;
-            explicit InstanceView(const BlockMap *map) noexcept : map_(map) {}
-
-            explicit operator bool() const noexcept { return map_ != nullptr; }
+        // Only pending blocks from this batch are copied. No references
+        // into a shard survive the lock or cross a backend call.
+        struct InstanceView {
+            BlockMap blocks;
+            explicit operator bool() const noexcept { return !blocks.empty(); }
 
             bool Contains(std::int64_t block_key, std::string_view location_id) const noexcept {
-                if (!map_) {
-                    return false;
-                }
-                const auto it = map_->find(block_key);
-                return it != map_->end() && it->second.Contains(location_id);
+                const auto it = blocks.find(block_key);
+                return it != blocks.end() && it->second.Contains(location_id);
             }
 
             void SnapshotBlock(std::int64_t block_key, std::vector<std::string> &out) const {
                 out.clear();
-                if (!map_) {
-                    return;
-                }
-                const auto it = map_->find(block_key);
-                if (it == map_->end() || !it->second.has_first) {
+                const auto it = blocks.find(block_key);
+                if (it == blocks.end() || !it->second.has_first) {
                     return;
                 }
                 const auto &slot = it->second;
@@ -507,102 +500,132 @@ private:
                     std::sort(out.begin(), out.end());
                 }
             }
-
-        private:
-            const BlockMap *map_{nullptr};
         };
 
-        InstanceView FindInstance(const std::string &instance_id) const noexcept {
-            const auto it = by_instance_.find(instance_id);
-            return it == by_instance_.end() ? InstanceView() : InstanceView(&it->second);
+        InstanceView Snapshot(const std::string &instance_id, const std::vector<int64_t> &keys) const {
+            InstanceView result;
+            if (empty()) {
+                return result;
+            }
+            GroupByShard(keys, [&](size_t bucket, auto each) {
+                const auto &shard = shards_[bucket];
+                std::lock_guard<std::mutex> lock(shard.mutex);
+                const auto it = shard.by_instance.find(instance_id);
+                if (it != shard.by_instance.end()) {
+                    each([&](int64_t key) {
+                        const auto block = it->second.find(key);
+                        if (block != it->second.end()) {
+                            result.blocks.emplace(*block);
+                        }
+                    });
+                }
+            });
+            return result;
         }
 
         template <typename OnDuplicate>
         void InsertBatch(const std::string &instance_id,
                          const std::vector<PendingBlockLocation> &locations,
                          OnDuplicate &&on_duplicate) {
-            if (locations.empty()) {
-                return;
-            }
-            auto &block_map = by_instance_[instance_id];
-            for (const auto &location : locations) {
-                if (!InsertInBlockMap(block_map, location.block_key, location.location_id)) {
-                    on_duplicate(location);
+            size_t added = 0;
+            GroupByShard(locations, [&](size_t bucket, auto each) {
+                auto &shard = shards_[bucket];
+                std::lock_guard<std::mutex> lock(shard.mutex);
+                auto &blocks = shard.by_instance[instance_id];
+                each([&](const auto &loc) {
+                    if (blocks[loc.block_key].Insert(loc.location_id)) {
+                        ++added;
+                    } else {
+                        on_duplicate(loc);
+                    }
+                });
+            });
+            total_count_.fetch_add(added);
+        }
+
+        size_t EraseBatch(const std::string &instance_id, const std::vector<PendingBlockLocation> &locations) noexcept {
+            size_t removed = 0;
+            GroupByShard(locations, [&](size_t bucket, auto each) {
+                auto &shard = shards_[bucket];
+                std::lock_guard<std::mutex> lock(shard.mutex);
+                const auto it = shard.by_instance.find(instance_id);
+                if (it == shard.by_instance.end()) {
+                    return;
                 }
-            }
+                auto &blocks = it->second;
+                each([&](const auto &loc) {
+                    auto block = blocks.find(loc.block_key);
+                    if (block != blocks.end() && block->second.Erase(loc.location_id)) {
+                        ++removed;
+                        if (block->second.Empty()) {
+                            blocks.erase(block);
+                        }
+                    }
+                });
+                if (blocks.empty()) {
+                    shard.by_instance.erase(it);
+                }
+            });
+            total_count_.fetch_sub(removed);
+            return removed;
         }
 
-        void EraseBatch(const std::string &instance_id,
-                        const std::vector<PendingBlockLocation> &locations) noexcept {
-            if (locations.empty()) {
-                return;
-            }
-            const auto inst_it = by_instance_.find(instance_id);
-            if (inst_it == by_instance_.end()) {
-                return;
-            }
-            auto &block_map = inst_it->second;
-            for (const auto &location : locations) {
-                EraseInBlockMap(block_map, location.block_key, location.location_id);
-            }
-            if (block_map.empty()) {
-                by_instance_.erase(inst_it);
-            }
-        }
-
-        std::size_t size() const noexcept { return total_count_; }
-        bool empty() const noexcept { return total_count_ == 0; }
+        std::size_t size() const noexcept { return total_count_.load(); }
+        bool empty() const noexcept { return size() == 0; }
         void clear() noexcept {
-            by_instance_.clear();
+            for (auto &shard : shards_) {
+                std::lock_guard<std::mutex> lock(shard.mutex);
+                shard.by_instance.clear();
+            }
             total_count_ = 0;
         }
-        bool Contains(const std::string &instance_id,
-                      std::int64_t block_key,
-                      std::string_view location_id) const noexcept {
-            return FindInstance(instance_id).Contains(block_key, location_id);
+        bool Contains(const std::string &instance_id, int64_t key, std::string_view location_id) const {
+            return Snapshot(instance_id, {key}).Contains(key, location_id);
         }
-        std::size_t count(const PendingLocationKey &key) const noexcept {
-            return Contains(key.instance_id, key.block_key, key.location_id) ? 1 : 0;
+        std::size_t count(const PendingLocationKey &key) const {
+            return Contains(key.instance_id, key.block_key, key.location_id);
         }
         std::pair<bool, bool> insert(const PendingLocationKey &key) {
-            const bool inserted = InsertInBlockMap(by_instance_[key.instance_id], key.block_key, key.location_id);
+            bool inserted = true;
+            InsertBatch(key.instance_id, {{key.block_key, key.location_id}}, [&](const auto &) { inserted = false; });
             return {inserted, inserted};
         }
         std::size_t erase(const PendingLocationKey &key) {
-            const auto inst_it = by_instance_.find(key.instance_id);
-            if (inst_it == by_instance_.end()) {
-                return 0;
-            }
-            const bool erased = EraseInBlockMap(inst_it->second, key.block_key, key.location_id);
-            if (erased && inst_it->second.empty()) {
-                by_instance_.erase(inst_it);
-            }
-            return erased ? 1 : 0;
+            return EraseBatch(key.instance_id, {{key.block_key, key.location_id}});
         }
 
     private:
-        bool InsertInBlockMap(BlockMap &block_map, std::int64_t block_key, std::string_view location_id) {
-            if (!block_map[block_key].Insert(location_id)) {
-                return false;
-            }
-            ++total_count_;
-            return true;
-        }
+        static constexpr size_t kShards = 64;
+        struct alignas(64) PendingShard {
+            mutable std::mutex mutex;
+            std::unordered_map<std::string, BlockMap> by_instance;
+        };
+        static int64_t Key(int64_t key) { return key; }
+        static int64_t Key(const PendingBlockLocation &loc) { return loc.block_key; }
 
-        bool EraseInBlockMap(BlockMap &block_map, std::int64_t block_key, std::string_view location_id) noexcept {
-            const auto block_it = block_map.find(block_key);
-            if (block_it == block_map.end() || !block_it->second.Erase(location_id)) {
-                return false;
+        // Build 64 short chains in one allocation. Acquire each touched
+        // bucket just once, in ascending order, preserving batch order.
+        template <typename T, typename Visit>
+        static void GroupByShard(const std::vector<T> &items, Visit visit) {
+            std::array<size_t, kShards> heads{};
+            std::vector<size_t> next(items.size());
+            for (size_t i = items.size(); i > 0; --i) {
+                auto &head = heads[HashKey(Key(items[i - 1])) & (kShards - 1)];
+                next[i - 1] = head;
+                head = i;
             }
-            if (block_it->second.Empty()) {
-                block_map.erase(block_it);
+            for (size_t bucket = 0; bucket < kShards; ++bucket) {
+                if (heads[bucket]) {
+                    visit(bucket, [&](auto apply) {
+                        for (size_t i = heads[bucket]; i; i = next[i - 1]) {
+                            apply(items[i - 1]);
+                        }
+                    });
+                }
             }
-            --total_count_;
-            return true;
         }
-
-        std::unordered_map<std::string, BlockMap> by_instance_;
-        std::size_t total_count_{0};
+        std::array<PendingShard, kShards> shards_;
+        std::atomic<size_t> total_count_{0};
     };
 
     // a singly-linked list to help inspect the deleting result in a
@@ -655,6 +678,8 @@ private:
         std::uint64_t bytes{0};
     };
 
+    mutable std::mutex state_mutex_;
+    std::mutex metrics_mutex_;
     PendingLocationIndex pending_locations_;
     std::map<std::string, BytesByStorageType> credited_delete_bytes_by_group_;
     std::map<std::string, std::uint64_t> predicted_deleted_keys_by_group_;
@@ -748,6 +773,7 @@ private:
     struct GroupLruPlanItem {
         std::shared_ptr<const InstanceInfo> instance_info;
         std::size_t sampling_size{0};
+        size_t rank{0};
     };
 
     struct GroupLruPlan {
@@ -774,6 +800,8 @@ private:
     struct SamplingResult {
         ErrorCode ec{ErrorCode::EC_ERROR};
         ReclaimCandidateVector candidates;
+        size_t raw_count{0};
+        size_t invalid_times{0};
     };
 
     struct GroupLruInstanceState {
@@ -783,7 +811,9 @@ private:
         bool failed{false};
         bool collected{false};
         std::shared_ptr<std::atomic<bool>> cancelled{std::make_shared<std::atomic<bool>>(false)};
-        std::map<std::int64_t, std::int64_t> times;
+        ReclaimShardPartition partition;
+        bool local{false};
+        std::vector<ReclaimCandidateVector> runs;
 
         std::size_t sampled{0};
         std::size_t checked{0};
@@ -802,9 +832,10 @@ private:
 
     // Retain the current window so a quota deferral can resume the same cold scan.
     struct GroupLruCandidatePool {
-        explicit GroupLruCandidatePool(std::size_t size);
+        GroupLruCandidatePool(std::size_t size, std::size_t max_slices);
 
         const std::size_t window_size;
+        const std::size_t max_slices;
         std::vector<GroupLruInstanceState> states;
         std::vector<GroupLruCandidate> samples;
         std::vector<GroupLruSelectedCandidate> selected;
@@ -828,7 +859,9 @@ private:
 
     std::map<std::string, GroupLruRotationState> group_lru_rotation_by_group_;
     // The cron thread shares one warning interval across all Groups.
-    std::chrono::steady_clock::time_point next_group_lru_timeout_warning_{};
+    std::atomic<int64_t> next_group_lru_timeout_warning_{0};
+    GroupLruRotationState &GroupRotation(const std::string &name);
+    FairRotationState &FairRotation(const std::string &name);
 
     InstanceGroupQuota GetReclaimQuota(const InstanceGroup &group) const;
 
@@ -987,6 +1020,30 @@ private:
                                    const WaterLevelExceed &scope,
                                    GroupLruPlan &plan,
                                    GroupLruCandidatePool &pool) noexcept;
+    struct EligibilityRead {
+        size_t instance_index;
+        std::vector<size_t> positions;
+        enum class State {
+            NotStarted,
+            Ready,
+            Failed,
+            TimedOut
+        } state{State::NotStarted};
+        size_t eligible{0};
+    };
+    void ReadEligibilityBatch(RequestContext *context,
+                              const WaterLevelExceed &scope,
+                              const GroupLruPlan &plan,
+                              GroupLruCandidatePool &pool,
+                              size_t begin,
+                              EligibilityRead &read);
+    using EligibilityLanes = std::vector<std::vector<EligibilityRead>>;
+    EligibilityLanes ReadEligibilityWave(const RequestContext &context,
+                                         const WaterLevelExceed &scope,
+                                         const GroupLruPlan &plan,
+                                         GroupLruCandidatePool &pool,
+                                         const std::vector<size_t> &touched,
+                                         size_t k);
     bool FilterGroupLruCandidates(const std::shared_ptr<RequestContext> &request_context,
                                   const WaterLevelExceed &scope,
                                   const GroupLruPlan &plan,
@@ -1003,15 +1060,7 @@ private:
 
     void HandleDelRes() noexcept;
 
-    /**
-     * @brief Main cron job function that runs in the reclaimer thread
-     *
-     * This function periodically:
-     * 1. Sleeps for the configured interval
-     * 2. Lists all instance groups
-     * 3. For each group, checks if reclamation should be triggered
-     * 4. If triggered, runs the appropriate reclamation strategy
-     */
+    // Drivers share one ready queue. A Group remains claimed through migration.
     void ReclaimCron() noexcept;
 
     // below are helper routines for internal usage
@@ -1095,8 +1144,8 @@ private:
     static std::uint64_t SaturatingAdd(std::uint64_t lhs, std::uint64_t rhs) noexcept;
     BytesByStorageType GetCreditedDeleteBytes(const std::string &instance_group) const noexcept;
     std::uint64_t GetPredictedDeletedKeys(const std::string &instance_group) const noexcept;
-    void AddDeleteHandlerState(const DeleteHandler &handler) noexcept;
-    void DisableCredit(DeleteHandler &handler, const char *reason) noexcept;
+    void AddDeleteHandlerState(std::forward_list<DeleteHandler> &staged) noexcept;
+    void DisableCredit(DeleteHandler &handler) noexcept;
     void ReleaseDeleteHandlerState(DeleteHandler &handler) noexcept;
     void RecordPendingLimitReject(const std::string &instance_group, const std::string &storage_type_scope) noexcept;
     void UpdateAsyncDeleteMetrics() noexcept;

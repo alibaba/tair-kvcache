@@ -189,7 +189,8 @@ public:
     ErrorCode SampleReclaimCandidates(RequestContext *request_context,
                                       int64_t count,
                                       ReclaimCandidateVector &out_candidates,
-                                      bool require_read_success = false) noexcept;
+                                      bool require_read_success = false,
+                                      ReclaimShardPartition partition = {}) noexcept;
     ErrorCode SamplePersistentReclaimCandidates(RequestContext *request_context,
                                                 int64_t count,
                                                 ReclaimCandidateVector &out_candidates,
@@ -197,6 +198,7 @@ public:
     // Follow the same source selection as SampleReclaimCandidates: cached
     // metadata is complete only after recovery, not merely when configured.
     bool PreferSingleTaskReclaimSampling() const noexcept;
+    bool SupportsParallelReclaimSampling() const noexcept;
     // Apply the maintenance yield only to a complete Local reclaim source.
     size_t TouchKeysForMaintenance(const KeyTypeVec &keys) noexcept;
 

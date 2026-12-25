@@ -110,6 +110,7 @@ bool Server::Init(const ServerConfig &config) {
     async_delete_config.pending_delete_handler_limit = config_.GetCacheReclaimerPendingDeleteHandlerLimit();
     async_delete_config.pending_bytes_limit = config_.GetCacheReclaimerPendingBytesLimit();
     CacheReclaimerGroupLruConfig group_lru_config;
+    group_lru_config.cron_thread_count = config_.GetCacheReclaimerCronThreadCount();
     group_lru_config.min_sampling_ratio = config_.GetCacheReclaimerGroupLruMinSamplingRatio();
     group_lru_config.recover_sampling_ratio_pct = config_.GetCacheReclaimerGroupLruRecoverSamplingRatioPct();
     group_lru_config.recover_sampling_size_per_task = config_.GetCacheReclaimerRecoverKeySamplingSizePerTask();
@@ -267,6 +268,7 @@ void Server::OnNoLongerLeader() {
     admin_impl_->WaitForAllLeaderOnlyRequestsToComplete();
 
     cache_manager_->JoinCacheGarbageCollector();
+    cache_manager_->WaitReclaimerIdle();
     // 先停打标（不再产生新的复制提交），再停它依赖的 MigrationManager。
     cache_manager_->StopReplicationTrigger();
     cache_manager_->JoinIdleInstanceReclaim();

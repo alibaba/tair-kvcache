@@ -67,6 +67,7 @@ public:
     uint64_t GetCacheReclaimerKeySamplingSizePerTask() { return cache_reclaimer_key_sampling_size_per_task_; }
     uint64_t GetCacheReclaimerDelBatchSize() { return cache_reclaimer_del_batch_size_; }
     uint32_t GetCacheReclaimerIdleIntervalMs() { return cache_reclaimer_idle_interval_ms_; }
+    uint32_t GetCacheReclaimerCronThreadCount() { return cache_reclaimer_cron_thread_count_; }
     uint32_t GetCacheReclaimerWorkerSize() { return cache_reclaimer_worker_size_; }
     uint64_t GetCacheReclaimerInflightDeleteTimeoutMs() const { return cache_reclaimer_inflight_delete_timeout_ms_; }
     uint64_t GetCacheReclaimerPendingLocationLimitPerGroupType() const {
@@ -179,6 +180,7 @@ private:
     uint64_t cache_reclaimer_del_batch_size_ = 0;
     uint32_t cache_reclaimer_idle_interval_ms_ = 0;
     uint32_t cache_reclaimer_worker_size_ = 0;
+    uint32_t cache_reclaimer_cron_thread_count_ = 4;
     uint64_t cache_reclaimer_inflight_delete_timeout_ms_ = 0;
     uint64_t cache_reclaimer_pending_location_limit_per_group_type_ = 0;
     uint32_t free_busy_initial_backoff_ms_{50};

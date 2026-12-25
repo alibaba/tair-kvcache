@@ -31,6 +31,8 @@ class CacheReclaimStrategy : public Jsonizable {
 public:
     static constexpr uint32_t kDefaultGroupLruLocationReadBatchSize = 256;
     static constexpr uint32_t kMaxGroupLruLocationReadBatchSize = 65536;
+    static constexpr uint32_t kDefaultMaxSlicesPerGroup = 4;
+    static constexpr uint32_t kMaxSlicesPerGroup = 64;
 
     CacheReclaimStrategy() = default;
     CacheReclaimStrategy(
@@ -66,6 +68,7 @@ public:
     int32_t delay_before_delete_ms() const { return delay_before_delete_ms_; }
     InstanceReclaimBudgetPolicy instance_reclaim_budget_policy() const { return instance_reclaim_budget_policy_; }
     uint32_t group_lru_location_read_batch_size() const { return group_lru_location_read_batch_size_; }
+    uint32_t max_slices_per_group() const { return max_slices_per_group_; }
 
     // Setters
     void set_storage_unique_name(const std::string &storage_unique_name) { storage_unique_name_ = storage_unique_name; }
@@ -87,6 +90,9 @@ public:
     void set_group_lru_location_read_batch_size(uint32_t size) {
         group_lru_location_read_batch_size_ = size == 0 ? kDefaultGroupLruLocationReadBatchSize : size;
     }
+    void set_max_slices_per_group(uint32_t size) {
+        max_slices_per_group_ = size == 0 ? kDefaultMaxSlicesPerGroup : size;
+    }
 
 public:
     bool FromRapidValue(const rapidjson::Value &rapid_value) override;
@@ -104,6 +110,7 @@ private:
     int32_t delay_before_delete_ms_{0};
     InstanceReclaimBudgetPolicy instance_reclaim_budget_policy_{InstanceReclaimBudgetPolicy::GROUP_LRU};
     uint32_t group_lru_location_read_batch_size_{kDefaultGroupLruLocationReadBatchSize};
+    uint32_t max_slices_per_group_{kDefaultMaxSlicesPerGroup};
 };
 
 } // namespace kv_cache_manager

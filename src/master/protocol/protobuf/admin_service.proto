@@ -248,6 +248,9 @@ message CacheReclaimStrategy {
     }
     // Global eligibility window in keys. Zero or omitted uses 256. Maximum 65536.
     uint32 group_lru_location_read_batch_size = 9;
+    // Per-group limit for local sampling partitions per instance and parallel eligibility reads.
+    // Zero or omitted uses 4. Maximum 64.
+    uint32 max_slices_per_group = 10;
 }
 
 // ===== 多层存储迁移（Tiered Storage Migration）配置 =====

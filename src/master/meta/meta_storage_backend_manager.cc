@@ -2231,6 +2231,13 @@ ErrorCode MetaStorageBackendManager::SampleReclaimKeys(RequestContext *request_c
     return persistent_backend_->SampleReclaimKeys(request_context, count, out_keys);
 }
 
+bool MetaStorageBackendManager::SupportsParallelReclaimSampling() const noexcept {
+    auto *source = cache_backend_ && recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning
+                       ? cache_backend_.get()
+                       : persistent_backend_.get();
+    return source && source->SupportsParallelReclaimSampling();
+}
+
 bool MetaStorageBackendManager::PreferSingleTaskReclaimSampling() const noexcept {
     auto *source = persistent_backend_.get();
     if (cache_backend_) {
@@ -2253,18 +2260,18 @@ size_t MetaStorageBackendManager::TouchKeysForMaintenance(const KeyTypeVec &keys
 ErrorCode MetaStorageBackendManager::SampleReclaimCandidates(RequestContext *request_context,
                                                              const int64_t count,
                                                              ReclaimCandidateVector &out_candidates,
-                                                             bool require_read_success) noexcept {
+                                                             bool require_read_success,
+                                                             ReclaimShardPartition partition) noexcept {
     out_candidates.clear();
     if (count <= 0) {
         return EC_OK;
     }
     if (recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning) {
-        if (cache_backend_) {
-            return cache_backend_->SampleReclaimCandidates(
-                request_context, count, out_candidates, require_read_success);
+        auto *source = cache_backend_ ? cache_backend_.get() : persistent_backend_.get();
+        if (partition.count == 1 && partition.index == 0) {
+            return source->SampleReclaimCandidates(request_context, count, out_candidates, require_read_success);
         }
-        return persistent_backend_->SampleReclaimCandidates(
-            request_context, count, out_candidates, require_read_success);
+        return source->SampleReclaimPartition(request_context, count, out_candidates, require_read_success, partition);
     }
 
     return SamplePersistentReclaimCandidates(request_context, count, out_candidates, require_read_success);

@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <limits>
 #include <mutex>
+#include <queue>
 #include <unordered_set>
 
 #include "src/master/common/logger.h"
@@ -82,18 +83,21 @@ CacheReclaimer::SubmitSamplingTask(std::function<SamplingResult()> sample,
     auto future = promise->get_future();
     auto completion =
         std::make_shared<SamplingTaskCompletion>(std::move(promise), std::move(ready), std::move(notifier));
-    in_flight_sampling_tasks_.fetch_add(1);
-    SubmitTask([this, sample = std::move(sample), completion = std::move(completion)]() {
-        SamplingResult result;
-        try {
-            result = sample();
-        } catch (...) {
-            result = SamplingResult{};
-            KVCM_LOG_WARN("key sampling task threw an exception");
-        }
-        in_flight_sampling_tasks_.fetch_sub(1);
-        completion->Complete(std::move(result));
-    });
+    if (!SubmitTask([this, sample = std::move(sample), completion = std::move(completion)]() mutable {
+            SamplingResult result;
+            try {
+                result = sample();
+            } catch (...) {
+                result = SamplingResult{};
+                KVCM_LOG_WARN("key sampling task threw an exception");
+            }
+            // Drop the indexer reference before publishing capacity or waking the collector.
+            sample = nullptr;
+            FinishTask(false);
+            completion->Complete(std::move(result));
+        })) {
+        return {};
+    }
     return future;
 }
 
@@ -147,6 +151,7 @@ bool CacheReclaimer::BuildGroupLruPlan(const RequestContext *request_context,
     struct EligibleInstance {
         std::shared_ptr<const InstanceInfo> info;
         std::uint64_t key_count;
+        size_t rank{0};
     };
     std::map<std::string, EligibleInstance> eligible;
     bool any_recovering = false;
@@ -202,7 +207,7 @@ bool CacheReclaimer::BuildGroupLruPlan(const RequestContext *request_context,
     out_plan.theoretical_batch_size = configured_batch_size * n;
     const auto sampling_plan = std::min(out_plan.normalized_sampling_size * n, group_lru_config_.max_sampling_size);
 
-    auto &queue = group_lru_rotation_by_group_[instance_group].instance_ids;
+    auto &queue = GroupRotation(instance_group).instance_ids;
     std::deque<std::string> next_queue;
     std::unordered_set<std::string> present;
     for (const auto &id : queue) {
@@ -210,7 +215,9 @@ bool CacheReclaimer::BuildGroupLruPlan(const RequestContext *request_context,
             next_queue.push_back(id);
         }
     }
-    for (const auto &[id, _] : eligible) {
+    size_t rank = 0;
+    for (auto &[id, item] : eligible) {
+        item.rank = rank++;
         if (present.insert(id).second) {
             next_queue.push_back(id);
         }
@@ -239,7 +246,8 @@ bool CacheReclaimer::BuildGroupLruPlan(const RequestContext *request_context,
     out_plan.items.reserve(covered_count);
     for (std::size_t i = 0; i < covered_count; ++i) {
         const auto sample_size = std::min(base[i] + extra[i], kSizeLimit - 1);
-        out_plan.items.push_back({eligible.at(ids[i]).info, sample_size});
+        const auto &item = eligible.at(ids[i]);
+        out_plan.items.push_back({item.info, sample_size, item.rank});
         out_plan.sampling_size += sample_size;
     }
     return !out_plan.items.empty();
@@ -254,9 +262,124 @@ std::size_t CacheReclaimer::GroupLruBatchSize(const GroupLruPlan &plan, std::siz
     return std::min(plan.theoretical_batch_size, std::max(std::size_t{1}, static_cast<std::size_t>(scaled)));
 }
 
-CacheReclaimer::GroupLruCandidatePool::GroupLruCandidatePool(std::size_t size)
+CacheReclaimer::GroupLruCandidatePool::GroupLruCandidatePool(std::size_t size, std::size_t max_slices)
     : window_size(size == 0 ? CacheReclaimStrategy::kDefaultGroupLruLocationReadBatchSize
-                            : std::min<std::size_t>(size, CacheReclaimStrategy::kMaxGroupLruLocationReadBatchSize)) {}
+                            : std::min<std::size_t>(size, CacheReclaimStrategy::kMaxGroupLruLocationReadBatchSize))
+    , max_slices(max_slices) {}
+
+void CacheReclaimer::ReadEligibilityBatch(RequestContext *context,
+                                          const WaterLevelExceed &scope,
+                                          const GroupLruPlan &plan,
+                                          GroupLruCandidatePool &pool,
+                                          size_t begin,
+                                          EligibilityRead &read) {
+    using State = EligibilityRead::State;
+    std::vector<int64_t> keys;
+    keys.reserve(read.positions.size());
+    for (auto i : read.positions)
+        keys.push_back(pool.samples[i].block_key);
+    std::vector<std::vector<std::string>> ids;
+    BytesByStorageType bytes{};
+    CountsByStorageType counts{};
+    uint64_t predicted = 0;
+    AgeStats ages;
+    CacheLocationMapVector locations;
+    if (!RoundActive() || std::chrono::steady_clock::now() >= pool.deadline)
+        return;
+    const bool ok = FilterLocIDImpl(context,
+                                    plan.items[read.instance_index].instance_info,
+                                    keys,
+                                    scope,
+                                    ids,
+                                    bytes,
+                                    counts,
+                                    predicted,
+                                    ages,
+                                    true,
+                                    true,
+                                    nullptr,
+                                    nullptr,
+                                    &locations);
+    if (std::chrono::steady_clock::now() >= pool.deadline) {
+        read.state = State::TimedOut;
+        return;
+    }
+    if (!ok || !RoundActive()) {
+        read.state = State::Failed;
+        return;
+    }
+    read.state = State::Ready;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (!ids[i].empty()) {
+            // Disjoint positions, including when one Instance spans multiple workers.
+            const auto offset = read.positions[i] - begin;
+            pool.eligible[offset] = 1;
+            pool.window_locations[offset] = std::move(locations[i]);
+            ++read.eligible;
+        }
+    }
+}
+
+CacheReclaimer::EligibilityLanes CacheReclaimer::ReadEligibilityWave(const RequestContext &request_context,
+                                                                     const WaterLevelExceed &scope,
+                                                                     const GroupLruPlan &plan,
+                                                                     GroupLruCandidatePool &pool,
+                                                                     const std::vector<size_t> &touched,
+                                                                     size_t k) {
+    using ReadState = EligibilityRead::State;
+    const auto deadline = pool.deadline;
+    const auto pos = pool.next;
+    const auto span = pool.window_end - pos;
+    // Hash-align Local reads. Split a remote pipeline into adjacent
+    // sub-batches. One leaf per lane, even for many small Instances.
+    EligibilityLanes lanes(k);
+    for (auto index : touched) {
+        auto &state = pool.states[index];
+        for (auto i : state.positions) {
+            const size_t lane = state.local ? HashKey(pool.samples[i].block_key) & (k - 1) : (i - pos) * k / span;
+            auto &jobs = lanes[lane];
+            if (jobs.empty() || jobs.back().instance_index != index ||
+                jobs.back().positions.size() == pool.window_size) {
+                jobs.push_back({index, {}});
+            }
+            jobs.back().positions.push_back(i);
+        }
+        state.positions.clear();
+    }
+
+    std::vector<std::future<void>> done;
+    done.reserve(k);
+    for (size_t lane = 0; lane < k; ++lane) {
+        if (lanes[lane].empty())
+            continue;
+        auto promise = std::make_shared<std::promise<void>>();
+        auto future = promise->get_future();
+        // Other drivers can consume slots after Parallelism(). Wait
+        // only within this collection budget, never run a leaf here.
+        while (RoundActive() && std::chrono::steady_clock::now() < deadline) {
+            if (SubmitTask(
+                    [&, lane, begin = pos, promise] {
+                        RequestContext context(request_context.trace_id());
+                        for (auto &read : lanes[lane]) {
+                            ReadEligibilityBatch(&context, scope, plan, pool, begin, read);
+                            if (read.state == ReadState::TimedOut || read.state == ReadState::NotStarted)
+                                break;
+                        }
+                        promise->set_value();
+                    },
+                    true)) {
+                done.push_back(std::move(future));
+                break;
+            }
+            if (!WaitForWorkerUntil(deadline))
+                break;
+        }
+    }
+    // The buffers belong to this round. A timeout cannot detach readers.
+    for (auto &future : done)
+        future.get();
+    return lanes;
+}
 
 bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestContext> &request_context,
                                               const WaterLevelExceed &scope,
@@ -267,8 +390,7 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
     const auto &candidates = pool.samples;
     auto &selected = pool.selected;
     auto &overflow = pool.overflow;
-    auto &rotation = group_lru_rotation_by_group_[plan.items.front().instance_info->instance_group_name()];
-    const auto deadline = pool.deadline;
+    auto &rotation = GroupRotation(plan.items.front().instance_info->instance_group_name());
     auto &stats = pool.stats;
     auto target = refill ? refill : stats.target;
     const auto occupied = stats.target - target;
@@ -299,22 +421,110 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
         }
     };
 
-    std::vector<std::int64_t> keys;
+    const auto record_timeout = [&](size_t index, size_t count) {
+        const auto &info = plan.items[index].instance_info;
+        rotation.timed_out_instance = info->instance_id();
+        auto next = next_group_lru_timeout_warning_.load();
+        const auto now = TimestampUtil::GetSteadyTimeUs();
+        if (now >= next && next_group_lru_timeout_warning_.compare_exchange_strong(next, now + 30000000)) {
+            KVCM_LOG_WARN("trace_id [%s] group [%s] instance [%s] Group LRU eligibility read exceeded "
+                          "collection deadline, batch keys [%zu]",
+                          request_context->trace_id().c_str(),
+                          info->instance_group_name().c_str(),
+                          info->instance_id().c_str(),
+                          count);
+        }
+    };
+    using ReadState = EligibilityRead::State;
+    const auto k = Parallelism(pool.max_slices);
     auto &pos = pool.next;
     auto &eligible = pool.eligible;
     auto &window_locations = pool.window_locations;
     while (pos < candidates.size() && selected.size() < target) {
         if (pos == pool.window_end) {
-            pool.window_end = pos + std::min(pool.window_size, candidates.size() - pos);
-            const auto span = pool.window_end - pos;
+            const size_t need = target - selected.size();
+            const size_t tail = std::min(candidates.size() - pos, pool.window_size - pos % pool.window_size);
+            const bool parallel = k > 1 && need > tail;
+            // Only the first "need" positions are mandatory. Resume lazy reads
+            // on the original grid, even when a wave ended inside a window.
+            const size_t span = parallel ? std::min({need, k * pool.window_size, candidates.size() - pos}) : tail;
+            pool.window_end = pos + span;
             eligible.assign(span, 0);
             window_locations.clear();
             window_locations.resize(span);
+            std::vector<size_t> touched;
             for (auto i = pos; i < pool.window_end; ++i) {
-                auto &state = states[candidates[i].instance_index];
+                const auto index = candidates[i].instance_index;
+                auto &state = states[index];
                 if (state.collected) {
+                    if (parallel && state.positions.empty())
+                        touched.push_back(index);
                     state.positions.push_back(i);
                 }
+            }
+            if (parallel) {
+                const auto lanes = ReadEligibilityWave(*request_context, scope, plan, pool, touched, k);
+                const EligibilityRead *late = nullptr;
+                bool interrupted = false;
+                bool failed = false;
+                for (const auto &lane : lanes) {
+                    for (const auto &read : lane) {
+                        auto &state = states[read.instance_index];
+                        if (read.state == ReadState::NotStarted) {
+                            interrupted = true;
+                            continue;
+                        }
+                        stats.eligibility_read_keys += read.positions.size();
+                        ++stats.eligibility_read_batches;
+                        if (read.state == ReadState::Ready) {
+                            state.checked += read.positions.size();
+                            state.eligible += read.eligible;
+                        } else {
+                            if (read.state == ReadState::TimedOut) {
+                                interrupted = true;
+                                if (!late || read.positions.front() < late->positions.front())
+                                    late = &read;
+                            }
+                            state.failed = true;
+                            if (state.collected) {
+                                state.collected = false;
+                                pool.usable_samples -= state.sampled;
+                                failed = true;
+                            }
+                        }
+                    }
+                }
+                // Account for issued reads even if the round ended during I/O.
+                if (!RoundActive())
+                    return false;
+                if (late)
+                    record_timeout(late->instance_index, late->positions.size());
+                if (interrupted) {
+                    for (auto &state : states) {
+                        if (state.collected && state.checked < state.sampled) {
+                            state.collected = false;
+                            pool.usable_samples -= state.sampled;
+                        }
+                    }
+                }
+                if (failed || interrupted)
+                    trim_selection();
+                const auto begin = pos;
+                for (; pos < pool.window_end; ++pos) {
+                    if (eligible[pos - begin] && states[candidates[pos].instance_index].collected) {
+                        GroupLruSelectedCandidate entry{candidates[pos], std::move(window_locations[pos - begin])};
+                        if (selected.size() < target)
+                            selected.push_back(std::move(entry));
+                        else
+                            overflow.push_back(std::move(entry));
+                    }
+                }
+                if (interrupted) {
+                    overflow.clear();
+                    pos = candidates.size();
+                    break;
+                }
+                continue;
             }
         }
         const auto end = pool.window_end;
@@ -339,77 +549,34 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
                 index = 0;
             }
             auto &state = states[index];
-            keys.clear();
-            keys.reserve(state.positions.size());
-            for (auto i : state.positions) {
-                keys.push_back(candidates[i].block_key);
+            EligibilityRead read{index, std::move(state.positions)};
+            state.positions.clear();
+            ReadEligibilityBatch(request_context.get(), scope, plan, pool, begin, read);
+            if (read.state != ReadState::NotStarted) {
+                stats.eligibility_read_keys += read.positions.size();
+                ++stats.eligibility_read_batches;
             }
-            std::vector<std::vector<std::string>> location_ids;
-            BytesByStorageType bytes{};
-            CountsByStorageType counts{};
-            std::uint64_t predicted_keys = 0;
-            AgeStats ages;
-            if (!IsRunning() || IsPaused()) {
+            if (!RoundActive()) {
+                state.failed = read.state != ReadState::NotStarted;
                 return false;
             }
-            if (std::chrono::steady_clock::now() >= deadline) {
+            if (read.state == ReadState::NotStarted) {
                 break;
             }
-            const auto &info = plan.items[index].instance_info;
-            // Account for work attempted even if the read fails or its results are discarded.
-            stats.eligibility_read_keys += keys.size();
-            ++stats.eligibility_read_batches;
-            CacheLocationMapVector batch_locations;
-            const bool ok = FilterLocIDImpl(request_context.get(),
-                                            info,
-                                            keys,
-                                            scope,
-                                            location_ids,
-                                            bytes,
-                                            counts,
-                                            predicted_keys,
-                                            ages,
-                                            true,
-                                            true,
-                                            nullptr,
-                                            nullptr,
-                                            &batch_locations);
-            if (!IsRunning() || IsPaused()) {
+            if (read.state == ReadState::TimedOut) {
                 state.failed = true;
-                return false;
-            }
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) {
-                state.failed = true;
-                rotation.timed_out_instance = info->instance_id();
-                if (now >= next_group_lru_timeout_warning_) {
-                    next_group_lru_timeout_warning_ = now + std::chrono::seconds(30);
-                    KVCM_LOG_WARN("trace_id [%s] group [%s] instance [%s] Group LRU eligibility read exceeded "
-                                  "collection deadline, batch keys [%zu]",
-                                  request_context->trace_id().c_str(),
-                                  info->instance_group_name().c_str(),
-                                  info->instance_id().c_str(),
-                                  keys.size());
-                }
+                record_timeout(index, read.positions.size());
                 break;
             }
-            if (!ok) {
+            if (read.state == ReadState::Failed) {
                 state.failed = true;
                 state.collected = false;
                 pool.usable_samples -= state.sampled;
                 trim_selection();
             } else {
-                state.checked += keys.size();
-                for (std::size_t j = 0; j < keys.size(); ++j) {
-                    if (!location_ids[j].empty()) {
-                        const auto offset = state.positions[j] - begin;
-                        eligible[offset] = 1;
-                        window_locations[offset] = std::move(batch_locations[j]);
-                        ++state.eligible;
-                    }
-                }
+                state.checked += read.positions.size();
+                state.eligible += read.eligible;
             }
-            state.positions.clear();
         }
         if (pos < end && selected.size() < target) {
             // Deadline: consume any prefetched results without more I/O, then
@@ -435,6 +602,21 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
     return true;
 }
 
+namespace {
+void PrepareRun(ReclaimCandidateVector &run, bool unique) {
+    if (!unique) {
+        std::sort(run.begin(), run.end(), [](const auto &a, const auto &b) {
+            return a.key != b.key ? a.key < b.key : a.last_access_time_us > b.last_access_time_us;
+        });
+        run.erase(std::unique(run.begin(), run.end(), [](const auto &a, const auto &b) { return a.key == b.key; }),
+                  run.end());
+    }
+    std::sort(run.begin(), run.end(), [](const auto &a, const auto &b) {
+        return std::tie(a.last_access_time_us, a.key) < std::tie(b.last_access_time_us, b.key);
+    });
+}
+} // namespace
+
 bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestContext> &request_context,
                                                const WaterLevelExceed &scope,
                                                GroupLruPlan &plan,
@@ -449,7 +631,7 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
     pool.deadline = deadline;
     // As in the existing sampler, zero disables per-Instance task splitting.
     const auto per_task = sampling_size_per_task_.load();
-    const auto available_at_start = workers_.size() - std::min(workers_.size(), in_flight_sampling_tasks_.load());
+    const auto available_at_start = AvailableWorkers();
     const auto per_instance_tasks = std::max(std::size_t{1}, available_at_start / plan.items.size());
     struct Task {
         std::size_t instance_index;
@@ -464,18 +646,17 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
         states[i].remaining = plan.items[i].sampling_size;
         ready.push_back(i);
     }
-    auto &rotation = group_lru_rotation_by_group_[plan.items.front().instance_info->instance_group_name()];
+    auto &rotation = GroupRotation(plan.items.front().instance_info->instance_group_name());
     auto &queue = rotation.instance_ids;
     const auto priority_index = rotation.prioritize_location_waiter ? std::size_t{0} : states.size();
     std::vector<Task> tasks;
     tasks.reserve(workers_.size());
-    while ((!ready.empty() || !tasks.empty()) && IsRunning() && !IsPaused() &&
-           std::chrono::steady_clock::now() < deadline) {
+    while ((!ready.empty() || !tasks.empty()) && RoundActive() && std::chrono::steady_clock::now() < deadline) {
         // A completed task releases a slot independently of other Instances.
         // Bound each Instance to its share of initially available workers, so
         // a slow backend cannot consume the workers released by healthy peers.
-        while (tasks.size() < workers_.size() && in_flight_sampling_tasks_.load() < workers_.size() && !ready.empty() &&
-               IsRunning() && !IsPaused() && std::chrono::steady_clock::now() < deadline) {
+        while (tasks.size() < workers_.size() && AvailableWorkers() > 0 && !ready.empty() && RoundActive() &&
+               std::chrono::steady_clock::now() < deadline) {
             const auto index = ready.front();
             ready.pop_front();
             auto &state = states[index];
@@ -483,7 +664,10 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
                 continue;
             }
             const auto &id = plan.items[index].instance_info->instance_id();
-            if (!state.started) {
+            const auto mark_started = [&] {
+                if (state.started) {
+                    return;
+                }
                 state.started = true;
                 // First attempts always follow the current queue prefix.
                 // Move even a failed attempt behind never-attempted Instances.
@@ -491,9 +675,10 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
                     queue.push_back(std::move(queue.front()));
                     queue.pop_front();
                 }
-            }
+            };
             const auto indexer = meta_indexer_manager_->GetMetaIndexer(id);
             if (!indexer) {
+                mark_started();
                 state.failed = true;
                 continue;
             }
@@ -501,42 +686,64 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
             const auto effective_per_task = (indexer->IsRecovering() && per_task > 0 && recover_per_task > 0)
                                                 ? std::min(per_task, recover_per_task)
                                                 : per_task;
-            const auto count = indexer->PreferSingleTaskReclaimSampling() || effective_per_task == 0
-                                   ? state.remaining
-                                   : std::min(effective_per_task, state.remaining);
-            state.remaining -= count;
-            ++state.outstanding;
-            if (state.remaining > 0 && state.outstanding < per_instance_tasks) {
-                ready.push_back(index);
+            if (state.partition.index == 0 && state.remaining == plan.items[index].sampling_size) {
+                state.local = indexer->PreferSingleTaskReclaimSampling();
+                if (state.local) {
+                    state.partition.count = LocalPartitions(state.remaining, pool.max_slices);
+                }
             }
+            const auto partition = state.partition;
+            const auto left = partition.count - partition.index;
+            const auto count = state.local ? (state.remaining + left - 1) / left
+                                           : (!effective_per_task || !indexer->SupportsParallelReclaimSampling()
+                                                  ? state.remaining
+                                                  : std::min(effective_per_task, state.remaining));
             // A request-local collector must not be shared by parallel workers.
             auto task_context = std::make_shared<RequestContext>(request_context->trace_id());
             auto cancelled = state.cancelled;
             auto ready_flag = std::make_shared<std::atomic<bool>>(false);
-            tasks.push_back({index,
-                             SubmitSamplingTask(
-                                 [this, indexer, task_context, cancelled, count, deadline]() {
-                                     SamplingResult result;
-                                     const auto active = [&]() {
-                                         return !cancelled->load(std::memory_order_relaxed) && IsRunning() &&
-                                                !IsPaused() && std::chrono::steady_clock::now() < deadline;
-                                     };
-                                     if (!active()) {
-                                         return result;
-                                     }
-                                     result.ec = indexer->SampleReclaimCandidates(
-                                         task_context.get(), count, result.candidates, true);
-                                     if (result.ec != ErrorCode::EC_OK) {
-                                         return result;
-                                     }
-                                     if (result.candidates.size() > count || !active()) {
-                                         return SamplingResult{};
-                                     }
-                                     return result;
-                                 },
-                                 ready_flag,
-                                 notifier),
-                             std::move(ready_flag)});
+            auto future = SubmitSamplingTask(
+                [this, indexer, task_context, cancelled, count, deadline, partition, local = state.local]() {
+                    SamplingResult result;
+                    const auto active = [&]() {
+                        return !cancelled->load(std::memory_order_relaxed) && RoundActive() &&
+                               std::chrono::steady_clock::now() < deadline;
+                    };
+                    if (!active()) {
+                        return result;
+                    }
+                    result.ec =
+                        indexer->SampleReclaimCandidates(task_context.get(), count, result.candidates, true, partition);
+                    if (result.ec != ErrorCode::EC_OK) {
+                        return result;
+                    }
+                    if (result.candidates.size() > count || !active()) {
+                        return SamplingResult{};
+                    }
+                    result.raw_count = result.candidates.size();
+                    for (auto &candidate : result.candidates) {
+                        if (candidate.last_access_time_us <= 0) {
+                            candidate.last_access_time_us = 0;
+                            ++result.invalid_times;
+                        }
+                    }
+                    PrepareRun(result.candidates, local);
+                    return result;
+                },
+                ready_flag,
+                notifier);
+            if (!future.valid()) {
+                ready.push_front(index);
+                break;
+            }
+            mark_started();
+            tasks.push_back({index, std::move(future), std::move(ready_flag)});
+            state.remaining -= count;
+            if (state.local)
+                ++state.partition.index;
+            ++state.outstanding;
+            if (state.remaining > 0 && state.outstanding < per_instance_tasks)
+                ready.push_back(index);
         }
         const auto seq_before_poll = notifier->completed_seq.load(std::memory_order_acquire);
         bool received = false;
@@ -554,21 +761,13 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
                 state.cancelled->store(true, std::memory_order_relaxed);
             }
             if (state.failed) {
-                state.times.clear();
+                state.runs.clear();
                 continue;
             }
-            METRICS_(cache_reclaimer, group_lru_sampled_key_count) += sampled.candidates.size();
-            for (const auto &candidate : sampled.candidates) {
-                std::int64_t time = candidate.last_access_time_us;
-                if (time <= 0) {
-                    time = 0;
-                    METRICS_(cache_reclaimer, group_lru_invalid_time_count) += 1;
-                }
-                auto [it, inserted] = state.times.emplace(candidate.key, time);
-                if (!inserted) {
-                    it->second = std::max(it->second, time);
-                }
-            }
+            METRICS_(cache_reclaimer, group_lru_sampled_key_count) += sampled.raw_count;
+            METRICS_(cache_reclaimer, group_lru_invalid_time_count) += sampled.invalid_times;
+            if (!sampled.candidates.empty())
+                state.runs.push_back(std::move(sampled.candidates));
             if (state.remaining > 0) {
                 // Below the limit this Instance is already in ready. Only
                 // crossing the limit queues it again, avoiding duplicates.
@@ -579,10 +778,17 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
         }
         tasks.erase(std::remove_if(tasks.begin(), tasks.end(), [](const auto &task) { return !task.future.valid(); }),
                     tasks.end());
-        if (tasks.empty() && (ready.empty() || in_flight_sampling_tasks_.load() >= workers_.size())) {
-            // No task owned by this collector can release capacity: the pool
-            // is saturated by earlier rounds, or there is no remaining work.
-            break;
+        if (tasks.empty() && !ready.empty() && !AvailableWorkers()) {
+            // Keep complete samples moving. Wait only if losing the last slot
+            // would discard all progress on an unfinished Instance.
+            const bool partial = std::any_of(ready.begin(), ready.end(), [&](auto i) {
+                return states[i].started && !states[i].failed;
+            });
+            const bool usable = std::any_of(states.begin(), states.end(), [](const auto &state) {
+                return !state.remaining && !state.runs.empty();
+            });
+            if (!partial || usable || !WaitForWorkerUntil(deadline))
+                break;
         }
         if (!received && !tasks.empty()) {
             // Wake immediately when any sampling task finishes instead of
@@ -592,14 +798,14 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
                 const auto wait_until = std::min(deadline, now + std::chrono::milliseconds(1));
                 std::unique_lock<std::mutex> lock(notifier->mux);
                 notifier->cv.wait_until(lock, wait_until, [&]() {
-                    return notifier->completed_seq.load(std::memory_order_acquire) != seq_before_poll || !IsRunning() ||
-                           IsPaused();
+                    return notifier->completed_seq.load(std::memory_order_acquire) != seq_before_poll || !RoundActive();
                 });
             }
         }
     }
     // Only complete samples participate. A timed-out reader yields once, and
     // only if there is another nonempty sample to make progress with.
+    const bool within_deadline = RoundActive() && std::chrono::steady_clock::now() < deadline;
     std::size_t started = 0, sampled = 0;
     auto skip = states.size();
     for (std::size_t i = 0; i < states.size(); ++i) {
@@ -608,7 +814,20 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
         started += state.started;
         state.collected = state.started && !state.failed && state.remaining == 0 && state.outstanding == 0;
         if (state.collected) {
-            state.sampled = state.times.size();
+            // Local slices never overlap. Random samples can repeat across
+            // fragments, so keep the newest timestamp before the global merge.
+            if (within_deadline && !state.local && state.runs.size() > 1) {
+                auto &merged = state.runs.front();
+                merged.reserve(plan.items[i].sampling_size);
+                for (size_t r = 1; r < state.runs.size(); ++r) {
+                    const auto &run = state.runs[r];
+                    merged.insert(merged.end(), run.begin(), run.end());
+                }
+                state.runs.resize(1);
+                PrepareRun(merged, false);
+            }
+            for (const auto &run : state.runs)
+                state.sampled += run.size();
             sampled += state.sampled;
             if (state.sampled > 0 && rotation.timed_out_instance == plan.items[i].instance_info->instance_id()) {
                 skip = i;
@@ -627,24 +846,37 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
     }
 
     std::int64_t sort_us = 0;
-    bool active = IsRunning() && !IsPaused() && std::chrono::steady_clock::now() < deadline;
+    bool active = RoundActive() && std::chrono::steady_clock::now() < deadline;
     if (active && sampled > 0) {
-        out_candidates.reserve(sampled);
-        for (std::size_t i = 0; i < states.size(); ++i) {
-            auto &state = states[i];
-            if (state.collected) {
-                for (const auto &[key, time] : state.times) {
-                    out_candidates.push_back({i, key, time});
-                }
-            }
-            state.times.clear();
-        }
-
         const auto sort_begin = TimestampUtil::GetSteadyTimeUs();
-        std::sort(out_candidates.begin(), out_candidates.end(), [&](const auto &a, const auto &b) {
-            return std::tie(a.lru_time_us, plan.items[a.instance_index].instance_info->instance_id(), a.block_key) <
-                   std::tie(b.lru_time_us, plan.items[b.instance_index].instance_info->instance_id(), b.block_key);
-        });
+        // Merge the sorted worker runs with the same tie-breaker as the
+        // serial comparator. Ranks follow the lexicographic Instance IDs.
+        struct Cursor {
+            size_t index, rank;
+            const ReclaimCandidate *item, *end;
+            bool operator>(const Cursor &other) const {
+                return std::tie(item->last_access_time_us, rank, item->key) >
+                       std::tie(other.item->last_access_time_us, other.rank, other.item->key);
+            }
+        };
+        std::priority_queue<Cursor, std::vector<Cursor>, std::greater<Cursor>> heap;
+        out_candidates.reserve(sampled);
+        for (size_t i = 0; i < states.size(); ++i) {
+            if (!states[i].collected)
+                continue;
+            for (const auto &run : states[i].runs) {
+                heap.push({i, plan.items[i].rank, run.data(), run.data() + run.size()});
+            }
+        }
+        while (!heap.empty()) {
+            auto cursor = heap.top();
+            heap.pop();
+            out_candidates.push_back({cursor.index, cursor.item->key, cursor.item->last_access_time_us});
+            if (++cursor.item != cursor.end)
+                heap.push(cursor);
+        }
+        for (auto &state : states)
+            state.runs.clear();
         sort_us = TimestampUtil::GetSteadyTimeUs() - sort_begin;
         METRICS_(cache_reclaimer, group_lru_sort_duration_us) = sort_us;
         stats.unique_sampled_keys = out_candidates.size();
@@ -698,7 +930,7 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
     if (std::chrono::steady_clock::now() >= deadline && collected < plan.items.size()) {
         METRICS_(cache_reclaimer, group_lru_deadline_count) += 1;
     }
-    if (!active || collected == 0 || !IsRunning() || IsPaused()) {
+    if (!active || collected == 0 || !RoundActive()) {
         return false;
     }
     METRICS_(cache_reclaimer, group_lru_candidate_count) += eligible;
@@ -711,7 +943,7 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
                                      const InstanceGroupQuota &quota,
                                      const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos) noexcept {
     ReclaimResult result;
-    if (!IsRunning() || IsPaused()) {
+    if (!RoundActive()) {
         return result;
     }
     const auto &reclaim_strategy = instance_group->cache_config()->reclaim_strategy();
@@ -751,7 +983,8 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
     }
     METRICS_(cache_reclaimer, group_lru_plan_count) += 1;
     METRICS_(cache_reclaimer, group_lru_eligible_instance_count) += plan.eligible_instance_count;
-    GroupLruCandidatePool pool(reclaim_strategy->group_lru_location_read_batch_size());
+    GroupLruCandidatePool pool(reclaim_strategy->group_lru_location_read_batch_size(),
+                               reclaim_strategy->max_slices_per_group());
     auto &candidates = pool.selected;
     const auto &stats = pool.stats;
     const bool collected = CollectGroupLruCandidates(request_context, *initial, plan, pool);
@@ -790,7 +1023,7 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
     std::size_t attempted_requests = 0;
     std::size_t refill = 0;
     for (std::size_t position = 0; position < candidates.size() || refill > 0;) {
-        if (!IsRunning() || IsPaused() || !scope_active()) {
+        if (!RoundActive() || !scope_active()) {
             break;
         }
         if (process_full()) {
@@ -854,7 +1087,7 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
         if (nonempty_blocks == 0) {
             continue;
         }
-        if (!IsRunning() || IsPaused() || !scope_active()) {
+        if (!RoundActive() || !scope_active()) {
             break;
         }
         ++attempted_requests;

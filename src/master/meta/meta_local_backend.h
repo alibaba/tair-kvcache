@@ -377,6 +377,11 @@ public:
     ErrorCode SampleReclaimKeys(RequestContext *request_context,
                                 const int64_t count,
                                 std::vector<KeyType> &out_keys) noexcept override;
+    ErrorCode SampleReclaimPartition(RequestContext *context,
+                                     int64_t count,
+                                     ReclaimCandidateVector &out,
+                                     bool strict,
+                                     ReclaimShardPartition partition) noexcept override;
     ErrorCode SampleReclaimCandidates(RequestContext *request_context,
                                       int64_t count,
                                       ReclaimCandidateVector &out_candidates,

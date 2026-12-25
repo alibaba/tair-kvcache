@@ -574,10 +574,18 @@ DeleteAdmission::TryReserveLocked(DeleteSource source, const DeleteDemand &deman
     return lease;
 }
 
-std::shared_ptr<DeleteReservation>
-DeleteAdmission::TryReserve(DeleteSource source, const DeleteDemand &demand, DeleteBlockReason *reason) {
+std::shared_ptr<DeleteReservation> DeleteAdmission::TryReserve(DeleteSource source,
+                                                               const DeleteDemand &demand,
+                                                               DeleteBlockReason *reason,
+                                                               std::optional<uint64_t> expected_generation) {
     std::lock_guard<std::mutex> lock(mutex_);
-    return paused_ ? nullptr : TryReserveLocked(source, demand, reason);
+    if (paused_ || (expected_generation && *expected_generation != Generation())) {
+        if (reason) {
+            *reason = DeleteBlockReason::Inactive;
+        }
+        return nullptr;
+    }
+    return TryReserveLocked(source, demand, reason);
 }
 
 DeleteAdmission::TrimResult DeleteAdmission::ReserveTrim(const std::vector<DeleteTargetCost> &targets,
