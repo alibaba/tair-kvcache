@@ -225,7 +225,9 @@ are separate reads, and an adoption that commits between them defeats the prefli
 locked comparison itself reads hot on cached backends, and the existing maintenance read route
 also validates hot there, so it cannot be reused as a durable comparison.
 
-Delete admission checks the active-copy fence before it attempts the status CAS. It skips
+Capacity reclaim and GC copy the relevant source and target fences under one lock per
+scan batch. These snapshots only filter candidates. Delete admission checks the current
+active-copy fence before it attempts the status CAS. It skips
 fenced source and target rows; sibling rows can still be admitted. This check does not
 share the CAS shard lock. A swap can still start after it and before the CAS takes the lock.
 

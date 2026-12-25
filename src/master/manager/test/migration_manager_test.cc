@@ -5352,6 +5352,47 @@ TEST_F(MigrationManagerTest, TestDrainingInstanceGateRejectsSubmit) {
     ASSERT_EQ(1u, mgr.GetActiveBlockKeysForInstance(kInstance).size());
 }
 
+TEST_F(MigrationManagerTest, CopyFenceSnapshotIsScopedAndIndependentOfTaskRemoval) {
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    {
+        std::lock_guard lock(mgr.task_mutex_);
+        MigrationManager::MigrationRequest preparing;
+        preparing.instance_id = kInstance;
+        preparing.block_key = 41;
+        preparing.src_location_id = "source-preparing";
+        ASSERT_TRUE(mgr.ReservePreparingTaskLocked(preparing));
+
+        MigrationManager::CopyTaskContext task;
+        task.instance_id = kInstance;
+        task.block_key = 42;
+        task.src_location_id = "source-bound";
+        task.dst_location_id = "target-bound";
+        ASSERT_TRUE(mgr.InsertActiveTaskLocked(task));
+        task.block_key = 43;
+        ASSERT_TRUE(mgr.InsertActiveTaskLocked(task));
+        task.instance_id = "another-instance";
+        task.block_key = 44;
+        ASSERT_TRUE(mgr.InsertActiveTaskLocked(task));
+    }
+
+    const KeyVector keys{41, 42, 42, 44};
+    const auto snapshot = mgr.SnapshotCopyLocationFences(kInstance, keys);
+    ASSERT_EQ(2u, snapshot.size());
+    EXPECT_EQ(0u, snapshot.count(43));
+    EXPECT_EQ(0u, snapshot.count(44));
+    {
+        std::lock_guard lock(mgr.task_mutex_);
+        EXPECT_TRUE(mgr.RemoveActiveTaskLocked(kInstance, 41));
+        EXPECT_TRUE(mgr.RemoveActiveTaskLocked(kInstance, 42));
+    }
+    EXPECT_TRUE(snapshot.at(41).ProtectsSource("source-preparing"));
+    EXPECT_TRUE(snapshot.at(41).ProtectsTarget("not-bound-yet"));
+    EXPECT_TRUE(snapshot.at(42).ProtectsSource("source-bound"));
+    EXPECT_TRUE(snapshot.at(42).ProtectsTarget("target-bound"));
+    EXPECT_FALSE(snapshot.at(42).ProtectsTarget("other-target"));
+    EXPECT_TRUE(mgr.SnapshotCopyLocationFences(kInstance, keys).empty());
+}
+
 // HasActiveCopyTargetLocation 按 (instance_id, block_key) 作用域判断：
 // 两个不同 instance/block 用相同 dst_location_id 时，只有匹配 scope 的那个才应被保护。
 TEST_F(MigrationManagerTest, TestHasActiveCopyTargetLocationIsScoped) {

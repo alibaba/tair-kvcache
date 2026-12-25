@@ -231,6 +231,17 @@ public:
                               int64_t block_key,
                               const std::string &location_id,
                               std::uint64_t cleanup_task_id) const;
+    struct CopyLocationFence {
+        std::string source_id;
+        std::string target_id;
+        bool target_unbound = false;
+
+        bool ProtectsSource(const std::string &id) const { return !id.empty() && id == source_id; }
+        bool ProtectsTarget(const std::string &id) const { return !id.empty() && (target_unbound || id == target_id); }
+    };
+    using CopyLocationFenceSnapshot = std::unordered_map<KeyType, CopyLocationFence>;
+    // A snapshot can filter candidates but cannot authorize deletion.
+    CopyLocationFenceSnapshot SnapshotCopyLocationFences(const std::string &instance_id, const KeyVector &keys) const;
     size_t ActiveTaskCount() const;
     // 按任务提交时记录的 instance group 统计活跃 Copy，用于统一的 group 级硬限流。
     size_t ActiveTaskCountForGroup(const std::string &instance_group_name) const;
@@ -432,6 +443,11 @@ private:
         bool replica_resolve_in_flight = false;
         std::chrono::steady_clock::time_point next_resolve_attempt;
         CopyTaskState state = CopyTaskState::kRunning; // 收尾认领状态
+
+        bool HasUnboundTarget() const {
+            return dst_location_id.empty() &&
+                   (state == CopyTaskState::kPreparing || state == CopyTaskState::kPrepareCancelling);
+        }
     };
 
     // 监控线程待处理的 copy future。

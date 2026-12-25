@@ -3100,11 +3100,7 @@ bool MigrationManager::HasActiveCopyTargetLocation(const std::string &instance_i
     const CopyTaskContext &task = task_iter->second;
     // BatchAddLocation 可能已经提交、但 location_id 尚未返回给提交线程。
     // 此时按 (instance, block) 临时保护所有 WRITING location；id 一旦绑定即恢复精确匹配。
-    if ((task.state == CopyTaskState::kPreparing || task.state == CopyTaskState::kPrepareCancelling) &&
-        task.dst_location_id.empty()) {
-        return true;
-    }
-    return task.dst_location_id == location_id;
+    return task.HasUnboundTarget() || task.dst_location_id == location_id;
 }
 
 bool MigrationManager::HasActiveCopySourceLocation(const std::string &instance_id,
@@ -3146,9 +3142,26 @@ bool MigrationManager::IsCopyLocationFenced(const std::string &instance_id,
     if (cleanup_task_id != 0 && task.copy_task_id == cleanup_task_id && !task.replica_swap_unresolved) {
         return false;
     }
-    const bool unbound_target = task.dst_location_id.empty() && (task.state == CopyTaskState::kPreparing ||
-                                                                 task.state == CopyTaskState::kPrepareCancelling);
-    return unbound_target || location_id == task.src_location_id || location_id == task.dst_location_id;
+    return task.HasUnboundTarget() || location_id == task.src_location_id || location_id == task.dst_location_id;
+}
+
+MigrationManager::CopyLocationFenceSnapshot MigrationManager::SnapshotCopyLocationFences(const std::string &instance_id,
+                                                                                         const KeyVector &keys) const {
+    CopyLocationFenceSnapshot snapshot;
+    std::lock_guard lock(task_mutex_);
+    const auto instance = active_tasks_by_instance_.find(instance_id);
+    if (instance == active_tasks_by_instance_.end()) {
+        return snapshot;
+    }
+    for (const auto key : keys) {
+        const auto entry = instance->second.find(key);
+        if (entry != instance->second.end()) {
+            const auto &task = entry->second;
+            snapshot.try_emplace(
+                key, CopyLocationFence{task.src_location_id, task.dst_location_id, task.HasUnboundTarget()});
+        }
+    }
+    return snapshot;
 }
 
 size_t MigrationManager::ActiveTaskCountUnsafe() const {
