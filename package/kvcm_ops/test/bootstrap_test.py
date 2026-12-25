@@ -417,6 +417,7 @@ class EnvironmentParsingTest(unittest.TestCase):
                        "cached,rocksdb:///data/meta?"):
             for options in ("capacity=auto&num_shard_bits=auto", "capacity=auto&num_shard_bits=8",
                             "capacity=4096&num_shard_bits=auto", "capacity=4096", "num_shard_bits=0",
+                            "enable_index_watermarks=true", "enable_index_watermarks=false",
                             "capacity_ratio=0.40", "reclaim_ratio=0.5&stop_write_ratio=0.85&resume_write_ratio=0.7"):
                 with self.subTest(prefix=prefix, options=options):
                     environ = dict(BASE_ENV)
@@ -425,9 +426,17 @@ class EnvironmentParsingTest(unittest.TestCase):
                     backend = group["cache_config"]["meta_indexer_config"]["meta_storage_backend_config"]
                     query = parse_qs(urlsplit(backend["storage_uri"]).query, keep_blank_values=True)
                     keys = ("capacity", "num_shard_bits", "capacity_ratio", "reclaim_ratio",
-                            "stop_write_ratio", "resume_write_ratio")
+                            "stop_write_ratio", "resume_write_ratio", "enable_index_watermarks")
                     sizing = {key: query[key] for key in keys if key in query}
                     self.assertEqual(parse_qs(options), sizing)
+
+    def test_index_watermark_switch_rejects_malformed_values(self):
+        for value in ("", "1", "invalid", "true&enable_index_watermarks=false"):
+            with self.subTest(value=value):
+                uri = "local,local://?enable_index_watermarks=" + value
+                env = dict(BASE_ENV, KVCM_INSTANCE_GROUP=group_env(meta_storage_backend_config=uri))
+                with self.assertRaisesRegex(BootstrapError, "enable_index_watermarks"):
+                    parse_environment(env)
 
     def test_group_watermarks_are_validated_before_bootstrap(self):
         for options in ("reclaim_ratio=0", "reclaim_ratio=0.85", "stop_write_ratio=0.80",
@@ -901,7 +910,9 @@ class BootstrapReconciliationTest(unittest.TestCase):
         self.assertEqual([L2_NAME], client.groups[0]["event_report_storage_candidates"])
 
     def test_reconcile_live_group_limits_without_rebuilding_indexes(self):
-        for before, after in (("local", "local,local://?capacity=100&reclaim_ratio=0.5"),
+        for before, after in (("local", "local,local://?enable_index_watermarks=true"),
+                              ("local,local://?enable_index_watermarks=true", "local,local://?enable_index_watermarks=false"),
+                              ("local", "local,local://?capacity=100&reclaim_ratio=0.5"),
                               ("cached,rocksdb:///data/meta", "cached,rocksdb:///data/meta?capacity_ratio=0.5"),
                               ("cached," + META_STORAGE_URI, "cached," + META_STORAGE_URI +
                                "&capacity_ratio=0.5&stop_write_ratio=0.95&resume_write_ratio=0.7")):

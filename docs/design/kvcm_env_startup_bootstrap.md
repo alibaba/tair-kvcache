@@ -146,7 +146,7 @@ export KVCM_INSTANCE_GROUP='{"name":"group_test","meta_storage_backend_config":"
 
 `meta_storage_backend_config` 支持 `redis,redis://...`、`cached,redis://...`、`cached,rocksdb:///绝对路径`、`local,local://?capacity=65536&num_shard_bits=15&sample_times=1024`，以及简写 `local`。Redis URI 必须包含 `cluster_name`。local URI 不需要 Redis 地址或参数。`local` 和 `cached` 省略容量或分片位数时，Master 会自动计算省略的项。显式填写时，`sample_times` 必须是正整数，`capacity` 支持正整数（MiB）或 `auto`，`num_shard_bits` 支持 0～19 的整数或 `auto`。`local` 和 `cached` 在省略 `capacity` 或设置 `capacity=auto` 时可用 `capacity_ratio` 指定组内所有实例共享的容量比例（默认 0.75）。进程总预算比例由 Master 启动配置 `kvcm.max_total_capacity_ratio` 指定（默认 0.80），详见[本地索引自动配置](../configuration.md#本地索引自动配置)。
 
-容量、分片和索引水位写在 `meta_storage_backend_config` 的 URI 中，例如 `local,local://?capacity_ratio=0.6&reclaim_ratio=0.5`。Bootstrap 校验后原样传给 Master，仅为 `redis` 和 `cached` 补齐其他缺失的 URI 参数。`quota_capacity` 等 Group 字段直接配置在 `KVCM_INSTANCE_GROUP` JSON 中。
+容量、分片和索引水位写在 `meta_storage_backend_config` 的 URI 中，例如 `local,local://?capacity_ratio=0.6&enable_index_watermarks=true&reclaim_ratio=0.5`。Bootstrap 校验后原样传给 Master，仅为 `redis` 和 `cached` 补齐其他缺失的 URI 参数。`quota_capacity` 等 Group 字段直接配置在 `KVCM_INSTANCE_GROUP` JSON 中。
 
 例如，`"meta_storage_backend_config":"cached,rocksdb:///var/lib/kvcm/meta?capacity=4096"` 使用本地内存索引和 [RocksDB 持久化](local_rocksdb_metadata.md)。Bootstrap 自动补齐 `persistent_type=rocksdb` 和 `cache_type=local`，不添加 Redis 连接和队列参数。RocksDB 默认异步写入，设置 `rocksdb_async=false` 可等待 WAL 写入完成。重启恢复需要复用同一数据卷，切换后端不会迁移 Redis 中的元数据。
 
@@ -156,6 +156,7 @@ export KVCM_INSTANCE_GROUP='{"name":"group_test","meta_storage_backend_config":"
 | `retry_count` | 3 | Redis URI |
 | `capacity` | `auto` | `local`、`cached` |
 | `capacity_ratio` | 0.75 | `local`、`cached` 自动组容量 |
+| `enable_index_watermarks` | `false` | `local`、`cached` 组的索引回收和停写开关 |
 | `reclaim_ratio` | 0.60 | `local`、`cached` 组回收水位 |
 | `stop_write_ratio` | 0.90 | `local`、`cached` 组停写水位 |
 | `resume_write_ratio` | 0.80 | `local`、`cached` 组恢复写入水位 |
@@ -202,7 +203,7 @@ python3 -m kvcm_ops bootstrap --reconcile
 - 删除全部 Storage 环境变量时不执行同步，不会修改已有资源。
 - 在纯远端索引和本地索引之间切换时，先清理已有实例。切换存储后端不会迁移旧 Meta 数据。
 
-**何时需要重启？** 对于 `local` 和 `cached`，仅修改组容量（`capacity`、`capacity_ratio`）或三项水位，无需重启。已有实例继续使用原分片数。仅修改 Storage、quota、reclaim 或 candidates 也无需重启。
+**何时需要重启？** 对于 `local` 和 `cached`，仅修改组容量（`capacity`、`capacity_ratio`）、索引水位开关或三项水位，无需重启。已有实例继续使用原分片数。仅修改 Storage、quota、reclaim 或 candidates 也无需重启。
 
 如果组内已有实例，且改动涉及后端连接、`num_shard_bits`、`max_key_count`、`mutex_shard_num` 或 `batch_key_size` 等需要重建索引的配置，同步命令会提示重启并返回退出码 `3`。
 

@@ -1547,6 +1547,7 @@ TEST_F(MetaStorageBackendManagerTest, ReclaimScopeDeterminesSamplingSourceDuring
     mgr.persistent_backend_ = std::make_unique<RecordingReclaimBackend>(11);
     mgr.cache_backend_ = std::make_unique<RecordingReclaimBackend>(22);
     MetaCacheSizing sizing{1, 0};
+    sizing.enable_index_watermarks = true;
     auto group = std::make_shared<GroupCacheBudget>(sizing);
     mgr.cache_budget_ = std::make_shared<MetaCacheBudget>(group);
     auto cache = NewLRUCache(kCacheMiB, 0);
@@ -2043,7 +2044,8 @@ TEST_F(ShardedRecoverTest, GroupPressurePausesRecoveryWithoutDroppingKeys) {
         keys.push_back(shard + 5);
         return EC_OK;
     };
-    const MetaCacheSizing sizing{1, 0};
+    MetaCacheSizing sizing{1, 0};
+    sizing.enable_index_watermarks = true;
     auto group = std::make_shared<GroupCacheBudget>(sizing);
     mgr_.cache_budget_ = std::make_shared<MetaCacheBudget>(group);
     auto cache = NewLRUCache(kCacheMiB, 0);

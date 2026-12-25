@@ -147,16 +147,21 @@ void GroupCacheBudget::Refresh() {
 
 void GroupCacheBudget::RefreshLocked() {
     const auto used = MeasureUsageLocked(/*sample=*/true);
+    usage_.store(used, std::memory_order_relaxed);
+    if (!sizing_.enable_index_watermarks) {
+        write_stopped_.store(false, std::memory_order_relaxed);
+        reclaim_sample_.store(0, std::memory_order_release);
+        return;
+    }
     const auto capacity = sizing_.EffectiveCapacityBytes();
     const bool stopped = WriteStopped();
     const bool stop = stopped ? used > kv_cache_manager::CapacityBytes(capacity, sizing_.resume_write_ratio)
                               : used >= kv_cache_manager::CapacityBytes(capacity, sizing_.stop_write_ratio);
     const auto threshold = kv_cache_manager::CapacityBytes(capacity, sizing_.reclaim_ratio);
-    usage_.store(used, std::memory_order_relaxed);
     if (stop != stopped) {
         write_stopped_.store(stop, std::memory_order_relaxed);
     }
-    reclaim_requested_.store(used >= threshold, std::memory_order_release);
+    reclaim_sample_.store(used >= threshold ? ++sample_id_ : 0, std::memory_order_release);
 }
 
 GroupCacheBudget::UsageSample MetaCacheBudget::Bind(const std::shared_ptr<Cache> &cache) {
@@ -214,8 +219,13 @@ uint64_t CapacityBytes(uint64_t limit, double ratio) {
 bool ValidateCapacityQuery(const std::string &raw, std::string &error, bool stored) {
     // StandardUri retains only the last occurrence of a key.
     auto pos = raw.find('?');
-    constexpr std::array<std::string_view, 6> keys{
-        "capacity", "num_shard_bits", "capacity_ratio", "reclaim_ratio", "stop_write_ratio", "resume_write_ratio"};
+    constexpr std::array<std::string_view, 7> keys{"capacity",
+                                                   "num_shard_bits",
+                                                   "capacity_ratio",
+                                                   "reclaim_ratio",
+                                                   "stop_write_ratio",
+                                                   "resume_write_ratio",
+                                                   "enable_index_watermarks"};
     std::array<bool, keys.size()> seen{};
     while (pos != std::string::npos) {
         const size_t begin = pos + 1;
@@ -255,6 +265,14 @@ bool ValidateCapacityQuery(const std::string &raw, std::string &error, bool stor
 namespace {
 std::optional<MetaCacheSizing> ParsePolicy(const StandardUri &uri, bool stored, std::string &error) {
     MetaCacheSizing sizing;
+    if (uri.HasParam("enable_index_watermarks")) {
+        const auto value = uri.GetParam("enable_index_watermarks");
+        if (value != "true" && value != "false") {
+            error = "enable_index_watermarks must be true or false";
+            return std::nullopt;
+        }
+        sizing.enable_index_watermarks = value == "true";
+    }
     for (const auto &[name, ratio] : {std::pair{"reclaim_ratio", &sizing.reclaim_ratio},
                                       std::pair{"stop_write_ratio", &sizing.stop_write_ratio},
                                       std::pair{"resume_write_ratio", &sizing.resume_write_ratio}}) {

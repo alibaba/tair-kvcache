@@ -2412,8 +2412,9 @@ TEST_F(CacheManagerTest, IndexWatermarkStopsNewAllocationsAcrossInstancesButPres
     ASSERT_EQ(1u, write.locations().cache_locations_view().size());
 
     // A real index entry exceeds the tiny watermark. The online policy change applies to both live indexes.
-    UpdateIndexBackend("local",
-                       "local://?capacity=1&reclaim_ratio=0.00001&resume_write_ratio=0.00002&stop_write_ratio=0.00003");
+    const std::string policy =
+        "local://?capacity=1&reclaim_ratio=0.00001&resume_write_ratio=0.00002&stop_write_ratio=0.00003";
+    UpdateIndexBackend("local", policy + "&enable_index_watermarks=true");
     const auto group = registry_manager_->GetInstanceGroupConfig("default");
     ASSERT_TRUE(group && group->cache_budget() && group->cache_budget()->WriteStopped());
     ASSERT_EQ(EC_OK,
@@ -2427,8 +2428,9 @@ TEST_F(CacheManagerTest, IndexWatermarkStopsNewAllocationsAcrossInstancesButPres
     EXPECT_EQ(EC_OUT_OF_LIMIT, cache_manager_->StartWriteCache(ctx, "test_instance", {101}, {}, {}, 30, 2).first);
     EXPECT_EQ(EC_OUT_OF_LIMIT, cache_manager_->StartWriteCache(ctx, "peer", {101}, {}, {}, 30).first);
 
-    UpdateIndexBackend("local", "local://?capacity=16");
+    UpdateIndexBackend("local", policy + "&enable_index_watermarks=false");
     EXPECT_FALSE(group->cache_budget()->WriteStopped());
+    EXPECT_FALSE(group->cache_budget()->ShouldReclaim());
     auto [resume_ec, resume] = cache_manager_->StartWriteCache(ctx, "peer", {101}, {}, {}, 30);
     ASSERT_EQ(EC_OK, resume_ec);
     EXPECT_EQ(1u, resume.locations().cache_locations_view().size());
@@ -16296,8 +16298,8 @@ protected:
     void StopIndexWrites() {
         cache_manager_->PauseReclaimer();
         UpdateIndexBackend("local",
-                           "local://?capacity=1&reclaim_ratio=0.00001&resume_write_ratio=0.00002"
-                           "&stop_write_ratio=0.00003");
+                           "local://?capacity=1&enable_index_watermarks=true&reclaim_ratio=0.00001"
+                           "&resume_write_ratio=0.00002&stop_write_ratio=0.00003");
         const auto group = registry_manager_->GetInstanceGroupConfig("default");
         ASSERT_TRUE(group && group->cache_budget() && group->cache_budget()->WriteStopped());
     }

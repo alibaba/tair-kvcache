@@ -329,6 +329,11 @@ void CacheReclaimer::DisableCredit(DeleteHandler &handler, const char *reason) n
         return;
     }
 
+    if (reason) {
+        // Unknown or timed-out futures keep their pending locations and hard
+        // limits, but must not hold the index scheduler indefinitely.
+        FinishIndexDelete(handler, false);
+    }
     auto credited_it = credited_delete_bytes_by_group_.find(handler.ins_gr_);
     if (credited_it != credited_delete_bytes_by_group_.end()) {
         bool all_zero = true;
@@ -882,10 +887,9 @@ CacheReclaimer::GetWaterLevelExceed(const RequestContext *request_context,
 
     const auto water_level_exceed = std::make_shared<WaterLevelExceed>();
 
-    // Backfill is paused during a write stop. A storage-type filter can
-    // exclude every resident key and prevent the index from making progress.
-    if (index_budget && index_budget->WriteStopped() && index_budget->ShouldReclaim()) {
-        water_level_exceed->index_water_level_exceed = true;
+    // Keep the selected scope fixed across rechecks during planning and admission.
+    if (index_budget) {
+        water_level_exceed->index_water_level_exceed = index_budget->ShouldReclaim();
         return water_level_exceed;
     }
 
@@ -997,10 +1001,6 @@ CacheReclaimer::GetWaterLevelExceed(const RequestContext *request_context,
         }
     }
 
-    // Outside a write stop, storage and key quotas keep their original priority.
-    if (index_budget && !water_level_exceed->CheckGroupWaterLevelExceed()) {
-        water_level_exceed->index_water_level_exceed = index_budget->ShouldReclaim();
-    }
     return water_level_exceed;
 }
 
@@ -1011,38 +1011,39 @@ bool CacheReclaimer::IsTriggerReclaiming(const std::shared_ptr<WaterLevelExceed>
     return true;
 }
 
-bool CacheReclaimer::ReclaimByLRU(const std::shared_ptr<RequestContext> &request_context,
-                                  const InstanceInfoConstPtr &instance_info,
-                                  const WaterLevelExceed &water_level_exceed,
-                                  const std::int32_t delay_before_delete_ms) noexcept {
+CacheReclaimer::ReclaimAttempt CacheReclaimer::ReclaimByLRU(const std::shared_ptr<RequestContext> &request_context,
+                                                            const InstanceInfoConstPtr &instance_info,
+                                                            const WaterLevelExceed &water_level_exceed,
+                                                            const std::int32_t delay_before_delete_ms) noexcept {
     return ReclaimByLRUImpl(request_context, instance_info, water_level_exceed, delay_before_delete_ms, false, 0, 0);
 }
 
-bool CacheReclaimer::ReclaimByLRUWithBudget(const std::shared_ptr<RequestContext> &request_context,
-                                            const InstanceInfoConstPtr &instance_info,
-                                            const WaterLevelExceed &water_level_exceed,
-                                            const std::int32_t delay_before_delete_ms,
-                                            const std::size_t sampling_size,
-                                            const std::size_t batching_size) noexcept {
+CacheReclaimer::ReclaimAttempt
+CacheReclaimer::ReclaimByLRUWithBudget(const std::shared_ptr<RequestContext> &request_context,
+                                       const InstanceInfoConstPtr &instance_info,
+                                       const WaterLevelExceed &water_level_exceed,
+                                       const std::int32_t delay_before_delete_ms,
+                                       const std::size_t sampling_size,
+                                       const std::size_t batching_size) noexcept {
     return ReclaimByLRUImpl(
         request_context, instance_info, water_level_exceed, delay_before_delete_ms, true, sampling_size, batching_size);
 }
 
-bool CacheReclaimer::ReclaimByLRUImpl(const std::shared_ptr<RequestContext> &request_context,
-                                      const InstanceInfoConstPtr &instance_info,
-                                      const WaterLevelExceed &water_level_exceed,
-                                      const std::int32_t delay_before_delete_ms,
-                                      const bool use_fair_budget,
-                                      const std::size_t sampling_size,
-                                      const std::size_t batching_size) noexcept {
+CacheReclaimer::ReclaimAttempt CacheReclaimer::ReclaimByLRUImpl(const std::shared_ptr<RequestContext> &request_context,
+                                                                const InstanceInfoConstPtr &instance_info,
+                                                                const WaterLevelExceed &water_level_exceed,
+                                                                const std::int32_t delay_before_delete_ms,
+                                                                const bool use_fair_budget,
+                                                                const std::size_t sampling_size,
+                                                                const std::size_t batching_size) noexcept {
     if (!IsRunning() || IsPaused()) {
         // fast exiting in the middle of one job round
-        return false;
+        return ReclaimAttempt::Deferred;
     }
 
     if (instance_info == nullptr) {
         LOG_WITH_TRACE(WARN, "instance is nullptr");
-        return false;
+        return ReclaimAttempt::Deferred;
     }
 
     const std::string &ins_id = instance_info->instance_id();
@@ -1061,7 +1062,7 @@ bool CacheReclaimer::ReclaimByLRUImpl(const std::shared_ptr<RequestContext> &req
                                                water_level_exceed.index_water_level_exceed);
     if (!sampled) {
         LOG_WITH_ID(DEBUG, "key sampling failed");
-        return false;
+        return ReclaimAttempt::Deferred;
     }
     METRICS_(cache_reclaimer, reclaim_lru_sample_duration_us) =
         static_cast<double>(TimestampUtil::GetSteadyTimeUs() - begin_tp_sample);
@@ -1084,18 +1085,52 @@ bool CacheReclaimer::ReclaimByLRUImpl(const std::shared_ptr<RequestContext> &req
             : MakeBatchByLRU(request_context.get(), instance_info, candidates, request.block_keys, lru_age_stats);
     if (!batch_made) {
         LOG_WITH_ID(DEBUG, "make batch failed");
-        return false;
+        return ReclaimAttempt::Deferred;
     }
     METRICS_(cache_reclaimer, reclaim_lru_batch_duration_us) =
         static_cast<double>(TimestampUtil::GetSteadyTimeUs() - begin_tp_batch);
     LOG_WITH_ID(DEBUG, "batch is made with size [%zu]", request.block_keys.size());
     if (request.block_keys.empty()) {
-        return false;
+        return water_level_exceed.index_water_level_exceed && candidates.empty() ? ReclaimAttempt::EmptyIndexSample
+                                                                                 : ReclaimAttempt::Deferred;
     }
     METRICS_(cache_reclaimer, reclaim_batch_lru_age_min_us) = static_cast<double>(lru_age_stats.min_us);
     METRICS_(cache_reclaimer, reclaim_batch_lru_age_max_us) = static_cast<double>(lru_age_stats.max_us);
     METRICS_(cache_reclaimer, reclaim_batch_lru_age_avg_us) = static_cast<double>(lru_age_stats.avg_us);
 
+    if (!water_level_exceed.index_water_level_exceed) {
+        return SubmitLruBatch(request_context, instance_info, water_level_exceed, request);
+    }
+
+    const auto limit = std::min(kIndexRequestKeys, batching_size_.load());
+    if (!limit) {
+        return ReclaimAttempt::Deferred;
+    }
+    const auto keys = std::move(request.block_keys);
+    const auto &budget = instance_info->cache_budget();
+    auto result = ReclaimAttempt::EmptyIndexSample;
+    for (std::size_t i = 0; i < keys.size(); i += limit) {
+        if (!IsRunning() || IsPaused() || !budget || !budget->Group().ShouldReclaim()) {
+            return result == ReclaimAttempt::Submitted ? result : ReclaimAttempt::Deferred;
+        }
+        request.block_keys.assign(keys.begin() + i, keys.begin() + std::min(keys.size(), i + limit));
+        const auto attempt = SubmitLruBatch(request_context, instance_info, water_level_exceed, request);
+        if (attempt == ReclaimAttempt::Deferred) {
+            return result == ReclaimAttempt::Submitted ? result : attempt;
+        }
+        if (attempt == ReclaimAttempt::Submitted) {
+            result = attempt;
+        }
+    }
+    return result;
+}
+
+CacheReclaimer::ReclaimAttempt CacheReclaimer::SubmitLruBatch(const std::shared_ptr<RequestContext> &request_context,
+                                                              const InstanceInfoConstPtr &instance_info,
+                                                              const WaterLevelExceed &water_level_exceed,
+                                                              CacheLocationDelRequest &request) noexcept {
+    const auto &ins_id = instance_info->instance_id();
+    const auto &ins_gr = instance_info->instance_group_name();
     // 3. inspect the cache location status for every blocks so that:
     //    a) cache locations in CLS_SERVING status
     //    b) cache locations in CLS_WRITING status *and* is orphaned
@@ -1108,6 +1143,7 @@ bool CacheReclaimer::ReclaimByLRUImpl(const std::shared_ptr<RequestContext> &req
     const auto indexer = meta_indexer_manager_->GetMetaIndexer(ins_id);
     const bool maintenance_read =
         indexer && indexer->PreferSingleTaskReclaimSampling(water_level_exceed.index_water_level_exceed);
+    bool no_candidates = false;
     if (!FilterLocIDImpl(request_context.get(),
                          instance_info,
                          request.block_keys,
@@ -1119,9 +1155,10 @@ bool CacheReclaimer::ReclaimByLRUImpl(const std::shared_ptr<RequestContext> &req
                          create_age_stats,
                          false,
                          maintenance_read,
-                         &request)) {
+                         &request,
+                         &no_candidates)) {
         LOG_WITH_ID(DEBUG, "filter location ID failed");
-        return false;
+        return ReclaimAttempt::Deferred;
     }
     METRICS_(cache_reclaimer, reclaim_lru_filter_duration_us) =
         static_cast<double>(TimestampUtil::GetSteadyTimeUs() - begin_tp_filter);
@@ -1129,6 +1166,14 @@ bool CacheReclaimer::ReclaimByLRUImpl(const std::shared_ptr<RequestContext> &req
     METRICS_(cache_reclaimer, reclaim_batch_create_age_max_us) = static_cast<double>(create_age_stats.max_us);
     METRICS_(cache_reclaimer, reclaim_batch_create_age_avg_us) = static_cast<double>(create_age_stats.avg_us);
 
+    if (water_level_exceed.index_water_level_exceed) {
+        if (no_candidates) {
+            return ReclaimAttempt::EmptyIndexSample;
+        }
+        if (!instance_info->cache_budget()->Group().ShouldReclaim()) {
+            return ReclaimAttempt::Deferred;
+        }
+    }
     // 4. submit the final deleting request to the executor
     const std::int64_t begin_tp_submit = TimestampUtil::GetSteadyTimeUs();
     const bool submitted = SubmitDelReq(
@@ -1139,16 +1184,16 @@ bool CacheReclaimer::ReclaimByLRUImpl(const std::shared_ptr<RequestContext> &req
     if (submitted) {
         METRICS_(cache_reclaimer, reclaim_job_count) += 1;
     }
-    return submitted;
+    return submitted ? ReclaimAttempt::Submitted : ReclaimAttempt::Deferred;
 }
 
-bool CacheReclaimer::ReclaimByLFU(const std::shared_ptr<RequestContext> &request_context,
-                                  const InstanceInfoConstPtr &instance_info,
-                                  const WaterLevelExceed &water_level_exceed,
-                                  const std::int32_t delay_before_delete_ms) noexcept {
+CacheReclaimer::ReclaimAttempt CacheReclaimer::ReclaimByLFU(const std::shared_ptr<RequestContext> &request_context,
+                                                            const InstanceInfoConstPtr &instance_info,
+                                                            const WaterLevelExceed &water_level_exceed,
+                                                            const std::int32_t delay_before_delete_ms) noexcept {
     if (!IsRunning() || IsPaused()) {
         // fast exiting in the middle of one job round
-        return false;
+        return ReclaimAttempt::Deferred;
     }
 
     // TODO: impl LFU policy
@@ -1156,13 +1201,13 @@ bool CacheReclaimer::ReclaimByLFU(const std::shared_ptr<RequestContext> &request
     return ReclaimByLRU(request_context, instance_info, water_level_exceed, delay_before_delete_ms);
 }
 
-bool CacheReclaimer::ReclaimByTTL(const std::shared_ptr<RequestContext> &request_context,
-                                  const InstanceInfoConstPtr &instance_info,
-                                  const WaterLevelExceed &water_level_exceed,
-                                  const std::int32_t delay_before_delete_ms) noexcept {
+CacheReclaimer::ReclaimAttempt CacheReclaimer::ReclaimByTTL(const std::shared_ptr<RequestContext> &request_context,
+                                                            const InstanceInfoConstPtr &instance_info,
+                                                            const WaterLevelExceed &water_level_exceed,
+                                                            const std::int32_t delay_before_delete_ms) noexcept {
     if (!IsRunning() || IsPaused()) {
         // fast exiting in the middle of one job round
-        return false;
+        return ReclaimAttempt::Deferred;
     }
 
     // TODO: impl TTL policy
@@ -1576,6 +1621,7 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                                      bool eligibility_only,
                                      bool maintenance_read,
                                      CacheLocationDelRequest *output,
+                                     bool *out_no_candidates,
                                      std::size_t *out_quota_deferred_keys,
                                      CacheLocationMapVector *out_loc_maps,
                                      const CacheLocationMapVector *prefetched_loc_maps) noexcept {
@@ -1587,6 +1633,9 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
     out_location_counts_by_type.fill(0);
     out_predicted_deleted_keys = 0;
     out_create_age_stats = AgeStats{};
+    if (out_no_candidates) {
+        *out_no_candidates = false;
+    }
     if (out_quota_deferred_keys) {
         *out_quota_deferred_keys = 0;
     }
@@ -1871,6 +1920,10 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         }
     }
     if (!eligibility_only) {
+        // A full delete window is backpressure, not an empty sample.
+        if (out_no_candidates) {
+            *out_no_candidates = described_candidates.empty();
+        }
         std::vector<uint8_t> block_deferred_by_quota(loc_maps.size(), 0);
         if (!described_candidates.empty()) {
             auto &admission = sched_plan_executor_->Deletes();
@@ -2362,6 +2415,25 @@ std::shared_ptr<CacheReclaimer::GroupUsageData> CacheReclaimer::GetGroupUsageDat
     return data;
 }
 
+void CacheReclaimer::FinishIndexDelete(DeleteHandler &handler, bool success) noexcept {
+    const auto budget = std::move(handler.index_budget_);
+    if (!budget) {
+        return;
+    }
+    const auto it = index_rounds_.find(budget);
+    auto &round = it->second;
+    round.succeeded |= success;
+    if (--round.pending != 0) {
+        return;
+    }
+    if (round.succeeded) {
+        budget->Refresh();
+    } else {
+        budget->DeferReclaim(round.sample);
+    }
+    index_rounds_.erase(it);
+}
+
 void CacheReclaimer::HandleDelRes() noexcept {
     const auto now = std::chrono::steady_clock::now();
     auto it_pre = delete_handlers_.before_begin();
@@ -2433,6 +2505,7 @@ void CacheReclaimer::HandleDelRes() noexcept {
                 METRICS_(cache_reclaimer, delete_fail_count) += 1;
             }
             ReleaseDeleteHandlerState(*it);
+            FinishIndexDelete(*it, result_code == ErrorCode::EC_OK);
             it = delete_handlers_.erase_after(it_pre);
             continue;
         }
@@ -2543,7 +2616,8 @@ bool CacheReclaimer::BuildFairReclaimPlan(const RequestContext *request_context,
                                           const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos,
                                           const std::size_t configured_sampling_size,
                                           const std::size_t configured_batch_size,
-                                          FairReclaimPlan &out_plan) const noexcept {
+                                          FairReclaimPlan &out_plan,
+                                          bool equal_weights) const noexcept {
     out_plan = FairReclaimPlan{};
     out_plan.configured_sampling_size = configured_sampling_size;
     out_plan.configured_batch_size = configured_batch_size;
@@ -2630,7 +2704,8 @@ bool CacheReclaimer::BuildFairReclaimPlan(const RequestContext *request_context,
             ++out_plan.zero_weight_instance_count;
             continue;
         }
-        out_plan.items.push_back({instance_info, ins_id, weight, 0, 0, 0, 0, i});
+        // Fixed shares only include resident instances, even during recovery.
+        out_plan.items.push_back({instance_info, ins_id, equal_weights ? 1 : weight, 0, 0, 0, 0, i});
     }
 
     out_plan.effective_instance_count = out_plan.items.size();
@@ -2648,9 +2723,9 @@ bool CacheReclaimer::BuildFairReclaimPlan(const RequestContext *request_context,
         out = lhs * rhs;
         return true;
     };
-    if (!checked_multiply(configured_batch_size, out_plan.effective_instance_count, out_plan.group_batch_size) ||
-        !checked_multiply(
-            out_plan.normalized_sampling_size, out_plan.effective_instance_count, out_plan.group_sampling_size)) {
+    const auto multiplier = water_level_exceed.index_water_level_exceed ? 1 : out_plan.effective_instance_count;
+    if (!checked_multiply(configured_batch_size, multiplier, out_plan.group_batch_size) ||
+        !checked_multiply(out_plan.normalized_sampling_size, multiplier, out_plan.group_sampling_size)) {
         LOG_WITH_TRACE(ERROR,
                        "fair reclaim Group budget overflow, batch [%zu], sampling [%zu], instance count [%zu]",
                        configured_batch_size,
@@ -2882,22 +2957,47 @@ CacheReclaimer::TryReclaimOnGroup(const std::shared_ptr<RequestContext> &request
 
     const auto quota = GetReclaimQuota(*instance_group);
     const auto budget_policy = reclaim_strategy->instance_reclaim_budget_policy();
-    if (budget_policy == InstanceReclaimBudgetPolicy::FIXED_PER_INSTANCE) {
-        fair_rotation_by_group_.erase(ins_gr);
-        group_lru_rotation_by_group_.erase(ins_gr);
-        result = TryReclaimOnGroupLegacy(request_context, instance_group, quota, instance_infos);
-    } else if (budget_policy == InstanceReclaimBudgetPolicy::USAGE_PROPORTIONAL) {
-        group_lru_rotation_by_group_.erase(ins_gr);
-        result = TryReclaimOnGroupFair(request_context, instance_group, quota, instance_infos);
-    } else if (budget_policy == InstanceReclaimBudgetPolicy::GROUP_LRU) {
-        fair_rotation_by_group_.erase(ins_gr);
-        result = TryReclaimOnGroupLru(request_context, instance_group, quota, instance_infos);
-    } else {
+    const auto run_policy = [&](const std::shared_ptr<GroupCacheBudget> &index_budget) -> ReclaimResult {
+        if (!index_budget && budget_policy == InstanceReclaimBudgetPolicy::FIXED_PER_INSTANCE) {
+            fair_rotation_by_group_.erase(ins_gr);
+            group_lru_rotation_by_group_.erase(ins_gr);
+            return TryReclaimOnGroupLegacy(request_context, instance_group, quota, instance_infos);
+        }
+        if (budget_policy == InstanceReclaimBudgetPolicy::USAGE_PROPORTIONAL ||
+            budget_policy == InstanceReclaimBudgetPolicy::FIXED_PER_INSTANCE) {
+            group_lru_rotation_by_group_.erase(ins_gr);
+            return TryReclaimOnGroupFair(request_context, instance_group, quota, instance_infos, index_budget);
+        }
+        if (budget_policy == InstanceReclaimBudgetPolicy::GROUP_LRU) {
+            fair_rotation_by_group_.erase(ins_gr);
+            return TryReclaimOnGroupLru(request_context, instance_group, quota, instance_infos, index_budget);
+        }
         LOG_WITH_GR(ERROR, "invalid instance reclaim mode [%d], skip reclaim", static_cast<int>(budget_policy));
-    }
-
-    if (result.made_progress && instance_group->cache_budget()) {
-        instance_group->cache_budget()->OnReclaimSubmitted();
+        return {};
+    };
+    const auto &budget = instance_group->cache_budget();
+    const auto sample = budget ? budget->ReclaimSample() : 0;
+    if (sample && index_rounds_.count(budget)) {
+        // Do not block other groups while this group's asynchronous deletes finish.
+        result.water_level_exceeded = true;
+    } else if (sample) {
+        // SubmitDelReq prepends accepted requests. Only this cron thread changes
+        // the list, so this prefix is exactly the set admitted for this round.
+        const auto previous = delete_handlers_.begin();
+        result = run_policy(budget);
+        if (result.made_progress) {
+            auto &round = index_rounds_[budget];
+            round.sample = sample;
+            for (auto it = delete_handlers_.begin(); it != previous; ++it) {
+                it->index_budget_ = budget;
+                ++round.pending;
+            }
+        } else if (result.empty_index_sample) {
+            budget->DeferReclaim(sample);
+            result.made_progress = run_policy(nullptr).made_progress;
+        }
+    } else {
+        result = run_policy(nullptr);
     }
 
     // Reclaim admission precedes migration preparation in the same cron round. An accepted
@@ -2931,8 +3031,8 @@ CacheReclaimer::ReclaimResult CacheReclaimer::TryReclaimOnGroupLegacy(
             continue;
         }
         const std::int64_t quota_begin_tp = TimestampUtil::GetSteadyTimeUs();
-        const auto water_level_exceed = GetWaterLevelExceed(
-            request_context.get(), ins_gr, quota, reclaim_strategy, instance_infos, instance_group->cache_budget());
+        const auto water_level_exceed =
+            GetWaterLevelExceed(request_context.get(), ins_gr, quota, reclaim_strategy, instance_infos);
         METRICS_(cache_reclaimer, reclaim_quota_duration_us) =
             static_cast<double>(TimestampUtil::GetSteadyTimeUs() - quota_begin_tp);
         if (!IsTriggerReclaiming(water_level_exceed)) {
@@ -2945,28 +3045,24 @@ CacheReclaimer::ReclaimResult CacheReclaimer::TryReclaimOnGroupLegacy(
         }
 
         result.water_level_exceeded = true;
-        if (water_level_exceed->index_water_level_exceed &&
-            water_level_exceed->SamplingWeight(*instance_info, *eligible_indexer) == 0) {
-            continue;
-        }
         const std::int64_t begin_tp = TimestampUtil::GetSteadyTimeUs();
-        bool submitted = false;
+        ReclaimAttempt attempt;
         switch (reclaim_strategy->reclaim_policy()) {
         case ReclaimPolicy::POLICY_LFU:
-            submitted = ReclaimByLFU(request_context, instance_info, *water_level_exceed, delay_before_delete_ms);
+            attempt = ReclaimByLFU(request_context, instance_info, *water_level_exceed, delay_before_delete_ms);
             break;
         case ReclaimPolicy::POLICY_TTL:
-            submitted = ReclaimByTTL(request_context, instance_info, *water_level_exceed, delay_before_delete_ms);
+            attempt = ReclaimByTTL(request_context, instance_info, *water_level_exceed, delay_before_delete_ms);
             break;
         case ReclaimPolicy::POLICY_UNSPECIFIED:
         case ReclaimPolicy::POLICY_LRU:
         default:
-            submitted = ReclaimByLRU(request_context, instance_info, *water_level_exceed, delay_before_delete_ms);
+            attempt = ReclaimByLRU(request_context, instance_info, *water_level_exceed, delay_before_delete_ms);
             break;
         }
         METRICS_(cache_reclaimer, reclaim_job_duration_us) =
             static_cast<double>(TimestampUtil::GetSteadyTimeUs() - begin_tp);
-        result.made_progress = result.made_progress || submitted;
+        result.made_progress |= attempt == ReclaimAttempt::Submitted;
     }
     return result;
 }
@@ -2975,8 +3071,10 @@ CacheReclaimer::ReclaimResult
 CacheReclaimer::TryReclaimOnGroupFair(const std::shared_ptr<RequestContext> &request_context,
                                       const std::shared_ptr<const InstanceGroup> &instance_group,
                                       const InstanceGroupQuota &quota,
-                                      const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos) noexcept {
+                                      const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos,
+                                      const std::shared_ptr<GroupCacheBudget> &index_budget) noexcept {
     ReclaimResult result;
+    bool all_samples_empty = true;
     const auto &reclaim_strategy = instance_group->cache_config()->reclaim_strategy();
     const std::string &ins_gr = instance_group->name();
     const std::int32_t delay_before_delete_ms = reclaim_strategy->delay_before_delete_ms();
@@ -2987,8 +3085,8 @@ CacheReclaimer::TryReclaimOnGroupFair(const std::shared_ptr<RequestContext> &req
 
     const auto read_water_level = [&]() {
         const std::int64_t quota_begin_tp = TimestampUtil::GetSteadyTimeUs();
-        auto water_level = GetWaterLevelExceed(
-            request_context.get(), ins_gr, quota, reclaim_strategy, instance_infos, instance_group->cache_budget());
+        auto water_level =
+            GetWaterLevelExceed(request_context.get(), ins_gr, quota, reclaim_strategy, instance_infos, index_budget);
         METRICS_(cache_reclaimer, reclaim_quota_duration_us) =
             static_cast<double>(TimestampUtil::GetSteadyTimeUs() - quota_begin_tp);
         return water_level;
@@ -3014,20 +3112,28 @@ CacheReclaimer::TryReclaimOnGroupFair(const std::shared_ptr<RequestContext> &req
     result.water_level_exceeded = true;
 
     FairReclaimPlan plan;
-    const std::size_t configured_sampling_size = sampling_size_.load();
-    const std::size_t configured_batch_size = batching_size_.load();
+    const auto batch_size = batching_size_.load();
+    const auto configured_batch_size = index_budget && batch_size ? kIndexRoundKeys : batch_size;
+    const auto sampling_size = sampling_size_.load();
+    const auto configured_sampling_size =
+        index_budget && sampling_size ? std::max(sampling_size, configured_batch_size) : sampling_size;
+    const bool fixed =
+        reclaim_strategy->instance_reclaim_budget_policy() == InstanceReclaimBudgetPolicy::FIXED_PER_INSTANCE;
     const bool plan_built = BuildFairReclaimPlan(request_context.get(),
                                                  *initial_water_level,
                                                  instance_infos,
                                                  configured_sampling_size,
                                                  configured_batch_size,
-                                                 plan);
+                                                 plan,
+                                                 fixed);
     METRICS_(cache_reclaimer, fair_zero_weight_skip_count) += plan.zero_weight_instance_count;
     if (plan.sampling_size_normalized) {
         METRICS_(cache_reclaimer, fair_sampling_size_normalized_count) += 1;
     }
     METRICS_(cache_reclaimer, fair_effective_instance_count) = static_cast<double>(plan.effective_instance_count);
     if (!plan_built) {
+        result.empty_index_sample = initial_water_level->index_water_level_exceed && !plan.effective_instance_count &&
+                                    configured_sampling_size && configured_batch_size;
         return result;
     }
 
@@ -3148,12 +3254,12 @@ CacheReclaimer::TryReclaimOnGroupFair(const std::shared_ptr<RequestContext> &req
         default:
             break;
         }
-        const bool submitted = ReclaimByLRUWithBudget(request_context,
-                                                      item.instance_info,
-                                                      *initial_water_level,
-                                                      delay_before_delete_ms,
-                                                      item.sampling_size,
-                                                      item.batch_size);
+        const auto attempt = ReclaimByLRUWithBudget(request_context,
+                                                    item.instance_info,
+                                                    *initial_water_level,
+                                                    delay_before_delete_ms,
+                                                    item.sampling_size,
+                                                    item.batch_size);
         METRICS_(cache_reclaimer, reclaim_job_duration_us) =
             static_cast<double>(TimestampUtil::GetSteadyTimeUs() - begin_tp);
 
@@ -3164,7 +3270,10 @@ CacheReclaimer::TryReclaimOnGroupFair(const std::shared_ptr<RequestContext> &req
         rotation.instance_ids.push_back(std::move(attempted_id));
         METRICS_(cache_reclaimer, fair_rotation_advance_count) += 1;
 
+        const bool submitted = attempt == ReclaimAttempt::Submitted;
         result.made_progress = result.made_progress || submitted;
+        all_samples_empty &= attempt == ReclaimAttempt::EmptyIndexSample;
+        result.empty_index_sample = all_samples_empty;
         if (!submitted) {
             continue;
         }

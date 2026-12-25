@@ -639,6 +639,12 @@ TEST_F(RegistryManagerLocalBackendTest, GroupShrinkUsesCombinedLiveUsageAndNever
         EXPECT_EQ(700 * kCacheMiB, cache->GetCapacity());
     }
     UpdateSizing("one", "capacity=650");
+    // The combined usage exceeds 90%. Existing groups still track usage and enforce sizing without opting in.
+    EXPECT_EQ(used, shared->UsageBytes());
+    EXPECT_FALSE(shared->WriteStopped());
+    EXPECT_FALSE(shared->ShouldReclaim());
+    UpdateSizing("one", "capacity=650&enable_index_watermarks=true");
+    EXPECT_TRUE(shared->ShouldReclaim());
     EXPECT_EQ(shared, registry_manager_->GetInstanceGroupConfig("one")->cache_budget());
     EXPECT_EQ(650 * kCacheMiB, shared->CapacityBytes());
     const auto original = registry_manager_->GetGroupCacheSizing(*group);
