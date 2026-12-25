@@ -765,6 +765,18 @@ std::vector<ErrorCode> MetaStorageBackendManager::Upsert(RequestContext *request
     return secondary_results;
 }
 
+ErrorCode MetaStorageBackendManager::CompareAndUpsertLocations(RequestContext *request_context,
+                                                               KeyType key,
+                                                               const CacheLocationMap &expected,
+                                                               const CacheLocationMap &replacement) noexcept {
+    const auto ec = persistent_backend_->CompareAndUpsertLocations(request_context, key, expected, replacement);
+    if (ec != EC_OK || !cache_backend_) {
+        return ec;
+    }
+    const auto mirror = cache_backend_->Upsert(request_context, {key}, {replacement}, {{}});
+    return mirror.size() == 1 ? mirror[0] : EC_ERROR;
+}
+
 std::vector<ErrorCode> MetaStorageBackendManager::UpsertSingleLocations(RequestContext *request_context,
                                                                         const KeyVector &keys,
                                                                         const LocationIdRefVector &location_ids,
@@ -958,11 +970,79 @@ ErrorCode MetaStorageBackendManager::TrimPersistentOrphans(RequestContext *reque
     return ec;
 }
 
+std::pair<ErrorCode, bool> MetaStorageBackendManager::RetireLocationTombstone(RequestContext *request_context,
+                                                                              KeyType key,
+                                                                              const CacheLocation &expected) noexcept {
+    const KeyVector keys{key};
+    const LocationIdsPerKey ids{{expected.id()}};
+    const auto read_expected = [&](MetaStorageBackend &backend) {
+        LocationsPerKey locations;
+        const auto results = backend.GetLocationsForMaintenance(request_context, keys, ids, locations);
+        if (results.size() != 1 || results[0].size() != 1 || locations.size() != 1 || locations[0].size() != 1) {
+            return EC_ERROR;
+        }
+        const auto ec = results[0][0];
+        const auto &row = locations[0][0];
+        if ((ec == EC_OK && (!row || !row->Equals(expected))) || (ec == EC_NOENT && row)) {
+            return EC_MISMATCH;
+        }
+        return ec;
+    };
+    const auto remove_field = [&](MetaStorageBackend &backend) {
+        auto results = backend.DeleteLocationsForMaintenance(request_context, keys, ids);
+        return results.size() == 1 ? results[0] : EC_ERROR;
+    };
+    const auto hot_ec = cache_backend_ ? read_expected(*cache_backend_) : EC_OK;
+    if (hot_ec != EC_OK && hot_ec != EC_NOENT) {
+        return {hot_ec, false};
+    }
+    if (memory_primary_) {
+        if (hot_ec == EC_NOENT) {
+            return {EC_OK, false};
+        }
+        const auto removed = remove_field(*cache_backend_);
+        if (removed == EC_OK) {
+            persistent_backend_->DeleteLocationsForMaintenance(request_context, keys, ids, {removed});
+        }
+        return {removed, removed == EC_OK};
+    }
+    if (!Sync(keys)) {
+        return {EC_TIMEOUT, false};
+    }
+    const auto primary_ec = read_expected(*persistent_backend_);
+    if (primary_ec != EC_OK && primary_ec != EC_NOENT) {
+        return {primary_ec, false};
+    }
+    ErrorCode removed = EC_NOENT;
+    if (primary_ec == EC_OK) {
+        if (hot_ec == EC_NOENT) {
+            return {EC_MISMATCH, false};
+        }
+        removed = remove_field(*persistent_backend_);
+        if (!Sync(keys)) {
+            return {EC_TIMEOUT, false};
+        }
+    }
+    // A later queue barrier can succeed even if an earlier HDEL failed.
+    LocationIdsPerKey remaining;
+    const auto readback = persistent_backend_->GetLocationIdsForMaintenance(request_context, keys, remaining);
+    if (readback.size() != 1 || remaining.size() != 1 || (readback[0] != EC_OK && readback[0] != EC_NOENT) ||
+        std::find(remaining[0].begin(), remaining[0].end(), expected.id()) != remaining[0].end()) {
+        return {removed == EC_OK || removed == EC_NOENT ? EC_ERROR : removed, false};
+    }
+    if (cache_backend_ && hot_ec == EC_OK) {
+        const auto settled = remove_field(*cache_backend_);
+        return {settled, settled == EC_OK};
+    }
+    return {EC_OK, !cache_backend_ && removed == EC_OK};
+}
+
 std::vector<ErrorCode> MetaStorageBackendManager::DeleteLocationsForMaintenance(RequestContext *request_context,
                                                                                 const KeyVector &keys,
                                                                                 const LocationIdsPerKey &location_ids,
                                                                                 int32_t &out_reclaimed_count,
-                                                                                bool local_primary) noexcept {
+                                                                                bool local_primary,
+                                                                                bool allow_whole_key_delete) noexcept {
     out_reclaimed_count = 0;
     if (keys.empty()) {
         return {};
@@ -1025,11 +1105,14 @@ std::vector<ErrorCode> MetaStorageBackendManager::DeleteLocationsForMaintenance(
             results[i] = EC_NOENT;
             continue;
         }
-        const bool only_targets = std::all_of(
-            existing_location_ids[i].begin(), existing_location_ids[i].end(), [&](const LocationId &existing_id) {
-                return std::find(location_ids[i].begin(), location_ids[i].end(), existing_id) != location_ids[i].end();
-            });
-        if (only_targets) {
+        const bool delete_whole_key =
+            allow_whole_key_delete &&
+            std::all_of(
+                existing_location_ids[i].begin(), existing_location_ids[i].end(), [&](const LocationId &existing_id) {
+                    return std::find(location_ids[i].begin(), location_ids[i].end(), existing_id) !=
+                           location_ids[i].end();
+                });
+        if (delete_whole_key) {
             whole_key_indexes.push_back(i);
         } else {
             target_only_indexes.push_back(i);
@@ -1409,6 +1492,15 @@ std::vector<ErrorCode> MetaStorageBackendManager::GetLocationsFromPrimary(
         return std::vector<ErrorCode>(keys.size(), EC_ERROR);
     }
     return results;
+}
+
+std::vector<std::vector<ErrorCode>>
+MetaStorageBackendManager::GetLocationsFromPrimary(RequestContext *request_context,
+                                                   const KeyVector &keys,
+                                                   const LocationIdsPerKey &location_ids,
+                                                   LocationsPerKey &out_locations) noexcept {
+    auto &primary = memory_primary_ ? *cache_backend_ : *persistent_backend_;
+    return primary.GetLocationsForMaintenance(request_context, keys, location_ids, out_locations);
 }
 
 std::vector<ErrorCode> MetaStorageBackendManager::EnsureCacheForGc(RequestContext *request_context,
@@ -1811,6 +1903,11 @@ void MetaStorageBackendManager::GetSingleLocationViewsWithKeyStatusInto(RequestC
             request_context, keys, location_ids, out_locations, out_key_error_codes, out_results, scratch);
 }
 
+bool MetaStorageBackendManager::HasCachedAsyncRedisPrimary() const noexcept {
+    return cache_backend_ && !memory_primary_ &&
+           persistent_backend_->GetStorageType() == META_ASYNC_REDIS_BACKEND_TYPE_STR;
+}
+
 bool MetaStorageBackendManager::SupportsConcurrentLocationValueReads() const noexcept {
     return !cache_backend_ && persistent_backend_ &&
            persistent_backend_->GetStorageType() == META_LOCAL_BACKEND_TYPE_STR;
@@ -1942,13 +2039,15 @@ std::vector<ErrorCode> ReadForMaintenance(const KeyVector &keys,
 
 } // namespace
 
-std::vector<ErrorCode> MetaStorageBackendManager::GetLocationMapsForMaintenance(
-    RequestContext *request_context, const KeyVector &keys, CacheLocationMapVector &out_locations) noexcept {
+std::vector<ErrorCode> MetaStorageBackendManager::GetLocationMapsForMaintenance(RequestContext *request_context,
+                                                                                const KeyVector &keys,
+                                                                                CacheLocationMapVector &out_locations,
+                                                                                bool allow_recover_fallback) noexcept {
     return ReadForMaintenance(
         keys,
         cache_backend_.get(),
         persistent_backend_.get(),
-        recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning,
+        !allow_recover_fallback || recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning,
         out_locations,
         [&](const auto &backend, const auto &batch, auto &out) {
             return backend->GetLocationMapsForMaintenance(request_context, batch, out);

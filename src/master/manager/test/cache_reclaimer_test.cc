@@ -297,9 +297,12 @@ std::vector<CacheLocationDelRequest> submitted_del_requests;
 std::vector<std::chrono::steady_clock::time_point> rejected_del_request_times;
 std::vector<std::shared_ptr<std::promise<PlanExecuteResult>>> submitted_del_promises;
 std::mutex submitted_del_requests_mutex;
-using spe_submit_async_loc = AsyncDeleteSubmitResult (SchedulePlanExecutor::*)(const CacheLocationDelRequest &);
+using spe_submit_async_loc = AsyncDeleteSubmitResult (SchedulePlanExecutor::*)(const CacheLocationDelRequest &,
+                                                                               ScheduleTaskClass);
 
-AsyncDeleteSubmitResult SchedulePlanExecutor_SubmitAsync_stub(void *obj, const CacheLocationDelRequest &request) {
+AsyncDeleteSubmitResult SchedulePlanExecutor_SubmitAsync_stub(void *obj,
+                                                              const CacheLocationDelRequest &request,
+                                                              ScheduleTaskClass /*admission_class*/) {
     const auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
     bool accepted = spe_submit_accepted;
     std::function<void(const CacheLocationDelRequest &)> accepted_callback;
@@ -7920,6 +7923,49 @@ TEST_F(CacheReclaimerTest, TestFilterLocIDAllowsSourceAndAbandonedCopyTargetWith
     ASSERT_EQ(1u, out.size());
     EXPECT_EQ((std::set<std::string>{"persistent_source", "persistent_target"}),
               (std::set<std::string>(out[0].begin(), out[0].end())));
+}
+
+// 活跃副本复制的源 location 被围栏：它的分片地址正被就地改写，水位选择不得选中它。
+// 同一 block 的兄弟 SERVING 行照常参选。
+TEST_F(CacheReclaimerTest, TestFilterLocIDSkipsActiveReplicaSwapSource) {
+    const auto ins_info = InstanceInfoFactory();
+    auto source = std::make_shared<CacheLocation>(
+        "persistent_source",
+        CacheLocationStatus::CLS_SERVING,
+        DataStorageType::DATA_STORAGE_TYPE_DUMMY,
+        1,
+        std::vector<LocationSpec>{LocationSpec("TP0", "dummy://hot/persistent_source")});
+    auto sibling =
+        std::make_shared<CacheLocation>("sibling",
+                                        CacheLocationStatus::CLS_SERVING,
+                                        DataStorageType::DATA_STORAGE_TYPE_DUMMY,
+                                        1,
+                                        std::vector<LocationSpec>{LocationSpec("TP0", "dummy://hot/sibling")});
+    CacheLocationMap loc_map;
+    loc_map.emplace(source->id(), source);
+    loc_map.emplace(sibling->id(), sibling);
+    batch_get_loc_out_maps = {loc_map};
+    batch_get_loc_result = ErrorCode::EC_OK;
+
+    MigrationManager::MigrationRequest replica_req;
+    replica_req.instance_id = ins_info->instance_id();
+    replica_req.block_key = 47;
+    replica_req.src_location_id = "persistent_source";
+    replica_req.src_storage_name = "hot_01";
+    replica_req.dst_storage_name = "hot_01";
+    replica_req.is_replica_request = true;
+    {
+        std::lock_guard<std::mutex> lock(mm_->task_mutex_);
+        ASSERT_TRUE(mm_->ReservePreparingTaskLocked(replica_req));
+    }
+
+    CacheReclaimer::WaterLevelExceed wl;
+    wl.SetGroupBytesWaterLevelExceed(true);
+    std::vector<std::vector<std::string>> out;
+    CacheReclaimer::AgeStats age_stats;
+    ASSERT_TRUE(FilterLocations(ins_info, {47}, wl, out, age_stats));
+    ASSERT_EQ(1u, out.size());
+    EXPECT_EQ((std::vector<std::string>{"sibling"}), out[0]);
 }
 
 /* -------- keep_both 分层淘汰优先级（多副本保冷弃热）stub + test -------- */

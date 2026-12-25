@@ -490,6 +490,52 @@ std::vector<ErrorCode> RedisClient::Set(const std::vector<std::string> &keys,
     return ec_per_key;
 }
 
+ErrorCode RedisClient::CompareAndSetHashFields(const std::string &key,
+                                               const std::map<std::string, std::string> &expected,
+                                               const std::map<std::string, std::string> &replacement) {
+    if (expected.empty() || expected.size() != replacement.size()) {
+        return EC_BADARGS;
+    }
+    static constexpr char kScript[] = R"lua(
+for i = 1, #ARGV, 3 do
+    if redis.call('HGET', KEYS[1], ARGV[i]) ~= ARGV[i + 1] then
+        return 0
+    end
+end
+local fields = {}
+for i = 1, #ARGV, 3 do
+    fields[#fields + 1] = ARGV[i]
+    fields[#fields + 1] = ARGV[i + 2]
+end
+redis.call('HSET', KEYS[1], unpack(fields))
+return 1
+)lua";
+    CmdArgs command{"EVAL", kScript, "1", key};
+    for (const auto &[field, old_value] : expected) {
+        const auto next = replacement.find(field);
+        if (next == replacement.end()) {
+            return EC_BADARGS;
+        }
+        command.insert(command.end(), {field, old_value, next->second});
+    }
+    std::vector<ReplyUPtr> replies;
+    const auto ec = CommandPipeline({std::move(command)}, replies);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    if (replies.size() != 1 || !IsReplyOk(replies[0].get()) || !CheckReplyInteger(replies[0].get())) {
+        return EC_ERROR;
+    }
+    switch (replies[0]->integer) {
+    case 0:
+        return EC_MISMATCH;
+    case 1:
+        return EC_OK;
+    default:
+        return EC_ERROR;
+    }
+}
+
 // return EC_NOENT if key not exist
 std::vector<ErrorCode> RedisClient::Update(const std::vector<std::string> &keys,
                                            const std::vector<std::map<std::string, std::string>> &field_maps) {

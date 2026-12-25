@@ -434,6 +434,241 @@ public:
     std::unique_ptr<SchedulePlanExecutor> executor;
 };
 
+TEST_F(BackendGcDeleteTest, DeferredPruneRejectsStaleGenerationBeforeMetadataAdmission) {
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    auto backend = AddBackend("files", type);
+    SetLocation(1, "prune", type, {"nfs://files/1"});
+    auto request = Request(1, {"prune"}, {});
+    request.deferred_prune_generation = executor->Deletes().Generation();
+
+    executor->DrainDeferredPrunes();
+    executor->Deletes().SetPaused(false);
+
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, Run(request).status);
+    EXPECT_EQ(CLS_SERVING, Locations(1).at("prune")->status());
+    EXPECT_TRUE(DeletedUris(*backend).empty());
+}
+
+TEST_F(BackendGcDeleteTest, AdmittedDeferredPruneRejectsStaleGenerationBeforeRelease) {
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    auto backend = AddBackend("files", type);
+    SetLocation(1, "prune", type, {"nfs://files/1"});
+    auto request = Request(1, {"prune"}, {});
+    request.deferred_prune_generation = executor->Deletes().Generation();
+    auto admitted = executor->PrepareDeleteTask(request);
+    ASSERT_EQ(EC_OK, admitted.result.status);
+    ASSERT_TRUE(admitted.needs_physical_delete);
+
+    executor->DrainDeferredPrunes();
+    executor->Deletes().SetPaused(false);
+
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, executor->DoLocationDelTask(admitted.actual_task, admitted.indexer).status);
+    EXPECT_EQ(CLS_DELETING, Locations(1).at("prune")->status());
+    EXPECT_TRUE(DeletedUris(*backend).empty());
+}
+
+TEST_F(BackendGcDeleteTest, DemotionDrainsInFlightDeferredPrune) {
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    auto backend = AddBackend("files", type);
+    SetLocation(1, "prune", type, {"nfs://files/1"});
+    auto request = Request(1, {"prune"}, {});
+    request.deferred_prune_generation = executor->Deletes().Generation();
+    std::promise<void> entered_delete;
+    auto entered = entered_delete.get_future();
+    std::promise<void> resume_delete;
+    auto resume = resume_delete.get_future();
+    backend->on_delete = [&]() {
+        entered_delete.set_value();
+        resume.wait();
+    };
+    auto submitted = executor->SubmitAsync(request);
+    ASSERT_TRUE(submitted.accepted);
+    const bool entered_before_drain = entered.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    auto drain = std::async(std::launch::async, [&]() { executor->DrainDeferredPrunes(); });
+    EXPECT_TRUE(entered_before_drain);
+    EXPECT_EQ(std::future_status::timeout, drain.wait_for(std::chrono::milliseconds(50)));
+    resume_delete.set_value();
+    drain.get();
+    EXPECT_EQ(EC_OK, submitted.future.get().status);
+    EXPECT_EQ((std::vector<std::string>{"nfs://files/1"}), DeletedUris(*backend));
+}
+
+TEST_F(BackendGcDeleteTest, CachedTrimRequiresMatchingUnaliasedAndConfirmedPrimaryRows) {
+    struct TrimPrimary : MetaLocalBackend {
+        std::vector<ErrorCode> Upsert(RequestContext *ctx,
+                                      const KeyTypeVec &keys,
+                                      const CacheLocationMapVector &locations,
+                                      const PropertyMapVector &properties) noexcept override {
+            if (drop_upsert) {
+                return std::vector<ErrorCode>(keys.size(), EC_OK);
+            }
+            return MetaLocalBackend::Upsert(ctx, keys, locations, properties);
+        }
+        bool drop_upsert = false;
+    };
+    const auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
+    auto primary = std::make_unique<TrimPrimary>();
+    auto *persistent = primary.get();
+    auto hot = std::make_unique<MetaLocalBackend>();
+    ASSERT_EQ(EC_OK, primary->Init(kTestInstanceName, config));
+    ASSERT_EQ(EC_OK, primary->Open());
+    ASSERT_EQ(EC_OK, hot->Init(kTestInstanceName, config));
+    ASSERT_EQ(EC_OK, hot->Open());
+    auto &manager = *indexer->backend_manager_;
+    manager.persistent_backend_->Close();
+    manager.persistent_backend_ = std::move(primary);
+    manager.cache_backend_ = std::move(hot);
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+
+    const auto storage_type = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    auto backend = AddBackend("files", storage_type);
+    const auto rows = [storage_type](const std::string &source_uri,
+                                     const std::string &target_uri,
+                                     CacheLocationStatus target_status) {
+        return CacheLocationMap{
+            {"source",
+             std::make_shared<CacheLocation>(
+                 "source", CLS_SERVING, storage_type, 1, std::vector<LocationSpec>{{"tp0", source_uri}})},
+            {"target",
+             std::make_shared<CacheLocation>(
+                 "target", target_status, storage_type, 1, std::vector<LocationSpec>{{"tp0", target_uri}})}};
+    };
+    const std::string old_uri = "nfs://files/old?size=4";
+    const std::string new_uri = "nfs://files/new?size=4";
+    const auto before = rows(old_uri, new_uri, CLS_WRITING);
+    const auto after = rows(new_uri, old_uri, CLS_DELETING);
+    const auto aliased = rows(new_uri, new_uri, CLS_WRITING);
+    struct Scenario {
+        const char *name;
+        const CacheLocationMap &hot_rows;
+        const CacheLocationMap &primary_rows;
+        bool drop_upsert;
+        bool should_delete;
+    };
+    const std::vector<Scenario> scenarios{{"hot ahead", after, before, false, false},
+                                          {"hot behind", before, after, false, false},
+                                          {"primary alias", aliased, aliased, false, false},
+                                          {"lost status write", before, before, true, false},
+                                          {"verified target", before, before, false, true}};
+    int64_t key = 40;
+    for (const auto &scenario : scenarios) {
+        SCOPED_TRACE(scenario.name);
+        ++key;
+        persistent->drop_upsert = scenario.drop_upsert;
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, persistent->Put(&context, {key}, {scenario.primary_rows}, {{}}));
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+                  manager.cache_backend_->Put(&context, {key}, {scenario.hot_rows}, {{}}));
+        const auto &target = scenario.hot_rows.at("target");
+        CacheLocationDelRequest request{kTestInstanceName, {key}, {{"target"}}};
+        DeleteDemand demand;
+        demand.Add(executor->Deletes().Describe(*target, kTestInstanceName.size(), DeleteSource::Trim, {}, demand));
+        request.reservation = executor->Deletes().TryReserve(DeleteSource::Trim, demand);
+        ASSERT_NE(nullptr, request.reservation);
+        request.free_busy = request.reservation->protocol;
+        SchedulePlanExecutor::TrimBatch batch{indexer, {{{"target", target}}}};
+        const auto result = executor->SubmitLocationDelete(request, ScheduleTaskClass::kSystem, &batch).get();
+        CacheLocationMapVector stored;
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, persistent->GetLocations(&context, {key}, stored));
+        EXPECT_TRUE(stored[0].at("source")->Equals(*scenario.primary_rows.at("source")));
+        if (scenario.should_delete) {
+            EXPECT_EQ(EC_OK, result.status) << result.error_message;
+            EXPECT_EQ((std::vector<std::string>{new_uri}), DeletedUris(*backend));
+            EXPECT_EQ(0u, stored[0].count("target"));
+        } else {
+            EXPECT_NE(EC_OK, result.status);
+            EXPECT_TRUE(DeletedUris(*backend).empty());
+            EXPECT_TRUE(stored[0].at("target")->Equals(*scenario.primary_rows.at("target")));
+        }
+    }
+}
+
+TEST_F(BackendGcDeleteTest, CachedDeleteRejectsPrimarySwapAfterPreflight) {
+    const auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
+    auto primary = std::make_unique<MetaLocalBackend>();
+    auto *persistent = primary.get();
+    auto hot = std::make_unique<MetaLocalBackend>();
+    ASSERT_EQ(EC_OK, primary->Init(kTestInstanceName, config));
+    ASSERT_EQ(EC_OK, primary->Open());
+    ASSERT_EQ(EC_OK, hot->Init(kTestInstanceName, config));
+    ASSERT_EQ(EC_OK, hot->Open());
+    auto &manager = *indexer->backend_manager_;
+    manager.persistent_backend_->Close();
+    manager.persistent_backend_ = std::move(primary);
+    manager.cache_backend_ = std::move(hot);
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+
+    const auto storage_type = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    const auto backend = AddBackend("files", storage_type);
+    const auto row = [storage_type](const std::string &id, CacheLocationStatus status, const std::string &uri) {
+        return std::make_shared<CacheLocation>(id, status, storage_type, 1, std::vector<LocationSpec>{{"tp0", uri}});
+    };
+    const std::string old_uri = "nfs://files/old?size=4";
+    const std::string new_uri = "nfs://files/new?size=4";
+    const CacheLocationMap before{{"source", row("source", CLS_SERVING, old_uri)},
+                                  {"target", row("target", CLS_WRITING, new_uri)}};
+    const CacheLocationMap after{{"source", row("source", CLS_SERVING, new_uri)},
+                                 {"target", row("target", CLS_DELETING, old_uri)}};
+    for (bool explicit_remove : {false, true}) {
+        SCOPED_TRACE(explicit_remove ? "RemoveCache" : "deferred prune");
+        const int64_t key = explicit_remove ? 51 : 50;
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, persistent->Put(&context, {key}, {before}, {{}}));
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager.cache_backend_->Put(&context, {key}, {before}, {{}}));
+        size_t snapshots = 0;
+        executor->SetCopyFenceSnapshotReader([&](const std::string &instance, const KeyVector &keys) {
+            ++snapshots;
+            EXPECT_EQ(kTestInstanceName, instance);
+            EXPECT_EQ(KeyVector{key}, keys);
+            EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, persistent->Upsert(&context, keys, {after}, {{}}));
+            return CopyLocationFenceSnapshot{};
+        });
+        if (explicit_remove) {
+            ErrorCode admission_ec = EC_OK;
+            const auto result = executor->Submit(CacheMetaDelRequest{kTestInstanceName, {key}}, &admission_ec).get();
+            EXPECT_NE(EC_OK, admission_ec);
+            EXPECT_NE(EC_OK, result.status);
+        } else {
+            EXPECT_NE(EC_OK, Run(Request(key, {"source"}, {})).status);
+        }
+        EXPECT_EQ(1u, snapshots);
+        EXPECT_TRUE(DeletedUris(*backend).empty());
+        CacheLocationMapVector stored;
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, persistent->GetLocations(&context, {key}, stored));
+        const auto hot_rows = Locations(key);
+        for (const auto &[id, expected] : after) {
+            EXPECT_TRUE(stored[0].at(id)->Equals(*expected));
+            EXPECT_TRUE(hot_rows.at(id)->Equals(*before.at(id)));
+        }
+        executor->SetCopyFenceSnapshotReader({});
+    }
+}
+
+TEST_F(BackendGcDeleteTest, DeleteAdmissionSnapshotsFencesOnceAndKeepsExpectedRowsAligned) {
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    const auto backend = AddBackend("files", type);
+    SetLocation(11, "protected", type, {"nfs://files/protected-11"});
+    SetLocation(12, "protected", type, {"nfs://files/protected-12"});
+    SetLocation(12, "allowed", type, {"nfs://files/allowed"});
+    auto request = Request(11, {"protected"}, {});
+    const auto second = Request(12, {"protected", "allowed"}, {});
+    request.block_keys.push_back(12);
+    request.location_ids.push_back(second.location_ids.front());
+    request.expected_location_values.push_back(second.expected_location_values.front());
+    size_t snapshots = 0;
+    executor->SetCopyFenceSnapshotReader([&](const std::string &instance_id, const KeyVector &keys) {
+        ++snapshots;
+        EXPECT_EQ(kTestInstanceName, instance_id);
+        EXPECT_EQ((KeyVector{11, 12}), keys);
+        return CopyLocationFenceSnapshot{{11, {.source_id = "protected"}}, {12, {.target_id = "protected"}}};
+    });
+
+    EXPECT_EQ(EC_OK, Run(request).status);
+    EXPECT_EQ(1u, snapshots);
+    EXPECT_EQ((std::vector<std::string>{"nfs://files/allowed"}), DeletedUris(*backend));
+    EXPECT_EQ(1u, Locations(11).count("protected"));
+    EXPECT_EQ(1u, Locations(12).count("protected"));
+    EXPECT_EQ(0u, Locations(12).count("allowed"));
+}
+
 TEST_F(BackendGcDeleteTest, MalformedKvMetaUriDoesNotContributeReclaimedBytes) {
     const auto type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
     auto backend = AddBackend("pace_gc", type);
@@ -1816,6 +2051,32 @@ TEST_F(FreeBusyDeleteTest, TrimSkipsChangedLocationsAndDeletesTheRestOfThePage) 
     EXPECT_EQ(0u, executor->Deletes().resources->reserved.load());
 }
 
+// trim 不受活跃复制围栏约束：拆除路径自有 generation/cancel 收敛，围栏会搁死整页。
+TEST_F(FreeBusyDeleteTest, TrimIsExemptFromTheReplicaSwapFence) {
+    DeleteLimits limits;
+    limits.reclaimer_per_group_type.locations = 2;
+    executor =
+        std::make_unique<SchedulePlanExecutor>(1, meta_manager_, data_storage_manager_, metrics_registry_, 1, limits);
+    auto backend = Backend("t", {{ScriptedReply::kSuccess}, {ScriptedReply::kSuccess}});
+    CacheMetaDelRequest page{kTestInstanceName, {1, 2}};
+    for (auto key : page.block_keys) {
+        SetLocation(key, "target", type, {"pace://t/" + std::to_string(key)});
+    }
+    size_t fence_calls = 0;
+    executor->SetCopyFenceSnapshotReader([&](const std::string &, const KeyVector &) {
+        ++fence_calls;
+        return CopyLocationFenceSnapshot{{1, {.source_id = "target"}}, {2, {.source_id = "target"}}};
+    });
+    auto on_submit = [&](std::future<PlanExecuteResult> future) {
+        EXPECT_EQ(EC_OK, future.get().status);
+        return true;
+    };
+    EXPECT_EQ(EC_OK, executor->SubmitTrimPage(&context, page, indexer, executor->Deletes().Generation(), on_submit));
+    EXPECT_EQ(0u, fence_calls);
+    EXPECT_TRUE(Locations(1).empty());
+    EXPECT_TRUE(Locations(2).empty());
+}
+
 TEST_F(FreeBusyDeleteTest, OrdinaryMetaDeleteBypassesFullClusterAdmission) {
     DeleteLimits limits;
     limits.reclaimer_per_group_type = {1, 10};
@@ -2986,6 +3247,116 @@ TEST_F(SchedulePlanExecutorTest, TestMultipleLocationsPerBlockKey) {
     ASSERT_TRUE(result.status == ErrorCode::EC_OK || result.status == ErrorCode::EC_PARTIAL_OK)
         << "Error message: " << result.error_message;
 }
+// 活跃复制围栏逐槽拒绝：被围栏的行保持 SERVING，兄弟行照常准入，聚合码仍为 EC_OK。
+// 围栏不得改成 get_ecs 上的硬错误——那会把整批（含 trim 页）判成失败。
+TEST_F(SchedulePlanExecutorTest, ReplicaSwapFenceSkipsOnlyFencedSlot) {
+    CreateMetaIndexer(kTestInstanceName, "local");
+    CreateDataStorage();
+    SchedulePlanExecutor executor(1, meta_manager_, data_storage_manager_, metrics_registry_);
+    auto request_context = std::make_shared<RequestContext>("test_trace_id");
+    MetaSearcher meta_searcher(meta_manager_->GetMetaIndexer(kTestInstanceName));
+
+    const auto fenced = SchedulePlanExecutorTestHelper::CreateCacheLocation(
+        DataStorageType::DATA_STORAGE_TYPE_NFS,
+        1,
+        {SchedulePlanExecutorTestHelper::CreateLocationSpec("TP0", "nfs://nfs_01/fenced")});
+    const auto sibling = SchedulePlanExecutorTestHelper::CreateCacheLocation(
+        DataStorageType::DATA_STORAGE_TYPE_NFS,
+        1,
+        {SchedulePlanExecutorTestHelper::CreateLocationSpec("TP0", "nfs://nfs_01/sibling")});
+    std::vector<std::string> fenced_ids;
+    std::vector<std::string> sibling_ids;
+    ASSERT_EQ(ErrorCode::EC_OK,
+              BatchAddLocationForTest(&meta_searcher, request_context.get(), {401}, {fenced}, fenced_ids));
+    ASSERT_EQ(ErrorCode::EC_OK,
+              BatchAddLocationForTest(&meta_searcher, request_context.get(), {401}, {sibling}, sibling_ids));
+    ASSERT_EQ(1u, fenced_ids.size());
+    ASSERT_EQ(1u, sibling_ids.size());
+
+    executor.SetCopyFenceSnapshotReader([&](const std::string &instance_id, const KeyVector &keys) {
+        EXPECT_EQ(kTestInstanceName, instance_id);
+        EXPECT_EQ(KeyVector{401}, keys);
+        return CopyLocationFenceSnapshot{{401, {.source_id = fenced_ids[0]}}};
+    });
+
+    std::vector<CacheLocationMap> before;
+    BlockMask empty_mask;
+    ASSERT_EQ(ErrorCode::EC_OK, meta_searcher.BatchGetLocation(request_context.get(), {401}, empty_mask, before));
+    const auto fenced_status_before = before[0].at(fenced_ids[0])->status();
+
+    CacheLocationDelRequest request;
+    request.instance_id = kTestInstanceName;
+    request.block_keys = {401};
+    request.location_ids = {{fenced_ids[0], sibling_ids[0]}};
+    request.delay = std::chrono::milliseconds(1000);
+    auto future = executor.Submit(request);
+
+    std::vector<CacheLocationMap> maps;
+    ASSERT_EQ(ErrorCode::EC_OK, meta_searcher.BatchGetLocation(request_context.get(), {401}, empty_mask, maps));
+    ASSERT_EQ(1u, maps.size());
+    ASSERT_EQ(2u, maps[0].size());
+    EXPECT_EQ(fenced_status_before, maps[0].at(fenced_ids[0])->status());
+    EXPECT_EQ(CacheLocationStatus::CLS_DELETING, maps[0].at(sibling_ids[0])->status());
+
+    const auto result = future.get();
+    EXPECT_TRUE(result.status == ErrorCode::EC_OK || result.status == ErrorCode::EC_PARTIAL_OK)
+        << "Error message: " << result.error_message;
+}
+
+// SubmitMetaDelete 同时服务客户端 RemoveCache，不是纯拆除路径，因此同样受围栏约束。
+TEST_F(SchedulePlanExecutorTest, ExplicitMetaDeleteRejectsWholeBatchWhenOneLocationIsFenced) {
+    CreateMetaIndexer(kTestInstanceName, "local");
+    CreateDataStorage();
+    SchedulePlanExecutor executor(1, meta_manager_, data_storage_manager_, metrics_registry_);
+    auto request_context = std::make_shared<RequestContext>("test_trace_id");
+    MetaSearcher meta_searcher(meta_manager_->GetMetaIndexer(kTestInstanceName));
+
+    const auto fenced = SchedulePlanExecutorTestHelper::CreateCacheLocation(
+        DataStorageType::DATA_STORAGE_TYPE_NFS,
+        1,
+        {SchedulePlanExecutorTestHelper::CreateLocationSpec("TP0", "nfs://nfs_01/meta_fenced")});
+    const auto sibling = SchedulePlanExecutorTestHelper::CreateCacheLocation(
+        DataStorageType::DATA_STORAGE_TYPE_NFS,
+        1,
+        {SchedulePlanExecutorTestHelper::CreateLocationSpec("TP0", "nfs://nfs_01/meta_sibling")});
+    std::vector<std::string> fenced_ids;
+    std::vector<std::string> sibling_ids;
+    ASSERT_EQ(ErrorCode::EC_OK,
+              BatchAddLocationForTest(&meta_searcher, request_context.get(), {402}, {fenced}, fenced_ids));
+    ASSERT_EQ(ErrorCode::EC_OK,
+              BatchAddLocationForTest(&meta_searcher, request_context.get(), {403}, {sibling}, sibling_ids));
+
+    const KeyVector keys{403, 402};
+    std::vector<CacheLocationMap> before;
+    BlockMask empty_mask;
+    ASSERT_EQ(ErrorCode::EC_OK, meta_searcher.BatchGetLocation(request_context.get(), keys, empty_mask, before));
+
+    size_t snapshots = 0;
+    executor.SetCopyFenceSnapshotReader([&](const std::string &instance_id, const KeyVector &requested) {
+        ++snapshots;
+        EXPECT_EQ(kTestInstanceName, instance_id);
+        EXPECT_EQ(keys, requested);
+        return CopyLocationFenceSnapshot{{402, {.source_id = fenced_ids[0]}}};
+    });
+
+    CacheMetaDelRequest request{
+        .instance_id = kTestInstanceName,
+        .block_keys = keys,
+        .delay = std::chrono::milliseconds(1000),
+    };
+    ErrorCode admission_ec = EC_OK;
+    auto future = executor.Submit(request, &admission_ec);
+    EXPECT_EQ(EC_EXIST, admission_ec);
+    EXPECT_EQ(EC_EXIST, future.get().status);
+    EXPECT_EQ(1u, snapshots);
+
+    std::vector<CacheLocationMap> maps;
+    ASSERT_EQ(ErrorCode::EC_OK, meta_searcher.BatchGetLocation(request_context.get(), keys, empty_mask, maps));
+    ASSERT_EQ(2u, maps.size());
+    EXPECT_TRUE(maps[0].at(sibling_ids[0])->Equals(*before[0].at(sibling_ids[0])));
+    EXPECT_TRUE(maps[1].at(fenced_ids[0])->Equals(*before[1].at(fenced_ids[0])));
+}
+
 // 测试存储删除功能
 TEST_F(SchedulePlanExecutorTest, TestStorageDelete) {
     // 创建 NFS 存储配置

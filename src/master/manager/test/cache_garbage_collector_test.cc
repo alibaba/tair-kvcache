@@ -42,7 +42,8 @@ namespace {
 
 using InstanceGroups = std::vector<std::shared_ptr<const InstanceGroup>>;
 using InstanceInfos = std::vector<std::shared_ptr<const InstanceInfo>>;
-using SubmitAsyncLocation = AsyncDeleteSubmitResult (SchedulePlanExecutor::*)(const CacheLocationDelRequest &);
+using SubmitAsyncLocation = AsyncDeleteSubmitResult (SchedulePlanExecutor::*)(const CacheLocationDelRequest &,
+                                                                              ScheduleTaskClass);
 using SubmitAsyncEventReport = AsyncDeleteSubmitResult (SchedulePlanExecutor::*)(const EventReportMetadataDelRequest &);
 
 struct ScanResponse {
@@ -218,7 +219,8 @@ ErrorCode ScanLocationsForMaintenanceStub(
     return EC_OK;
 }
 
-AsyncDeleteSubmitResult SubmitAsyncStub(void *, const CacheLocationDelRequest &request) {
+AsyncDeleteSubmitResult
+SubmitAsyncStub(void *, const CacheLocationDelRequest &request, ScheduleTaskClass /*admission_class*/) {
     submitted_requests.push_back(request);
     if (submit_mode == SubmitMode::kThrow) {
         throw std::runtime_error("injected SubmitAsync exception");
@@ -1784,6 +1786,46 @@ TEST_F(CacheGarbageCollectorTest, ActiveMigrationCopyTargetIsNotCollected) {
     EXPECT_EQ((KeyVector{10}), other_instance_request.block_keys);
     EXPECT_EQ((std::vector<std::vector<std::string>>{{"migration_target"}}), other_instance_request.location_ids);
     EXPECT_EQ(2, gc->get_cache_gc_candidate_count_metrics());
+}
+
+// 活跃复制的源 location 被围栏：副本复制就地改写它的分片地址，陈旧热快照不足以授权删除。
+// 围栏内的源既不进入候选，也不触发 Exist 探测；同一 block 的兄弟行照常清理。
+TEST_F(CacheGarbageCollectorTest, ActiveReplicaSwapSourceIsNotProbedOrCollected) {
+    auto config = DefaultConfig();
+    config.scan_batch_size = 10;
+    auto gc = MakeGc(config);
+    PrepareForSingleStep(*gc);
+
+    const std::string source_uri = "dummy://healthy_storage/source?size=1";
+    const std::string sibling_uri = "dummy://healthy_storage/sibling?size=1";
+    might_exist_by_uri[source_uri] = false;
+    might_exist_by_uri[sibling_uri] = false;
+
+    MigrationManager::CopyTaskContext task;
+    task.instance_group_name = "group_a";
+    task.instance_id = "instance_a";
+    task.block_key = 10;
+    task.src_location_id = "swap_source";
+    task.dst_location_id = "swap_tombstone";
+    task.is_replica_request = true;
+    task.state = MigrationManager::CopyTaskState::kUnresolvedReplica;
+    task.replica_swap_unresolved = true;
+    migration_manager_->active_tasks_by_instance_["instance_a"].emplace(task.block_key, task);
+
+    CacheLocationMap locations;
+    locations["swap_source"] =
+        MakeStoredLocation("swap_source", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_DUMMY, {source_uri});
+    locations["sibling"] =
+        MakeStoredLocation("sibling", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_DUMMY, {sibling_uri});
+
+    auto batch = MakeBatch(SCAN_BASE_CURSOR, {10}, {locations});
+    const CacheLocationDelRequest request =
+        gc->BuildDeleteActions("instance_a", batch, TimestampUtil::GetCurrentTimeUs()).executor_request;
+
+    EXPECT_EQ((KeyVector{10}), request.block_keys);
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"sibling"}}), request.location_ids);
+    ASSERT_EQ(1, might_exist_calls.size());
+    EXPECT_EQ("healthy_storage", might_exist_calls.front().storage_name);
 }
 
 TEST_F(CacheGarbageCollectorTest, AbandonedCopyTargetAndMissingSourceUseOrdinaryCleanup) {

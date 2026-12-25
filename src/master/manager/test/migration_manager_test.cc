@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -30,12 +31,90 @@
 #include "src/master/meta/cache_location.h"
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/meta_indexer_manager.h"
+#include "src/master/meta/meta_local_backend.h"
 #include "src/master/metrics/metrics_registry.h"
 #include "stub.h"
 
 using namespace kv_cache_manager;
 
 namespace {
+class FaultyUpsertBackend : public MetaLocalBackend {
+public:
+    void FailNextUpsertAfterCommit(ErrorCode ec) { reply_error_ = ec; }
+    void ArmDropAllUpserts(ErrorCode ec = EC_ERROR) { drop_error_.store(ec, std::memory_order_relaxed); }
+    void DisarmDropAllUpserts() { drop_error_.store(EC_OK, std::memory_order_relaxed); }
+
+    std::vector<ErrorCode> Upsert(RequestContext *request_context,
+                                  const KeyTypeVec &keys,
+                                  const CacheLocationMapVector &locations,
+                                  const PropertyMapVector &properties) noexcept override {
+        const auto drop_error = drop_error_.load(std::memory_order_relaxed);
+        if (drop_error != EC_OK) {
+            return std::vector<ErrorCode>(keys.size(), drop_error);
+        }
+        auto results = MetaLocalBackend::Upsert(request_context, keys, locations, properties);
+        if (reply_error_ != EC_OK) {
+            std::fill(results.begin(), results.end(), reply_error_);
+            reply_error_ = EC_OK;
+        }
+        return results;
+    }
+
+private:
+    ErrorCode reply_error_ = EC_OK;
+    std::atomic<ErrorCode> drop_error_{EC_OK};
+};
+
+class RetirementReplyBackend : public MetaLocalBackend {
+public:
+    std::vector<ErrorCode>
+    DeleteLocations(RequestContext *context, const KeyTypeVec &keys, const LocationIdsPerKey &ids) noexcept override {
+        if (drop_delete) {
+            replies.insert(replies.end(), keys.size(), EC_OK);
+            return std::vector<ErrorCode>(keys.size(), EC_OK);
+        }
+        LocationsPerKey locations;
+        const auto before = GetLocationsForMaintenance(context, keys, ids, locations);
+        auto results = MetaLocalBackend::DeleteLocationsForMaintenance(context, keys, ids);
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (results[i] == EC_OK &&
+                std::all_of(before[i].begin(), before[i].end(), [](ErrorCode ec) { return ec == EC_NOENT; })) {
+                results[i] = EC_NOENT;
+            }
+        }
+        if (lose_next_reply) {
+            lose_next_reply = false;
+            std::fill(results.begin(), results.end(), EC_TIMEOUT);
+        }
+        replies.insert(replies.end(), results.begin(), results.end());
+        return results;
+    }
+
+    std::vector<ErrorCode> DeleteLocationsForMaintenance(RequestContext *context,
+                                                         const KeyTypeVec &keys,
+                                                         const LocationIdsPerKey &ids) noexcept override {
+        return DeleteLocations(context, keys, ids);
+    }
+
+    ErrorCode CompareAndUpsertLocations(RequestContext *context,
+                                        KeyType key,
+                                        const CacheLocationMap &expected,
+                                        const CacheLocationMap &replacement) noexcept override {
+        ++conditional_writes;
+        if (delete_before_compare) {
+            delete_before_compare = false;
+            EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, MetaLocalBackend::Delete(context, {key}));
+        }
+        return MetaLocalBackend::CompareAndUpsertLocations(context, key, expected, replacement);
+    }
+
+    bool lose_next_reply = false;
+    bool drop_delete = false;
+    bool delete_before_compare = false;
+    size_t conditional_writes = 0;
+    std::vector<ErrorCode> replies;
+};
+
 std::vector<LocationSpec> CopySourceSpecs(const CacheLocation &location) {
     std::vector<LocationSpec> specs;
     specs.reserve(location.SpecCount());
@@ -72,23 +151,54 @@ namespace cleanup_submission_stub {
 using SubmitMethod = bool (SchedulePlanExecutor::*)(const CacheLocationDelRequest &, ScheduleTaskClass);
 std::vector<CacheLocationDelRequest> requests;
 bool accepted = true;
+bool admit_inline = false;
 
-void Reset(bool accept = true) {
-    requests.clear();
-    accepted = accept;
-}
-
-bool Submit(void *, const CacheLocationDelRequest &request, ScheduleTaskClass task_class) {
+bool Submit(void *executor, const CacheLocationDelRequest &request, ScheduleTaskClass task_class) {
     EXPECT_EQ(ScheduleTaskClass::kMigrationContinuation, task_class);
     requests.push_back(request);
+    if (admit_inline) {
+        EXPECT_EQ(EC_OK, static_cast<SchedulePlanExecutor *>(executor)->Submit(request).get().status);
+    }
     return accepted;
 }
 
-void Install(Stub &stub, bool accept = true) {
-    Reset(accept);
+void Install(Stub &stub, bool accept = true, bool run_inline = false) {
+    requests.clear();
+    accepted = accept;
+    admit_inline = run_inline;
     stub.set(static_cast<SubmitMethod>(&SchedulePlanExecutor::SubmitNonBlocking), Submit);
 }
 } // namespace cleanup_submission_stub
+
+namespace replica_resolution_stub {
+using SubmitTaskMethod = bool (SchedulePlanExecutor::*)(ScheduleTaskClass,
+                                                        std::function<void()>,
+                                                        std::chrono::microseconds,
+                                                        std::function<void()>);
+std::function<void()> queued_pass;
+std::size_t scheduled_passes = 0;
+std::function<void()> before_sync;
+
+bool CapturePass(void *,
+                 ScheduleTaskClass task_class,
+                 std::function<void()> pass,
+                 std::chrono::microseconds,
+                 std::function<void()>) {
+    EXPECT_EQ(ScheduleTaskClass::kSystem, task_class);
+    ++scheduled_passes;
+    queued_pass = std::move(pass);
+    return true;
+}
+
+bool Sync(void *, const KeyVector &) noexcept {
+    if (before_sync) {
+        auto pause = std::move(before_sync);
+        before_sync = {};
+        pause();
+    }
+    return true;
+}
+} // namespace replica_resolution_stub
 
 namespace destination_specs_capture_stub {
 std::vector<std::vector<uint32_t>> g_name_ids;
@@ -546,6 +656,16 @@ public:
 
     void TearDown() override {}
 
+    void AdmitMigrationCleanupInline(Stub &stub, const std::shared_ptr<MigrationManager> &manager) {
+        schedule_plan_executor_->SetCopyFenceSnapshotReader(
+            [owner = std::weak_ptr<MigrationManager>(manager)](const std::string &instance_id, const KeyVector &keys) {
+                auto active_manager = owner.lock();
+                return active_manager ? active_manager->SnapshotCopyLocationFences(instance_id, keys)
+                                      : CopyLocationFenceSnapshot{};
+            });
+        cleanup_submission_stub::Install(stub, true, true);
+    }
+
     std::shared_ptr<MetaStorageBackendConfig> ConstructMetaStorageBackendConfig() {
         auto cfg = std::make_shared<MetaStorageBackendConfig>();
         std::string local_path = GetPrivateTestRuntimeDataPath() + "migration_meta_backend";
@@ -563,6 +683,20 @@ public:
         meta_indexer_config->mutex_shard_num_ = 32;
         meta_indexer_config->max_key_count_ = 10000;
         return meta_manager_->CreateMetaIndexer(instance_id, meta_indexer_config, {}, nullptr) == ErrorCode::EC_OK;
+    }
+
+    // 必须在写入任何数据之前替换后端，否则已写入的 location 会随旧后端一起丢失。
+    FaultyUpsertBackend *ReplaceWithFaultyUpsertBackend() {
+        auto backend_config = ConstructMetaStorageBackendConfig();
+        auto backend = std::make_unique<FaultyUpsertBackend>();
+        EXPECT_EQ(EC_OK, backend->Init(kInstance, backend_config));
+        EXPECT_EQ(EC_OK, backend->Open());
+        auto backend_raw = backend.get();
+        auto indexer = meta_manager_->GetMetaIndexer(kInstance);
+        indexer->backend_manager_->persistent_backend_->Close();
+        indexer->backend_manager_->persistent_backend_ = std::move(backend);
+        indexer->backend_manager_->cache_backend_.reset();
+        return backend_raw;
     }
 
     bool CreateDummyStorage(const std::string &name, const std::string &root) {
@@ -672,6 +806,59 @@ public:
                                                  {{MetaSearcher::LocationCASTask{ids[0], CLS_WRITING, CLS_SERVING}}},
                                                  cas_results));
         return ids.empty() ? std::string() : ids[0];
+    }
+
+    // 多 spec 的排空源：TP0..TP{spec_count-1}，每个 spec 一份真实 dummy 数据。
+    // 用于「只搬走其中一部分 spec」的收窄用例。
+    std::string CreateMultiSpecReplicationSource(int64_t block_key,
+                                                 const std::string &storage,
+                                                 size_t spec_count,
+                                                 const std::string &tag) {
+        auto rc = std::make_shared<RequestContext>("create_multi_spec_replication_source");
+        std::vector<std::string> keys;
+        keys.reserve(spec_count);
+        for (size_t i = 0; i < spec_count; ++i) {
+            keys.push_back("replication_src/" + tag + "/" + StringUtil::Uint64ToHex(block_key) + "/" +
+                           std::to_string(i));
+        }
+        auto results = data_storage_manager_->Create(rc.get(), storage, keys, 4, nullptr);
+        // 本函数有返回值，不能用 ASSERT_*（其失败分支是裸 return）。数量或状态不符时
+        // 先记录失败并返回空串，避免随后索引 results[i] / ids[0] 越界掩盖原始错误。
+        if (results.size() != spec_count) {
+            ADD_FAILURE() << "Create returned " << results.size() << " results, expected " << spec_count;
+            return {};
+        }
+        std::vector<LocationSpec> specs;
+        specs.reserve(spec_count);
+        for (size_t i = 0; i < spec_count; ++i) {
+            if (results[i].first != ErrorCode::EC_OK) {
+                ADD_FAILURE() << "Create failed at spec " << i << " ec " << static_cast<int>(results[i].first);
+                return {};
+            }
+            const DataStorageUri uri = results[i].second;
+            const std::filesystem::path path = uri.GetPath();
+            std::error_code ec;
+            std::filesystem::create_directories(path.parent_path(), ec);
+            std::ofstream ofs(path);
+            ofs << "data";
+            specs.emplace_back("TP" + std::to_string(i), uri.ToUriString());
+        }
+        MetaSearcher meta_searcher(meta_manager_->GetMetaIndexer(kInstance));
+        auto loc = std::make_shared<CacheLocation>(DataStorageType::DATA_STORAGE_TYPE_DUMMY, spec_count, specs);
+        std::vector<std::string> ids;
+        const ErrorCode add_ec = BatchAddLocationForTest(&meta_searcher, rc.get(), {block_key}, {loc}, ids);
+        if (add_ec != ErrorCode::EC_OK || ids.size() != 1) {
+            ADD_FAILURE() << "BatchAddLocation failed ec " << static_cast<int>(add_ec) << " ids " << ids.size();
+            return {};
+        }
+        std::vector<std::vector<ErrorCode>> cas_results;
+        EXPECT_EQ(
+            ErrorCode::EC_OK,
+            meta_searcher.BatchCASLocationStatus(rc.get(),
+                                                 {block_key},
+                                                 {{MetaSearcher::LocationCASTask{ids[0], CLS_WRITING, CLS_SERVING}}},
+                                                 cas_results));
+        return ids[0];
     }
 
     // 查询某 block_key 下某 location_id 的状态，不存在返回 CLS_NOT_FOUND。
@@ -913,7 +1100,7 @@ public:
                     };
                     // Exercise Reclaimer's real fresh-read/config/remaining-slot
                     // entry, not only BatchSubmit with hand-assembled requests.
-                    mgr.RunAsyncMigrationPrepare(std::move(job), mgr.async_prepare_generation_.load());
+                    mgr.RunAsyncMigrationPrepare(std::move(job), mgr.copy_submission_generation_.load());
                     EXPECT_TRUE(dispatched);
                 } else {
                     MigrationManager::DispatchBatchParams params;
@@ -1011,7 +1198,7 @@ public:
                 result = value;
                 dispatched = true;
             };
-            mgr.RunAsyncMigrationPrepare(std::move(job), mgr.async_prepare_generation_.load());
+            mgr.RunAsyncMigrationPrepare(std::move(job), mgr.copy_submission_generation_.load());
             EXPECT_TRUE(dispatched);
             return result;
         };
@@ -1724,7 +1911,8 @@ TEST_F(MigrationManagerTest, TestSubmitThenSuccessDeleteSource) {
     ASSERT_FALSE(src_loc.empty());
     ASSERT_EQ(1u, LocationCount(block_key)); // 仅源 location
 
-    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    auto manager = std::make_shared<MigrationManager>(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    auto &mgr = *manager;
     mgr.DebugEnableCopySubmissionsForTest();
     ASSERT_EQ(ErrorCode::EC_OK, mgr.MarkForTieredWrite(kInstance, {block_key}, "cold_01"));
     ASSERT_TRUE(mgr.IsMarkedForTieredWrite(kInstance, block_key));
@@ -1748,8 +1936,10 @@ TEST_F(MigrationManagerTest, TestSubmitThenSuccessDeleteSource) {
     ASSERT_EQ(CLS_WRITING, GetLocationStatus(block_key, dst_loc));
     ASSERT_EQ(CLS_SERVING, GetLocationStatus(block_key, src_loc));
 
-    // 手动驱动成功（监控线程未启动，状态流转可控）。
+    Stub cleanup_stub;
+    AdmitMigrationCleanupInline(cleanup_stub, manager);
     mgr.OnTaskSuccess(kInstance, block_key);
+    ASSERT_EQ(1u, cleanup_submission_stub::requests.size());
 
     // 目标提升为 SERVING，活跃任务清除。
     ASSERT_EQ(CLS_SERVING, GetLocationStatus(block_key, dst_loc));
@@ -1948,17 +2138,847 @@ TEST_F(MigrationManagerTest, TestSubmitReplicaBatchKeepsSourceOnSameStorage) {
 
     mgr.OnTaskSuccess(kInstance, block_key);
 
-    ASSERT_EQ(CLS_SERVING, GetLocationStatus(block_key, dst_loc));
-    // KEEP_BOTH：源端不删，双副本保留。
+    // 单 location 模型：新地址换入源，目标成为 tombstone 后被仅删元数据地退休，
+    // 终态只剩源这一个 location，且它仍持有全部分片。
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     ASSERT_EQ(CLS_SERVING, GetLocationStatus(block_key, src_loc));
-    ASSERT_EQ(2u, LocationCount(block_key));
+    ASSERT_EQ(1u, LocationCount(block_key));
+    ASSERT_EQ(CLS_NOT_FOUND, GetLocationStatus(block_key, dst_loc));
     ASSERT_FALSE(mgr.HasMigrationTask(kInstance, block_key));
     ASSERT_EQ(1u,
               metrics_registry_
                   ->GetCounter("migration.tasks_completed_total", {{"status", "success"}, {"kind", "replication"}})
                   .Get());
     ASSERT_EQ(0u, metrics_registry_->GetCounter("migration.tasks_completed_total", {{"status", "success"}}).Get());
+}
+
+// 部分搬迁的完成路径：一次 targeted RMW 把被搬分片的新 GA 地址换入源，目标成为持有
+// 被放弃旧地址的 DELETING tombstone，随后仅删元数据地退休。终态只剩源这一个 location，
+// 它仍持有全部分片、id 与 create_time 不变、分片顺序不变。源不再引用排空节点，
+// 去重键必须释放，否则同一窗口内第二个 provider 的搬迁被抑制。
+TEST_F(MigrationManagerTest, TestPartialReplicaCompletionAdoptsSpecsIntoSource) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("pace_01", GetPrivateTestRuntimeDataPath() + "replication_partial/"));
+
+    const int64_t block_key = 910;
+    const std::string src_loc = CreateMultiSpecReplicationSource(block_key, "pace_01", 3, "partial");
+    ASSERT_FALSE(src_loc.empty());
+    const auto src_location = GetLocation(block_key, src_loc);
+    ASSERT_NE(nullptr, src_location);
+    ASSERT_EQ(3u, src_location->SpecCount());
+    const int64_t src_create_time = src_location->create_time();
+    const std::string old_tp1_uri = src_location->SpecUriString(1);
+    const auto indexer = meta_manager_->GetMetaIndexer(kInstance);
+    const uint64_t usage_before = indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY);
+
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
+    mgr.DebugEnableCopySubmissionsForTest();
+    std::vector<std::tuple<std::string, int64_t, std::string>> released;
+    mgr.SetReplicaMarkReleaseCallback(
+        [&released](const std::string &instance, int64_t key, const std::string &loc, uint64_t) {
+            released.emplace_back(instance, key, loc);
+        });
+
+    MigrationManager::MigrationRequest request;
+    request.instance_id = kInstance;
+    request.block_key = block_key;
+    request.src_location_id = src_loc;
+    request.src_storage_name = "pace_01";
+    request.dst_storage_name = "pace_01";
+    request.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+    // 只搬 TP1：TP0、TP2 所在节点未排空。
+    request.src_specs = {src_location->CopyLocationSpec(1)};
+    request.src_create_time = src_create_time;
+
+    const auto results =
+        mgr.SubmitReplicaBatch("replication", {request}, MigrationManager::CopyConcurrencyLimit("", 4));
+    ASSERT_EQ(1u, results.size());
+    ASSERT_EQ(ErrorCode::EC_OK, results[0]);
+    const std::string dst_loc = mgr.GetActiveTaskDstLocation(kInstance, block_key);
+    ASSERT_FALSE(dst_loc.empty());
+    ASSERT_EQ(CLS_WRITING, GetLocationStatus(block_key, dst_loc));
+    const auto dst_before = GetLocation(block_key, dst_loc);
+    ASSERT_NE(nullptr, dst_before);
+    ASSERT_EQ(1u, dst_before->SpecCount());
+    const std::string new_tp1_uri = dst_before->SpecUriString(0);
+    ASSERT_NE(old_tp1_uri, new_tp1_uri);
+    // 在途：源仍持旧地址，目标持新地址，两份分配都计费。
+    ASSERT_EQ(2u, LocationCount(block_key));
+    EXPECT_EQ(usage_before + 4, indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY));
+
+    mgr.OnTaskSuccess(kInstance, block_key);
+
+    // 终态：只有一个 location，源持有全部分片，被搬分片指向新地址。
+    ASSERT_EQ(1u, LocationCount(block_key));
+    ASSERT_EQ(CLS_SERVING, GetLocationStatus(block_key, src_loc));
+    ASSERT_EQ(CLS_NOT_FOUND, GetLocationStatus(block_key, dst_loc));
+    const auto adopted = GetLocation(block_key, src_loc);
+    ASSERT_NE(nullptr, adopted);
+    EXPECT_EQ(src_loc, adopted->id());
+    EXPECT_EQ(src_create_time, adopted->create_time());
+    ASSERT_EQ(3u, adopted->SpecCount());
+    EXPECT_EQ(3u, adopted->spec_size());
+    EXPECT_EQ("TP0", adopted->SpecName(0));
+    EXPECT_EQ("TP1", adopted->SpecName(1));
+    EXPECT_EQ("TP2", adopted->SpecName(2));
+    EXPECT_EQ(src_location->SpecUriString(0), adopted->SpecUriString(0));
+    EXPECT_EQ(new_tp1_uri, adopted->SpecUriString(1));
+    EXPECT_EQ(src_location->SpecUriString(2), adopted->SpecUriString(2));
+    // 用量回到复制前：交换用量中性，退休 tombstone 扣减一次它的字节。
+    EXPECT_EQ(usage_before, indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY));
+    // 去重键释放一次，且只针对本源 location。
+    ASSERT_EQ(1u, released.size());
+    EXPECT_EQ(std::make_tuple(std::string(kInstance), block_key, src_loc), released[0]);
+    EXPECT_FALSE(mgr.HasMigrationTask(kInstance, block_key));
+    ASSERT_EQ(1u,
+              metrics_registry_
+                  ->GetCounter("migration.tasks_completed_total", {{"status", "success"}, {"kind", "replication"}})
+                  .Get());
+}
+
+// 全部 spec 都被搬走：终态同样只有一个 location，源持有全部新地址。
+// 单 location 模型下不存在「源被完全取代仍粘性保留标记」的例外——源在两种情形下
+// 都不再持有被搬走的旧地址，因此都释放去重键。
+TEST_F(MigrationManagerTest, TestFullReplicaCompletionAdoptsAllSpecs) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("pace_01", GetPrivateTestRuntimeDataPath() + "replication_full/"));
+
+    const int64_t block_key = 911;
+    const std::string src_loc = CreateMultiSpecReplicationSource(block_key, "pace_01", 2, "full");
+    ASSERT_FALSE(src_loc.empty());
+    const auto src_location = GetLocation(block_key, src_loc);
+    ASSERT_NE(nullptr, src_location);
+    ASSERT_EQ(2u, src_location->SpecCount());
+    const auto indexer = meta_manager_->GetMetaIndexer(kInstance);
+    const uint64_t usage_before = indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY);
+
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
+    mgr.DebugEnableCopySubmissionsForTest();
+    size_t release_calls = 0;
+    mgr.SetReplicaMarkReleaseCallback(
+        [&release_calls](const std::string &, int64_t, const std::string &, uint64_t) { ++release_calls; });
+
+    MigrationManager::MigrationRequest request;
+    request.instance_id = kInstance;
+    request.block_key = block_key;
+    request.src_location_id = src_loc;
+    request.src_storage_name = "pace_01";
+    request.dst_storage_name = "pace_01";
+    request.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+    request.src_specs = CopySourceSpecs(*src_location);
+    request.src_create_time = src_location->create_time();
+
+    const auto results =
+        mgr.SubmitReplicaBatch("replication", {request}, MigrationManager::CopyConcurrencyLimit("", 4));
+    ASSERT_EQ(1u, results.size());
+    ASSERT_EQ(ErrorCode::EC_OK, results[0]);
+    const std::string dst_loc = mgr.GetActiveTaskDstLocation(kInstance, block_key);
+    ASSERT_FALSE(dst_loc.empty());
+    const auto dst_before = GetLocation(block_key, dst_loc);
+    ASSERT_NE(nullptr, dst_before);
+    ASSERT_EQ(2u, dst_before->SpecCount());
+
+    mgr.OnTaskSuccess(kInstance, block_key);
+
+    ASSERT_EQ(1u, LocationCount(block_key));
+    ASSERT_EQ(CLS_SERVING, GetLocationStatus(block_key, src_loc));
+    ASSERT_EQ(CLS_NOT_FOUND, GetLocationStatus(block_key, dst_loc));
+    const auto adopted = GetLocation(block_key, src_loc);
+    ASSERT_NE(nullptr, adopted);
+    ASSERT_EQ(2u, adopted->SpecCount());
+    EXPECT_EQ(dst_before->SpecUriString(0), adopted->SpecUriString(0));
+    EXPECT_EQ(dst_before->SpecUriString(1), adopted->SpecUriString(1));
+    EXPECT_EQ(src_location->create_time(), adopted->create_time());
+    EXPECT_EQ(usage_before, indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY));
+    EXPECT_EQ(1u, release_calls);
+    EXPECT_FALSE(mgr.HasMigrationTask(kInstance, block_key));
+}
+
+// 重放完成回调：交换与退休都已落地后再来一次 OnTaskSuccess，不得把源改回旧地址，
+// 也不得重复扣减用量。活跃任务表已移除该任务，故第二次回调直接返回。
+TEST_F(MigrationManagerTest, TestReplicaCompletionReplayDoesNotRewriteSource) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("pace_01", GetPrivateTestRuntimeDataPath() + "replication_replay/"));
+
+    const int64_t block_key = 912;
+    const std::string src_loc = CreateMultiSpecReplicationSource(block_key, "pace_01", 2, "replay");
+    ASSERT_FALSE(src_loc.empty());
+    const auto src_location = GetLocation(block_key, src_loc);
+    ASSERT_NE(nullptr, src_location);
+    const auto indexer = meta_manager_->GetMetaIndexer(kInstance);
+    const uint64_t usage_before = indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY);
+
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
+    mgr.DebugEnableCopySubmissionsForTest();
+    MigrationManager::MigrationRequest request;
+    request.instance_id = kInstance;
+    request.block_key = block_key;
+    request.src_location_id = src_loc;
+    request.src_storage_name = "pace_01";
+    request.dst_storage_name = "pace_01";
+    request.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+    request.src_specs = {src_location->CopyLocationSpec(1)};
+    request.src_create_time = src_location->create_time();
+    const auto results =
+        mgr.SubmitReplicaBatch("replication", {request}, MigrationManager::CopyConcurrencyLimit("", 4));
+    ASSERT_EQ(1u, results.size());
+    ASSERT_EQ(ErrorCode::EC_OK, results[0]);
+    const std::string dst_loc = mgr.GetActiveTaskDstLocation(kInstance, block_key);
+    ASSERT_FALSE(dst_loc.empty());
+    const std::string new_uri = GetLocation(block_key, dst_loc)->SpecUriString(0);
+
+    mgr.OnTaskSuccess(kInstance, block_key);
+    ASSERT_EQ(1u, LocationCount(block_key));
+    const uint64_t usage_after = indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY);
+    EXPECT_EQ(usage_before, usage_after);
+    EXPECT_EQ(new_uri, GetLocation(block_key, src_loc)->SpecUriString(1));
+
+    // 重放：任务已不在活跃表，回调直接返回，元数据与用量都不变。
+    mgr.OnTaskSuccess(kInstance, block_key);
+    EXPECT_EQ(1u, LocationCount(block_key));
+    EXPECT_EQ(new_uri, GetLocation(block_key, src_loc)->SpecUriString(1));
+    EXPECT_EQ(usage_after, indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY));
+}
+
+class CachedReplicaRetirementTest : public MigrationManagerTest {
+protected:
+    void SetUp() override {
+        MigrationManagerTest::SetUp();
+        ASSERT_TRUE(CreateMetaIndexer(kInstance));
+        const auto config = ConstructMetaStorageBackendConfig();
+        auto primary = std::make_unique<RetirementReplyBackend>();
+        ASSERT_EQ(EC_OK, primary->Init(kInstance, config));
+        ASSERT_EQ(EC_OK, primary->Open());
+        auto mirror = std::make_unique<MetaLocalBackend>();
+        ASSERT_EQ(EC_OK, mirror->Init(kInstance + "_mirror", config));
+        ASSERT_EQ(EC_OK, mirror->Open());
+
+        indexer_ = meta_manager_->GetMetaIndexer(kInstance);
+        auto &backends = *indexer_->backend_manager_;
+        backends.persistent_backend_->Close();
+        primary_ = primary.get();
+        backends.persistent_backend_ = std::move(primary);
+        backends.cache_backend_ = std::move(mirror);
+        backends.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning, std::memory_order_release);
+        manager_ = std::make_unique<MigrationManager>(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+
+        copy_.instance_id = kInstance;
+        copy_.block_key = 1;
+        copy_.src_location_id = "source";
+        copy_.dst_location_id = "target";
+        copy_.src_create_time = 100;
+        copy_.moved_specs = {{"TP0", "dummy://storage/old?size=4"}};
+        evidence_.adopted_specs = {{"TP0", "dummy://storage/new?size=4"}};
+        evidence_.tombstone_bytes = 4;
+        auto source =
+            std::make_shared<CacheLocation>(copy_.src_location_id, CLS_SERVING, kType, 1, evidence_.adopted_specs);
+        source->set_create_time(copy_.src_create_time);
+        auto tombstone =
+            std::make_shared<CacheLocation>(copy_.dst_location_id, CLS_DELETING, kType, 1, copy_.moved_specs);
+        CacheLocationMapVector locations{{{source->id(), source}, {tombstone->id(), tombstone}}};
+        PropertyMapVector properties(1);
+        ASSERT_EQ(EC_OK, indexer_->Put(&context_, {copy_.block_key}, locations, properties).ec);
+        indexer_->AddStorageUsageByType(kType, 8);
+    }
+
+    bool Resolve() {
+        MetaSearcher searcher(indexer_);
+        return manager_->ResolveReplicaSwap(searcher, indexer_, &context_, copy_, evidence_) ==
+               MigrationManager::ReplicaSwapResolution::kResolved;
+    }
+
+    CacheLocationMap BeforeSwap() const {
+        auto source = std::make_shared<CacheLocation>(copy_.src_location_id, CLS_SERVING, kType, 1, copy_.moved_specs);
+        source->set_create_time(copy_.src_create_time);
+        auto target =
+            std::make_shared<CacheLocation>(copy_.dst_location_id, CLS_WRITING, kType, 1, evidence_.adopted_specs);
+        return {{source->id(), source}, {target->id(), target}};
+    }
+
+    void ExpectRetired(uint64_t expected_usage = 4) {
+        CacheLocationMapVector authority;
+        ASSERT_EQ(EC_OK, indexer_->GetLocationsFromPrimary(&context_, {copy_.block_key}, authority).ec);
+        ASSERT_EQ(1u, authority.size());
+        ASSERT_EQ(1u, authority[0].count(copy_.src_location_id));
+        EXPECT_EQ(0u, authority[0].count(copy_.dst_location_id));
+        EXPECT_EQ(nullptr, GetLocation(copy_.block_key, copy_.dst_location_id));
+        const auto source = GetLocation(copy_.block_key, copy_.src_location_id);
+        ASSERT_NE(nullptr, source);
+        EXPECT_EQ(evidence_.adopted_specs[0].uri(), source->SpecUriString(0));
+        EXPECT_EQ(expected_usage, indexer_->GetStorageUsageByType(kType));
+    }
+
+    static constexpr auto kType = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    RequestContext context_{"retire_replica"};
+    std::shared_ptr<MetaIndexer> indexer_;
+    RetirementReplyBackend *primary_ = nullptr;
+    std::unique_ptr<MigrationManager> manager_;
+    MigrationManager::CopyTaskContext copy_;
+    MetaSearcher::AdoptReplicaResult evidence_;
+};
+
+TEST_F(CachedReplicaRetirementTest, DoesNotReplayRowsDeletedFromPrimary) {
+    const KeyVector keys{copy_.block_key};
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, primary_->Delete(&context_, keys));
+    ASSERT_NE(nullptr, GetLocation(copy_.block_key, copy_.src_location_id));
+    ASSERT_NE(nullptr, GetLocation(copy_.block_key, copy_.dst_location_id));
+
+    EXPECT_FALSE(Resolve());
+    CacheLocationMapVector stored;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_NOENT}, primary_->GetLocations(&context_, keys, stored));
+    ASSERT_EQ(1u, stored.size());
+    EXPECT_TRUE(stored[0].empty());
+    EXPECT_EQ(8u, indexer_->GetStorageUsageByType(kType));
+}
+
+TEST_F(CachedReplicaRetirementTest, DoesNotRecreateRetiredTargetFromStaleHotPair) {
+    const KeyVector keys{copy_.block_key};
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, primary_->DeleteLocations(&context_, keys, {{copy_.dst_location_id}}));
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              indexer_->backend_manager_->cache_backend_->Upsert(&context_, keys, {BeforeSwap()}, {{}}));
+
+    EXPECT_FALSE(Resolve());
+    CacheLocationMapVector stored;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, primary_->GetLocations(&context_, keys, stored));
+    ASSERT_EQ(1u, stored[0].size());
+    EXPECT_EQ(evidence_.adopted_specs[0].uri(), stored[0].at(copy_.src_location_id)->SpecUriString(0));
+    EXPECT_FALSE(stored[0].count(copy_.dst_location_id));
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), primary_->replies);
+}
+
+TEST_F(CachedReplicaRetirementTest, DoesNotReplayWhenPrimaryRowsDisappearAfterValidation) {
+    const KeyVector keys{copy_.block_key};
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, primary_->Upsert(&context_, keys, {BeforeSwap()}, {{}}));
+    primary_->delete_before_compare = true;
+
+    EXPECT_FALSE(Resolve());
+    EXPECT_EQ(1u, primary_->conditional_writes);
+    CacheLocationMapVector stored;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_NOENT}, primary_->GetLocations(&context_, keys, stored));
+    EXPECT_TRUE(stored[0].empty());
+    EXPECT_EQ(8u, indexer_->GetStorageUsageByType(kType));
+}
+
+TEST_F(CachedReplicaRetirementTest, ReplaysMatchingPrimaryRowsWhenHotViewIsAhead) {
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, primary_->Upsert(&context_, {copy_.block_key}, {BeforeSwap()}, {{}}));
+
+    ASSERT_TRUE(Resolve());
+    EXPECT_EQ(1u, primary_->conditional_writes);
+    ExpectRetired();
+}
+
+TEST_F(CachedReplicaRetirementTest, RetiresOnceAndDoesNotChargeReplay) {
+    ASSERT_TRUE(Resolve());
+    ExpectRetired();
+    ASSERT_TRUE(Resolve());
+    ExpectRetired();
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), primary_->replies);
+}
+
+TEST_F(CachedReplicaRetirementTest, ClearsHotTombstoneAfterLostPrimaryDeleteReply) {
+    primary_->lose_next_reply = true;
+    ASSERT_TRUE(Resolve());
+    ExpectRetired();
+    EXPECT_EQ((std::vector<ErrorCode>{EC_TIMEOUT}), primary_->replies);
+}
+
+TEST_F(CachedReplicaRetirementTest, KeepsFenceAndUsageUntilAsyncDeleteIsConfirmed) {
+    manager_->DebugEnableCopySubmissionsForTest();
+    const auto generation = manager_->copy_submission_generation_.load();
+    size_t mark_releases = 0;
+    manager_->SetReplicaMarkReleaseCallback(
+        [&](const std::string &, int64_t, const std::string &, uint64_t) { ++mark_releases; });
+    copy_.is_replica_request = true;
+    copy_.copy_task_id = 1;
+    {
+        std::lock_guard lock(manager_->task_mutex_);
+        ASSERT_TRUE(manager_->InsertActiveTaskLocked(copy_));
+    }
+    primary_->drop_delete = true;
+    manager_->OnTaskSuccess(kInstance, copy_.block_key);
+    ASSERT_TRUE(manager_->HasMigrationTask(kInstance, copy_.block_key));
+    EXPECT_EQ(CLS_DELETING, GetLocationStatus(copy_.block_key, copy_.dst_location_id));
+    EXPECT_EQ(8u, indexer_->GetStorageUsageByType(kType));
+    EXPECT_EQ(2u, indexer_->GetLocationCount());
+    EXPECT_EQ(0u, mark_releases);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK}), primary_->replies);
+
+    primary_->drop_delete = false;
+    primary_->lose_next_reply = true;
+    {
+        std::lock_guard lock(manager_->task_mutex_);
+        manager_->active_tasks_by_instance_.at(kInstance).at(copy_.block_key).next_resolve_attempt = {};
+    }
+    manager_->ProcessUnresolvedReplicaSwaps(generation);
+    EXPECT_FALSE(manager_->HasMigrationTask(kInstance, copy_.block_key));
+    EXPECT_EQ(1u, mark_releases);
+    ExpectRetired();
+    ASSERT_TRUE(Resolve());
+    ExpectRetired();
+    EXPECT_EQ(1u, indexer_->GetLocationCount());
+}
+
+TEST_F(CachedReplicaRetirementTest, ResolvesHotTombstoneWhenPrimaryAlreadyDeletedIt) {
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
+              primary_->DeleteLocations(&context_, {copy_.block_key}, {{copy_.dst_location_id}}));
+    ASSERT_EQ(CLS_DELETING, GetLocationStatus(copy_.block_key, copy_.dst_location_id));
+    ASSERT_EQ(8u, indexer_->GetStorageUsageByType(kType));
+
+    ASSERT_TRUE(Resolve());
+    ExpectRetired();
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), primary_->replies);
+}
+
+TEST_F(CachedReplicaRetirementTest, ReleasesUnresolvedSlotOnlyAfterBothOriginalRowsAreGone) {
+    manager_->DebugEnableCopySubmissionsForTest();
+    const auto generation = manager_->copy_submission_generation_.load();
+    size_t mark_releases = 0;
+    manager_->SetReplicaMarkReleaseCallback(
+        [&](const std::string &, int64_t, const std::string &, uint64_t) { ++mark_releases; });
+    copy_.copy_task_id = 1;
+    copy_.state = MigrationManager::CopyTaskState::kUnresolvedReplica;
+    copy_.replica_swap_unresolved = true;
+    copy_.replica_evidence = evidence_;
+    {
+        std::lock_guard lock(manager_->task_mutex_);
+        ASSERT_TRUE(manager_->InsertActiveTaskLocked(copy_));
+    }
+    const KeyVector keys{copy_.block_key};
+    const LocationIdsPerKey ids{{copy_.src_location_id, copy_.dst_location_id}};
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              indexer_->backend_manager_->cache_backend_->DeleteLocationsForMaintenance(&context_, keys, ids));
+    manager_->ProcessUnresolvedReplicaSwaps(generation);
+    ASSERT_TRUE(manager_->HasMigrationTask(kInstance, copy_.block_key));
+
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, primary_->Delete(&context_, keys));
+    auto fresh = std::make_shared<CacheLocation>(
+        "fresh", CLS_SERVING, kType, 1, std::vector<LocationSpec>{{"TP0", "dummy://storage/fresh?size=4"}});
+    CacheLocationMapVector maps{{{fresh->id(), fresh}}};
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, indexer_->Put(&context_, keys, maps, properties).ec);
+    {
+        std::lock_guard lock(manager_->task_mutex_);
+        manager_->active_tasks_by_instance_.at(kInstance).at(copy_.block_key).next_resolve_attempt = {};
+    }
+    manager_->ProcessUnresolvedReplicaSwaps(generation);
+    EXPECT_FALSE(manager_->HasMigrationTask(kInstance, copy_.block_key));
+    EXPECT_EQ(0u, mark_releases);
+    EXPECT_EQ(8u, indexer_->GetStorageUsageByType(kType));
+    EXPECT_TRUE(primary_->replies.empty());
+    ASSERT_EQ(1u, LocationCount(copy_.block_key));
+    EXPECT_NE(nullptr, GetLocation(copy_.block_key, fresh->id()));
+}
+
+TEST_F(CachedReplicaRetirementTest, ReleasesAbortedSwapOnlyAfterTargetIsAbsentAndSourceIsUnchanged) {
+    manager_->DebugEnableCopySubmissionsForTest();
+    const auto generation = manager_->copy_submission_generation_.load();
+    size_t mark_releases = 0;
+    manager_->SetReplicaMarkReleaseCallback(
+        [&](const std::string &, int64_t, const std::string &, uint64_t) { ++mark_releases; });
+    const KeyVector keys{copy_.block_key};
+    const LocationIdsPerKey target_ids{{copy_.dst_location_id}};
+    auto source = std::make_shared<CacheLocation>(copy_.src_location_id, CLS_SERVING, kType, 1, copy_.moved_specs);
+    source->set_create_time(copy_.src_create_time);
+    auto target =
+        std::make_shared<CacheLocation>(copy_.dst_location_id, CLS_WRITING, kType, 1, evidence_.adopted_specs);
+    CacheLocationMapVector before{{{source->id(), source}, {target->id(), target}}};
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, indexer_->Put(&context_, keys, before, properties).ec);
+    copy_.copy_task_id = 1;
+    copy_.state = MigrationManager::CopyTaskState::kUnresolvedReplica;
+    copy_.replica_swap_unresolved = true;
+    copy_.replica_evidence = evidence_;
+    {
+        std::lock_guard lock(manager_->task_mutex_);
+        ASSERT_TRUE(manager_->InsertActiveTaskLocked(copy_));
+    }
+    const auto resolve_due = [&]() {
+        {
+            std::lock_guard lock(manager_->task_mutex_);
+            manager_->active_tasks_by_instance_.at(kInstance).at(copy_.block_key).next_resolve_attempt = {};
+        }
+        manager_->ProcessUnresolvedReplicaSwaps(generation);
+    };
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              indexer_->backend_manager_->cache_backend_->DeleteLocationsForMaintenance(&context_, keys, target_ids));
+    resolve_due();
+    ASSERT_TRUE(manager_->HasMigrationTask(kInstance, copy_.block_key));
+    EXPECT_EQ(0u, mark_releases);
+
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, primary_->DeleteLocations(&context_, keys, target_ids));
+    auto replacement = std::make_shared<CacheLocation>(*source);
+    replacement->set_create_time(copy_.src_create_time + 1);
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, primary_->Upsert(&context_, keys, {{{source->id(), replacement}}}, {{}}));
+    resolve_due();
+    ASSERT_TRUE(manager_->HasMigrationTask(kInstance, copy_.block_key));
+    EXPECT_EQ(0u, mark_releases);
+
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, primary_->Upsert(&context_, keys, {{{source->id(), source}}}, {{}}));
+    resolve_due();
+    EXPECT_FALSE(manager_->HasMigrationTask(kInstance, copy_.block_key));
+    EXPECT_EQ(1u, mark_releases);
+    EXPECT_EQ(nullptr, GetLocation(copy_.block_key, copy_.dst_location_id));
+    const auto remaining = GetLocation(copy_.block_key, copy_.src_location_id);
+    ASSERT_NE(nullptr, remaining);
+    EXPECT_TRUE(remaining->Equals(*source));
+    EXPECT_EQ(8u, indexer_->GetStorageUsageByType(kType));
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), primary_->replies);
+}
+
+TEST_F(CachedReplicaRetirementTest, MissingHotTombstoneDoesNotConfirmRetirement) {
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
+              indexer_->backend_manager_->cache_backend_->DeleteLocationsForMaintenance(
+                  &context_, {copy_.block_key}, {{copy_.dst_location_id}}));
+    ASSERT_EQ(nullptr, GetLocation(copy_.block_key, copy_.dst_location_id));
+
+    EXPECT_FALSE(Resolve());
+    EXPECT_TRUE(primary_->replies.empty());
+    EXPECT_EQ(8u, indexer_->GetStorageUsageByType(kType));
+}
+
+TEST_F(CachedReplicaRetirementTest, RetiresOnlyTargetFieldWhenHotSourceDisappears) {
+    const auto tombstone = GetLocation(copy_.block_key, copy_.dst_location_id);
+    ASSERT_NE(nullptr, tombstone);
+    primary_->lose_next_reply = true;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_TIMEOUT}),
+              primary_->DeleteLocations(&context_, {copy_.block_key}, {{copy_.dst_location_id}}));
+    // The last hot row need not be the last persistent row.
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
+              indexer_->backend_manager_->cache_backend_->DeleteLocationsForMaintenance(
+                  &context_, {copy_.block_key}, {{copy_.src_location_id}}));
+
+    ASSERT_TRUE(manager_->RetireReplicaTombstone(indexer_, &context_, copy_, tombstone, evidence_));
+    CacheLocationMapVector authority;
+    ASSERT_EQ(EC_OK, indexer_->GetLocationsFromPrimary(&context_, {copy_.block_key}, authority).ec);
+    ASSERT_EQ(1u, authority.size());
+    EXPECT_EQ(1u, authority[0].count(copy_.src_location_id));
+    EXPECT_EQ(nullptr, GetLocation(copy_.block_key, copy_.dst_location_id));
+    EXPECT_EQ(4u, indexer_->GetStorageUsageByType(kType));
+}
+
+TEST_F(CachedReplicaRetirementTest, ConfirmsAbsenceWithoutGuessingDebitAfterUnmirroredLostReply) {
+    indexer_->backend_manager_->cache_backend_.reset();
+    primary_->lose_next_reply = true;
+
+    ASSERT_TRUE(Resolve());
+    ExpectRetired(8);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_TIMEOUT}), primary_->replies);
+}
+
+// An error outside the former allowlist can follow a committed swap.
+TEST_F(MigrationManagerTest, TestReplicaAdoptAmbiguousWriteRetiresOnlyAfterDurableProof) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    auto faulty = ReplaceWithFaultyUpsertBackend();
+    ASSERT_NE(nullptr, faulty);
+    ASSERT_TRUE(CreateDummyStorage("pace_01", GetPrivateTestRuntimeDataPath() + "replication_noop/"));
+
+    const int64_t block_key = 913;
+    const std::string src_loc = CreateMultiSpecReplicationSource(block_key, "pace_01", 2, "noop");
+    ASSERT_FALSE(src_loc.empty());
+    const auto src_location = GetLocation(block_key, src_loc);
+    ASSERT_NE(nullptr, src_location);
+    ASSERT_EQ(2u, src_location->SpecCount());
+    const auto indexer = meta_manager_->GetMetaIndexer(kInstance);
+    const uint64_t usage_before = indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY);
+
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
+    mgr.DebugEnableCopySubmissionsForTest();
+    size_t release_calls = 0;
+    mgr.SetReplicaMarkReleaseCallback(
+        [&release_calls](const std::string &, int64_t, const std::string &, uint64_t) { ++release_calls; });
+
+    MigrationManager::MigrationRequest request;
+    request.instance_id = kInstance;
+    request.block_key = block_key;
+    request.src_location_id = src_loc;
+    request.src_storage_name = "pace_01";
+    request.dst_storage_name = "pace_01";
+    request.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+    request.src_specs = {src_location->CopyLocationSpec(1)};
+    request.src_create_time = src_location->create_time();
+    const auto results =
+        mgr.SubmitReplicaBatch("replication", {request}, MigrationManager::CopyConcurrencyLimit("", 4));
+    ASSERT_EQ(1u, results.size());
+    ASSERT_EQ(ErrorCode::EC_OK, results[0]);
+    const std::string dst_loc = mgr.GetActiveTaskDstLocation(kInstance, block_key);
+    ASSERT_FALSE(dst_loc.empty());
+    const std::string new_uri = GetLocation(block_key, dst_loc)->SpecUriString(0);
+    const uint64_t usage_inflight = indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY);
+    ASSERT_EQ(usage_before + 4, usage_inflight);
+
+    faulty->FailNextUpsertAfterCommit(EC_CORRUPTION);
+    mgr.OnTaskSuccess(kInstance, block_key);
+
+    // 交换已落地并被权威读回证明：源持新地址，tombstone 已退休，用量回到搬迁前。
+    ASSERT_EQ(1u, LocationCount(block_key));
+    EXPECT_EQ(new_uri, GetLocation(block_key, src_loc)->SpecUriString(1));
+    EXPECT_EQ(usage_before, indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY));
+    EXPECT_EQ(1u, release_calls);
+    EXPECT_FALSE(mgr.HasMigrationTask(kInstance, block_key));
+}
+
+// 采纳写被丢弃且持续失败：交换在两个视图都不落地，收敛写入也失败。此时必须保留活跃围栏
+// 与粘性去重标记——移除围栏会让 reclaim 按 orphan-WRITING 资格物理释放目标持有的新地址。
+// 取消也不得把围栏当成在途拷贝：MarkCancelling 返回 busy，条目留在表内。
+TEST_F(MigrationManagerTest, QueuedReplicaResolutionCannotEnterTheNextLeaderTerm) {
+    auto manager = std::make_shared<MigrationManager>(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    Stub stub;
+    stub.set(static_cast<replica_resolution_stub::SubmitTaskMethod>(&SchedulePlanExecutor::SubmitTask),
+             replica_resolution_stub::CapturePass);
+    manager->Start();
+    manager->ScheduleUnresolvedReplicaResolution(manager->copy_submission_generation_.load());
+    auto old_pass = std::move(replica_resolution_stub::queued_pass);
+    ASSERT_TRUE(old_pass);
+    manager->Stop();
+    manager->Start();
+
+    MigrationManager::CopyTaskContext ctx;
+    ctx.instance_id = kInstance;
+    ctx.block_key = 914;
+    ctx.replica_swap_unresolved = true;
+    ctx.state = MigrationManager::CopyTaskState::kUnresolvedReplica;
+    {
+        std::lock_guard lock(manager->task_mutex_);
+        ASSERT_TRUE(manager->InsertActiveTaskLocked(ctx));
+    }
+
+    old_pass();
+    EXPECT_TRUE(manager->HasMigrationTask(kInstance, ctx.block_key));
+    manager->ScheduleUnresolvedReplicaResolution(manager->copy_submission_generation_.load());
+    auto current_pass = std::move(replica_resolution_stub::queued_pass);
+    ASSERT_TRUE(current_pass);
+    current_pass();
+    EXPECT_FALSE(manager->HasMigrationTask(kInstance, ctx.block_key));
+}
+
+TEST_F(MigrationManagerTest, UnresolvedReplicaTasksShareOneScanChain) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    const auto indexer = meta_manager_->GetMetaIndexer(kInstance);
+    const KeyVector keys{914, 915};
+    auto source = std::make_shared<CacheLocation>("source",
+                                                  CLS_SERVING,
+                                                  DataStorageType::DATA_STORAGE_TYPE_DUMMY,
+                                                  1,
+                                                  std::vector<LocationSpec>{{"TP0", "dummy://storage/source?size=4"}});
+    CacheLocationMapVector maps(keys.size(), {{"source", source}});
+    PropertyMapVector props(keys.size());
+    RequestContext rc("resolver_coalescing");
+    ASSERT_EQ(EC_OK, indexer->Put(&rc, keys, maps, props).ec);
+    auto manager = std::make_shared<MigrationManager>(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    Stub stub;
+    stub.set(static_cast<replica_resolution_stub::SubmitTaskMethod>(&SchedulePlanExecutor::SubmitTask),
+             replica_resolution_stub::CapturePass);
+    replica_resolution_stub::scheduled_passes = 0;
+    replica_resolution_stub::queued_pass = {};
+    manager->Start();
+    const auto generation = manager->copy_submission_generation_.load();
+
+    for (const auto key : keys) {
+        MigrationManager::CopyTaskContext task;
+        task.instance_id = kInstance;
+        task.block_key = key;
+        task.src_location_id = "source";
+        task.dst_location_id = "target";
+        task.replica_swap_unresolved = true;
+        task.state = MigrationManager::CopyTaskState::kUnresolvedReplica;
+        {
+            std::lock_guard lock(manager->task_mutex_);
+            ASSERT_TRUE(manager->InsertActiveTaskLocked(task));
+        }
+        manager->ScheduleUnresolvedReplicaResolution(generation);
+    }
+    EXPECT_EQ(1u, replica_resolution_stub::scheduled_passes);
+    auto pass = std::move(replica_resolution_stub::queued_pass);
+    ASSERT_TRUE(pass);
+    pass();
+    EXPECT_EQ(2u, replica_resolution_stub::scheduled_passes);
+    EXPECT_EQ(2u, manager->ActiveTaskCount());
+
+    manager->AbandonUnresolvedReplicaSwaps(kInstance);
+    pass = std::move(replica_resolution_stub::queued_pass);
+    ASSERT_TRUE(pass);
+    pass();
+    EXPECT_FALSE(replica_resolution_stub::queued_pass);
+    EXPECT_EQ(2u, replica_resolution_stub::scheduled_passes);
+}
+
+TEST_F(MigrationManagerTest, StopWaitsForAdmittedReplicaResolution) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    auto manager = std::make_shared<MigrationManager>(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    manager->Start();
+
+    MigrationManager::CopyTaskContext ctx;
+    ctx.instance_id = kInstance;
+    ctx.block_key = 914;
+    ctx.src_location_id = "source";
+    ctx.dst_location_id = "target";
+    ctx.replica_swap_unresolved = true;
+    ctx.state = MigrationManager::CopyTaskState::kUnresolvedReplica;
+    ctx.moved_specs = {{"TP0", "dummy://storage/old?size=4"}};
+    ctx.replica_evidence.adopted_specs = {{"TP0", "dummy://storage/new?size=4"}};
+    {
+        std::lock_guard lock(manager->task_mutex_);
+        ASSERT_TRUE(manager->InsertActiveTaskLocked(ctx));
+    }
+
+    std::promise<void> entered_sync;
+    auto entered = entered_sync.get_future();
+    std::promise<void> resume_sync;
+    auto resume = resume_sync.get_future();
+    replica_resolution_stub::before_sync = [&]() {
+        entered_sync.set_value();
+        resume.wait();
+    };
+    Stub stub;
+    stub.set(ADDR(MetaIndexer, Sync), replica_resolution_stub::Sync);
+    auto resolve = std::async(std::launch::async, [&]() {
+        manager->ProcessUnresolvedReplicaSwaps(manager->copy_submission_generation_.load());
+    });
+    const bool entered_before_stop = entered.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    auto stop = std::async(std::launch::async, [&]() { manager->Stop(); });
+    const bool stop_started = WaitFor([&]() { return !manager->accepting_copy_submissions_.load(); });
+    EXPECT_TRUE(entered_before_stop);
+    EXPECT_TRUE(stop_started);
+    EXPECT_EQ(std::future_status::timeout, stop.wait_for(std::chrono::milliseconds(50)));
+    EXPECT_TRUE(manager->HasMigrationTask(kInstance, ctx.block_key));
+    resume_sync.set_value();
+    resolve.get();
+    stop.get();
+    replica_resolution_stub::before_sync = {};
+    EXPECT_FALSE(manager->HasMigrationTask(kInstance, ctx.block_key));
+}
+
+TEST_F(MigrationManagerTest, TestUnresolvedReplicaSwapRetainsFenceAndMark) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    auto faulty = ReplaceWithFaultyUpsertBackend();
+    ASSERT_NE(nullptr, faulty);
+    ASSERT_TRUE(CreateDummyStorage("pace_01", GetPrivateTestRuntimeDataPath() + "replication_unresolved/"));
+
+    const int64_t block_key = 914;
+    const std::string src_loc = CreateMultiSpecReplicationSource(block_key, "pace_01", 2, "unresolved");
+    ASSERT_FALSE(src_loc.empty());
+    const auto src_location = GetLocation(block_key, src_loc);
+    ASSERT_NE(nullptr, src_location);
+    const auto indexer = meta_manager_->GetMetaIndexer(kInstance);
+    const uint64_t usage_before = indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY);
+
+    std::atomic<size_t> release_calls{0};
+    auto manager = std::make_shared<MigrationManager>(
+        schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
+    auto &mgr = *manager;
+    mgr.DebugEnableCopySubmissionsForTest();
+    mgr.SetReplicaMarkReleaseCallback(
+        [&release_calls](const std::string &, int64_t, const std::string &, uint64_t) { ++release_calls; });
+
+    MigrationManager::MigrationRequest request;
+    request.instance_id = kInstance;
+    request.block_key = block_key;
+    request.src_location_id = src_loc;
+    request.src_storage_name = "pace_01";
+    request.dst_storage_name = "pace_01";
+    request.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+    request.src_specs = {src_location->CopyLocationSpec(1)};
+    request.src_create_time = src_location->create_time();
+    const auto results =
+        mgr.SubmitReplicaBatch("replication", {request}, MigrationManager::CopyConcurrencyLimit("", 4));
+    ASSERT_EQ(1u, results.size());
+    ASSERT_EQ(ErrorCode::EC_OK, results[0]);
+    const std::string dst_loc = mgr.GetActiveTaskDstLocation(kInstance, block_key);
+    ASSERT_FALSE(dst_loc.empty());
+    const uint64_t usage_inflight = indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY);
+    // 源围栏自准入占位起即生效：副本复制会就地改写源的分片地址。
+    EXPECT_TRUE(mgr.HasActiveCopySourceLocation(kInstance, block_key, src_loc));
+    EXPECT_FALSE(mgr.HasActiveCopySourceLocation(kInstance, block_key, dst_loc));
+    EXPECT_FALSE(mgr.HasActiveCopySourceLocation(kInstance, block_key, ""));
+    EXPECT_FALSE(mgr.HasActiveCopySourceLocation(kInstance, block_key + 1, src_loc));
+
+    faulty->ArmDropAllUpserts(EC_NOSPC);
+    mgr.OnTaskSuccess(kInstance, block_key);
+
+    // A pre-write capacity rejection can carry a payload but cannot authorize cleanup by error code alone.
+    EXPECT_EQ(2u, LocationCount(block_key));
+    EXPECT_EQ(src_location->SpecUriString(1), GetLocation(block_key, src_loc)->SpecUriString(1));
+    EXPECT_EQ(CLS_WRITING, GetLocationStatus(block_key, dst_loc));
+    EXPECT_EQ(usage_inflight, indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY));
+    EXPECT_EQ(0u, release_calls.load());
+    ASSERT_TRUE(mgr.HasMigrationTask(kInstance, block_key));
+    // 活跃围栏仍保护源与目标，取消不得把围栏标成可物理清理的 cancelling。
+    EXPECT_TRUE(mgr.HasActiveCopySourceLocation(kInstance, block_key, src_loc));
+    EXPECT_TRUE(mgr.HasActiveCopyTargetLocation(kInstance, block_key, dst_loc));
+    std::uint64_t unresolved_task_id = 0;
+    {
+        std::lock_guard lock(mgr.task_mutex_);
+        unresolved_task_id = mgr.active_tasks_by_instance_.at(kInstance).at(block_key).copy_task_id;
+    }
+    ASSERT_NE(0u, unresolved_task_id);
+    const auto fences = mgr.SnapshotCopyLocationFences(kInstance, {block_key});
+    EXPECT_TRUE(fences.at(block_key).FencesDelete(dst_loc, unresolved_task_id));
+    const auto cancel_ecs = mgr.BatchCancel(kInstance, {block_key});
+    ASSERT_EQ(1u, cancel_ecs.size());
+    EXPECT_TRUE(mgr.HasMigrationTask(kInstance, block_key));
+    EXPECT_EQ(CLS_WRITING, GetLocationStatus(block_key, dst_loc));
+
+    // 恢复写入后由后台收敛推进：交换落地、tombstone 退休、标记释放、围栏移除。
+    faulty->DisarmDropAllUpserts();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (release_calls.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_FALSE(mgr.HasMigrationTask(kInstance, block_key));
+    EXPECT_FALSE(mgr.HasActiveCopySourceLocation(kInstance, block_key, src_loc));
+    EXPECT_EQ(1u, LocationCount(block_key));
+    EXPECT_EQ(usage_before, indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY));
+    EXPECT_EQ(1u, release_calls.load());
+}
+
+// 放弃未解决的交换：instance 即将整体消失，收敛已无意义。放弃必须在 BatchCancel 之前，
+// 否则围栏会被标成 cancelling 并由取消收尾物理删除 tombstone。
+TEST_F(MigrationManagerTest, TestAbandonUnresolvedReplicaSwapsClearsFenceWithoutDelete) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    auto faulty = ReplaceWithFaultyUpsertBackend();
+    ASSERT_NE(nullptr, faulty);
+    ASSERT_TRUE(CreateDummyStorage("pace_01", GetPrivateTestRuntimeDataPath() + "replication_abandon/"));
+
+    const int64_t block_key = 915;
+    const std::string src_loc = CreateMultiSpecReplicationSource(block_key, "pace_01", 2, "abandon");
+    ASSERT_FALSE(src_loc.empty());
+    const auto src_location = GetLocation(block_key, src_loc);
+    ASSERT_NE(nullptr, src_location);
+
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
+    mgr.DebugEnableCopySubmissionsForTest();
+    size_t release_calls = 0;
+    mgr.SetReplicaMarkReleaseCallback(
+        [&release_calls](const std::string &, int64_t, const std::string &, uint64_t) { ++release_calls; });
+
+    MigrationManager::MigrationRequest request;
+    request.instance_id = kInstance;
+    request.block_key = block_key;
+    request.src_location_id = src_loc;
+    request.src_storage_name = "pace_01";
+    request.dst_storage_name = "pace_01";
+    request.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+    request.src_specs = {src_location->CopyLocationSpec(1)};
+    request.src_create_time = src_location->create_time();
+    const auto results =
+        mgr.SubmitReplicaBatch("replication", {request}, MigrationManager::CopyConcurrencyLimit("", 4));
+    ASSERT_EQ(1u, results.size());
+    ASSERT_EQ(ErrorCode::EC_OK, results[0]);
+    const std::string dst_loc = mgr.GetActiveTaskDstLocation(kInstance, block_key);
+    ASSERT_FALSE(dst_loc.empty());
+
+    faulty->ArmDropAllUpserts();
+    mgr.OnTaskSuccess(kInstance, block_key);
+    ASSERT_TRUE(mgr.HasMigrationTask(kInstance, block_key));
+
+    mgr.AbandonUnresolvedReplicaSwaps(kInstance);
+    EXPECT_FALSE(mgr.HasMigrationTask(kInstance, block_key));
+    EXPECT_TRUE(mgr.GetActiveBlockKeysForInstance(kInstance).empty());
+    // 放弃只清围栏，不动元数据、不释放去重键：整个 instance 随后被删除。
+    EXPECT_EQ(2u, LocationCount(block_key));
+    EXPECT_EQ(CLS_WRITING, GetLocationStatus(block_key, dst_loc));
+    EXPECT_EQ(0u, release_calls);
+    faulty->DisarmDropAllUpserts();
 }
 
 // 副本复制跨 storage 的请求必须逐项拒绝：本入口只服务同一 storage 内的副本复制，
@@ -2101,13 +3121,16 @@ TEST_F(MigrationManagerTest, TestSubmitReplicaBatchNeverMarksTieredWrite) {
         return std::make_pair(results.empty() ? ErrorCode::EC_ERROR : results[0], src_loc);
     };
 
-    // 成功收尾：目标提升为 SERVING，源端保留，全程无标。
+    // 成功收尾：新地址采纳进源，目标 tombstone 被退休，终态只剩源；全程无标。
     const int64_t ok_block_key = 930;
-    ASSERT_EQ(ErrorCode::EC_OK, submit_replication(ok_block_key, "ok", true).first);
+    const auto ok_submitted = submit_replication(ok_block_key, "ok", true);
+    ASSERT_EQ(ErrorCode::EC_OK, ok_submitted.first);
     const std::string ok_dst_loc = mgr.GetActiveTaskDstLocation(kInstance, ok_block_key);
     ASSERT_FALSE(ok_dst_loc.empty());
     mgr.OnTaskSuccess(kInstance, ok_block_key);
-    ASSERT_EQ(CLS_SERVING, GetLocationStatus(ok_block_key, ok_dst_loc));
+    ASSERT_EQ(CLS_NOT_FOUND, GetLocationStatus(ok_block_key, ok_dst_loc));
+    ASSERT_EQ(CLS_SERVING, GetLocationStatus(ok_block_key, ok_submitted.second));
+    ASSERT_EQ(1u, LocationCount(ok_block_key));
     ASSERT_TRUE(GetRawTieredWriteTarget(ok_block_key).empty());
     ASSERT_FALSE(mgr.IsMarkedForTieredWrite(kInstance, ok_block_key));
 
@@ -2352,7 +3375,8 @@ TEST_F(MigrationManagerTest, TestCancelThenFailCountsCancelled) {
 
     const int64_t block_key = 702;
     const std::string src_loc = CreateSourceLocation(block_key, "hot_01", true, "data");
-    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    auto manager = std::make_shared<MigrationManager>(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    auto &mgr = *manager;
     mgr.DebugEnableCopySubmissionsForTest();
     MigrationManager::MigrationRequest req;
     req.instance_id = kInstance;
@@ -2364,7 +3388,10 @@ TEST_F(MigrationManagerTest, TestCancelThenFailCountsCancelled) {
     const std::string dst_loc = mgr.GetActiveTaskDstLocation(kInstance, block_key);
 
     ASSERT_EQ(ErrorCode::EC_OK, mgr.Cancel(kInstance, block_key));
+    Stub cleanup_stub;
+    AdmitMigrationCleanupInline(cleanup_stub, manager);
     mgr.OnTaskFailed(kInstance, block_key, ErrorCode::EC_IO_ERROR);
+    ASSERT_EQ(1u, cleanup_submission_stub::requests.size());
 
     ASSERT_FALSE(mgr.HasMigrationTask(kInstance, block_key));
     ASSERT_TRUE(WaitFor([&]() { return GetLocationStatus(block_key, dst_loc) == CLS_NOT_FOUND; }));
@@ -2505,9 +3532,11 @@ TEST_F(MigrationManagerTest, TestPreparingReservationStateMachine) {
     req.src_storage_name = "hot_01";
     req.dst_storage_name = "cold_01";
 
+    std::uint64_t cancelled_task_id = 0;
     {
         std::lock_guard<std::mutex> lock(mgr.task_mutex_);
-        ASSERT_TRUE(mgr.ReservePreparingTaskLocked(req));
+        cancelled_task_id = mgr.ReservePreparingTaskLocked(req);
+        ASSERT_NE(0u, cancelled_task_id);
         ASSERT_FALSE(mgr.ReservePreparingTaskLocked(req)) << "reserve must atomically reject duplicates";
     }
     ASSERT_TRUE(mgr.HasMigrationTask(kInstance, req.block_key));
@@ -2522,6 +3551,9 @@ TEST_F(MigrationManagerTest, TestPreparingReservationStateMachine) {
     ASSERT_EQ(EC_OK, mgr.Cancel(kInstance, req.block_key)) << "preparing cancel must be idempotent";
     ASSERT_TRUE(mgr.HasMigrationTask(kInstance, req.block_key));
     ASSERT_TRUE(mgr.HasActiveCopyTargetLocation(kInstance, req.block_key, "not_bound_yet"));
+    const auto cancelling = mgr.SnapshotCopyLocationFences(kInstance, {req.block_key});
+    EXPECT_TRUE(cancelling.at(req.block_key).FencesDelete("not_bound_yet", 0));
+    EXPECT_FALSE(cancelling.at(req.block_key).FencesDelete("not_bound_yet", cancelled_task_id));
     {
         std::lock_guard<std::mutex> lock(mgr.task_mutex_);
         ASSERT_EQ(MigrationManager::CopyTaskState::kPrepareCancelling,
@@ -2529,9 +3561,11 @@ TEST_F(MigrationManagerTest, TestPreparingReservationStateMachine) {
         MigrationManager::CopyTaskContext ignored;
         ignored.instance_id = req.instance_id;
         ignored.block_key = req.block_key;
+        ignored.copy_task_id = cancelled_task_id;
         ASSERT_FALSE(mgr.UpdatePreparingTaskLocked(ignored)) << "cancelled prepare must not be overwritten";
         ASSERT_FALSE(mgr.MarkTaskRunningLocked(kInstance, req.block_key));
-        ASSERT_TRUE(mgr.RemovePreparingTaskLocked(kInstance, req.block_key));
+        EXPECT_FALSE(mgr.RemovePreparingTaskLocked(kInstance, req.block_key, 0));
+        ASSERT_TRUE(mgr.RemovePreparingTaskLocked(kInstance, req.block_key, cancelled_task_id));
     }
     ASSERT_FALSE(mgr.HasMigrationTask(kInstance, req.block_key));
 
@@ -2545,9 +3579,14 @@ TEST_F(MigrationManagerTest, TestPreparingReservationStateMachine) {
     prepared.dst_location_id = "dst_680";
     {
         std::lock_guard<std::mutex> lock(mgr.task_mutex_);
-        ASSERT_TRUE(mgr.ReservePreparingTaskLocked(req));
+        prepared.copy_task_id = mgr.ReservePreparingTaskLocked(req);
+        ASSERT_NE(0u, prepared.copy_task_id);
+        ASSERT_NE(cancelled_task_id, prepared.copy_task_id);
         ASSERT_TRUE(mgr.UpdatePreparingTaskLocked(prepared));
     }
+    const auto successor = mgr.SnapshotCopyLocationFences(kInstance, {req.block_key});
+    EXPECT_TRUE(successor.at(req.block_key).FencesDelete("dst_680", cancelled_task_id));
+    EXPECT_FALSE(successor.at(req.block_key).FencesDelete("dst_680", prepared.copy_task_id));
     ASSERT_TRUE(mgr.HasActiveCopyTargetLocation(kInstance, req.block_key, "dst_680"));
     ASSERT_FALSE(mgr.HasActiveCopyTargetLocation(kInstance, req.block_key, "other_dst"));
 
@@ -4573,6 +5612,47 @@ TEST_F(MigrationManagerTest, TestDrainingInstanceGateRejectsSubmit) {
     mgr.EndDrainingInstance(kInstance);
     ASSERT_EQ(ErrorCode::EC_OK, mgr.Submit("t", make_req(kInstance, 901, src1)));
     ASSERT_EQ(1u, mgr.GetActiveBlockKeysForInstance(kInstance).size());
+}
+
+TEST_F(MigrationManagerTest, CopyFenceSnapshotIsScopedAndIndependentOfTaskRemoval) {
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    {
+        std::lock_guard lock(mgr.task_mutex_);
+        MigrationManager::MigrationRequest preparing;
+        preparing.instance_id = kInstance;
+        preparing.block_key = 41;
+        preparing.src_location_id = "source-preparing";
+        ASSERT_TRUE(mgr.ReservePreparingTaskLocked(preparing));
+
+        MigrationManager::CopyTaskContext task;
+        task.instance_id = kInstance;
+        task.block_key = 42;
+        task.src_location_id = "source-bound";
+        task.dst_location_id = "target-bound";
+        ASSERT_TRUE(mgr.InsertActiveTaskLocked(task));
+        task.block_key = 43;
+        ASSERT_TRUE(mgr.InsertActiveTaskLocked(task));
+        task.instance_id = "another-instance";
+        task.block_key = 44;
+        ASSERT_TRUE(mgr.InsertActiveTaskLocked(task));
+    }
+
+    const KeyVector keys{41, 42, 42, 44};
+    const auto snapshot = mgr.SnapshotCopyLocationFences(kInstance, keys);
+    ASSERT_EQ(2u, snapshot.size());
+    EXPECT_EQ(0u, snapshot.count(43));
+    EXPECT_EQ(0u, snapshot.count(44));
+    {
+        std::lock_guard lock(mgr.task_mutex_);
+        EXPECT_TRUE(mgr.RemoveActiveTaskLocked(kInstance, 41));
+        EXPECT_TRUE(mgr.RemoveActiveTaskLocked(kInstance, 42));
+    }
+    EXPECT_TRUE(snapshot.at(41).ProtectsSource("source-preparing"));
+    EXPECT_TRUE(snapshot.at(41).ProtectsTarget("not-bound-yet"));
+    EXPECT_TRUE(snapshot.at(42).ProtectsSource("source-bound"));
+    EXPECT_TRUE(snapshot.at(42).ProtectsTarget("target-bound"));
+    EXPECT_FALSE(snapshot.at(42).ProtectsTarget("other-target"));
+    EXPECT_TRUE(mgr.SnapshotCopyLocationFences(kInstance, keys).empty());
 }
 
 // HasActiveCopyTargetLocation 按 (instance_id, block_key) 作用域判断：

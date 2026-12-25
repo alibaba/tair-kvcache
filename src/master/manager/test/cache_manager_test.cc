@@ -4293,6 +4293,28 @@ TEST_F(CacheManagerTest, TestRemoveCache) {
     }
 
     {
+        auto indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer("placeholder_id");
+        CacheLocationMapVector before;
+        ASSERT_EQ(EC_OK, indexer->GetLocations(request_context_.get(), keys, before).ec);
+        ASSERT_FALSE(before.front().empty());
+        auto migration = cache_manager_->migration_manager();
+        migration->DebugInsertActiveCopyTask("placeholder_id", keys.front(), before.front().begin()->first);
+        EXPECT_EQ(EC_EXIST,
+                  cache_manager_->RemoveCache(request_context_.get(), "placeholder_id", keys, {}, block_mask));
+        CacheLocationMapVector after;
+        ASSERT_EQ(EC_OK, indexer->GetLocations(request_context_.get(), keys, after).ec);
+        ASSERT_EQ(before.size(), after.size());
+        for (size_t i = 0; i < before.size(); ++i) {
+            ASSERT_EQ(before[i].size(), after[i].size());
+            for (const auto &[id, original] : before[i]) {
+                EXPECT_TRUE(after[i].at(id)->Equals(*original));
+            }
+        }
+        std::lock_guard lock(migration->task_mutex_);
+        ASSERT_TRUE(migration->RemoveActiveTaskLocked("placeholder_id", keys.front()));
+    }
+
+    {
         auto ec = cache_manager_->RemoveCache(request_context_.get(), "placeholder_id", keys, {}, block_mask);
         ASSERT_EQ(EC_OK, ec);
         std::this_thread::sleep_for(std::chrono::milliseconds(300));

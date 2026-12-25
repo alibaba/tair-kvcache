@@ -1627,8 +1627,8 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
         return false;
     }
 
-    // inspect the cache location status of each block and get the
-    // filtered location ID vecs
+    const auto copy_fences = migration_manager_ ? migration_manager_->SnapshotCopyLocationFences(ins_id, batch)
+                                                : CopyLocationFenceSnapshot{};
     const bool in_storage_type_eviction_zone = water_level_exceed.CheckStorageTypeWaterLevelExceed();
     out_loc_ids.reserve(loc_maps.size());
 
@@ -1712,7 +1712,8 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
     }
     for (std::size_t block_idx = 0; block_idx < loc_maps.size(); ++block_idx) {
         const auto &loc_map = loc_maps[block_idx];
-        const std::int64_t block_key = batch[block_idx]; // 传入 block scope，供 active copy target 精确判断
+        const std::int64_t block_key = batch[block_idx];
+        const auto copy_fence = copy_fences.find(block_key);
         std::vector<std::string> loc_id_vec;
         std::size_t valid_location_count = 0;
 
@@ -1732,9 +1733,9 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                 if (is_pending_location(block_key, loc.id())) {
                     continue;
                 }
-                const bool is_active_copy_target =
-                    loc.status() == CacheLocationStatus::CLS_WRITING && migration_manager_ != nullptr &&
-                    migration_manager_->HasActiveCopyTargetLocation(ins_id, block_key, loc.id());
+                const bool is_active_copy_target = loc.status() == CacheLocationStatus::CLS_WRITING &&
+                                                   copy_fence != copy_fences.end() &&
+                                                   copy_fence->second.ProtectsTarget(loc.id());
                 const bool is_orphaned_writing =
                     loc.status() == CacheLocationStatus::CLS_WRITING && write_location_manager_ != nullptr &&
                     !write_location_manager_->HasLocationId(loc.id()) && !is_active_copy_target;
@@ -1775,12 +1776,16 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
             // 2. it is in CLS_WRITING status but its write session is
             //    no longer active (orphaned after a server restart) and
             //    it is not an active migration copy target.
-            const bool is_active_copy_target =
-                loc.status() == CacheLocationStatus::CLS_WRITING && migration_manager_ != nullptr &&
-                migration_manager_->HasActiveCopyTargetLocation(ins_id, block_key, loc.id());
+            const bool is_active_copy_target = loc.status() == CacheLocationStatus::CLS_WRITING &&
+                                               copy_fence != copy_fences.end() &&
+                                               copy_fence->second.ProtectsTarget(loc.id());
             const bool is_orphaned_writing =
                 loc.status() == CacheLocationStatus::CLS_WRITING && write_location_manager_ != nullptr &&
                 !write_location_manager_->HasLocationId(loc.id()) && !is_active_copy_target;
+            if (loc.status() == CacheLocationStatus::CLS_SERVING && copy_fence != copy_fences.end() &&
+                copy_fence->second.ProtectsSource(loc.id())) {
+                continue;
+            }
             if (loc.status() == CacheLocationStatus::CLS_SERVING || is_orphaned_writing) {
                 bool selected_by_water_level = false;
                 if (in_storage_type_eviction_zone) {

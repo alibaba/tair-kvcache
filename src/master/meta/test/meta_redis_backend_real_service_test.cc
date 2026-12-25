@@ -72,6 +72,42 @@ TEST_F(MetaRedisBackendRealServiceTest, TestOpenAndClose) {
     ASSERT_TRUE(meta_redis_backend_->client_pool_ == nullptr);
 }
 
+TEST_F(MetaRedisBackendRealServiceTest, CompareAndUpsertChecksBothStoredLocations) {
+    const std::string instance = "compare_and_upsert_locations";
+    ASSERT_EQ(EC_OK, meta_redis_backend_->Init(instance, meta_storage_backend_config_));
+    ASSERT_EQ(EC_OK, meta_redis_backend_->Open());
+    MetaRedisBackend successor;
+    ASSERT_EQ(EC_OK, successor.Init(instance, meta_storage_backend_config_));
+    ASSERT_EQ(EC_OK, successor.Open());
+    const KeyTypeVec keys{42};
+    const auto location = [](std::string id, CacheLocationStatus status, std::string uri) {
+        return std::make_shared<CacheLocation>(
+            std::move(id), status, DataStorageType::DATA_STORAGE_TYPE_NFS, 1, std::vector<LocationSpec>{{"tp0", uri}});
+    };
+    const CacheLocationMap before{{"source", location("source", CLS_SERVING, "nfs://test/old?size=4")},
+                                  {"target", location("target", CLS_WRITING, "nfs://test/new?size=4")}};
+    const CacheLocationMap after{{"source", location("source", CLS_SERVING, "nfs://test/new?size=4")},
+                                 {"target", location("target", CLS_DELETING, "nfs://test/old?size=4")}};
+    const PropertyMapVector properties{{{"sibling", "preserved"}}};
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, meta_redis_backend_->Put(nullptr, keys, {before}, properties));
+    CacheLocationMapVector expected;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, meta_redis_backend_->GetLocations(nullptr, keys, expected));
+    ASSERT_EQ(EC_OK, meta_redis_backend_->CompareAndUpsertLocations(nullptr, keys[0], expected[0], after));
+    EXPECT_EQ(EC_MISMATCH, meta_redis_backend_->CompareAndUpsertLocations(nullptr, keys[0], expected[0], before));
+
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, meta_redis_backend_->GetLocations(nullptr, keys, expected));
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, successor.DeleteLocations(nullptr, keys, {{"target"}}));
+    EXPECT_EQ(EC_MISMATCH, meta_redis_backend_->CompareAndUpsertLocations(nullptr, keys[0], expected[0], before));
+    CacheLocationMapVector remaining;
+    PropertyMapVector remaining_properties;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, successor.Get(nullptr, keys, remaining, remaining_properties));
+    ASSERT_EQ(1u, remaining[0].size());
+    EXPECT_TRUE(remaining[0].at("source")->Equals(*after.at("source")));
+    EXPECT_EQ(properties, remaining_properties);
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, successor.Delete(nullptr, keys));
+    EXPECT_EQ(EC_MISMATCH, meta_redis_backend_->CompareAndUpsertLocations(nullptr, keys[0], expected[0], after));
+}
+
 TEST_F(MetaRedisBackendRealServiceTest, TestRedisDbIsolation) {
     auto make_config = [](int64_t db) {
         auto config = std::make_shared<MetaStorageBackendConfig>();

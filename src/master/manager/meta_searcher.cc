@@ -725,6 +725,30 @@ SelectV6DByIncrementalCoverage(const std::vector<bool> &base_hits,
     return best;
 }
 
+// prune 的期望值必须取自探测时持有的快照，而不是提交时的当前值。排空复制会就地改写源
+// location：id、create_time、分片个数与分片名都不变，只有 URI 变了。若 prune 只按 id 提交，
+// 一个持有旧快照的读请求在排空节点退出后探测失败，就会把已采纳新地址的行整行删掉，
+// 连从未搬迁的健康分片一起丢失。带上快照后，删除 CAS 只在当前记录仍与快照一致时才执行。
+// 序列化只发生在确认缺失、即将被 prune 的 location 上，正常读路径不付出这个开销。
+template <typename Candidates>
+std::vector<std::string> PruneExpectations(const Candidates &candidates,
+                                           const std::vector<std::string> &prune_loc_ids) {
+    std::vector<std::string> values;
+    values.reserve(prune_loc_ids.size());
+    for (const auto &id : prune_loc_ids) {
+        std::string value;
+        for (const auto &loc : candidates) {
+            if (loc && loc->id() == id) {
+                value = loc->ToJsonString();
+                break;
+            }
+        }
+        // 找不到对应快照时留空：executor 对空期望值一律拒绝删除，方向安全。
+        values.push_back(std::move(value));
+    }
+    return values;
+}
+
 using SelectedStorageTypeMask = std::array<bool, static_cast<size_t>(DataStorageType::COUNT)>;
 
 bool IsValidMatchLocation(const CacheLocationConstPtr &loc,
@@ -2261,6 +2285,7 @@ ErrorCode MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_cont
         check_loc_data_exist ? check_loc_data_exist : check_loc_data_exist_func_;
     KeyVector prune_keys;
     std::vector<std::vector<std::string>> prune_loc_ids_vec;
+    std::vector<std::vector<std::string>> prune_loc_values_vec;
     CacheLocationVector scratch;
     std::size_t i = 0;
     for (; i != keys.size(); ++i) {
@@ -2287,6 +2312,7 @@ ErrorCode MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_cont
         if (!prune_loc_ids.empty()) {
             prune_keys.emplace_back(keys[i]);
             prune_loc_ids_vec.emplace_back(prune_loc_ids);
+            prune_loc_values_vec.emplace_back(PruneExpectations(candidates, prune_loc_ids));
         }
         if (!merged->HasSpecs()) {
             // miss 即中断前缀：该 key 没有 served 结果，收集槽必须留空。
@@ -2337,13 +2363,14 @@ ErrorCode MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_cont
             }
             if (!prune_loc_ids.empty()) {
                 prune_keys.emplace_back(keys[i]);
+                prune_loc_values_vec.emplace_back(PruneExpectations(candidates, prune_loc_ids));
                 prune_loc_ids_vec.emplace_back(std::move(prune_loc_ids));
             }
         }
     }
 
     if (!prune_keys.empty() && submit_del_req_func_) {
-        submit_del_req_func_(prune_keys, prune_loc_ids_vec, {}, false);
+        submit_del_req_func_(prune_keys, prune_loc_ids_vec, prune_loc_values_vec, false);
     }
 
     return EC_OK;
@@ -2455,6 +2482,7 @@ ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
         check_loc_data_exist ? check_loc_data_exist : check_loc_data_exist_func_;
     KeyVector prune_keys;
     std::vector<std::vector<std::string>> prune_loc_ids_vec;
+    std::vector<std::vector<std::string>> prune_loc_values_vec;
     CacheLocationVector scratch;
     for (size_t i = 0; i < keys.size(); ++i) {
         if (result.error_codes[i] == ErrorCode::EC_NOENT) {
@@ -2499,6 +2527,7 @@ ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
         if (!prune_loc_ids.empty()) {
             prune_keys.emplace_back(keys[i]);
             prune_loc_ids_vec.emplace_back(prune_loc_ids);
+            prune_loc_values_vec.emplace_back(PruneExpectations(candidates, prune_loc_ids));
         }
         if (!merged || !merged->HasSpecs()) {
             // miss：该 key 没有 served 结果，收集槽留空。
@@ -2512,7 +2541,7 @@ ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
     }
 
     if (!prune_keys.empty() && submit_del_req_func_) {
-        submit_del_req_func_(prune_keys, prune_loc_ids_vec, {}, false);
+        submit_del_req_func_(prune_keys, prune_loc_ids_vec, prune_loc_values_vec, false);
     }
 
     if (out_locations.size() != keys.size()) {
@@ -2621,6 +2650,7 @@ MetaSearcher::BatchGetBestLocationByBackend(RequestContext *request_context,
         check_loc_data_exist ? check_loc_data_exist : check_loc_data_exist_func_;
     KeyVector prune_keys;
     std::vector<std::vector<std::string>> prune_loc_ids_vec;
+    std::vector<std::vector<std::string>> prune_loc_values_vec;
     size_t valid_key_count = query_keys.size();
     const StorageLocationExistResult *exist_result = check_storage_locations_exist ? &storage_exist_result : nullptr;
     for (size_t i = 0; i < query_keys.size(); ++i) {
@@ -2631,16 +2661,23 @@ MetaSearcher::BatchGetBestLocationByBackend(RequestContext *request_context,
             break;
         }
         std::vector<std::string> prune_loc_ids;
+        std::vector<std::string> prune_loc_values;
         for (size_t j = locations.offsets[i]; j < locations.offsets[i + 1]; ++j) {
             CacheLocationConstPtr &loc = locations.values[j];
+            const size_t ids_before = prune_loc_ids.size();
             if (ec == EC_NOENT ||
                 !IsValidMatchLocation(
                     loc, effective_check_loc_data_exist, exist_result, prune_loc_ids, &selected_event_report_types)) {
+                // 快照必须在 reset 之前取：reset 之后就拿不到探测时的那份 location 了。
+                if (prune_loc_ids.size() > ids_before && loc) {
+                    prune_loc_values.push_back(loc->ToJsonString());
+                }
                 loc.reset();
             }
         }
         if (!prune_loc_ids.empty()) {
             prune_keys.emplace_back(query_keys[i]);
+            prune_loc_values_vec.emplace_back(std::move(prune_loc_values));
             prune_loc_ids_vec.emplace_back(std::move(prune_loc_ids));
         }
     }
@@ -2824,7 +2861,7 @@ MetaSearcher::BatchGetBestLocationByBackend(RequestContext *request_context,
     }
 
     if (!prune_keys.empty() && submit_del_req_func_) {
-        submit_del_req_func_(prune_keys, prune_loc_ids_vec, {}, false);
+        submit_del_req_func_(prune_keys, prune_loc_ids_vec, prune_loc_values_vec, false);
     }
 
     return valid_key_count == query_keys.size() ? EC_OK : EC_ERROR;
@@ -2879,6 +2916,7 @@ ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_cont
     }
     KeyVector prune_keys;
     std::vector<std::vector<std::string>> prune_loc_ids_vec;
+    std::vector<std::vector<std::string>> prune_loc_values_vec;
     CacheLocationVector scratch;
     for (int base = keys.size() - sw_size; base >= 0;) {
         for (int offset = 0; offset < sw_size; ++offset) {
@@ -2930,6 +2968,7 @@ ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_cont
             if (!prune_loc_ids.empty()) {
                 prune_keys.emplace_back(keys[base + offset]);
                 prune_loc_ids_vec.emplace_back(prune_loc_ids);
+                prune_loc_values_vec.emplace_back(PruneExpectations(candidates, prune_loc_ids));
             }
             if (!merged || !merged->HasSpecs()) {
                 temp_sw_locations.clear();
@@ -2952,7 +2991,7 @@ ErrorCode MetaSearcher::ReverseRollSlideWindowMatch(RequestContext *request_cont
     }
 
     if (!prune_keys.empty() && submit_del_req_func_) {
-        submit_del_req_func_(prune_keys, prune_loc_ids_vec, {}, false);
+        submit_del_req_func_(prune_keys, prune_loc_ids_vec, prune_loc_values_vec, false);
     }
 
     return EC_OK;
@@ -3289,6 +3328,395 @@ ErrorCode MetaSearcher::BatchAddLocation(RequestContext *request_context,
         LogErrorCodes("meta_indexer_->ReadModifyWriteBlock", per_key_ec, keys);
     }
     return aggregate_ec;
+}
+
+ErrorCode MetaSearcher::BatchAdoptReplicaSpecs(RequestContext *request_context,
+                                               const KeyVector &keys,
+                                               const std::vector<AdoptReplicaTask> &tasks,
+                                               std::vector<AdoptReplicaResult> &out_results) {
+    out_results.assign(keys.size(), AdoptReplicaResult{});
+    if (keys.size() != tasks.size()) {
+        for (auto &result : out_results) {
+            result.ec = ErrorCode::EC_BADARGS;
+        }
+        return ErrorCode::EC_BADARGS;
+    }
+    // 两行同 key、同一次 targeted RMW：本地后端在一次 MergeLocations 内、Redis 在一次
+    // 携带该 key 全部 field 的 HSET 内落地，因此不存在「一行已写、另一行未写」的持久态。
+    LocationIdsPerKey location_ids(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        location_ids[i] = {tasks[i].src_location_id, tasks[i].dst_location_id};
+    }
+
+    auto modifier = [&](const std::vector<ErrorCode> &get_ecs,
+                        const LocationIdVector &loc_ids,
+                        size_t key_index,
+                        CacheLocationVector &locs,
+                        PropertyMap &upsert_property_map) -> LocationModifierResult {
+        (void)loc_ids;
+        (void)upsert_property_map;
+        const auto fail = [](ErrorCode ec) -> LocationModifierResult { return {MA_FAIL, {ec, ec}}; };
+        const auto &task = tasks[key_index];
+        if (task.dst_location_id.empty() || task.src_location_id.empty()) {
+            return fail(ErrorCode::EC_BADARGS);
+        }
+        if (get_ecs.size() != 2 || locs.size() != 2 || !locs[0] || get_ecs[0] != ErrorCode::EC_OK) {
+            return fail(ErrorCode::EC_NOENT);
+        }
+        const CacheLocation &source = *locs[0];
+        if (source.status() != CLS_SERVING || source.create_time() != task.src_create_time) {
+            return fail(ErrorCode::EC_MISMATCH);
+        }
+        out_results[key_index].source_spec_count = source.SpecCount();
+        // 只有 EC_NOENT 才意味着目标行确实不存在。其他非 OK 读取码是硬错误，
+        // 绝不能当成「已退休」而报成功——那会让一次从未发生的复制被记为成功。
+        if (get_ecs[1] != ErrorCode::EC_OK) {
+            if (get_ecs[1] != ErrorCode::EC_NOENT) {
+                return fail(get_ecs[1]);
+            }
+            // 目标行已不在：必须正面证明交换确已落地，即每个被搬名字都存在于源上、且已不再
+            // 持有旧地址。仅凭目标缺失推断采纳是错的：目标也可能从未建成或已被回滚删除。
+            // 名字不在源上同样不能算已采纳——无从证明它被搬过，而且源此时不覆盖整个 block。
+            std::vector<LocationSpec> idempotent_evidence;
+            idempotent_evidence.reserve(task.moved_specs.size());
+            for (const auto &moved : task.moved_specs) {
+                size_t src_at = SIZE_MAX;
+                for (size_t i = 0; i < source.SpecCount(); ++i) {
+                    if (source.SpecNameId(i) != moved.name_id()) {
+                        continue;
+                    }
+                    if (src_at != SIZE_MAX) {
+                        return fail(ErrorCode::EC_MISMATCH); // 源上重名，身份不唯一
+                    }
+                    src_at = i;
+                }
+                if (src_at == SIZE_MAX || source.SpecUriString(src_at) == moved.uri()) {
+                    return fail(ErrorCode::EC_NOENT);
+                }
+                idempotent_evidence.push_back(source.CopyLocationSpec(src_at));
+            }
+            out_results[key_index].already_adopted = true;
+            out_results[key_index].adopted_specs = std::move(idempotent_evidence);
+            return {MA_SKIP, {ErrorCode::EC_OK, ErrorCode::EC_OK}};
+        }
+        if (!locs[1]) {
+            return fail(ErrorCode::EC_MISMATCH);
+        }
+        const CacheLocation &target = *locs[1];
+        // WRITING = 尚未交换；DELETING = 交换已落地、tombstone 待退休。两者都可继续。
+        if (target.status() != CLS_WRITING && target.status() != CLS_DELETING) {
+            return fail(ErrorCode::EC_MISMATCH);
+        }
+        if (task.force_swap) {
+            // 收敛写入：不分类，按证据写出交换后的一对行。对已交换的一侧幂等，
+            // 对未交换的一侧完成收敛。源的分片个数与顺序保持不变。
+            if (task.replacement_specs.empty() || task.replacement_specs.size() != task.moved_specs.size() ||
+                task.moved_specs.empty() || target.SpecCount() != task.moved_specs.size()) {
+                return fail(ErrorCode::EC_BADARGS);
+            }
+            // 跳过分类不等于跳过校验。两行必须整体处于交换前或交换后的形状之一：
+            //   交换前 —— 目标 WRITING 持新地址、源持旧地址；
+            //   交换后 —— 目标 DELETING 持被放弃的旧地址、源持新地址。
+            // 并发 trim 或整 key 删除把仍持新地址的目标翻成 DELETING，以及源已被合法写入
+            // 更新到第三个地址，都落在两种形状之外，一律拒绝：绝不从被他人改写的行采纳，
+            // 也绝不把更新的合法写入覆盖回证据里的地址。
+            bool force_all_pre = true;
+            bool force_all_post = true;
+            for (const auto &moved : task.moved_specs) {
+                const auto replacement =
+                    std::find_if(task.replacement_specs.begin(),
+                                 task.replacement_specs.end(),
+                                 [&moved](const LocationSpec &spec) { return spec.name_id() == moved.name_id(); });
+                if (replacement == task.replacement_specs.end()) {
+                    return fail(ErrorCode::EC_MISMATCH);
+                }
+                size_t src_at = SIZE_MAX;
+                size_t dst_at = SIZE_MAX;
+                for (size_t i = 0; i < source.SpecCount(); ++i) {
+                    if (source.SpecNameId(i) == moved.name_id()) {
+                        if (src_at != SIZE_MAX) {
+                            return fail(ErrorCode::EC_MISMATCH);
+                        }
+                        src_at = i;
+                    }
+                }
+                for (size_t d = 0; d < target.SpecCount(); ++d) {
+                    if (target.SpecNameId(d) == moved.name_id()) {
+                        if (dst_at != SIZE_MAX) {
+                            return fail(ErrorCode::EC_MISMATCH);
+                        }
+                        dst_at = d;
+                    }
+                }
+                if (src_at == SIZE_MAX || dst_at == SIZE_MAX) {
+                    return fail(ErrorCode::EC_MISMATCH);
+                }
+                const std::string src_uri = source.SpecUriString(src_at);
+                const std::string dst_uri = target.SpecUriString(dst_at);
+                const bool pre =
+                    target.status() == CLS_WRITING && src_uri == moved.uri() && dst_uri == replacement->uri();
+                const bool post =
+                    target.status() == CLS_DELETING && src_uri == replacement->uri() && dst_uri == moved.uri();
+                if (!pre && !post) {
+                    return fail(ErrorCode::EC_MISMATCH);
+                }
+                if (pre) {
+                    // 交换必须用量中性。本分支原样沿用两侧的 validated 总量，因此必须自行
+                    // 校验同名分片字节数相等，不能依赖证据曾经通过过普通路径的校验。
+                    std::string force_scratch;
+                    std::uint64_t src_size = 0;
+                    std::uint64_t dst_size = 0;
+                    if (!source.TryGetSpecSize(src_at, src_size)) {
+                        src_size = 0;
+                        StandardUri::ExtractValidParamAs<std::uint64_t>(
+                            source.SpecUriView(src_at, force_scratch), "size", src_size);
+                    }
+                    if (!target.TryGetSpecSize(dst_at, dst_size)) {
+                        dst_size = 0;
+                        StandardUri::ExtractValidParamAs<std::uint64_t>(
+                            target.SpecUriView(dst_at, force_scratch), "size", dst_size);
+                    }
+                    if (src_size == 0 || src_size != dst_size) {
+                        return fail(ErrorCode::EC_MISMATCH);
+                    }
+                }
+                force_all_pre &= pre;
+                force_all_post &= post;
+            }
+            if (!force_all_pre && !force_all_post) {
+                return fail(ErrorCode::EC_MISMATCH); // 混合形状说明有并发写入
+            }
+            std::uint64_t force_source_total = 0;
+            const bool force_source_validated = source.GetValidatedTotalSize(force_source_total);
+            std::vector<LocationSpec> forced_specs;
+            forced_specs.reserve(source.SpecCount());
+            std::vector<LocationSpec> forced_adopted;
+            for (size_t i = 0; i < source.SpecCount(); ++i) {
+                const std::uint32_t name_id = source.SpecNameId(i);
+                const auto it = std::find_if(task.replacement_specs.begin(),
+                                             task.replacement_specs.end(),
+                                             [name_id](const LocationSpec &spec) { return spec.name_id() == name_id; });
+                if (it == task.replacement_specs.end()) {
+                    forced_specs.push_back(source.CopyLocationSpec(i));
+                    continue;
+                }
+                forced_adopted.push_back(*it);
+                forced_specs.push_back(*it);
+            }
+            if (forced_adopted.size() != task.replacement_specs.size()) {
+                return fail(ErrorCode::EC_MISMATCH);
+            }
+            auto forced_source = std::make_shared<CacheLocation>(source.CloneMetadataWithoutSpecs());
+            forced_source->set_location_specs(std::move(forced_specs));
+            forced_source->set_spec_size(forced_source->SpecCount());
+            if (force_source_validated) {
+                forced_source->set_validated_total_size(force_source_total);
+            }
+            std::uint64_t force_target_total = 0;
+            const bool force_target_validated = target.GetValidatedTotalSize(force_target_total);
+            auto forced_tombstone = std::make_shared<CacheLocation>(target.CloneMetadataWithoutSpecs());
+            forced_tombstone->set_location_specs(std::vector<LocationSpec>(task.moved_specs));
+            forced_tombstone->set_spec_size(forced_tombstone->SpecCount());
+            if (force_target_validated) {
+                forced_tombstone->set_validated_total_size(force_target_total);
+            }
+            forced_tombstone->set_status(CLS_DELETING);
+            locs[0] = std::move(forced_source);
+            locs[1] = std::move(forced_tombstone);
+            out_results[key_index].rewritten_spec_count = forced_adopted.size();
+            out_results[key_index].adopted_specs = std::move(forced_adopted);
+            out_results[key_index].modifier_applied = true;
+            out_results[key_index].tombstone_bytes = GetLocationSpecsSize(target);
+            return {MA_OK, {ErrorCode::EC_OK, ErrorCode::EC_OK}};
+        }
+        if (task.moved_specs.empty() || target.SpecCount() != task.moved_specs.size()) {
+            return fail(ErrorCode::EC_BADARGS);
+        }
+
+        // 按 name_id 定位，不能用下标：dst_specs 按 create_groups（以 size 为键的
+        // unordered_map）迭代序追加，与源的分片顺序无关。
+        const size_t moved_count = task.moved_specs.size();
+        std::vector<size_t> src_index(moved_count, SIZE_MAX);
+        std::vector<size_t> dst_index(moved_count, SIZE_MAX);
+        for (size_t m = 0; m < moved_count; ++m) {
+            const std::uint32_t name_id = task.moved_specs[m].name_id();
+            for (size_t i = 0; i < source.SpecCount(); ++i) {
+                if (source.SpecNameId(i) == name_id) {
+                    if (src_index[m] != SIZE_MAX) {
+                        return fail(ErrorCode::EC_MISMATCH); // 源上重名，身份不唯一
+                    }
+                    src_index[m] = i;
+                }
+            }
+            for (size_t d = 0; d < target.SpecCount(); ++d) {
+                if (target.SpecNameId(d) == name_id) {
+                    if (dst_index[m] != SIZE_MAX) {
+                        return fail(ErrorCode::EC_MISMATCH);
+                    }
+                    dst_index[m] = d;
+                }
+            }
+            for (size_t k = 0; k < m; ++k) {
+                if (task.moved_specs[k].name_id() == name_id) {
+                    return fail(ErrorCode::EC_BADARGS); // 任务内重名
+                }
+            }
+            if (src_index[m] == SIZE_MAX || dst_index[m] == SIZE_MAX) {
+                return fail(ErrorCode::EC_MISMATCH);
+            }
+        }
+
+        // 逐 spec 分类：PENDING = 目标仍为 WRITING、源仍持旧地址、目标持新地址；
+        // DONE = 交换已落地（目标为 DELETING、源持新地址、tombstone 持被放弃的旧地址）。
+        // 状态必须一并锁定：入口放宽到 WRITING||DELETING 只是为了让 DONE 重放能过。
+        // 并发 trim 或整 key 删除会把仍持新地址的目标翻成 DELETING，若不锁状态就会被判为
+        // PENDING 而采纳进源，而那条删除流水线随后会物理释放源刚引用的新地址。
+        // 混合状态说明有并发写入，拒绝整批。
+        bool all_pending = true;
+        bool all_done = true;
+        std::string scratch;
+        for (size_t m = 0; m < moved_count; ++m) {
+            const std::string &old_uri = task.moved_specs[m].uri();
+            const std::string src_uri = source.SpecUriString(src_index[m]);
+            const std::string dst_uri = target.SpecUriString(dst_index[m]);
+            const bool pending = target.status() == CLS_WRITING && src_uri == old_uri && dst_uri != old_uri;
+            // 交换已落地：源持新地址（不等于旧地址），tombstone 持被放弃的旧地址。
+            // 两者本就不同，不能要求它们相等。
+            const bool done = target.status() == CLS_DELETING && src_uri != old_uri && dst_uri == old_uri;
+            if (!pending && !done) {
+                return fail(ErrorCode::EC_MISMATCH);
+            }
+            all_pending &= pending;
+            all_done &= done;
+            if (pending) {
+                // 交换必须用量中性：两侧同名分片的字节数须相等。
+                std::uint64_t src_size = 0;
+                std::uint64_t dst_size = 0;
+                if (!source.TryGetSpecSize(src_index[m], src_size)) {
+                    src_size = 0;
+                    StandardUri::ExtractValidParamAs<std::uint64_t>(
+                        source.SpecUriView(src_index[m], scratch), "size", src_size);
+                }
+                if (!target.TryGetSpecSize(dst_index[m], dst_size)) {
+                    dst_size = 0;
+                    StandardUri::ExtractValidParamAs<std::uint64_t>(
+                        target.SpecUriView(dst_index[m], scratch), "size", dst_size);
+                }
+                if (src_size == 0 || src_size != dst_size) {
+                    return fail(ErrorCode::EC_MISMATCH);
+                }
+            }
+        }
+        if (all_done) {
+            out_results[key_index].already_adopted = true;
+            out_results[key_index].tombstone_bytes = GetLocationSpecsSize(target);
+            std::vector<LocationSpec> done_evidence;
+            done_evidence.reserve(moved_count);
+            for (size_t m = 0; m < moved_count; ++m) {
+                done_evidence.push_back(source.CopyLocationSpec(src_index[m]));
+            }
+            out_results[key_index].adopted_specs = std::move(done_evidence);
+            return {MA_SKIP, {ErrorCode::EC_OK, ErrorCode::EC_OK}};
+        }
+        if (!all_pending) {
+            return fail(ErrorCode::EC_MISMATCH);
+        }
+
+        out_results[key_index].tombstone_bytes = GetLocationSpecsSize(target);
+
+        // 源：按源自身的分片顺序重建，只把被搬名字换成目标的新 spec（携带新 URI 与 checksum）。
+        // 顺序与个数都不变，因此 CanReuseWinner 快路径与覆盖度判定均不受影响。
+        std::uint64_t source_total = 0;
+        const bool source_validated = source.GetValidatedTotalSize(source_total);
+        std::vector<LocationSpec> adopted;
+        adopted.reserve(source.SpecCount());
+        std::vector<LocationSpec> new_specs;
+        new_specs.reserve(source.SpecCount());
+        for (size_t i = 0; i < source.SpecCount(); ++i) {
+            size_t moved_at = SIZE_MAX;
+            for (size_t m = 0; m < moved_count; ++m) {
+                if (src_index[m] == i) {
+                    moved_at = m;
+                    break;
+                }
+            }
+            if (moved_at == SIZE_MAX) {
+                new_specs.push_back(source.CopyLocationSpec(i));
+                continue;
+            }
+            LocationSpec replacement = target.CopyLocationSpec(dst_index[moved_at]);
+            adopted.push_back(replacement);
+            new_specs.push_back(std::move(replacement));
+        }
+        auto new_source = std::make_shared<CacheLocation>(source.CloneMetadataWithoutSpecs());
+        new_source->set_location_specs(std::move(new_specs));
+        new_source->set_spec_size(new_source->SpecCount());
+        if (source_validated) {
+            new_source->set_validated_total_size(source_total);
+        }
+
+        // 目标：成为 tombstone，持有被放弃的旧地址。置 DELETING 有两个作用：触发
+        // requires_secondary_admission 使整个 payload 强制入队持久备份；并被写存在性
+        // 计数排除，不会把 block 误判为已缓存。它引用的旧地址无任何其他行引用，
+        // 因此任何清理路径删除它都不会伤及活数据。
+        std::uint64_t target_total = 0;
+        const bool target_validated = target.GetValidatedTotalSize(target_total);
+        auto tombstone = std::make_shared<CacheLocation>(target.CloneMetadataWithoutSpecs());
+        tombstone->set_location_specs(std::vector<LocationSpec>(task.moved_specs));
+        tombstone->set_spec_size(tombstone->SpecCount());
+        if (target_validated) {
+            tombstone->set_validated_total_size(target_total);
+        }
+        tombstone->set_status(CLS_DELETING);
+
+        locs[0] = std::move(new_source);
+        locs[1] = std::move(tombstone);
+        out_results[key_index].rewritten_spec_count = moved_count;
+        out_results[key_index].adopted_specs = std::move(adopted);
+        out_results[key_index].modifier_applied = true;
+        return {MA_OK, {ErrorCode::EC_OK, ErrorCode::EC_OK}};
+    };
+
+    auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
+    KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
+    const bool replay = std::any_of(tasks.begin(), tasks.end(), [](const auto &task) { return task.force_swap; });
+    auto result = replay ? meta_indexer_->RewriteExistingLocations(request_context, keys, location_ids, modifier)
+                         : meta_indexer_->ReadModifyWriteTargetLocations(request_context, keys, location_ids, modifier);
+    KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
+
+    if (result.per_location_error_codes.size() != keys.size()) {
+        KVCM_LOG_ERROR("BatchAdoptReplicaSpecs result size mismatch, expect: %lu, actual: %lu",
+                       keys.size(),
+                       result.per_location_error_codes.size());
+        for (auto &out_result : out_results) {
+            out_result.ec = ErrorCode::EC_MISMATCH;
+        }
+        return ErrorCode::EC_MISMATCH;
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto &slot = result.per_location_error_codes[i];
+        // 两行同属一个 key payload，但目标槽可能携带独立的读取错误；任一槽非 OK 即失败，
+        // 不能只看源槽，否则目标-only 的错误会被报成成功采纳。
+        if (slot.size() != 2) {
+            out_results[i].ec = ErrorCode::EC_MISMATCH;
+        } else if (slot[0] != ErrorCode::EC_OK) {
+            out_results[i].ec = slot[0];
+        } else {
+            out_results[i].ec = slot[1];
+        }
+        if (out_results[i].ec != ErrorCode::EC_OK) {
+            // 计数与幂等标记归零，但 modifier_applied / adopted_specs / tombstone_bytes
+            // 必须保留：写结果不确定时交换可能已落地，调用方要靠它们判别，绝不能据此
+            // 走「未生效」的物理清理路径去释放源已引用的活 GA。
+            out_results[i].rewritten_spec_count = 0;
+            out_results[i].already_adopted = false;
+        }
+    }
+    // The swap is usage-neutral; only metadata retirement deducts the tombstone's bytes.
+    if (result.ec != ErrorCode::EC_OK) {
+        KVCM_LOG_WARN("meta_indexer_->ReadModifyWriteTargetLocations failed, ec: %d", result.ec);
+    }
+    return result.ec;
 }
 
 namespace {
@@ -4447,7 +4875,8 @@ ErrorCode MetaSearcher::BatchCASLocationStatus(RequestContext *request_context,
                                                const KeyVector &keys,
                                                const std::vector<std::vector<LocationCASTask>> &batch_tasks,
                                                std::vector<std::vector<ErrorCode>> &out_batch_results,
-                                               bool fill_missing_cache) {
+                                               bool fill_missing_cache,
+                                               LocationDeleteCheck delete_check) {
 
     if (keys.size() != batch_tasks.size()) {
         return EC_BADARGS;
@@ -4512,7 +4941,7 @@ ErrorCode MetaSearcher::BatchCASLocationStatus(RequestContext *request_context,
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
     auto result = meta_indexer_->ReadModifyWriteLocation(
-        request_context, keys, location_ids_per_key, modifier, true, fill_missing_cache);
+        request_context, keys, location_ids_per_key, modifier, true, fill_missing_cache, delete_check);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
     out_batch_results = std::move(result.per_location_error_codes);
 
@@ -4624,17 +5053,17 @@ ErrorCode MetaSearcher::BatchCADLocationStatus(RequestContext *request_context,
     return result.ec;
 }
 
-ErrorCode
-MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
-                                   const KeyVector &keys,
-                                   const LocationIdsPerKey &location_ids_per_key,
-                                   std::vector<std::vector<ErrorCode>> &out_per_location_ec,
-                                   const std::vector<std::vector<std::string>> &expected_location_values,
-                                   bool adjust_storage_usage,
-                                   bool adjust_reclaimed_key_count,
-                                   bool maintenance_no_touch,
-                                   bool force_delete_on_noent,
-                                   const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations) {
+ErrorCode MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
+                                             const KeyVector &keys,
+                                             const LocationIdsPerKey &location_ids_per_key,
+                                             std::vector<std::vector<ErrorCode>> &out_per_location_ec,
+                                             const std::vector<std::vector<std::string>> &expected_location_values,
+                                             bool adjust_storage_usage,
+                                             bool adjust_reclaimed_key_count,
+                                             bool maintenance_no_touch,
+                                             bool force_delete_on_noent,
+                                             const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations,
+                                             bool allow_whole_key_delete) {
     const bool check_expected_values = !expected_location_values.empty();
     const bool check_expected_locations = expected_locations != nullptr && !expected_locations->empty();
     if (check_expected_values && check_expected_locations) {
@@ -4716,7 +5145,8 @@ MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
                                                   adjust_reclaimed_key_count,
                                                   maintenance_no_touch,
                                                   force_delete_on_noent,
-                                                  check_expected_locations ? &unique_locations : nullptr);
+                                                  check_expected_locations ? &unique_locations : nullptr,
+                                                  allow_whole_key_delete);
         RestoreLocationDeleteResults(batch, location_ids_per_key, results, out_per_location_ec);
         return ec;
     }
@@ -4784,8 +5214,12 @@ MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
     MetaIndexer::LocationResult result =
         maintenance_no_touch
-            ? meta_indexer_->ReadModifyWriteLocationsForMaintenance(
-                  request_context, keys, location_ids_per_key, modifier, adjust_reclaimed_key_count)
+            ? meta_indexer_->ReadModifyWriteLocationsForMaintenance(request_context,
+                                                                    keys,
+                                                                    location_ids_per_key,
+                                                                    modifier,
+                                                                    adjust_reclaimed_key_count,
+                                                                    allow_whole_key_delete)
             : meta_indexer_->ReadModifyWriteLocation(
                   request_context, keys, location_ids_per_key, modifier, adjust_reclaimed_key_count, false);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);

@@ -94,6 +94,8 @@ private:
     // 一条待复制的副本请求。deadline_ms 为已解析的绝对截止时间（epoch ms），
     // src_specs/src_create_time 在打标时从 CacheLocation 就地拷出：BatchSubmit 要求
     // 每项带非空源快照，且 OnTaskSuccess 用 create_time 防 location id 复用。
+    // src_specs 只含落在排空节点上的 spec，不是整个 location。复制成功后这些 spec 的新 GA
+    // 地址会在一次 targeted RMW 里换入源 location，源始终单独覆盖整个 block，分片个数不变。
     struct ReplicationTask {
         std::string instance_id;
         int64_t block_key = 0;
@@ -208,9 +210,9 @@ private:
     bool RetryTask(const AdmissionGeneration &admission, ReplicationTask task, const char *reason);
     void ResetDrainingState();
 
-    // 向 MigrationManager 注册「副本受理后终态失败/取消」回调：释放去重键让后续读重新触发。
+    // 向 MigrationManager 注册去重键释放回调：终态失败、取消，以及副本完成时新地址已换入源。
     // 捕获 weak_ptr，避免 trigger↔manager 循环引用，也避免收尾线程回调已析构的 trigger。
-    void RegisterReplicaTerminalCallback();
+    void RegisterReplicaMarkReleaseCallback();
 
     std::shared_ptr<MigrationManager> migration_manager_;
     std::shared_ptr<DataStorageManager> data_storage_manager_;

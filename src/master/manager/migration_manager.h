@@ -141,10 +141,20 @@ public:
                                               std::vector<MigrationRequest> requests,
                                               const CopyConcurrencyLimit &copy_limit);
 
-    using ReplicaTerminalFailureCallback =
-        std::function<void(const std::string &, int64_t, const std::string &, uint64_t)>;
-    // Terminal failure or cancellation carries the original admission generation.
-    void SetReplicaTerminalFailureCallback(ReplicaTerminalFailureCallback callback);
+    using ReplicaMarkReleaseCallback = std::function<void(const std::string &, int64_t, const std::string &, uint64_t)>;
+    // 通知 ReplicationTrigger 释放某个源 location 的去重键，参数为
+    // (instance_id, block_key, src_location_id, generation)。三种情形触发：受理后终态失败、
+    // 取消，以及副本完成时新地址已换入源——此后源不再引用排空节点，粘性保留会抑制
+    // 同一排空窗口内第二个 provider 的搬迁。交换是全量或部分的都一样释放，因为源在两种
+    // 情形下都不再持有被搬走的旧地址。
+    // generation 为原始准入代次，旧代次的工作不得清掉新代次的标记。
+    // 回调在收尾线程执行，调用方须自行保证线程安全；传 nullptr 注销。
+    void SetReplicaMarkReleaseCallback(ReplicaMarkReleaseCallback callback);
+
+    // 放弃某 instance 全部未解决的副本交换围栏，供 RemoveInstance 在 BatchCancel 之前调用。
+    // 实例自身的元数据删除会移除源与 tombstone 两行，围栏随之失去保护对象。按粘性标记
+    // 选取而非按 state 枚举，以免被并发的 Cancel 状态迁移漏掉。每条发一次审计。
+    void AbandonUnresolvedReplicaSwaps(const std::string &instance_id);
 
     // ---- copy 任务完成回调（监控线程驱动，亦可供测试直接调用） ----
     void OnTaskSuccess(const std::string &instance_id, int64_t block_key);
@@ -211,6 +221,14 @@ public:
     bool HasActiveCopyTargetLocation(const std::string &instance_id,
                                      int64_t block_key,
                                      const std::string &location_id) const;
+    // 删除准入使用：副本复制会就地改写源 location 的分片地址，因此源行的内容在任务活跃期间
+    // 可变。任何按热视图快照授权的删除都可能把陈旧地址以 DELETING 写回，覆盖已采纳的源。
+    // 任务活跃期间（含未解决收敛态）源行一律拒绝删除准入。与目标围栏同样是 O(1) 作用域查找。
+    bool HasActiveCopySourceLocation(const std::string &instance_id,
+                                     int64_t block_key,
+                                     const std::string &location_id) const;
+    // A snapshot can filter candidates but cannot authorize deletion.
+    CopyLocationFenceSnapshot SnapshotCopyLocationFences(const std::string &instance_id, const KeyVector &keys) const;
     size_t ActiveTaskCount() const;
     // 按任务提交时记录的 instance group 统计活跃 Copy，用于统一的 group 级硬限流。
     size_t ActiveTaskCountForGroup(const std::string &instance_group_name) const;
@@ -220,6 +238,9 @@ public:
     size_t ActiveTaskCountForInstances(const std::vector<std::string> &instance_ids) const;
     // 取指定 instance 的活跃 copy task block_key 列表（用于 drain 前 BatchCancel）。
     std::vector<int64_t> GetActiveBlockKeysForInstance(const std::string &instance_id) const;
+    // drain 等待只关心在途拷贝。未解决交换的围栏不是可取消的在途工作，取消对它返回 busy，
+    // 等它收敛会把 RemoveInstance 拖到超时；围栏改在 indexer 摘除之后放弃。
+    bool HasDrainableCopyTask(const std::string &instance_id) const;
 
     // instance 级 draining：RemoveInstance 期间阻止该 instance 的所有新迁移提交。
     // Submit/BatchSubmit 在短准入锁下检查此集合，并在释放锁前登记 preparing reservation；
@@ -359,11 +380,22 @@ private:
     //   kPrepareCancelling —— prepare 阶段收到取消，提交线程负责停止提交并清理 reservation/目标；
     //   kRunning    —— copy 已进入提交阶段、future 未完成，正常态；
     //   kCompleting —— monitor 已认领完成（promote/失败清理进行中），此后 Cancel 太晚；
-    //   kCancelling —— 外部已请求取消，收尾推迟到 future 完成时由 monitor 执行（删 WRITING 目标、不 promote）。
-    enum class CopyTaskState { kPreparing, kPrepareCancelling, kRunning, kCompleting, kCancelling };
+    //   kCancelling —— 外部已请求取消，收尾推迟到 future 完成时由 monitor 执行（删 WRITING 目标、不 promote）；
+    //   kUnresolvedReplica —— 副本交换已受理但视图未收敛/未获持久证明。保留本条目即保留
+    //     HasActiveCopyTargetLocation 围栏，使 reclaim 与 GC 都不会把目标当作 orphan WRITING
+    //     而物理释放持久源正在引用的地址。由后台收敛工作推进，收敛后移除。
+    enum class CopyTaskState {
+        kPreparing,
+        kPrepareCancelling,
+        kRunning,
+        kCompleting,
+        kCancelling,
+        kUnresolvedReplica
+    };
 
     // 单个活跃 Copy 任务的上下文。
     struct CopyTaskContext {
+        std::uint64_t copy_task_id = 0;
         std::string instance_group_name;
         std::string instance_id;
         int64_t block_key = 0;
@@ -382,7 +414,28 @@ private:
         int64_t mark_deadline_ms = 0;    // 提交时 mark 的 deadline（用于 match-clear）
         bool is_replica_request = false; // 副本复制任务：独立并发额度 + 独立指标维度
         uint64_t replica_generation = 0;
+        // 副本复制实际搬迁的 spec（name_id + uri 即身份，uri 是源当前持有的旧地址）。
+        // 完成时据此把这些 spec 的新 GA 地址换入源 location，源的分片个数与顺序不变。
+        // 非副本任务为空。
+        std::vector<LocationSpec> moved_specs;
+        // 交换证据：首次 modifier 接受时产出的新地址集合与 tombstone 字节。视图分歧的
+        // 收敛写入按此重建交换后的一对行，不依赖可能已分歧的当前行内容。
+        MetaSearcher::AdoptReplicaResult replica_evidence;
+        // 粘性标记：本条目是否处于「交换未解决」状态。收敛/放弃都按此标记选取，
+        // 而非仅按 state 枚举，以免任何状态迁移静默丢掉围栏。
+        bool replica_swap_unresolved = false;
+        bool replica_retirement_pending = false;
+        uint32_t replica_resolve_attempts = 0;
+        // 单飞标记：同一 (instance, block) 的收敛在同一时刻只允许一个后台 pass 推进。
+        // 两个 pass 并发退休同一个 tombstone 会重复扣减其字节。
+        bool replica_resolve_in_flight = false;
+        std::chrono::steady_clock::time_point next_resolve_attempt;
         CopyTaskState state = CopyTaskState::kRunning; // 收尾认领状态
+
+        bool HasUnboundTarget() const {
+            return dst_location_id.empty() &&
+                   (state == CopyTaskState::kPreparing || state == CopyTaskState::kPrepareCancelling);
+        }
     };
 
     // 监控线程待处理的 copy future。
@@ -480,7 +533,7 @@ private:
     bool InsertActiveTaskLocked(CopyTaskContext ctx);
     // 原子完成 (instance, block) 存在性检查与 preparing 占位；占位会立即参与去重、并发预算和
     // Reclaimer active-target 判断。调用方不得把 check/insert 拆成两个临界区。
-    bool ReservePreparingTaskLocked(const MigrationRequest &request);
+    std::uint64_t ReservePreparingTaskLocked(const MigrationRequest &request);
     // 将 PrepareCopyTask 产出的完整上下文（尤其 dst_location_id）绑定到既有 preparing 占位；
     // 不改变状态。仅当对应 entry 仍为 kPreparing 时成功。
     bool UpdatePreparingTaskLocked(CopyTaskContext &ctx);
@@ -488,7 +541,7 @@ private:
     bool MarkTaskRunningLocked(const std::string &instance_id, int64_t block_key);
     // 仅移除仍由提交线程持有的 kPreparing/kPrepareCancelling entry，避免失败清理误删已进入
     // 运行/收尾阶段的任务。
-    bool RemovePreparingTaskLocked(const std::string &instance_id, int64_t block_key);
+    bool RemovePreparingTaskLocked(const std::string &instance_id, int64_t block_key, std::uint64_t copy_task_id);
     // 移除 (instance, block) 的活跃任务；不存在返回 false。
     bool RemoveActiveTaskLocked(const std::string &instance_id, int64_t block_key);
     // 仅判断 (instance, block) 是否已有活跃任务（存在性查询，不拷贝 ctx）。
@@ -513,7 +566,45 @@ private:
     // + cancelled 终态 metric/event/log。仅由 OnTaskSuccess/OnTaskFailed 在认领到 kWasCancelling 时调用。
     void CompleteCancelledTask(const CopyTaskContext &ctx, bool record_completion = true);
 
-    void NotifyReplicaTerminalFailure(const CopyTaskContext &ctx);
+    // 通知 ReplicationTrigger 释放该源 location 的去重键（若已注册回调）。锁内拷贝、锁外调用，
+    // 避免回调反向拿锁造成死锁。携带原始准入代次。触发情形见 SetReplicaMarkReleaseCallback。
+    void NotifyReplicaMarkRelease(const CopyTaskContext &ctx);
+
+    // Retire metadata only: the storage backend may have reused the abandoned addresses.
+    bool RetireReplicaTombstone(const std::shared_ptr<MetaIndexer> &indexer,
+                                RequestContext *request_context,
+                                const CopyTaskContext &ctx,
+                                const CacheLocationConstPtr &tombstone,
+                                const MetaSearcher::AdoptReplicaResult &evidence);
+
+    // 权威视图证明：Sync 后读回 {src,dst} 两行，要求源持新地址、tombstone 为 DELETING
+    // 且持被放弃的旧地址。GetLocationsFromPrimary 即权威视图——默认路由读持久后端，
+    // memory_primary 路由读缓存（该模式下缓存本就是权威，备份是文档化的有损尽力而为）。
+    // 两行必须一次读回：持久写入单元是覆盖这两个 field 的一次 HSET，分两次读可能看到撕裂对。
+    // tombstone_present reports presence in the authoritative view only.
+    bool ReplicaSwapProven(const std::shared_ptr<MetaIndexer> &indexer,
+                           RequestContext *request_context,
+                           const CopyTaskContext &ctx,
+                           const MetaSearcher::AdoptReplicaResult &evidence,
+                           bool &tombstone_present);
+    bool HotReplicaSwapConverged(const std::shared_ptr<MetaIndexer> &indexer,
+                                 RequestContext *request_context,
+                                 const CopyTaskContext &ctx,
+                                 const MetaSearcher::AdoptReplicaResult &evidence,
+                                 CacheLocationConstPtr *out_tombstone = nullptr);
+    enum class ReplicaSwapResolution {
+        kUnresolved,
+        kRetirementPending,
+        kResolved
+    };
+    ReplicaSwapResolution ResolveReplicaSwap(MetaSearcher &meta_searcher,
+                                             const std::shared_ptr<MetaIndexer> &indexer,
+                                             RequestContext *request_context,
+                                             const CopyTaskContext &ctx,
+                                             const MetaSearcher::AdoptReplicaResult &evidence);
+    void RetainUnresolvedReplicaLocked(const CopyTaskContext &ctx);
+    void ScheduleUnresolvedReplicaResolution(std::uint64_t generation);
+    void ProcessUnresolvedReplicaSwaps(std::uint64_t generation);
 
     struct AsyncMigrationPrepareKey {
         std::uint64_t generation = 0;
@@ -557,6 +648,8 @@ private:
 
     // 活跃 Copy 任务表。
     mutable std::mutex task_mutex_;
+    std::uint64_t next_copy_task_id_ = 0;
+    std::optional<std::uint64_t> scheduled_replica_resolution_generation_;
     std::unordered_map<std::string, std::unordered_map<int64_t, CopyTaskContext>> active_tasks_by_instance_;
 
     struct AsyncCopyGroupUsage {
@@ -581,9 +674,7 @@ private:
     std::thread monitor_thread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> accepting_copy_submissions_{false};
-    // Submit/BatchSubmit 全程持 shared lock，彼此可并行；Stop 持 unique lock，精确等待
-    // 已准入的提交函数完成后再停止 monitor/清 active table。锁序固定为：
-    // copy_submission_lifecycle_mutex_ -> copy_submission_mutex_ -> task_mutex_。
+    // Lock order: lifecycle, copy submission, active tasks.
     std::shared_mutex copy_submission_lifecycle_mutex_;
     // 短准入锁：仅保护 accepting/draining 检查与 preparing reservation，不覆盖 backend/meta I/O。
     std::mutex copy_submission_mutex_;
@@ -595,7 +686,7 @@ private:
     static constexpr std::size_t kMaxPendingAsyncMigrationPrepareJobs = 1024;
     mutable std::mutex async_prepare_mutex_;
     std::unordered_set<AsyncMigrationPrepareKey, AsyncMigrationPrepareKeyHash> pending_async_prepare_jobs_;
-    std::atomic<std::uint64_t> async_prepare_generation_{0};
+    std::atomic<std::uint64_t> copy_submission_generation_{0};
 
     // 统计计数（原子，GetStats 汇总）。
     std::atomic<uint64_t> stat_copy_submitted_{0};
@@ -627,9 +718,9 @@ private:
     Counter m_replication_tasks_completed_cancelled_;
     Counter m_replication_copy_bytes_total_;
 
-    // 副本受理后终态失败/取消回调（ReplicationTrigger 注册，用于释放去重键）。
-    std::mutex replica_terminal_cb_mutex_;
-    ReplicaTerminalFailureCallback replica_terminal_failure_cb_;
+    // 去重键释放回调（ReplicationTrigger 注册）。触发情形见 SetReplicaMarkReleaseCallback。
+    std::mutex replica_mark_cb_mutex_;
+    ReplicaMarkReleaseCallback replica_mark_release_cb_;
 
     void UpdateActiveTasksGauge(); // 调用方持有 task_mutex_
     void UpdateMarksActiveGauge(); // best-effort：基于 added-cleared 原子计数

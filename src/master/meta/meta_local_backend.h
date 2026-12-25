@@ -232,6 +232,10 @@ public:
                                   const KeyTypeVec &keys,
                                   const CacheLocationMapVector &locations,
                                   const PropertyMapVector &properties) noexcept override;
+    ErrorCode CompareAndUpsertLocations(RequestContext *request_context,
+                                        KeyType key,
+                                        const CacheLocationMap &expected,
+                                        const CacheLocationMap &replacement) noexcept override;
     std::vector<ErrorCode> UpsertSingleLocations(RequestContext *request_context,
                                                  const KeyTypeVec &keys,
                                                  const LocationIdRefVector &location_ids,

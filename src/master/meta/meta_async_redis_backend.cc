@@ -391,6 +391,20 @@ std::vector<ErrorCode> MetaAsyncRedisBackend::Upsert(RequestContext *request_con
         request_context, WriteOpType::kUpsert, keys, &properties, &locations, nullptr, &previous_error_codes);
 }
 
+ErrorCode MetaAsyncRedisBackend::CompareAndUpsertLocations(RequestContext *,
+                                                           KeyType key,
+                                                           const CacheLocationMap &expected,
+                                                           const CacheLocationMap &replacement) noexcept {
+    // The shard lock and prior Sync order this command against same-key queued writes.
+    auto handle = read_client_pool_->AcquireClient(timeout_ms_);
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    return handle->CompareAndSetHashFields(AppendPrefixToKeys(cache_key_prefix_, {key})[0],
+                                           codec_.SerializeToFieldMap(expected, {}),
+                                           codec_.SerializeToFieldMap(replacement, {}));
+}
+
 std::vector<ErrorCode> MetaAsyncRedisBackend::ForceUpsert(RequestContext * /*request_context*/,
                                                           const KeyTypeVec &keys,
                                                           const CacheLocationMapVector &locations,

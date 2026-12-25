@@ -228,6 +228,47 @@ public:
                                const CacheLocationVector &locations,
                                std::vector<AddLocationResult> &out_results,
                                const LocationIdVector &metadata_source_ids = {});
+    struct AdoptReplicaTask {
+        std::string src_location_id;
+        std::string dst_location_id;
+        int64_t src_create_time = 0;
+        // 待交换的 spec，身份是 (name_id, uri) 二元组：uri 必须是源当前持有的旧地址。
+        // 源上同名但 URI 已变的 spec 不是本次搬走的那一份，不能换。
+        std::vector<LocationSpec> moved_specs;
+        // Replay uses the original adoption evidence and a conditional persistent update.
+        bool force_swap = false;
+        std::vector<LocationSpec> replacement_specs;
+    };
+    struct AdoptReplicaResult {
+        ErrorCode ec = EC_UNKNOWN;
+        // A payload was built; a later error need not mean the swap was rejected.
+        bool modifier_applied = false;
+        // 实际换入新地址的 spec 数。重放时为 0 且 already_adopted 为真。
+        size_t rewritten_spec_count = 0;
+        // 写入后源持有的 spec 总数。交换不改变分片个数。
+        size_t source_spec_count = 0;
+        // 源已持有目标的新地址，本次未写入任何内容。
+        bool already_adopted = false;
+        // 换入源的新 spec（name + 新 uri），供审计记录真实采纳结果，而非请求意图。
+        std::vector<LocationSpec> adopted_specs;
+        uint64_t tombstone_bytes = 0;
+    };
+    // 每 key 一个 task。一次 targeted RMW 在同一分片锁内把源与目标两行的 spec 集合交换：
+    // 源换入目标的新 GA 地址，目标换成源被放弃的旧地址并成为 tombstone。源保留 id、
+    // create_time、CLS_SERVING、分片个数与分片顺序，因此写入后源单独覆盖整个 block。
+    //
+    // 不变量：任意时刻每个已分配 GA 恰好被一行元数据引用。写前源引用旧 GA、目标引用新 GA；
+    // 写后源引用新 GA、目标引用被放弃的旧 GA。因此任何既有清理路径对目标行都是正确的。
+    //
+    // DELETING requires backup admission in memory-primary mode and excludes the tombstone from write hits.
+    // tombstone 持有的是被放弃的旧地址，没有任何其他行引用它们。本代码绝不提交其物理删除；
+    // operator 的整 key 删除仍会选中 DELETING 行，该交互见 replication_audit 文档的残留说明。
+    //
+    // Tombstone retirement checks the full row and handles accounting; the swap is usage-neutral.
+    ErrorCode BatchAdoptReplicaSpecs(RequestContext *request_context,
+                                     const KeyVector &keys,
+                                     const std::vector<AdoptReplicaTask> &tasks,
+                                     std::vector<AdoptReplicaResult> &out_results);
     struct AddLocationRollbackPlan {
         // Confirmed-successful items (EC_OK + non-empty location id). The
         // caller submits these to the standard location delete pipeline.
@@ -467,7 +508,8 @@ public:
                                      const KeyVector &keys,
                                      const std::vector<std::vector<LocationCASTask>> &batch_tasks,
                                      std::vector<std::vector<ErrorCode>> &out_batch_results,
-                                     bool fill_missing_cache = false);
+                                     bool fill_missing_cache = false,
+                                     LocationDeleteCheck delete_check = LocationDeleteCheck::kNone);
     struct LocationCADTask {
         std::string location_id;
         CacheLocationStatus expect_status;
@@ -491,7 +533,8 @@ public:
                                    bool adjust_reclaimed_key_count,
                                    bool maintenance_no_touch,
                                    bool force_delete_on_noent,
-                                   const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations = nullptr);
+                                   const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations = nullptr,
+                                   bool allow_whole_key_delete = true);
     using LocationVisitor =
         std::function<void(KeyType block_key, const std::string &location_id, const CacheLocation &location)>;
     ErrorCode VisitAllLocations(RequestContext *request_context, size_t scan_batch_size, LocationVisitor visitor);

@@ -946,6 +946,9 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
     const bool event_report_cleanup_enabled =
         indexer && (config_.event_report_cleanup_during_recover_enabled || !indexer->IsRecovering());
 
+    const auto copy_fences = migration_manager_
+                                 ? migration_manager_->SnapshotCopyLocationFences(instance_id, batch.keys)
+                                 : CopyLocationFenceSnapshot{};
     std::map<CandidateKey, DeleteCandidate> candidates;
     std::vector<ServingProbe> serving_probes;
     // Both probe keys and URI views borrow from this batch until MightExist completes.
@@ -964,6 +967,7 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
             }
             continue;
         }
+        const auto copy_fence = copy_fences.find(batch.keys[i]);
         for (const auto &[location_id, location] : batch.locations[i]) {
             if (!location || location_id.empty() || location->id().empty() || location_id != location->id()) {
                 continue;
@@ -971,8 +975,7 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
 
             const CandidateKey candidate_key{batch.keys[i], location_id};
             if (IsOrphanWriting(location_id, *location, now_us)) {
-                if (migration_manager_ &&
-                    migration_manager_->HasActiveCopyTargetLocation(instance_id, batch.keys[i], location_id)) {
+                if (copy_fence != copy_fences.end() && copy_fence->second.ProtectsTarget(location_id)) {
                     continue;
                 }
                 candidates.emplace(candidate_key,
@@ -987,6 +990,9 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
             const auto storage_type = location->type();
             if (location->status() != CLS_SERVING || storage_type == DataStorageType::DATA_STORAGE_TYPE_UNKNOWN ||
                 ToIndex(storage_type) >= ToIndex(DataStorageType::COUNT)) {
+                continue;
+            }
+            if (copy_fence != copy_fences.end() && copy_fence->second.ProtectsSource(location_id)) {
                 continue;
             }
 

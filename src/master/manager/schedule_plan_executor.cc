@@ -229,6 +229,24 @@ void SchedulePlanExecutor::Stop() {
 
 SchedulePlanExecutor::~SchedulePlanExecutor() { Stop(); }
 
+void SchedulePlanExecutor::DrainDeferredPrunes() {
+    delete_admission_->SetPaused(true);
+    std::unique_lock lock(deferred_prune_lifecycle_mutex_);
+}
+
+bool SchedulePlanExecutor::AcquireDeferredPruneLease(const CacheLocationDelRequest &task,
+                                                     std::shared_lock<std::shared_mutex> &lease) {
+    if (!task.deferred_prune_generation) {
+        return true;
+    }
+    const auto generation = *task.deferred_prune_generation;
+    if (!delete_admission_->Accepting(generation)) {
+        return false;
+    }
+    lease = std::shared_lock(deferred_prune_lifecycle_mutex_);
+    return delete_admission_->Accepting(generation);
+}
+
 bool SchedulePlanExecutor::IsMigrationTaskClass(ScheduleTaskClass task_class) {
     return task_class == ScheduleTaskClass::kMigrationPrepare ||
            task_class == ScheduleTaskClass::kMigrationContinuation;
@@ -328,6 +346,10 @@ void SchedulePlanExecutor::WorkerRoutine() {
 PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDelRequest &task,
                                                           const std::shared_ptr<MetaIndexer> &indexer,
                                                           ReclaimDeleteLocations *adaptive_locations) {
+    std::shared_lock<std::shared_mutex> prune_lease;
+    if (!AcquireDeferredPruneLease(task, prune_lease)) {
+        return MakeErrorResult(EC_SERVICE_NOT_LEADER, "Deferred prune cancelled after leader change");
+    }
     if (task.cancel_before_physical && task.cancel_before_physical->load(std::memory_order_acquire)) {
         return MakeErrorResult(EC_SERVICE_NOT_LEADER, "KVMeta delete cancelled after leader change");
     }
@@ -802,34 +824,99 @@ bool SchedulePlanExecutor::SubmitRaw(std::function<void()> task,
     return true;
 }
 
-std::future<PlanExecuteResult> SchedulePlanExecutor::Submit(const CacheMetaDelRequest &task) {
-    return SubmitMetaDelete(task, ScheduleTaskClass::kSystem, meta_manager_->GetMetaIndexer(task.instance_id));
+std::future<PlanExecuteResult> SchedulePlanExecutor::Submit(const CacheMetaDelRequest &task, ErrorCode *admission_ec) {
+    return SubmitMetaDelete(task,
+                            ScheduleTaskClass::kSystem,
+                            meta_manager_->GetMetaIndexer(task.instance_id),
+                            /*reject_fenced=*/true,
+                            admission_ec);
 }
 
 std::future<PlanExecuteResult> SchedulePlanExecutor::Submit(const CacheMetaDelRequest &task,
                                                             std::shared_ptr<MetaIndexer> indexer) {
-    return SubmitMetaDelete(task, ScheduleTaskClass::kSystem, std::move(indexer));
+    return SubmitMetaDelete(task, ScheduleTaskClass::kSystem, std::move(indexer), /*reject_fenced=*/false);
+}
+
+std::pair<std::size_t, KeyType>
+SchedulePlanExecutor::FilterCopyFencedDeletes(const std::string &instance_id,
+                                              KeyVector &keys,
+                                              std::vector<std::vector<MetaSearcher::LocationCASTask>> &tasks,
+                                              const std::vector<std::uint64_t> &cleanup_task_ids,
+                                              std::vector<const CacheLocationMap *> *snapshots) {
+    if (!copy_fence_snapshot_reader_ || keys.empty()) {
+        return {};
+    }
+    const auto fences = copy_fence_snapshot_reader_(instance_id, keys);
+    if (fences.empty()) {
+        return {};
+    }
+    const bool carry_snapshots = snapshots && !snapshots->empty();
+    size_t kept = 0;
+    size_t fenced_locations = 0;
+    KeyType first_fenced_key = 0;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto it = fences.find(keys[i]);
+        if (it != fences.end()) {
+            const auto cleanup_task_id = cleanup_task_ids.empty() ? 0 : cleanup_task_ids[i];
+            auto &key_tasks = tasks[i];
+            const auto original_size = key_tasks.size();
+            const auto end = std::remove_if(key_tasks.begin(), key_tasks.end(), [&](const auto &task) {
+                return it->second.FencesDelete(task.location_id, cleanup_task_id);
+            });
+            key_tasks.erase(end, key_tasks.end());
+            const auto removed = original_size - key_tasks.size();
+            if (removed > 0 && fenced_locations == 0) {
+                first_fenced_key = keys[i];
+            }
+            fenced_locations += removed;
+        }
+        if (tasks[i].empty()) {
+            continue;
+        }
+        if (kept != i) {
+            keys[kept] = keys[i];
+            tasks[kept] = std::move(tasks[i]);
+            if (carry_snapshots) {
+                (*snapshots)[kept] = (*snapshots)[i];
+            }
+        }
+        ++kept;
+    }
+    keys.resize(kept);
+    tasks.resize(kept);
+    if (carry_snapshots) {
+        snapshots->resize(kept);
+    }
+    return {fenced_locations, first_fenced_key};
 }
 
 std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const CacheMetaDelRequest &task,
                                                                       ScheduleTaskClass task_class,
-                                                                      std::shared_ptr<MetaIndexer> indexer) {
+                                                                      std::shared_ptr<MetaIndexer> indexer,
+                                                                      bool reject_fenced,
+                                                                      ErrorCode *admission_ec) {
     KVCM_LOG_DEBUG("Submitting meta delete task for instance_id: %s, block_keys count: %zu",
                    task.instance_id.c_str(),
                    task.block_keys.size());
 
     auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
     std::future<PlanExecuteResult> future = promise->get_future();
+    if (admission_ec) {
+        *admission_ec = EC_OK;
+    }
+    const auto fail_admission = [&](ErrorCode ec, const char *format, auto &&...args) {
+        if (admission_ec) {
+            *admission_ec = ec;
+        }
+        HandleErrorPromise(promise, ec, format, std::forward<decltype(args)>(args)...);
+        return std::move(future);
+    };
 
     if (stop_) {
-        HandleErrorPromise(promise, ErrorCode::EC_ERROR, "SchedulePlanExecutor stopped.");
-        return future;
+        return fail_admission(EC_ERROR, "SchedulePlanExecutor stopped.");
     }
-
-    // 1. sync set block status to deleting
-    if (indexer == nullptr) {
-        HandleErrorPromise(promise, ErrorCode::EC_NOENT, "MetaIndexer %s not found", task.instance_id.c_str());
-        return future;
+    if (!indexer) {
+        return fail_admission(EC_NOENT, "MetaIndexer %s not found", task.instance_id.c_str());
     }
 
     KeyVector block_keys;
@@ -843,29 +930,31 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
     }
     MetaSearcher meta_searcher(indexer);
 
-    std::vector<CacheLocationMap> location_maps;
-    BlockMask empty_mask;
+    CacheLocationMapVector location_maps;
     auto request_context = std::make_shared<RequestContext>("schedule_plan_executor_call");
-    ErrorCode get_locations_ec =
-        meta_searcher.BatchGetLocation(request_context.get(), block_keys, empty_mask, location_maps);
-    if (get_locations_ec != ErrorCode::EC_OK) {
-        HandleErrorPromise(promise, ErrorCode::EC_ERROR, "Failed to get block locations");
-        return future;
+    if (reject_fenced) {
+        const auto read = indexer->GetLocations(request_context.get(), block_keys, location_maps);
+        if (read.error_codes.size() != block_keys.size() || location_maps.size() != block_keys.size() ||
+            std::any_of(read.error_codes.begin(), read.error_codes.end(), [](ErrorCode ec) {
+                return ec != EC_OK && ec != EC_NOENT;
+            })) {
+            return fail_admission(EC_ERROR, "Failed to get block locations");
+        }
+    } else if (meta_searcher.BatchGetLocation(request_context.get(), block_keys, {}, location_maps) != EC_OK) {
+        return fail_admission(EC_ERROR, "Failed to get block locations");
     }
 
     std::vector<int64_t> batch_cas_block_keys;
     std::vector<std::vector<MetaSearcher::LocationCASTask>> batch_cas_tasks;
     std::unordered_map<std::string, bool> deferred_by_storage;
+    bool storage_not_ready = false;
     for (size_t block_key_idx = 0; block_key_idx < block_keys.size(); ++block_key_idx) {
         std::vector<MetaSearcher::LocationCASTask> cas_tasks;
         for (const CacheLocationMap::value_type &loc_kv : location_maps[block_key_idx]) {
             if (!loc_kv.second) {
                 continue;
             }
-            if (ShouldDeferDelete(*loc_kv.second, deferred_by_storage, /*trim=*/true)) {
-                HandleErrorPromise(promise, EC_ERROR, "Storage still opening during instance cleanup");
-                return future;
-            }
+            storage_not_ready = storage_not_ready || ShouldDeferDelete(*loc_kv.second, deferred_by_storage, true);
             cas_tasks.push_back({loc_kv.first, loc_kv.second->status(), CLS_DELETING});
         }
         if (cas_tasks.empty()) {
@@ -874,6 +963,23 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
         batch_cas_block_keys.emplace_back(block_keys[block_key_idx]);
         batch_cas_tasks.emplace_back(std::move(cas_tasks));
     }
+    const auto [fenced_locations, fenced_key] =
+        FilterCopyFencedDeletes(task.instance_id, batch_cas_block_keys, batch_cas_tasks);
+    if (reject_fenced && fenced_locations > 0) {
+        return fail_admission(EC_EXIST,
+                              "Retry cache removal after the active copy finishes, instance[%s] key[%ld]",
+                              task.instance_id.c_str(),
+                              fenced_key);
+    }
+    if (storage_not_ready) {
+        return fail_admission(EC_ERROR, "Storage still opening during cache deletion");
+    }
+    if (fenced_locations > 0) {
+        KVCM_INTERVAL_LOG_WARN(10,
+                               "meta delete fenced by active copy, instance[%s] fenced_locations[%zu]",
+                               task.instance_id.c_str(),
+                               fenced_locations);
+    }
 
     if (batch_cas_block_keys.empty()) {
         promise->set_value({ErrorCode::EC_OK, ""});
@@ -881,8 +987,9 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
     }
 
     std::vector<std::vector<ErrorCode>> cas_results;
+    const auto delete_check = reject_fenced ? LocationDeleteCheck::kAdmission : LocationDeleteCheck::kNone;
     ErrorCode update_ec = meta_searcher.BatchCASLocationStatus(
-        request_context.get(), batch_cas_block_keys, batch_cas_tasks, cas_results, false);
+        request_context.get(), batch_cas_block_keys, batch_cas_tasks, cas_results, false, delete_check);
     if (update_ec != ErrorCode::EC_OK) {
         KVCM_LOG_DEBUG("Location status BatchCASLocationStatus not ok, ec: %d", update_ec);
     }
@@ -890,28 +997,21 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
     std::string error_message;
     CacheLocationDelRequest actual_task{task.instance_id, {}, {}, task.delay};
     if (!FillActualTask(batch_cas_block_keys, batch_cas_tasks, cas_results, actual_task, error_message)) {
-        HandleErrorPromise(promise, ErrorCode::EC_ERROR, "FillActualTask error: %s", error_message.c_str());
-        return future;
+        return fail_admission(EC_ERROR, "FillActualTask error: %s", error_message.c_str());
     }
     if (actual_task.block_keys.empty()) {
-        if (update_ec == ErrorCode::EC_OK) {
-            promise->set_value(PlanExecuteResult{ErrorCode::EC_OK, ""});
-        } else {
-            HandleErrorPromise(promise,
-                               update_ec,
-                               "Failed to admit location delete metadata update, instance[%s]",
-                               task.instance_id.c_str());
+        if (update_ec != EC_OK) {
+            return fail_admission(
+                update_ec, "Failed to admit location delete metadata update, instance[%s]", task.instance_id.c_str());
         }
+        promise->set_value(PlanExecuteResult{EC_OK, ""});
         return future;
     }
 
     // Sync: ensure CAS(→DELETING) is persisted before scheduling Phase 2.
     if (!indexer->Sync(actual_task.block_keys)) {
-        HandleErrorPromise(promise,
-                           ErrorCode::EC_ERROR,
-                           "Sync failed or timed out for location delete, instance[%s]",
-                           task.instance_id.c_str());
-        return future;
+        return fail_admission(
+            EC_ERROR, "Sync failed or timed out for location delete, instance[%s]", task.instance_id.c_str());
     }
 
     KVCM_LOG_DEBUG("Location statuses updated, submitting task to worker pool with delay: %lld microseconds",
@@ -929,10 +1029,11 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
     auto cancel_task = [promise]() {
         HandleErrorPromise(promise, ErrorCode::EC_ERROR, "SchedulePlanExecutor stopped before task execution.");
     };
-    bool submit_result = this->SubmitRaw(execute_task, task.delay, cancel_task, task_class);
-    if (!submit_result) {
-        HandleErrorPromise(promise, ErrorCode::EC_ERROR, "submit task failed");
-        return future;
+    if (!SubmitRaw(execute_task, task.delay, cancel_task, task_class)) {
+        return fail_admission(EC_ERROR, "submit task failed");
+    }
+    if (admission_ec) {
+        *admission_ec = update_ec;
     }
     return future;
 }
@@ -1057,8 +1158,17 @@ SchedulePlanExecutor::PrepareDeleteTask(const CacheMetaDelRequest &task) {
 
 SchedulePlanExecutor::LocationDelAdmissionResult
 SchedulePlanExecutor::PrepareDeleteTask(const CacheLocationDelRequest &task, const TrimBatch *trim_batch) {
+    std::shared_lock<std::shared_mutex> prune_lease;
+    if (!AcquireDeferredPruneLease(task, prune_lease)) {
+        LocationDelAdmissionResult admission_result;
+        admission_result.result =
+            MakeErrorResult(EC_SERVICE_NOT_LEADER, "Deferred prune cancelled after leader change");
+        return admission_result;
+    }
     if ((!task.expected_location_values.empty() && !task.expected_locations.empty()) ||
         task.block_keys.size() != task.location_ids.size() ||
+        (!task.migration_cleanup_task_ids.empty() &&
+         task.block_keys.size() != task.migration_cleanup_task_ids.size()) ||
         (!task.expected_location_values.empty() && task.block_keys.size() != task.expected_location_values.size()) ||
         (!task.expected_locations.empty() && task.block_keys.size() != task.expected_locations.size())) {
         LocationDelAdmissionResult admission_result;
@@ -1089,6 +1199,14 @@ SchedulePlanExecutor::PrepareDeleteTask(const CacheLocationDelRequest &task, con
             }
         }
     }
+    for (size_t i = 0; i < task.migration_cleanup_task_ids.size(); ++i) {
+        if (task.migration_cleanup_task_ids[i] != 0 &&
+            (task.location_ids[i].size() != 1 || task.location_ids[i][0].empty())) {
+            LocationDelAdmissionResult admission_result;
+            admission_result.result = MakeErrorResult(EC_BADARGS, "Migration cleanup requires one exact location");
+            return admission_result;
+        }
+    }
     const auto *expected_location_values =
         task.expected_location_values.empty() ? nullptr : &task.expected_location_values;
     const auto *expected_locations = task.expected_locations.empty() ? nullptr : &task.expected_locations;
@@ -1101,13 +1219,15 @@ SchedulePlanExecutor::PrepareDeleteTask(const CacheLocationDelRequest &task, con
                                         task.free_busy.get(),
                                         task.reservation.get(),
                                         trim_batch,
-                                        expected_locations);
+                                        expected_locations,
+                                        task.migration_cleanup_task_ids);
     result.actual_task.reservation = task.reservation;
     result.actual_task.free_busy = task.free_busy;
     result.actual_task.metadata_only = task.metadata_only;
     result.actual_task.confirmed_missing_uris = task.confirmed_missing_uris;
     result.actual_task.cancel_before_physical = task.cancel_before_physical;
     result.actual_task.authoritative_read = task.authoritative_read;
+    result.actual_task.deferred_prune_generation = task.deferred_prune_generation;
     return result;
 }
 
@@ -1121,7 +1241,8 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                                             const FreeBusyTask *free_busy,
                                             const DeleteReservation *reservation,
                                             const TrimBatch *trim_batch,
-                                            const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations) {
+                                            const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations,
+                                            const std::vector<std::uint64_t> &migration_cleanup_task_ids) {
     LocationDelAdmissionResult admission_result;
     admission_result.actual_task = CacheLocationDelRequest{instance_id, {}, {}, delay};
 
@@ -1173,6 +1294,7 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
     std::vector<int64_t> batch_cas_block_keys;
     std::vector<std::vector<MetaSearcher::LocationCASTask>> batch_cas_tasks;
     std::vector<const CacheLocationMap *> batch_snapshots;
+    std::vector<std::uint64_t> cleanup_task_ids;
     size_t deferred_locations = 0;
     std::unordered_map<std::string, bool> deferred_by_storage;
     const bool trim = reservation && reservation->source == DeleteSource::Trim;
@@ -1256,9 +1378,18 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
         }
         batch_cas_block_keys.push_back(block_key);
         batch_cas_tasks.emplace_back(std::move(location_cas_tasks));
+        if (!migration_cleanup_task_ids.empty()) {
+            cleanup_task_ids.push_back(migration_cleanup_task_ids[block_key_idx]);
+        }
         if (expected_location_values) {
             batch_snapshots.push_back(&location_map);
         }
+    }
+    size_t fenced_locations = 0;
+    if (!trim) {
+        fenced_locations = FilterCopyFencedDeletes(
+                               instance_id, batch_cas_block_keys, batch_cas_tasks, cleanup_task_ids, &batch_snapshots)
+                               .first;
     }
     if (deferred_locations > 0) {
         KVCM_INTERVAL_LOG_WARN(10,
@@ -1266,6 +1397,14 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                                "admitted_blocks[%zu]",
                                instance_id.c_str(),
                                deferred_locations,
+                               batch_cas_tasks.size());
+    }
+    if (fenced_locations > 0) {
+        KVCM_INTERVAL_LOG_WARN(10,
+                               "location delete fenced by active copy, instance[%s] fenced_locations[%zu] "
+                               "admitted_blocks[%zu]",
+                               instance_id.c_str(),
+                               fenced_locations,
                                batch_cas_tasks.size());
     }
     if (batch_cas_block_keys.empty()) {
@@ -1277,8 +1416,13 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
     }
 
     std::vector<std::vector<ErrorCode>> batch_results;
-    ErrorCode update_ec = meta_searcher.BatchCASLocationStatus(
-        request_context.get(), batch_cas_block_keys, batch_cas_tasks, batch_results, authoritative_read);
+    ErrorCode update_ec =
+        meta_searcher.BatchCASLocationStatus(request_context.get(),
+                                             batch_cas_block_keys,
+                                             batch_cas_tasks,
+                                             batch_results,
+                                             authoritative_read,
+                                             trim_batch ? LocationDeleteCheck::kTrim : LocationDeleteCheck::kAdmission);
     if (update_ec != ErrorCode::EC_OK) {
         KVCM_LOG_DEBUG("Location status BatchCASLocationStatus not ok, ec: %d", update_ec);
     }
@@ -1313,6 +1457,9 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
         return admission_result;
     }
 
+    if (trim_batch && update_ec != EC_OK) {
+        admission_result.result = MakeErrorResult(update_ec, "Trim could not confirm all location status updates");
+    }
     admission_result.indexer = std::move(indexer);
     admission_result.needs_physical_delete = true;
     return admission_result;
@@ -1324,7 +1471,7 @@ void SchedulePlanExecutor::RunDeleteAdmission(const std::shared_ptr<PromiseCompl
                                               ScheduleTaskClass task_class) {
     try {
         auto admission_result = prepare();
-        if (admission_result.result.status != ErrorCode::EC_OK || !admission_result.needs_physical_delete) {
+        if (!admission_result.needs_physical_delete) {
             completion->Complete(std::move(admission_result.result));
             return;
         }
@@ -1333,14 +1480,24 @@ void SchedulePlanExecutor::RunDeleteAdmission(const std::shared_ptr<PromiseCompl
                        static_cast<long long>(delay.count()));
         auto actual_task = std::move(admission_result.actual_task);
         auto indexer = std::move(admission_result.indexer);
-        auto execute_task = [this, completion, actual_task = std::move(actual_task), indexer = std::move(indexer)]() {
+        auto finish = [completion, admission = std::move(admission_result.result)](PlanExecuteResult done) {
+            if (done.status == EC_OK && admission.status != EC_OK) {
+                done.status = admission.status;
+                done.error_message = admission.error_message;
+                done.error_logged = admission.error_logged;
+            }
+            completion->Complete(std::move(done));
+        };
+        auto execute_task = [this,
+                             completion,
+                             actual_task = std::move(actual_task),
+                             indexer = std::move(indexer),
+                             finish = std::move(finish)]() {
             try {
                 if (actual_task.free_busy) {
-                    RunReclaimDeleteTask(actual_task, indexer, [completion](PlanExecuteResult done) {
-                        completion->Complete(std::move(done));
-                    });
+                    RunReclaimDeleteTask(actual_task, indexer, finish);
                 } else {
-                    completion->Complete(DoLocationDelTask(actual_task, indexer));
+                    finish(DoLocationDelTask(actual_task, indexer));
                 }
             } catch (const std::exception &e) {
                 completion->Complete(ErrorCode::EC_ERROR,
@@ -1453,13 +1610,14 @@ AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const CacheMetaDelRequ
     return SubmitDeleteTaskAsync(task.delay, [this, task]() { return PrepareDeleteTask(task); });
 }
 
-AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const CacheLocationDelRequest &task) {
+AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const CacheLocationDelRequest &task,
+                                                          ScheduleTaskClass admission_class) {
     KVCM_LOG_DEBUG("Submitting async location delete task for instance_id: %s, block_keys count: %zu",
                    task.instance_id.c_str(),
                    task.block_keys.size());
 
     return SubmitDeleteTaskAsync(
-        task.delay, [this, task]() { return PrepareDeleteTask(task); }, task.reservation);
+        task.delay, [this, task]() { return PrepareDeleteTask(task); }, task.reservation, admission_class);
 }
 
 AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const EventReportMetadataDelRequest &task) {
@@ -1700,13 +1858,16 @@ PlanExecuteResult SchedulePlanExecutor::DoEventReportMetadataDelTask(const Event
 
 AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitDeleteTaskAsync(std::chrono::microseconds delay,
                                                                     std::function<LocationDelAdmissionResult()> prepare,
-                                                                    std::shared_ptr<DeleteReservation> reservation) {
+                                                                    std::shared_ptr<DeleteReservation> reservation,
+                                                                    ScheduleTaskClass admission_class) {
     auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
     auto future = promise->get_future();
     auto ready = std::make_shared<std::atomic<bool>>(false);
     auto completion = std::make_shared<PromiseCompletion>(promise, ready, reservation);
-    const auto task_class = reservation && reservation->source == DeleteSource::Trim ? ScheduleTaskClass::kSystem
-                                                                                     : ScheduleTaskClass::kReclaim;
+    // 队列下标即优先级，kReclaim 高于 kSystem。准入若与回收同队会被回收压住，
+    // 因此调用方可指定准入类别；trim 仍固定 kSystem。
+    const auto task_class =
+        reservation && reservation->source == DeleteSource::Trim ? ScheduleTaskClass::kSystem : admission_class;
     auto admission_task = [this, completion, delay, task_class, prepare = std::move(prepare)]() {
         RunDeleteAdmission(completion, delay, prepare, task_class);
     };
@@ -1722,7 +1883,7 @@ AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitDeleteTaskAsync(std::chrono:
 bool SchedulePlanExecutor::SubmitNonBlocking(const CacheMetaDelRequest &req, ScheduleTaskClass task_class) {
     return SubmitRaw(
         [this, req, task_class]() {
-            SubmitMetaDelete(req, task_class, meta_manager_->GetMetaIndexer(req.instance_id));
+            SubmitMetaDelete(req, task_class, meta_manager_->GetMetaIndexer(req.instance_id), /*reject_fenced=*/false);
         },
         std::chrono::microseconds{0},
         {},

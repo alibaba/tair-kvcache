@@ -321,16 +321,39 @@ MakePrecheckedWriteLocDataExistFunc(const CheckLocDataExistFunc &event_check_loc
 std::vector<std::string>
 FilterConfirmedMissingPruneIds(const CacheLocationMap &location_map,
                                const std::vector<std::string> &unavailable_loc_ids,
-                               const MetaSearcher::StorageLocationExistResult &storage_exist_result) {
-    if (unavailable_loc_ids.empty() || storage_exist_result.unknown.empty()) {
+                               const MetaSearcher::StorageLocationExistResult &storage_exist_result,
+                               std::vector<std::string> *out_values = nullptr) {
+    if (unavailable_loc_ids.empty()) {
+        return unavailable_loc_ids;
+    }
+    // prune 必须携带探测时的 location 快照作为删除期望值。排空复制会就地改写源
+    // （只换 URI，id 与 create_time 不变），无期望值的 prune 会让持有旧快照的写请求
+    // 删掉已采纳新地址的整行并释放活 GA。序列化只发生在即将被 prune 的 location 上。
+    const auto snapshot_of = [&location_map](const std::string &loc_id) {
+        const auto it = location_map.find(loc_id);
+        return it != location_map.end() && it->second ? it->second->ToJsonString() : std::string();
+    };
+    if (storage_exist_result.unknown.empty()) {
+        if (out_values != nullptr) {
+            out_values->reserve(unavailable_loc_ids.size());
+            for (const auto &loc_id : unavailable_loc_ids) {
+                out_values->push_back(snapshot_of(loc_id));
+            }
+        }
         return unavailable_loc_ids;
     }
     std::vector<std::string> confirmed;
     confirmed.reserve(unavailable_loc_ids.size());
+    if (out_values != nullptr) {
+        out_values->reserve(unavailable_loc_ids.size());
+    }
     for (const auto &loc_id : unavailable_loc_ids) {
         const auto it = location_map.find(loc_id);
         if (it != location_map.end() && it->second && storage_exist_result.IsMissing(it->second.get())) {
             confirmed.push_back(loc_id);
+            if (out_values != nullptr) {
+                out_values->push_back(it->second->ToJsonString());
+            }
         }
     }
     return confirmed;
@@ -782,9 +805,14 @@ CacheManager::~CacheManager() {
         replication_trigger_.reset();
     }
     reclaimer_task_supervisor_.reset();
-    // Background plans capture this CacheManager.  Stop and join their worker
-    // threads before member destruction begins.
-    schedule_plan_executor_.reset();
+    if (migration_manager_) {
+        migration_manager_->Stop();
+    }
+    // Reset alone cannot join workers while other managers retain the executor.
+    if (schedule_plan_executor_) {
+        schedule_plan_executor_->Stop();
+        schedule_plan_executor_.reset();
+    }
 }
 
 bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
@@ -860,6 +888,15 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
     // Invariant: migration_manager_ is always constructed here. Feature enablement is a per
     // instance-group property (IsTieredMigrationEnabled), never expressed via pointer nullness.
     assert(migration_manager_ != nullptr);
+
+    // A strong capture would keep both managers alive through an ownership cycle.
+    schedule_plan_executor_->SetCopyFenceSnapshotReader(
+        [weak_migration_manager = std::weak_ptr<MigrationManager>(migration_manager_)](const std::string &instance_id,
+                                                                                       const KeyVector &keys) {
+            const auto migration_manager = weak_migration_manager.lock();
+            return migration_manager ? migration_manager->SnapshotCopyLocationFences(instance_id, keys)
+                                     : CopyLocationFenceSnapshot{};
+        });
 
     // 副本复制触发器同样无条件构造，开关由 kvcm.replication.enabled 决定（关闭时 Start 直接返回，
     // 读热路径钩子只付一次 relaxed load）。它依赖 migration_manager_ 提交，构造顺序不可颠倒。
@@ -1033,17 +1070,19 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
             // 有界等待：running/cancelling 任务由 monitor 在 copy future 完成后清理；快照中的
             // preparing 任务则已被置为 kPrepareCancelling，由提交线程在下一安全边界回滚。
             // draining gate 与锁内 reservation 保证快照不漏掉已准入任务，故无需重复 Cancel。
+            // 未解决交换的围栏不参与等待：取消对它返回 busy，等它收敛会拖到超时。它在
+            // indexer 摘除之后放弃——在那之前放弃会让 orphan-WRITING 淘汰释放活地址。
             constexpr int kDrainTimeoutMs = 5000;
             constexpr int kPollIntervalMs = 50;
             int waited_ms = 0;
             while (waited_ms < kDrainTimeoutMs) {
-                if (migration_manager_->GetActiveBlockKeysForInstance(instance_id).empty()) {
+                if (!migration_manager_->HasDrainableCopyTask(instance_id)) {
                     break;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(kPollIntervalMs));
                 waited_ms += kPollIntervalMs;
             }
-            if (!migration_manager_->GetActiveBlockKeysForInstance(instance_id).empty()) {
+            if (migration_manager_->HasDrainableCopyTask(instance_id)) {
                 KVCM_LOG_WARN("[%s] RemoveInstance drain timeout (%dms) for instance %s",
                               trace_id.c_str(),
                               kDrainTimeoutMs,
@@ -1098,6 +1137,14 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
     }
     if (!meta_indexer) {
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_ERROR, "remove instance failed: extract meta indexer");
+    }
+
+    // indexer 已摘除：reclaim 与 GC 再也取不到它，不可能按 orphan-WRITING 资格释放目标
+    // 持有的地址。此时放弃未解决交换的围栏才是安全的；在摘除之前放弃会开一个活地址被
+    // 物理释放的窗口，且 BeginRemoveInstance 失败时该窗口会长期存在。放弃必须早于下面的
+    // trim：trim 走同一个受围栏约束的准入，围栏仍在会让这些行被跳过而泄漏。
+    if (migration_manager_ != nullptr) {
+        migration_manager_->AbandonUnresolvedReplicaSwaps(instance_id);
     }
 
     // Storage removal and replacement remain excluded while trim runs.
@@ -2471,8 +2518,7 @@ ErrorCode CacheManager::RemoveCache(RequestContext *request_context,
         auto gen_keys = GenKeyVector(tokens, block_size);
         request.block_keys = std::move(gen_keys);
     }
-    reclaimer_task_supervisor_->Submit(trace_id, std::move(request));
-    return EC_OK;
+    return reclaimer_task_supervisor_->Submit(trace_id, std::move(request));
 }
 
 ErrorCode CacheManager::TrimCache(RequestContext *request_context,
@@ -2841,6 +2887,7 @@ ErrorCode CacheManager::FilterWriteCache(RequestContext *request_context,
     const auto submit_del_req = GetSubmitDelReqFunc(instance_id);
     KeyVector prune_keys;
     std::vector<std::vector<std::string>> prune_loc_ids_vec;
+    std::vector<std::vector<std::string>> prune_loc_values_vec;
 
     // Resolve instance_info for spec-group-aware filtering and full-block tiered target checks.
     // When location_spec_group_names is provided, we check per-spec-group
@@ -2904,10 +2951,12 @@ ErrorCode CacheManager::FilterWriteCache(RequestContext *request_context,
     for (size_t i = 0; i < location_maps.size(); ++i) {
         std::vector<std::string> unavailable_loc_ids;
         skip_write_flags[i] = existsForWrite(i, location_maps[i], unavailable_loc_ids);
-        auto confirmed_prune_loc_ids =
-            FilterConfirmedMissingPruneIds(location_maps[i], unavailable_loc_ids, storage_exist_result);
+        std::vector<std::string> confirmed_prune_values;
+        auto confirmed_prune_loc_ids = FilterConfirmedMissingPruneIds(
+            location_maps[i], unavailable_loc_ids, storage_exist_result, &confirmed_prune_values);
         if (!confirmed_prune_loc_ids.empty()) {
             prune_keys.emplace_back(keys[i]);
+            prune_loc_values_vec.emplace_back(std::move(confirmed_prune_values));
             prune_loc_ids_vec.emplace_back(std::move(confirmed_prune_loc_ids));
         }
         if (!tiered_target_per_key[i].empty()) {
@@ -2927,7 +2976,7 @@ ErrorCode CacheManager::FilterWriteCache(RequestContext *request_context,
         refresh->Collect(keys, location_maps);
     }
     if (!prune_keys.empty() && submit_del_req) {
-        submit_del_req(prune_keys, prune_loc_ids_vec, {}, false);
+        submit_del_req(prune_keys, prune_loc_ids_vec, prune_loc_values_vec, false);
     }
 
     // Find the first write and check whether all blocks that need writing form a suffix.
@@ -3005,6 +3054,7 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
     const auto submit_del_req = GetSubmitDelReqFunc(instance_id);
     KeyVector prune_keys;
     std::vector<std::vector<std::string>> prune_loc_ids_vec;
+    std::vector<std::vector<std::string>> prune_loc_values_vec;
 
     // Fetched unconditionally: tiered_migration_enabled depends on instance_info (see FilterWriteCache above).
     std::shared_ptr<const InstanceInfo> instance_info =
@@ -3110,10 +3160,12 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
     for (size_t i = 0; i < location_maps.size(); ++i) {
         std::vector<std::string> unavailable_loc_ids;
         skip_write_flags[i] = existsForWrite(i, location_maps[i], unavailable_loc_ids);
-        auto confirmed_prune_loc_ids =
-            FilterConfirmedMissingPruneIds(location_maps[i], unavailable_loc_ids, storage_exist_result);
+        std::vector<std::string> confirmed_prune_values;
+        auto confirmed_prune_loc_ids = FilterConfirmedMissingPruneIds(
+            location_maps[i], unavailable_loc_ids, storage_exist_result, &confirmed_prune_values);
         if (!confirmed_prune_loc_ids.empty()) {
             prune_keys.emplace_back(keys[i]);
+            prune_loc_values_vec.emplace_back(std::move(confirmed_prune_values));
             prune_loc_ids_vec.emplace_back(std::move(confirmed_prune_loc_ids));
         }
         if (!tiered_target_per_key[i].empty()) {
@@ -3147,7 +3199,7 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
         refresh->Collect(keys, location_maps);
     }
     if (!prune_keys.empty() && submit_del_req) {
-        submit_del_req(prune_keys, prune_loc_ids_vec, {}, false);
+        submit_del_req(prune_keys, prune_loc_ids_vec, prune_loc_values_vec, false);
     }
 
     size_t first_write_idx = location_maps.size();
@@ -6146,6 +6198,9 @@ ErrorCode CacheManager::DoCleanup() {
         cache_garbage_collector_->Stop();
     }
     StopRecoverRetryLoop();
+    if (schedule_plan_executor_) {
+        schedule_plan_executor_->DrainDeferredPrunes();
+    }
     // Join retry before locking: it may be waiting to enter DoRecoverOnce.
     std::lock_guard<std::mutex> recover_guard(recover_run_mutex_);
     ClearEventCleanupCallbacks();
@@ -6682,8 +6737,11 @@ SubmitDelReqFunc CacheManager::GetSubmitDelReqFunc(const std::string &instance_i
         request.location_ids = loc_ids;
         request.expected_location_values = expected_location_values;
         request.metadata_only = metadata_only;
+        // The preflight cannot substitute for validation under the CAS shard lock.
+        request.authoritative_read = true;
         if (reclaimer_task_supervisor_) {
-            reclaimer_task_supervisor_->Submit(instance_id, std::move(request));
+            // 准入含持久预读与 Sync，不能在请求线程执行；投递到有界后台准入。
+            reclaimer_task_supervisor_->SubmitDeferred(instance_id, std::move(request));
             KVCM_LOG_DEBUG("meta data del request submitted to reclaimer supervisor");
         } else {
             KVCM_LOG_WARN("meta data del request dropped: reclaimer supervisor is unavailable");
