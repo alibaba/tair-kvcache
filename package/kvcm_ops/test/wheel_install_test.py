@@ -38,11 +38,17 @@ class WheelInstallTest(unittest.TestCase):
         self.assertEqual(0, result.returncode, msg=result.stdout)
         return result.stdout
 
-    def install_from_start_script(self):
+    def install_from_start_script(self, run_bootstrap=False):
+        command = 'source "$1"; KVCM_OPS_WHEEL_PATH="$2"; PYTHON_BIN="$3"; install_kvcm_ops'
+        if run_bootstrap:
+            # With no configured storage, bootstrap finishes without contacting an Admin server.
+            for name in ("KVCM_L1P5_STORAGE", "KVCM_L2P_STORAGE", "KVCM_PACE_STORAGE"):
+                self.env.pop(name, None)
+            command += " && run_bootstrap_command"
         return self.run_command(
             "bash",
             "-c",
-            'source "$1"; KVCM_OPS_WHEEL_PATH="$2"; PYTHON_BIN="$3"; install_kvcm_ops',
+            command,
             "bash",
             self.start_server_script,
             self.wheel_path,
@@ -103,13 +109,33 @@ class WheelInstallTest(unittest.TestCase):
             "import kvcm_ops.kvcm.bootstrap, requests",
         )
 
+    def test_packaged_bootstrap_wins_over_importable_same_version_cli(self):
+        self.install_from_start_script()
+        # Keep the installed wheel's version and dependencies. Only its bootstrap is stale.
+        installed = self.run_command(
+            self.python,
+            "-I",
+            "-c",
+            "from importlib.util import find_spec; print(find_spec('kvcm_ops.kvcm.bootstrap').origin)",
+        )
+        bootstrap = Path(installed.strip()).resolve()
+        self.assertIn(self.venv_path.resolve(), bootstrap.parents)
+        bootstrap.write_text(
+            "def main(argv=None): return 91\n"
+            "if __name__ == '__main__': raise SystemExit(main())\n"
+        )
+        self.run_command(self.python, "-I", "-c", "import kvcm_ops.kvcm.bootstrap, requests")
+        self.env["PIP_NO_INDEX"] = "1"
+        output = self.install_from_start_script(run_bootstrap=True)
+        self.assertIn("no Storage JSON is configured", output)
+
     def test_preinstalled_bootstrap_does_not_require_pip_or_wheel(self):
         self.install_from_start_script()
         # A preinstalled image must start without pip, a wheel file or network access.
         self.run_command(self.python, "-m", "pip", "uninstall", "-y", "pip")
         self.env["PIP_NO_INDEX"] = "1"
         self.wheel_path = self.temp_path / "missing.whl"
-        self.install_from_start_script()
+        self.install_from_start_script(run_bootstrap=True)
 
     def test_installed_cli_with_missing_requests_is_repaired(self):
         self.run_command(
