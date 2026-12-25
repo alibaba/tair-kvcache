@@ -227,6 +227,10 @@ public:
     bool HasActiveCopySourceLocation(const std::string &instance_id,
                                      int64_t block_key,
                                      const std::string &location_id) const;
+    bool IsCopyLocationFenced(const std::string &instance_id,
+                              int64_t block_key,
+                              const std::string &location_id,
+                              std::uint64_t cleanup_task_id) const;
     size_t ActiveTaskCount() const;
     // 按任务提交时记录的 instance group 统计活跃 Copy，用于统一的 group 级硬限流。
     size_t ActiveTaskCountForGroup(const std::string &instance_group_name) const;
@@ -393,6 +397,7 @@ private:
 
     // 单个活跃 Copy 任务的上下文。
     struct CopyTaskContext {
+        std::uint64_t copy_task_id = 0;
         std::string instance_group_name;
         std::string instance_id;
         int64_t block_key = 0;
@@ -524,7 +529,7 @@ private:
     bool InsertActiveTaskLocked(CopyTaskContext ctx);
     // 原子完成 (instance, block) 存在性检查与 preparing 占位；占位会立即参与去重、并发预算和
     // Reclaimer active-target 判断。调用方不得把 check/insert 拆成两个临界区。
-    bool ReservePreparingTaskLocked(const MigrationRequest &request);
+    std::uint64_t ReservePreparingTaskLocked(const MigrationRequest &request);
     // 将 PrepareCopyTask 产出的完整上下文（尤其 dst_location_id）绑定到既有 preparing 占位；
     // 不改变状态。仅当对应 entry 仍为 kPreparing 时成功。
     bool UpdatePreparingTaskLocked(CopyTaskContext &ctx);
@@ -532,7 +537,7 @@ private:
     bool MarkTaskRunningLocked(const std::string &instance_id, int64_t block_key);
     // 仅移除仍由提交线程持有的 kPreparing/kPrepareCancelling entry，避免失败清理误删已进入
     // 运行/收尾阶段的任务。
-    bool RemovePreparingTaskLocked(const std::string &instance_id, int64_t block_key);
+    bool RemovePreparingTaskLocked(const std::string &instance_id, int64_t block_key, std::uint64_t copy_task_id);
     // 移除 (instance, block) 的活跃任务；不存在返回 false。
     bool RemoveActiveTaskLocked(const std::string &instance_id, int64_t block_key);
     // 仅判断 (instance, block) 是否已有活跃任务（存在性查询，不拷贝 ctx）。
@@ -637,6 +642,7 @@ private:
 
     // 活跃 Copy 任务表。
     mutable std::mutex task_mutex_;
+    std::uint64_t next_copy_task_id_ = 0;
     std::unordered_map<std::string, std::unordered_map<int64_t, CopyTaskContext>> active_tasks_by_instance_;
 
     struct AsyncCopyGroupUsage {

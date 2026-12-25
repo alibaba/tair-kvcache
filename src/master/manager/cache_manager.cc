@@ -907,14 +907,13 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
     // 按 weak_ptr 捕获：MigrationManager 持有 executor 的 shared_ptr，强捕获会成环，
     // 两者都永不析构。
     schedule_plan_executor_->SetReplicaSwapFence(
-        [weak_migration_manager = std::weak_ptr<MigrationManager>(migration_manager_)](
-            const std::string &instance_id, int64_t block_key, const std::string &location_id) {
+        [weak_migration_manager = std::weak_ptr<MigrationManager>(migration_manager_)](const std::string &instance_id,
+                                                                                       int64_t block_key,
+                                                                                       const std::string &location_id,
+                                                                                       std::uint64_t cleanup_task_id) {
             const auto migration_manager = weak_migration_manager.lock();
-            if (!migration_manager) {
-                return false;
-            }
-            return migration_manager->HasActiveCopyTargetLocation(instance_id, block_key, location_id) ||
-                   migration_manager->HasActiveCopySourceLocation(instance_id, block_key, location_id);
+            return migration_manager &&
+                   migration_manager->IsCopyLocationFenced(instance_id, block_key, location_id, cleanup_task_id);
         });
 
     // 副本复制触发器同样无条件构造，开关由 kvcm.replication.enabled 决定（关闭时 Start 直接返回，

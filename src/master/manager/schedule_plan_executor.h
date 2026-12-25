@@ -111,6 +111,8 @@ struct CacheLocationDelRequest {
     std::shared_ptr<FreeBusyTask> free_busy;
     DeleteDemand demand;
     std::shared_ptr<DeleteReservation> reservation;
+    // Nonzero owners authorize one explicit location at the corresponding block index.
+    std::vector<std::uint64_t> migration_cleanup_task_ids;
 };
 
 struct EventReportMetadataDeleteTarget {
@@ -193,7 +195,7 @@ public:
     // 同一受锁比较前逐槽拒绝这些行。用 std::function 而非直接依赖 MigrationManager，避免
     // executor -> migration 的头文件环（migration_manager.h 已包含本头）。
     // 只在 CacheManager 装配期、Start 之前设置一次。
-    using ReplicaSwapFence = std::function<bool(const std::string &, int64_t, const std::string &)>;
+    using ReplicaSwapFence = std::function<bool(const std::string &, int64_t, const std::string &, std::uint64_t)>;
     void SetReplicaSwapFence(ReplicaSwapFence fence) { replica_swap_fence_ = std::move(fence); }
     ErrorCode SubmitTrimPage(RequestContext *context,
                              const CacheMetaDelRequest &page,
@@ -294,7 +296,8 @@ private:
                           const FreeBusyTask *free_busy = nullptr,
                           const DeleteReservation *reservation = nullptr,
                           const TrimBatch *trim_batch = nullptr,
-                          const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations = nullptr);
+                          const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations = nullptr,
+                          const std::vector<std::uint64_t> &migration_cleanup_task_ids = {});
     void RunDeleteAdmission(const std::shared_ptr<PromiseCompletion> &completion,
                             std::chrono::microseconds delay,
                             const std::function<LocationDelAdmissionResult()> &prepare,

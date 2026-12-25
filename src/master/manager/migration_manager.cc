@@ -46,6 +46,7 @@ struct AddLocationRollbackItem {
     std::vector<DataStorageUri> uris;
     ErrorCode ec = EC_UNKNOWN;
     std::string location_id;
+    std::uint64_t copy_task_id = 0;
 };
 
 // BatchAddLocation 失败后的补偿规则与返回契约一致，统一收敛在
@@ -98,6 +99,13 @@ void RollbackAddedLocations(RequestContext *request_context,
         known_success_request.location_ids.reserve(plan.pipeline_location_ids.size());
         for (const auto &location_id : plan.pipeline_location_ids) {
             known_success_request.location_ids.push_back({location_id});
+        }
+        // The rollback plan preserves input order for confirmed-success rows.
+        known_success_request.migration_cleanup_task_ids.reserve(plan.pipeline_keys.size());
+        for (const auto &item : items) {
+            if (item.ec == EC_OK && !item.location_id.empty()) {
+                known_success_request.migration_cleanup_task_ids.push_back(item.copy_task_id);
+            }
         }
         if (!schedule_plan_executor || !schedule_plan_executor->SubmitNonBlocking(
                                            known_success_request, ScheduleTaskClass::kMigrationContinuation)) {
@@ -662,7 +670,8 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
                                  request.dst_storage_name,
                                  allocated_for_rollback,
                                  add_result.ec,
-                                 add_result.location_id}});
+                                 add_result.location_id,
+                                 out_ctx.copy_task_id}});
         return EC_ERROR;
     }
     out_ctx.instance_group_name = request.instance_group_name;
@@ -720,6 +729,7 @@ ErrorCode MigrationManager::Submit(const std::string &trace_id, MigrationRequest
         const auto results = BatchSubmit(trace_id, {std::move(request)}, CopyConcurrencyLimit(), true);
         return results.empty() ? EC_ERROR : results.front();
     }
+    CopyTaskContext ctx;
     {
         std::lock_guard<std::mutex> submission_lock(copy_submission_mutex_);
         // shared lock 可能排在一次 Stop 后才拿到，必须在真正准入点复查。
@@ -738,7 +748,8 @@ ErrorCode MigrationManager::Submit(const std::string &trace_id, MigrationRequest
         // 在释放短准入锁、执行任何目标 I/O 前原子登记 preparing 占位。它同时用于
         // 防重复、copy 并发预算、Reclaimer 保护和 drain 快照，不能拆成 check-then-insert。
         std::lock_guard<std::mutex> lock(task_mutex_);
-        if (!ReservePreparingTaskLocked(request)) {
+        ctx.copy_task_id = ReservePreparingTaskLocked(request);
+        if (ctx.copy_task_id == 0) {
             KVCM_LOG_INFO("[%s] instance %s block_key %ld already has an active migration task, skip",
                           trace_id.c_str(),
                           request.instance_id.c_str(),
@@ -748,10 +759,8 @@ ErrorCode MigrationManager::Submit(const std::string &trace_id, MigrationRequest
     }
     auto release_preparing = [&]() {
         std::lock_guard<std::mutex> lock(task_mutex_);
-        RemovePreparingTaskLocked(request.instance_id, request.block_key);
+        RemovePreparingTaskLocked(request.instance_id, request.block_key, ctx.copy_task_id);
     };
-
-    CopyTaskContext ctx;
     std::vector<DataStorageUri> src_uris;
     std::vector<DataStorageUri> dst_uris;
     ErrorCode prepare_ec = PrepareCopyTask(trace_id, request, ctx, src_uris, dst_uris);
@@ -1111,7 +1120,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
     auto release_preparing = [&](BatchCopyItem &item) {
         if (item.reservation_active) {
             std::lock_guard<std::mutex> lock(task_mutex_);
-            RemovePreparingTaskLocked(item.request.instance_id, item.request.block_key);
+            RemovePreparingTaskLocked(item.request.instance_id, item.request.block_key, item.context.copy_task_id);
             item.reservation_active = false;
         }
         release_async_credit(item);
@@ -1121,7 +1130,8 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             std::lock_guard<std::mutex> lock(task_mutex_);
             for (auto &item : items) {
                 if (item.reservation_active) {
-                    RemovePreparingTaskLocked(item.request.instance_id, item.request.block_key);
+                    RemovePreparingTaskLocked(
+                        item.request.instance_id, item.request.block_key, item.context.copy_task_id);
                     item.reservation_active = false;
                 }
             }
@@ -1156,21 +1166,22 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                 continue;
             }
             // 原子 reserve 同时挡住并发重复和同一输入 batch 内的重复 block；逐项失败不影响其他 item。
-            if (!ReservePreparingTaskLocked(request)) {
+            item.context.copy_task_id = ReservePreparingTaskLocked(request);
+            if (item.context.copy_task_id == 0) {
                 item.MarkFailed(EC_EXIST);
                 continue;
             }
             // 在同一个 task_mutex_ 临界区内先 reserve 再检查剩余 slot：这样即使 slot 已满，
             // 同 block 重复项仍稳定返回 EC_EXIST；非重复项则立即回滚临时 reservation。
             if (copy_limit.enabled() && available_group_slots == 0) {
-                RemovePreparingTaskLocked(request.instance_id, request.block_key);
+                RemovePreparingTaskLocked(request.instance_id, request.block_key, item.context.copy_task_id);
                 item.MarkFailed(EC_OUT_OF_LIMIT);
                 continue;
             }
             item.reservation_active = true;
             if (request.copy_execution_mode == MigrationCopyExecutionMode::ASYNC_REQUIRED) {
                 if (!ReserveAsyncCopyCredit(request, item.total_bytes)) {
-                    RemovePreparingTaskLocked(request.instance_id, request.block_key);
+                    RemovePreparingTaskLocked(request.instance_id, request.block_key, item.context.copy_task_id);
                     item.reservation_active = false;
                     item.MarkFailed(EC_OUT_OF_LIMIT);
                     continue;
@@ -1389,7 +1400,8 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                                           item.request.dst_storage_name,
                                           item.dst_uris,
                                           item_ec,
-                                          add_result.location_id});
+                                          add_result.location_id,
+                                          item.context.copy_task_id});
                 item.dst_uris.clear();
                 item.MarkFailed(item_ec);
                 rollback_add_items.push_back(&item);
@@ -2384,6 +2396,7 @@ void MigrationManager::SubmitTargetLocationDelete(const CopyTaskContext &ctx) {
     del_req.instance_id = ctx.instance_id;
     del_req.block_keys = {ctx.block_key};
     del_req.location_ids = {{ctx.dst_location_id}};
+    del_req.migration_cleanup_task_ids = {ctx.copy_task_id};
     // 这里刻意不设 authoritative_read：目标行是本进程刚创建的，默认 async-Redis 配置下
     // 持久视图可能尚未可见，权威读取会让清理变成静默 no-op 而泄漏分配。走到本函数的前提
     // 是交换未落地（modifier 未接受，或权威判别为 kNotLanded），此时热视图与持久视图
@@ -2404,6 +2417,7 @@ void MigrationManager::SubmitSourceLocationDelete(const CopyTaskContext &ctx) {
     del_req.instance_id = ctx.instance_id;
     del_req.block_keys = {ctx.block_key};
     del_req.location_ids = {{ctx.src_location_id}};
+    del_req.migration_cleanup_task_ids = {ctx.copy_task_id};
     if (!schedule_plan_executor_->SubmitNonBlocking(del_req, ScheduleTaskClass::kMigrationContinuation)) {
         KVCM_LOG_WARN("migration source cleanup enqueue failed: instance %s block_key %ld location %s",
                       ctx.instance_id.c_str(),
@@ -2913,8 +2927,10 @@ bool MigrationManager::InsertActiveTaskLocked(CopyTaskContext ctx) {
     return true;
 }
 
-bool MigrationManager::ReservePreparingTaskLocked(const MigrationRequest &request) {
+std::uint64_t MigrationManager::ReservePreparingTaskLocked(const MigrationRequest &request) {
+    const auto copy_task_id = ++next_copy_task_id_;
     CopyTaskContext ctx;
+    ctx.copy_task_id = copy_task_id;
     ctx.instance_group_name = request.instance_group_name;
     ctx.instance_id = request.instance_id;
     ctx.block_key = request.block_key;
@@ -2929,7 +2945,7 @@ bool MigrationManager::ReservePreparingTaskLocked(const MigrationRequest &reques
     ctx.replica_generation = request.replica_generation;
     ctx.state = CopyTaskState::kPreparing;
     // InsertActiveTaskLocked 在同一个 task_mutex_ 临界区内完成存在性检查与插入，避免 check-then-insert 窗口。
-    return InsertActiveTaskLocked(std::move(ctx));
+    return InsertActiveTaskLocked(std::move(ctx)) ? copy_task_id : 0;
 }
 
 bool MigrationManager::UpdatePreparingTaskLocked(CopyTaskContext &ctx) {
@@ -2938,7 +2954,8 @@ bool MigrationManager::UpdatePreparingTaskLocked(CopyTaskContext &ctx) {
         return false;
     }
     auto task_iter = instance_iter->second.find(ctx.block_key);
-    if (task_iter == instance_iter->second.end() || task_iter->second.state != CopyTaskState::kPreparing) {
+    if (task_iter == instance_iter->second.end() || task_iter->second.state != CopyTaskState::kPreparing ||
+        task_iter->second.copy_task_id != ctx.copy_task_id) {
         return false;
     }
     task_iter->second = ctx;
@@ -2959,14 +2976,17 @@ bool MigrationManager::MarkTaskRunningLocked(const std::string &instance_id, int
     return true;
 }
 
-bool MigrationManager::RemovePreparingTaskLocked(const std::string &instance_id, int64_t block_key) {
+bool MigrationManager::RemovePreparingTaskLocked(const std::string &instance_id,
+                                                 int64_t block_key,
+                                                 std::uint64_t copy_task_id) {
     auto instance_iter = active_tasks_by_instance_.find(instance_id);
     if (instance_iter == active_tasks_by_instance_.end()) {
         return false;
     }
     auto task_iter = instance_iter->second.find(block_key);
-    if (task_iter == instance_iter->second.end() || (task_iter->second.state != CopyTaskState::kPreparing &&
-                                                     task_iter->second.state != CopyTaskState::kPrepareCancelling)) {
+    if (task_iter == instance_iter->second.end() || task_iter->second.copy_task_id != copy_task_id ||
+        (task_iter->second.state != CopyTaskState::kPreparing &&
+         task_iter->second.state != CopyTaskState::kPrepareCancelling)) {
         return false;
     }
     return RemoveActiveTaskLocked(instance_id, block_key);
@@ -3104,6 +3124,31 @@ bool MigrationManager::HasActiveCopySourceLocation(const std::string &instance_i
     }
     // 不按状态过滤：表内条目一律处于活跃态（含 kUnresolvedReplica 收敛围栏）。
     return task_iter->second.src_location_id == location_id;
+}
+
+bool MigrationManager::IsCopyLocationFenced(const std::string &instance_id,
+                                            int64_t block_key,
+                                            const std::string &location_id,
+                                            std::uint64_t cleanup_task_id) const {
+    if (location_id.empty()) {
+        return false;
+    }
+    std::lock_guard lock(task_mutex_);
+    const auto instance = active_tasks_by_instance_.find(instance_id);
+    if (instance == active_tasks_by_instance_.end()) {
+        return false;
+    }
+    const auto entry = instance->second.find(block_key);
+    if (entry == instance->second.end()) {
+        return false;
+    }
+    const auto &task = entry->second;
+    if (cleanup_task_id != 0 && task.copy_task_id == cleanup_task_id && !task.replica_swap_unresolved) {
+        return false;
+    }
+    const bool unbound_target = task.dst_location_id.empty() && (task.state == CopyTaskState::kPreparing ||
+                                                                 task.state == CopyTaskState::kPrepareCancelling);
+    return unbound_target || location_id == task.src_location_id || location_id == task.dst_location_id;
 }
 
 size_t MigrationManager::ActiveTaskCountUnsafe() const {

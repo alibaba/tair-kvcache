@@ -225,20 +225,13 @@ are separate reads, and an adoption that commits between them defeats the prefli
 locked comparison itself reads hot on cached backends, and the existing maintenance read route
 also validates hot there, so it cannot be reused as a durable comparison.
 
-The gate is an active-copy fence instead. `MigrationManager::HasActiveCopySourceLocation`
-reports whether a location is the source of an active copy task, alongside the existing
-`HasActiveCopyTargetLocation`. Delete admission consults both under the same shard fence and
-skips a fenced row per slot. Skipping does not touch the slot's read code, so the aggregate
-result stays `EC_OK` and sibling rows are admitted normally; turning a fenced row into a hard
-read error would fail the whole batch and abort trim pages. The fence is installed once during
-`CacheManager` assembly, before any worker starts, and captures the migration manager weakly:
-the manager holds the executor, so a strong capture would form a reference cycle.
+Delete admission checks the active-copy fence before it attempts the status CAS. It skips
+fenced source and target rows; sibling rows can still be admitted. This check does not
+share the CAS shard lock. A swap can still start after it and before the CAS takes the lock.
 
-The entry exists from the preparing reservation, before any copy I/O, and survives through
-`kUnresolvedReplica` until the hot view converges. The window is therefore fenced end to end.
-After convergence the hot source names the new addresses, so a stale prune expectation fails
-its comparison, and an ordinary reclaim writes the new addresses down as DELETING, which is a
-correct eviction.
+Only an exact migration cleanup request carries the identity of its copy task. It can
+pass that task's fence even if the executor processes it before completion removes the
+entry. It does not bypass a successor's fence or the fence on an unresolved swap.
 
 Teardown is exempt only where it owns its own convergence. Trim owns its generation and
 cancellation, so fencing it would strand whole pages. `SubmitMetaDelete` is not a pure teardown

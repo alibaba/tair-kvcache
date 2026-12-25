@@ -1828,7 +1828,7 @@ TEST_F(FreeBusyDeleteTest, TrimIsExemptFromTheReplicaSwapFence) {
         SetLocation(key, "target", type, {"pace://t/" + std::to_string(key)});
     }
     size_t fence_calls = 0;
-    executor->SetReplicaSwapFence([&](const std::string &, int64_t, const std::string &) {
+    executor->SetReplicaSwapFence([&](const std::string &, int64_t, const std::string &, std::uint64_t) {
         ++fence_calls;
         return true;
     });
@@ -3038,9 +3038,10 @@ TEST_F(SchedulePlanExecutorTest, ReplicaSwapFenceSkipsOnlyFencedSlot) {
     ASSERT_EQ(1u, fenced_ids.size());
     ASSERT_EQ(1u, sibling_ids.size());
 
-    executor.SetReplicaSwapFence([&](const std::string &instance_id, int64_t block_key, const std::string &id) {
-        return instance_id == kTestInstanceName && block_key == 401 && id == fenced_ids[0];
-    });
+    executor.SetReplicaSwapFence(
+        [&](const std::string &instance_id, int64_t block_key, const std::string &id, std::uint64_t) {
+            return instance_id == kTestInstanceName && block_key == 401 && id == fenced_ids[0];
+        });
 
     std::vector<CacheLocationMap> before;
     BlockMask empty_mask;
@@ -3094,9 +3095,10 @@ TEST_F(SchedulePlanExecutorTest, ReplicaSwapFenceAlsoGuardsMetaDelete) {
     ASSERT_EQ(ErrorCode::EC_OK, meta_searcher.BatchGetLocation(request_context.get(), {402}, empty_mask, before));
     const auto fenced_status_before = before[0].at(fenced_ids[0])->status();
 
-    executor.SetReplicaSwapFence([&](const std::string &instance_id, int64_t block_key, const std::string &id) {
-        return instance_id == kTestInstanceName && block_key == 402 && id == fenced_ids[0];
-    });
+    executor.SetReplicaSwapFence(
+        [&](const std::string &instance_id, int64_t block_key, const std::string &id, std::uint64_t) {
+            return instance_id == kTestInstanceName && block_key == 402 && id == fenced_ids[0];
+        });
 
     CacheMetaDelRequest request{
         .instance_id = kTestInstanceName,

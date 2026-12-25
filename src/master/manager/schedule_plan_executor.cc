@@ -870,7 +870,8 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
             // 本入口同时服务客户端 RemoveCache 与 instance 清理，不是纯拆除路径，
             // 因此同样受活跃复制围栏约束：源的分片地址正被就地改写，目标正被写入，
             // 两者的热视图快照都不足以授权删除。逐槽跳过，兄弟行照常准入。
-            if (replica_swap_fence_ && replica_swap_fence_(task.instance_id, block_keys[block_key_idx], loc_kv.first)) {
+            if (replica_swap_fence_ &&
+                replica_swap_fence_(task.instance_id, block_keys[block_key_idx], loc_kv.first, 0)) {
                 ++fenced_locations;
                 continue;
             }
@@ -1073,6 +1074,8 @@ SchedulePlanExecutor::LocationDelAdmissionResult
 SchedulePlanExecutor::PrepareDeleteTask(const CacheLocationDelRequest &task, const TrimBatch *trim_batch) {
     if ((!task.expected_location_values.empty() && !task.expected_locations.empty()) ||
         task.block_keys.size() != task.location_ids.size() ||
+        (!task.migration_cleanup_task_ids.empty() &&
+         task.block_keys.size() != task.migration_cleanup_task_ids.size()) ||
         (!task.expected_location_values.empty() && task.block_keys.size() != task.expected_location_values.size()) ||
         (!task.expected_locations.empty() && task.block_keys.size() != task.expected_locations.size())) {
         LocationDelAdmissionResult admission_result;
@@ -1103,6 +1106,14 @@ SchedulePlanExecutor::PrepareDeleteTask(const CacheLocationDelRequest &task, con
             }
         }
     }
+    for (size_t i = 0; i < task.migration_cleanup_task_ids.size(); ++i) {
+        if (task.migration_cleanup_task_ids[i] != 0 &&
+            (task.location_ids[i].size() != 1 || task.location_ids[i][0].empty())) {
+            LocationDelAdmissionResult admission_result;
+            admission_result.result = MakeErrorResult(EC_BADARGS, "Migration cleanup requires one exact location");
+            return admission_result;
+        }
+    }
     const auto *expected_location_values =
         task.expected_location_values.empty() ? nullptr : &task.expected_location_values;
     const auto *expected_locations = task.expected_locations.empty() ? nullptr : &task.expected_locations;
@@ -1115,7 +1126,8 @@ SchedulePlanExecutor::PrepareDeleteTask(const CacheLocationDelRequest &task, con
                                         task.free_busy.get(),
                                         task.reservation.get(),
                                         trim_batch,
-                                        expected_locations);
+                                        expected_locations,
+                                        task.migration_cleanup_task_ids);
     result.actual_task.reservation = task.reservation;
     result.actual_task.free_busy = task.free_busy;
     result.actual_task.metadata_only = task.metadata_only;
@@ -1135,7 +1147,8 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                                             const FreeBusyTask *free_busy,
                                             const DeleteReservation *reservation,
                                             const TrimBatch *trim_batch,
-                                            const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations) {
+                                            const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations,
+                                            const std::vector<std::uint64_t> &migration_cleanup_task_ids) {
     LocationDelAdmissionResult admission_result;
     admission_result.actual_task = CacheLocationDelRequest{instance_id, {}, {}, delay};
 
@@ -1218,6 +1231,7 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
             }
         }
         const KeyType block_key = block_keys[block_key_idx];
+        const auto cleanup_task_id = migration_cleanup_task_ids.empty() ? 0 : migration_cleanup_task_ids[block_key_idx];
         const CacheLocationMap &location_map = location_maps[block_key_idx];
         std::vector<MetaSearcher::LocationCASTask> location_cas_tasks;
         for (const CacheLocationMap::value_type &loc_kv : location_map) {
@@ -1235,7 +1249,8 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
             // 都不足以授权删除。逐槽跳过而不改 get_ecs，聚合码保持 EC_OK，兄弟行照常准入。
             // 仅 trim 例外：它自有 generation/cancel 收敛，围栏会搁死整页。
             // SubmitMetaDelete 不是纯拆除路径（客户端 RemoveCache 也走它），另有同样的围栏。
-            if (!trim && replica_swap_fence_ && replica_swap_fence_(instance_id, block_key, location.id())) {
+            if (!trim && replica_swap_fence_ &&
+                replica_swap_fence_(instance_id, block_key, location.id(), cleanup_task_id)) {
                 ++fenced_locations;
                 continue;
             }

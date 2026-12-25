@@ -132,20 +132,21 @@ namespace cleanup_submission_stub {
 using SubmitMethod = bool (SchedulePlanExecutor::*)(const CacheLocationDelRequest &, ScheduleTaskClass);
 std::vector<CacheLocationDelRequest> requests;
 bool accepted = true;
+bool admit_inline = false;
 
-void Reset(bool accept = true) {
-    requests.clear();
-    accepted = accept;
-}
-
-bool Submit(void *, const CacheLocationDelRequest &request, ScheduleTaskClass task_class) {
+bool Submit(void *executor, const CacheLocationDelRequest &request, ScheduleTaskClass task_class) {
     EXPECT_EQ(ScheduleTaskClass::kMigrationContinuation, task_class);
     requests.push_back(request);
+    if (admit_inline) {
+        EXPECT_EQ(EC_OK, static_cast<SchedulePlanExecutor *>(executor)->Submit(request).get().status);
+    }
     return accepted;
 }
 
-void Install(Stub &stub, bool accept = true) {
-    Reset(accept);
+void Install(Stub &stub, bool accept = true, bool run_inline = false) {
+    requests.clear();
+    accepted = accept;
+    admit_inline = run_inline;
     stub.set(static_cast<SubmitMethod>(&SchedulePlanExecutor::SubmitNonBlocking), Submit);
 }
 } // namespace cleanup_submission_stub
@@ -633,6 +634,19 @@ public:
     }
 
     void TearDown() override {}
+
+    void AdmitMigrationCleanupInline(Stub &stub, const std::shared_ptr<MigrationManager> &manager) {
+        schedule_plan_executor_->SetReplicaSwapFence(
+            [owner = std::weak_ptr<MigrationManager>(manager)](const std::string &instance_id,
+                                                               int64_t block_key,
+                                                               const std::string &location_id,
+                                                               std::uint64_t cleanup_task_id) {
+                auto active_manager = owner.lock();
+                return active_manager &&
+                       active_manager->IsCopyLocationFenced(instance_id, block_key, location_id, cleanup_task_id);
+            });
+        cleanup_submission_stub::Install(stub, true, true);
+    }
 
     std::shared_ptr<MetaStorageBackendConfig> ConstructMetaStorageBackendConfig() {
         auto cfg = std::make_shared<MetaStorageBackendConfig>();
@@ -1879,7 +1893,8 @@ TEST_F(MigrationManagerTest, TestSubmitThenSuccessDeleteSource) {
     ASSERT_FALSE(src_loc.empty());
     ASSERT_EQ(1u, LocationCount(block_key)); // 仅源 location
 
-    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    auto manager = std::make_shared<MigrationManager>(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    auto &mgr = *manager;
     mgr.DebugEnableCopySubmissionsForTest();
     ASSERT_EQ(ErrorCode::EC_OK, mgr.MarkForTieredWrite(kInstance, {block_key}, "cold_01"));
     ASSERT_TRUE(mgr.IsMarkedForTieredWrite(kInstance, block_key));
@@ -1903,8 +1918,10 @@ TEST_F(MigrationManagerTest, TestSubmitThenSuccessDeleteSource) {
     ASSERT_EQ(CLS_WRITING, GetLocationStatus(block_key, dst_loc));
     ASSERT_EQ(CLS_SERVING, GetLocationStatus(block_key, src_loc));
 
-    // 手动驱动成功（监控线程未启动，状态流转可控）。
+    Stub cleanup_stub;
+    AdmitMigrationCleanupInline(cleanup_stub, manager);
     mgr.OnTaskSuccess(kInstance, block_key);
+    ASSERT_EQ(1u, cleanup_submission_stub::requests.size());
 
     // 目标提升为 SERVING，活跃任务清除。
     ASSERT_EQ(CLS_SERVING, GetLocationStatus(block_key, dst_loc));
@@ -2629,6 +2646,13 @@ TEST_F(MigrationManagerTest, TestUnresolvedReplicaSwapRetainsFenceAndMark) {
     // 活跃围栏仍保护源与目标，取消不得把围栏标成可物理清理的 cancelling。
     EXPECT_TRUE(mgr.HasActiveCopySourceLocation(kInstance, block_key, src_loc));
     EXPECT_TRUE(mgr.HasActiveCopyTargetLocation(kInstance, block_key, dst_loc));
+    std::uint64_t unresolved_task_id = 0;
+    {
+        std::lock_guard lock(mgr.task_mutex_);
+        unresolved_task_id = mgr.active_tasks_by_instance_.at(kInstance).at(block_key).copy_task_id;
+    }
+    ASSERT_NE(0u, unresolved_task_id);
+    EXPECT_TRUE(mgr.IsCopyLocationFenced(kInstance, block_key, dst_loc, unresolved_task_id));
     const auto cancel_ecs = mgr.BatchCancel(kInstance, {block_key});
     ASSERT_EQ(1u, cancel_ecs.size());
     EXPECT_TRUE(mgr.HasMigrationTask(kInstance, block_key));
@@ -3091,7 +3115,8 @@ TEST_F(MigrationManagerTest, TestCancelThenFailCountsCancelled) {
 
     const int64_t block_key = 702;
     const std::string src_loc = CreateSourceLocation(block_key, "hot_01", true, "data");
-    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    auto manager = std::make_shared<MigrationManager>(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    auto &mgr = *manager;
     mgr.DebugEnableCopySubmissionsForTest();
     MigrationManager::MigrationRequest req;
     req.instance_id = kInstance;
@@ -3103,7 +3128,10 @@ TEST_F(MigrationManagerTest, TestCancelThenFailCountsCancelled) {
     const std::string dst_loc = mgr.GetActiveTaskDstLocation(kInstance, block_key);
 
     ASSERT_EQ(ErrorCode::EC_OK, mgr.Cancel(kInstance, block_key));
+    Stub cleanup_stub;
+    AdmitMigrationCleanupInline(cleanup_stub, manager);
     mgr.OnTaskFailed(kInstance, block_key, ErrorCode::EC_IO_ERROR);
+    ASSERT_EQ(1u, cleanup_submission_stub::requests.size());
 
     ASSERT_FALSE(mgr.HasMigrationTask(kInstance, block_key));
     ASSERT_TRUE(WaitFor([&]() { return GetLocationStatus(block_key, dst_loc) == CLS_NOT_FOUND; }));
@@ -3244,9 +3272,11 @@ TEST_F(MigrationManagerTest, TestPreparingReservationStateMachine) {
     req.src_storage_name = "hot_01";
     req.dst_storage_name = "cold_01";
 
+    std::uint64_t cancelled_task_id = 0;
     {
         std::lock_guard<std::mutex> lock(mgr.task_mutex_);
-        ASSERT_TRUE(mgr.ReservePreparingTaskLocked(req));
+        cancelled_task_id = mgr.ReservePreparingTaskLocked(req);
+        ASSERT_NE(0u, cancelled_task_id);
         ASSERT_FALSE(mgr.ReservePreparingTaskLocked(req)) << "reserve must atomically reject duplicates";
     }
     ASSERT_TRUE(mgr.HasMigrationTask(kInstance, req.block_key));
@@ -3261,6 +3291,8 @@ TEST_F(MigrationManagerTest, TestPreparingReservationStateMachine) {
     ASSERT_EQ(EC_OK, mgr.Cancel(kInstance, req.block_key)) << "preparing cancel must be idempotent";
     ASSERT_TRUE(mgr.HasMigrationTask(kInstance, req.block_key));
     ASSERT_TRUE(mgr.HasActiveCopyTargetLocation(kInstance, req.block_key, "not_bound_yet"));
+    EXPECT_TRUE(mgr.IsCopyLocationFenced(kInstance, req.block_key, "not_bound_yet", 0));
+    EXPECT_FALSE(mgr.IsCopyLocationFenced(kInstance, req.block_key, "not_bound_yet", cancelled_task_id));
     {
         std::lock_guard<std::mutex> lock(mgr.task_mutex_);
         ASSERT_EQ(MigrationManager::CopyTaskState::kPrepareCancelling,
@@ -3268,9 +3300,11 @@ TEST_F(MigrationManagerTest, TestPreparingReservationStateMachine) {
         MigrationManager::CopyTaskContext ignored;
         ignored.instance_id = req.instance_id;
         ignored.block_key = req.block_key;
+        ignored.copy_task_id = cancelled_task_id;
         ASSERT_FALSE(mgr.UpdatePreparingTaskLocked(ignored)) << "cancelled prepare must not be overwritten";
         ASSERT_FALSE(mgr.MarkTaskRunningLocked(kInstance, req.block_key));
-        ASSERT_TRUE(mgr.RemovePreparingTaskLocked(kInstance, req.block_key));
+        EXPECT_FALSE(mgr.RemovePreparingTaskLocked(kInstance, req.block_key, 0));
+        ASSERT_TRUE(mgr.RemovePreparingTaskLocked(kInstance, req.block_key, cancelled_task_id));
     }
     ASSERT_FALSE(mgr.HasMigrationTask(kInstance, req.block_key));
 
@@ -3284,9 +3318,13 @@ TEST_F(MigrationManagerTest, TestPreparingReservationStateMachine) {
     prepared.dst_location_id = "dst_680";
     {
         std::lock_guard<std::mutex> lock(mgr.task_mutex_);
-        ASSERT_TRUE(mgr.ReservePreparingTaskLocked(req));
+        prepared.copy_task_id = mgr.ReservePreparingTaskLocked(req);
+        ASSERT_NE(0u, prepared.copy_task_id);
+        ASSERT_NE(cancelled_task_id, prepared.copy_task_id);
         ASSERT_TRUE(mgr.UpdatePreparingTaskLocked(prepared));
     }
+    EXPECT_TRUE(mgr.IsCopyLocationFenced(kInstance, req.block_key, "dst_680", cancelled_task_id));
+    EXPECT_FALSE(mgr.IsCopyLocationFenced(kInstance, req.block_key, "dst_680", prepared.copy_task_id));
     ASSERT_TRUE(mgr.HasActiveCopyTargetLocation(kInstance, req.block_key, "dst_680"));
     ASSERT_FALSE(mgr.HasActiveCopyTargetLocation(kInstance, req.block_key, "other_dst"));
 
