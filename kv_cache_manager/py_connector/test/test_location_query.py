@@ -13,18 +13,38 @@ never write into the new slot (late answers only beat older asks, never
 newer ones).
 """
 
+import json
 import threading
+from array import array
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from kv_cache_manager.py_connector.test.vllm_stubs import (  # noqa: F401  installs stubs
     _install_stubs,
+    make_connector_scheduler,
 )
+from kv_cache_manager.py_connector.vllm import location_query_manager
 from kv_cache_manager.py_connector.vllm.location_query_manager import (
     LocationQueryManager,
+    manager_block_keys,
 )
+
+
+class FakeClock:
+    """Stands in for the module's ``time`` (only ``monotonic`` is used), so a
+    test can state the manager's latency instead of sleeping it."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
 
 
 class GatedClient:
@@ -88,6 +108,39 @@ class LocationQueryFanoutTest(unittest.TestCase):
                     return self.client.gates[idx]
             time.sleep(0.005)
         self.fail(f"gate {idx} was never created (calls={self.client.calls})")
+
+    def _await_landing(self, lqm, req_id="r1"):
+        """Wait for the answer to reach the slot *without* asking the hook:
+        an ask could supersede the very slot being watched."""
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            with lqm._lock:
+                q = lqm._queries.get(req_id)
+                if q is not None and q.locations is not None:
+                    return
+            time.sleep(0.005)
+        self.fail("the manager's answer never landed in the slot")
+
+    def _slow_answer(self, lqm, call_index, offset=0, seconds=1.1):
+        """Drive one real slow RPC, including the hook call that issues it.
+
+        The hook call also observes (and counts) the previous answer's expiry.
+        Sleeping while the RPC is genuinely in flight proves the age gate fired
+        because of manager latency, not because a test rewrote the exposure timestamp.
+        """
+        issued = time.monotonic()
+        self.assertIsNone(lqm.get_locations_for_query(self.req, offset))
+        gate = self._gate(call_index)
+        time.sleep(seconds)
+        gate.set()
+        self._await_landing(lqm)
+        latency = time.monotonic() - issued
+        self.assertGreater(latency, lqm._max_answer_age_s)
+        return latency
+
+    def _slow_manager(self, lqm, seconds):
+        """Issue the first query and let the manager sit on it in real time."""
+        return self._slow_answer(lqm, 0, seconds=seconds)
 
     # ------------------------------------------------------------------ #
     # Dedupe: same offset
@@ -202,36 +255,94 @@ class LocationQueryFanoutTest(unittest.TestCase):
         self.assertEqual(lqm.get_locations_for_query(self.req, 0), ["loc0", "loc1"])
         self.assertEqual(self.client.calls, 1)
 
-    def test_failed_query_drops_slot_for_retry(self):
-        lqm = self._manager()
+    def test_failed_queries_settle_as_a_miss_until_key_changes(self):
+        for async_mode in (False, True):
+            with self.subTest(async_mode=async_mode):
+                lqm = self._manager(async_mode)
+                with patch.object(
+                    self.client,
+                    "get_cache_location",
+                    side_effect=RuntimeError("manager down"),
+                ) as fetch:
+                    result = lqm.get_locations_for_query(self.req, 0)
+                    if async_mode:
+                        self.assertIsNone(result)
+                        self._await_landing(lqm)
+                    else:
+                        self.assertEqual(result, [])
+                    for _ in range(20):
+                        self.assertEqual(lqm.get_locations_for_query(self.req, 0), [])
+                    fetch.assert_called_once()
+                    lqm.get_locations_for_query(self.req, 1)
+                    self.assertEqual(self._await_answer(lqm, 1), [])
+                    self.assertEqual(fetch.call_count, 2)
 
-        def boom(request):
-            raise RuntimeError("manager down")
-
-        self.client.get_cache_location = boom  # ty: ignore[invalid-assignment]
-        self.assertIsNone(lqm.get_locations_for_query(self.req, 0))
-        deadline = time.time() + 10  # failure pops the slot asynchronously
-        while time.time() < deadline:
-            with lqm._lock:
-                if not lqm._queries.get("r1"):
-                    break
-            time.sleep(0.01)
-        # The next ask re-issues instead of waiting forever on a dead slot.
-        restore = GatedClient.get_cache_location
-        self.client.get_cache_location = (  # ty: ignore[invalid-assignment]
-            lambda request: restore(self.client, request)
-        )
-        self.assertIsNone(lqm.get_locations_for_query(self.req, 0))  # re-issue
-        self._gate(0).set()
-        self.assertEqual(self._await_answer(lqm, 0), ["loc0", "loc1"])
+    def test_explicit_key_queries_preserve_offset_and_fall_back_for_short_prompts(self):
+        lqm = self._manager(async_mode=False)
+        lqm._explicit_key_block_size = 2
+        with patch.object(
+            self.client, "get_cache_location", return_value={"locations": []}
+        ) as fetch:
+            self.req.prompt_token_ids = array("q", [1, 2, 3, 4, 5])
+            self.assertEqual(lqm.get_locations_for_query(self.req, 1), [])
+            request = fetch.call_args.args[0]
+            self.assertEqual(request["block_keys"], manager_block_keys([1, 2, 3, 4], 2))
+            self.assertEqual(request["block_mask"], {"offset": 1})
+            self.assertNotIn("token_ids", request)
+            self.req.prompt_token_ids = array("q", [1])
+            self.assertEqual(lqm.get_locations_for_query(self.req, 0), [])
+            request = json.loads(json.dumps(fetch.call_args.args[0]))
+            self.assertEqual(request["token_ids"], [1])
+            self.assertNotIn("block_keys", request)
 
     # ------------------------------------------------------------------ #
     # Expiry: an old answer is a miss, never a hit
     # ------------------------------------------------------------------ #
+    def test_executor_queue_before_rpc_does_not_age_a_nonexistent_pointer(self):
+        # Occupy the only HTTP worker so this query cannot start its RPC until
+        # after the clock advances. The manager creates the pointer only after
+        # that queue delay, so charging the delay would expire a brand-new hit.
+        self.executor.shutdown(wait=True)
+        self.executor = ThreadPoolExecutor(max_workers=1)
+        blocker = threading.Event()
+        blocking_future = self.executor.submit(blocker.wait)
+        clock = FakeClock()
+        try:
+            with patch.object(location_query_manager, "time", clock):
+                lqm = self._manager()
+                self.assertIsNone(lqm.get_locations_for_query(self.req, 0))
+                clock.advance(3600.0)
+                blocker.set()
+                blocking_future.result(timeout=1)
+                self._gate(0).set()
+                self._await_landing(lqm)
+                self.assertEqual(
+                    lqm.get_locations_for_query(self.req, 0), ["loc0", "loc1"]
+                )
+                self.assertEqual(self.client.calls, 1)
+        finally:
+            blocker.set()
+
+    def test_post_answer_scheduler_wait_still_ages_the_pointer(self):
+        # Excluding pre-RPC executor queueing must not exclude the other side:
+        # once the RPC has started, its round trip and every later slot wait are
+        # real location exposure and remain subject to the freshness gate.
+        clock = FakeClock()
+        with patch.object(location_query_manager, "time", clock):
+            lqm = self._manager()
+            self.assertIsNone(lqm.get_locations_for_query(self.req, 0))
+            self._gate(0).set()
+            self._await_landing(lqm)
+            clock.advance(1.1)
+            self.assertIsNone(lqm.get_locations_for_query(self.req, 0))
+            self._gate(1).set()
+            self.assertEqual(self.client.calls, 2)
+            self.assertEqual(lqm.stale_supersede_count, 1)
+
     def _expire(self, lqm, req_id="r1"):
-        """Age the request's slot far past every horizon."""
+        """Age the request's pointer exposure far past every horizon."""
         with lqm._lock:
-            lqm._queries[req_id].ask_time -= 3600.0
+            lqm._queries[req_id].exposure_start -= 3600.0
 
     def test_expired_answer_is_refetched_not_served(self):
         lqm = self._manager()
@@ -280,6 +391,176 @@ class LocationQueryFanoutTest(unittest.TestCase):
         self._gate(1).set()
         self._await_answer(lqm, 0)  # re-answered fresh
         self.assertEqual(lqm.consume_locations("r1"), (["loc0", "loc1"], 0))
+
+    # ------------------------------------------------------------------ #
+    # Expiry budget: three retries, then resume local computation.
+    # ------------------------------------------------------------------ #
+    def test_four_expired_hits_resume_local_computation(self):
+        clock = FakeClock()
+        lqm = self._manager()
+        scheduler = make_connector_scheduler()
+        scheduler._location_query_manager = lqm
+        req = MagicMock(
+            request_id="r1", prompt_token_ids=list(range(33)), num_tokens=33
+        )
+        with patch.object(location_query_manager, "time", clock):
+            for i in range(4):
+                self.assertEqual(
+                    scheduler.get_num_new_matched_tokens(req, 0), (None, False)
+                )
+                gate = self._gate(i)
+                clock.advance(1.3)
+                gate.set()
+                self._await_landing(lqm)
+            with patch.object(location_query_manager.logger, "error") as error:
+                for _ in range(3):
+                    self.assertEqual(
+                        scheduler.get_num_new_matched_tokens(req, 0), (0, False)
+                    )
+                error.assert_called_once()
+                self.assertIn(
+                    "count=4", error.call_args.args[0] % error.call_args.args[1:]
+                )
+        self.assertEqual(self.client.calls, 4)
+        self.assertEqual(lqm.stale_supersede_count, 3)
+        self.assertEqual(lqm.stale_miss_count, 1)
+        self.assertEqual(lqm._expired_streaks, {})
+        self.assertEqual(lqm.consume_locations("r1"), ([], 0))
+        self.assertFalse(scheduler._waiting_to_load_requests)
+
+    def test_slow_inline_query_never_serves_stale_locations(self):
+        clock = FakeClock()
+        lqm = self._manager(async_mode=False)
+
+        def fetch(_request):
+            clock.advance(1.3)
+            return {"locations": ["stale"]}
+
+        with (
+            patch.object(location_query_manager, "time", clock),
+            patch.object(self.client, "get_cache_location", side_effect=fetch) as rpc,
+        ):
+            self.assertEqual(lqm.get_locations_for_query(self.req, 0), [])
+            self.assertEqual(lqm.get_locations_for_query(self.req, 0), [])
+            rpc.assert_called_once()
+        self.assertEqual(lqm.stale_miss_count, 1)
+        self.assertEqual(lqm.consume_locations("r1"), ([], 0))
+
+    def test_real_slow_manager_fresh_answer_resets_expiry_streak(self):
+        lqm = self._manager()
+        with patch.object(location_query_manager.logger, "error") as error:
+            self._slow_answer(lqm, 0)
+            self._slow_answer(lqm, 1)  # first consecutive expiry
+
+            # The second expiry is re-answered immediately. Observing that
+            # fresh answer must break the streak before it reaches ERROR.
+            self.client.open = True
+            self.assertIsNone(lqm.get_locations_for_query(self.req, 0))
+            self._gate(2)
+            self._await_landing(lqm)
+            self.assertEqual(lqm.get_locations_for_query(self.req, 0), ["loc0", "loc1"])
+            self.assertEqual(lqm._expired_streaks, {})
+            self.client.open = False
+            error.assert_not_called()
+            time.sleep(1.1)  # let the fresh answer become genuinely expired
+
+            # A completely new streak needs four expiries of its own. Without
+            # the fresh reset, the second call here would already be #4.
+            for count in range(1, 4):
+                self._slow_answer(lqm, count + 2)
+                error.assert_not_called()
+            self.assertEqual(lqm.get_locations_for_query(self.req, 0), [])
+            error.assert_called_once()
+            self.assertIn("count=4", error.call_args.args[0] % error.call_args.args[1:])
+
+    def test_real_slow_manager_expiry_streaks_are_isolated_by_offset(self):
+        lqm = self._manager()
+        with patch.object(location_query_manager.logger, "error") as error:
+            self._slow_answer(lqm, 0, offset=0)
+            for count in range(1, 4):
+                self._slow_answer(lqm, count, offset=0)
+            old_key = lqm._queries["r1"].key
+            self.assertEqual(lqm._expired_streaks, {old_key: 3})
+            error.assert_not_called()
+
+            # Merely changing offset retires offset 0's counter. The first
+            # expiry at offset 8 is #1, never a continuation of the old #3.
+            self._slow_answer(lqm, 4, offset=8)
+            self.assertEqual(lqm._expired_streaks, {})
+            self._slow_answer(lqm, 5, offset=8)
+            new_key = lqm._queries["r1"].key
+            self.assertNotEqual(new_key, old_key)
+            self.assertEqual(lqm._expired_streaks, {new_key: 1})
+            error.assert_not_called()
+
+    def test_successful_consume_and_invalidate_clear_expiry_streak(self):
+        lqm = self._manager()
+        self.assertIsNone(lqm.get_locations_for_query(self.req, 0))
+        self._gate(0).set()
+        self.assertEqual(self._await_answer(lqm, 0), ["loc0", "loc1"])
+        self._expire(lqm)
+        self.assertIsNone(lqm.get_locations_for_query(self.req, 0))
+        key = lqm._queries["r1"].key
+        self.assertEqual(lqm._expired_streaks, {key: 1})
+        self._gate(1).set()
+        self._await_landing(lqm)
+        self.assertEqual(lqm.consume_locations("r1"), (["loc0", "loc1"], 0))
+        self.assertEqual(lqm._expired_streaks, {})
+
+        self.assertIsNone(lqm.get_locations_for_query(self.req, 0))
+        self._gate(2).set()
+        self.assertEqual(self._await_answer(lqm, 0), ["loc0", "loc1"])
+        self._expire(lqm)
+        self.assertIsNone(lqm.get_locations_for_query(self.req, 0))
+        key = lqm._queries["r1"].key
+        self.assertEqual(lqm._expired_streaks, {key: 1})
+        lqm.invalidate("r1")
+        self.assertEqual(lqm._expired_streaks, {})
+        self._gate(3).set()
+
+    # ------------------------------------------------------------------ #
+    # Empty answers: no pointer, hence no expiry
+    # ------------------------------------------------------------------ #
+    def test_empty_answer_served_when_manager_is_slower_than_the_horizon(self):
+        # A delayed fake RPC verifies that an empty answer is not re-queried
+        # merely because it became older than the freshness horizon.
+        self.client.answers = [[]]
+        lqm = self._manager()  # default horizon
+        self.assertEqual(lqm._max_answer_age_s, 1.0)
+        self._slow_manager(lqm, 1.3)  # delayed fake RPC
+        # [] -- not None -- is what keeps the scheduler out of deferred.
+        for _ in range(5):
+            self.assertEqual(lqm.get_locations_for_query(self.req, 0), [])
+        self.assertEqual(self.client.calls, 1, "an empty miss must not re-query")
+        self.assertEqual(lqm.stale_supersede_count, 0)
+        self.assertEqual(lqm.consume_locations("r1"), ([], 0))
+
+    def test_nonempty_answer_at_the_same_latency_is_still_refetched(self):
+        # The control for the test above: identical >1s latency, but the
+        # answer carries pointers the manager may have reclaimed and
+        # re-allocated, so the age gate must still fire.
+        lqm = self._manager()
+        self._slow_manager(lqm, 1.3)
+        self.assertIsNone(lqm.get_locations_for_query(self.req, 0))  # expired
+        self._gate(1)  # the re-query reached the client
+        self.assertEqual(self.client.calls, 2)
+        self.assertEqual(lqm.stale_supersede_count, 1)
+        self._gate(1).set()
+
+    def test_empty_answer_never_expires_however_old(self):
+        # Same exemption on a clock the test owns: hours past the horizon,
+        # no wall-clock margin involved.
+        self.client.answers = [[]]
+        lqm = self._manager()
+        clock = FakeClock()
+        with patch.object(location_query_manager, "time", clock):
+            self.assertIsNone(lqm.get_locations_for_query(self.req, 0))
+            clock.advance(3600.0)  # the manager took an hour to answer
+            self._gate(0).set()
+            self._await_landing(lqm)
+            self.assertEqual(lqm.get_locations_for_query(self.req, 0), [])
+            self.assertEqual(self.client.calls, 1)
+            self.assertEqual(lqm.stale_supersede_count, 0)
 
     # ------------------------------------------------------------------ #
     # Consume / store / invalidate

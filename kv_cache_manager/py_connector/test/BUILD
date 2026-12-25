@@ -59,10 +59,33 @@ py_test(
 )
 
 py_test(
+    name = "test_manager_client",
+    srcs = ["test_manager_client.py"],
+    deps = [
+        "//kv_cache_manager/py_connector/common:manager_client",
+        "@pip_cpu//requests",
+    ],
+)
+
+py_test(
     name = "test_scheduler_state",
     srcs = ["test_scheduler_state.py"],
     tags = ["no-remote-exec"],
-    deps = [":vllm_stubs"],
+    deps = [
+        ":vllm_stubs",
+        "//kv_cache_manager/py_connector/common",
+        "//kv_cache_manager/py_connector/vllm:vllm_connector",
+    ],
+)
+
+py_test(
+    name = "test_tp_coordinator",
+    srcs = ["test_tp_coordinator.py"],
+    tags = ["no-remote-exec"],
+    deps = [
+        "//kv_cache_manager/py_connector/common",
+        "@pip_cpu//pyzmq",
+    ],
 )
 
 py_test(

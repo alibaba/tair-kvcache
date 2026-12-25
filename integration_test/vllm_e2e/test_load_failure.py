@@ -141,11 +141,11 @@ class TestLoadFailure(unittest.TestCase):
                             "sabotage did not break any loaded block")
 
             if env.hybrid:
-                # report_failures=False path: swallowed but logged.
-                swallowed = env.scan_connector_logs(
-                    r"load failed for \d+/\d+ blocks .*hybrid")
-                self.assertTrue(swallowed,
-                                "hybrid load failure was not logged")
+                # Group-local IDs cannot identify a request in a hybrid engine.
+                reported = env.scan_connector_logs(
+                    r"load failed for \d+/\d+ blocks .*reporting request failure"
+                )
+                self.assertTrue(reported, "hybrid load failure was not reported by request")
                 return
 
             # Full-attention: vLLM was told about the invalid blocks...

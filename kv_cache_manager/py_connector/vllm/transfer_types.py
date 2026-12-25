@@ -88,13 +88,18 @@ class AttentionTransferGroup(TransferGroup):
 
 
 @dataclass(frozen=True)
-class StateTransferGroup(TransferGroup):
-    """Per-block opaque state bytes, copied verbatim (mamba/linear/gdn)."""
+class PageTransferGroup(TransferGroup):
+    """Full-prefix cache pages copied verbatim in layer order."""
 
     # Per layer, (num_blocks, page_size_bytes) uint8 views into the state
     # storage, preserving the layer offset and possibly interleaved blocks.
     block_view_tensors: List[torch.Tensor] = field(default_factory=list)
-    # Bytes per block per state layer (spec.page_size_bytes).
+
+
+@dataclass(frozen=True)
+class StateTransferGroup(PageTransferGroup):
+    """Recurrent pages, present only at materialized boundaries."""
+
     page_size_bytes: int = 0
 
 
@@ -113,7 +118,7 @@ class TransferPlan:
     uris: List[Optional[str]]
     # Attention groups: flat token slots per manager block (gather/scatter).
     token_indices: Optional[List[List[int]]] = None
-    # State groups: source/target state block id per manager block.
+    # Whole-page and state groups: physical page ID per manager block.
     block_ids: Optional[List[int]] = None
 
 

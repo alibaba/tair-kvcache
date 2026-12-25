@@ -1,7 +1,10 @@
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Optional
 
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorMetadata,
+    KVConnectorWorkerMetadata,
+)
 
 
 @dataclass
@@ -18,6 +21,7 @@ class SaveRequest:
     # manager blocks into physical slots, and the scheduler's ledger is the
     # only place it exists. The worker keeps no request mirror.
     all_block_ids: List[List[int]] = field(default_factory=list)
+    pin_id: Optional[int] = None
 
 
 @dataclass
@@ -34,6 +38,9 @@ class LoadRequest:
 @dataclass
 class FinishRequest:
     req_id: str
+    # vLLM owns release through finished_recving if the scheduler still
+    # awaited a dispatched load when this request finished.
+    receive_owns_retirement: bool = False
 
 
 @dataclass
@@ -45,8 +52,9 @@ class TairKvCacheConnectorMetadata(KVConnectorMetadata):
     to_finish_requests (get_finished). Every instruction is self-contained
     -- the worker keeps no per-request mirror of scheduler state."""
 
-    def __init__(self, epoch: int) -> None:
+    def __init__(self, epoch: int, *, no_forward: bool = False) -> None:
         self.epoch = epoch
+        self.no_forward = no_forward
         self.to_load_requests: List[LoadRequest] = []
         self.to_save_requests: List[SaveRequest] = []
         self.to_finish_requests: List[FinishRequest] = []
@@ -67,3 +75,12 @@ class TairKvCacheConnectorMetadata(KVConnectorMetadata):
             f"save={len(self.to_save_requests)}, "
             f"finish={len(self.to_finish_requests)})"
         )
+
+
+@dataclass
+class SavePinCompletions(KVConnectorWorkerMetadata):
+    pin_ids: set[int]
+
+    def aggregate(self, other: KVConnectorWorkerMetadata) -> "SavePinCompletions":
+        assert isinstance(other, SavePinCompletions)
+        return SavePinCompletions(self.pin_ids | other.pin_ids)

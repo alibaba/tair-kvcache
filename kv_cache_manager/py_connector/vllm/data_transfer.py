@@ -41,6 +41,8 @@ from kv_cache_manager.py_connector.vllm.config import TairKvCacheConnectorExtraC
 from kv_cache_manager.py_connector.vllm.transfer_types import (
     AttentionTransferGroup,
     KVCacheInfo,
+    PageTransferGroup,
+    StateTransferGroup,
     TransferGroup,
 )
 from kv_cache_manager.py_connector.kernel import batch_gather_scatter_helper
@@ -95,28 +97,35 @@ class _StagingPool:
         # Free runs as [start, start+len) block ranges, kept sorted by start.
         self._runs = [[0, max_blocks]]
 
-    def acquire(self, n: int) -> int:
-        """Block until a contiguous run of ``n`` block slots is free; return
-        its starting block index."""
-        if n <= 0:
-            raise ValueError("must acquire at least one block slot")
-        if n > self.max_blocks:
+    def _take_run(self, n: int) -> Optional[int]:
+        for i, (start, length) in enumerate(self._runs):
+            if length >= n:
+                if length == n:
+                    self._runs.pop(i)
+                else:
+                    self._runs[i] = [start + n, length - n]
+                return start
+        return None
+
+    def _validate_count(self, n: int) -> None:
+        if not 0 < n <= self.max_blocks:
             raise ValueError(
-                f"staging task of {n} blocks exceeds the pool capacity "
-                f"{self.max_blocks}; raise staging_pool_blocks or shrink "
-                f"block_per_save_task/block_per_load_task"
+                f"staging task of {n} blocks exceeds valid range 1..{self.max_blocks}"
             )
+
+    def acquire(self, n: int) -> int:
+        """Block until a contiguous run of slots is free."""
+        self._validate_count(n)
         with self._cond:
-            while True:
-                for i, (start, length) in enumerate(self._runs):
-                    if length >= n:
-                        rest = length - n
-                        if rest:
-                            self._runs[i] = [start + n, rest]
-                        else:
-                            self._runs.pop(i)
-                        return start
+            while (start := self._take_run(n)) is None:
                 self._cond.wait()
+            return start
+
+    def try_acquire(self, n: int) -> Optional[int]:
+        """Reserve a contiguous run without waiting for an outstanding I/O."""
+        self._validate_count(n)
+        with self._cond:
+            return self._take_run(n)
 
     def release(self, start: int, n: int) -> None:
         with self._cond:
@@ -262,6 +271,9 @@ class DataTransferManager:
             max_workers=32, thread_name_prefix="kvcm_io_", initializer=_init_worker
         )
 
+    def shutdown(self) -> None:
+        self._io_executor.shutdown()
+
     def submit_task(
         self, func: Callable[..., Any], *args: Any, **kwargs: Any
     ) -> Future:
@@ -285,6 +297,26 @@ class DataTransferManager:
             buf.iovs = [iov]
             buffers.append(buf)
         return buffers
+
+    @staticmethod
+    def _copy_pages(
+        group: PageTransferGroup,
+        buffer: torch.Tensor,
+        block_ids: List[int],
+        valid: List[int],
+        *,
+        load: bool,
+    ) -> None:
+        for packed_idx, block_idx in enumerate(valid):
+            offset = packed_idx * group.per_block_bytes
+            for layer in group.block_view_tensors:
+                page = layer[block_ids[block_idx]]
+                host = buffer[offset : offset + page.numel()]
+                if load:
+                    page.copy_(host, non_blocking=True)
+                else:
+                    host.copy_(page, non_blocking=True)
+                offset += page.numel()
 
     # ------------------------------------------------------------------ #
     # Save
@@ -368,7 +400,7 @@ class DataTransferManager:
 
         Attention KV is never sparse, so a missing location simply fails.
         """
-        if isinstance(group, AttentionTransferGroup):
+        if not isinstance(group, StateTransferGroup):
             failed = {i for i in range(n) if remote_uris[i] is None}
             if failed:
                 logger.warning(
@@ -427,7 +459,7 @@ class DataTransferManager:
         target with nothing published -- is a genuine failure: the request would
         run on an unwritten state.
         """
-        if isinstance(group, AttentionTransferGroup):
+        if not isinstance(group, StateTransferGroup):
             missing = sum(uri is None for uri in remote_uris)
             if missing:
                 logger.warning(
@@ -449,30 +481,15 @@ class DataTransferManager:
             )
         return skipped
 
-    def _save_valid_blocks(
+    def _stage_save(
         self,
         group: TransferGroup,
-        remote_uris: List[Optional[str]],
+        cpu_buffer: torch.Tensor,
         block_token_indices: Optional[List[List[int]]],
         block_ids: Optional[List[int]],
-        ready_event: Any,
         valid: List[int],
-        ok_mask: List[Optional[bool]],
     ) -> None:
-        uris = [remote_uris[i] for i in valid]
-        assert all(uri is not None for uri in uris), (
-            f"group {group.spec_name}: save batch contains a block without a "
-            f"location; _save_dispositions must have failed it"
-        )
-        # Wait for the engine's forward pass *before* taking a pool slot:
-        # the slot is needed only for the gather + SDK transfer, so holding
-        # it while the model still runs only extends the pool occupancy and
-        # queues concurrent loads behind a save that is not even staging.
-        ready_event.wait()
-        pool = self._pools[group.spec_name]
-        start = pool.acquire(len(valid))
         try:
-            cpu_buffer = pool.cpu_view(start, len(valid))
             with self._device_mod.stream(self._save_stream):
                 # Gather straight into the pinned host slot: the kernel
                 # (attention) and copy_ (state) write host pinned memory
@@ -496,44 +513,136 @@ class DataTransferManager:
                         local_block_size=group.kernel_block_size,
                     )
                 else:
-                    # State tasks always carry block ids and state views
-                    # (see _iter_task_chunks).
-                    for out_i, i in enumerate(valid):
-                        for layer_idx in range(group.layer_num):
-                            dst = (
-                                out_i * group.layer_num + layer_idx
-                            ) * group.page_size_bytes  # ty: ignore[unresolved-attribute]
-                            cpu_buffer[dst : dst + group.page_size_bytes].copy_(  # ty: ignore[unresolved-attribute]
-                                group.block_view_tensors[layer_idx][  # ty: ignore[unresolved-attribute]
-                                    block_ids[i]  # ty: ignore[not-subscriptable]
-                                ],
-                                non_blocking=True,
-                            )
+                    assert (
+                        isinstance(group, PageTransferGroup) and block_ids is not None
+                    )
+                    self._copy_pages(group, cpu_buffer, block_ids, valid, load=False)
                 done = self._device_mod.Event()
                 done.record(self._save_stream)
             done.synchronize()
-
-            buffers = self._make_block_buffers(
-                cpu_buffer.data_ptr(), group.per_block_bytes, len(valid)
-            )
-            result = self._transfer_client.SaveKvCaches(uris, buffers)
-            ok = result[0] == kvcm_py_client.ClientErrorCode.ER_OK
-            if not ok:
-                logger.warning(
-                    "save task failed group=%s uris=%d result=%s",
-                    group.spec_name,
-                    len(uris),
-                    result,
-                )
-            for i in valid:
-                ok_mask[i] = ok
         except BaseException:
-            # Drain the stream before the slots go back: a failed task may
-            # have left kernel/copy work enqueued against the staging views.
             self._save_stream.synchronize()
             raise
+
+    def _write_staged_blocks(
+        self,
+        group: TransferGroup,
+        cpu_buffer: torch.Tensor,
+        remote_uris: List[Optional[str]],
+        valid: List[int],
+        ok_mask: List[Optional[bool]],
+    ) -> None:
+        uris = [remote_uris[i] for i in valid]
+        assert all(uri is not None for uri in uris)
+        buffers = self._make_block_buffers(
+            cpu_buffer.data_ptr(), group.per_block_bytes, len(valid)
+        )
+        result = self._transfer_client.SaveKvCaches(uris, buffers)
+        ok = result[0] == kvcm_py_client.ClientErrorCode.ER_OK
+        if not ok:
+            logger.warning(
+                "save task failed group=%s uris=%d result=%s",
+                group.spec_name,
+                len(uris),
+                result,
+            )
+        for i in valid:
+            ok_mask[i] = ok
+
+    def _save_valid_blocks(
+        self,
+        group: TransferGroup,
+        remote_uris: List[Optional[str]],
+        block_token_indices: Optional[List[List[int]]],
+        block_ids: Optional[List[int]],
+        ready_event: Any,
+        valid: List[int],
+        ok_mask: List[Optional[bool]],
+    ) -> None:
+        ready_event.wait(self._save_stream)
+        pool = self._pools[group.spec_name]
+        start = pool.acquire(len(valid))
+        try:
+            cpu_buffer = pool.cpu_view(start, len(valid))
+            self._stage_save(group, cpu_buffer, block_token_indices, block_ids, valid)
+            self._write_staged_blocks(group, cpu_buffer, remote_uris, valid, ok_mask)
         finally:
             pool.release(start, len(valid))
+
+    def stage_page_save(
+        self,
+        multi_result: MultiResult,
+        task_idx: int,
+        group: TransferGroup,
+        remote_uris: List[Optional[str]],
+        block_token_indices: Optional[List[List[int]]],
+        block_ids: Optional[List[int]],
+        ready_event: Any,
+    ) -> None:
+        """Read sources this step, then queue only host-buffer persistence."""
+        n = len(remote_uris)
+        pool = self._pools[group.spec_name]
+        start = None
+        valid: List[int] = []
+        ok_mask: List[Optional[bool]] = [False] * n
+        try:
+            skipped, failed = self._save_dispositions(group, remote_uris, block_ids, n)
+            valid = [i for i in range(n) if i not in skipped and i not in failed]
+            ok_mask = [None if i in skipped else False for i in range(n)]
+            if valid:
+                start = pool.try_acquire(len(valid))
+                if start is None:
+                    logger.debug(
+                        "skip whole-page save for %s: no staging slots", group.spec_name
+                    )
+                else:
+                    ready_event.wait(self._save_stream)
+                    cpu_buffer = pool.cpu_view(start, len(valid))
+                    self._stage_save(
+                        group, cpu_buffer, block_token_indices, block_ids, valid
+                    )
+                    self.submit_task(
+                        self._persist_page_save,
+                        multi_result,
+                        task_idx,
+                        group,
+                        remote_uris,
+                        valid,
+                        ok_mask,
+                        pool,
+                        start,
+                        cpu_buffer,
+                    )
+                    return
+        except Exception:
+            logger.exception("could not stage whole-page save for %s", group.spec_name)
+            ok_mask = [False] * n
+            if start is not None:
+                pool.release(start, len(valid))
+        multi_result.submit_result(task_idx, ok_mask)
+
+    def _persist_page_save(
+        self,
+        multi_result: MultiResult,
+        task_idx: int,
+        group: TransferGroup,
+        remote_uris: List[Optional[str]],
+        valid: List[int],
+        ok_mask: List[Optional[bool]],
+        pool: _StagingPool,
+        start: int,
+        cpu_buffer: torch.Tensor,
+    ) -> None:
+        try:
+            self._write_staged_blocks(group, cpu_buffer, remote_uris, valid, ok_mask)
+        except Exception:
+            logger.exception(
+                "could not persist whole-page save for %s", group.spec_name
+            )
+            ok_mask = [False] * len(remote_uris)
+        finally:
+            pool.release(start, len(valid))
+        multi_result.submit_result(task_idx, ok_mask)
 
     def create_save_done_callback(
         self,
@@ -670,19 +779,11 @@ class DataTransferManager:
                             local_block_size=group.kernel_block_size,
                         )
                     else:
-                        # State tasks always carry block ids and state views
-                        # (see _iter_task_chunks).
-                        for out_i, i in enumerate(valid):
-                            for layer_idx in range(group.layer_num):
-                                src = (
-                                    out_i * group.layer_num + layer_idx
-                                ) * group.page_size_bytes  # ty: ignore[unresolved-attribute]
-                                group.block_view_tensors[layer_idx][  # ty: ignore[unresolved-attribute]
-                                    block_ids[i]  # ty: ignore[not-subscriptable]
-                                ].copy_(
-                                    cpu_buffer[src : src + group.page_size_bytes],  # ty: ignore[unresolved-attribute]
-                                    non_blocking=True,
-                                )
+                        assert (
+                            isinstance(group, PageTransferGroup)
+                            and block_ids is not None
+                        )
+                        self._copy_pages(group, cpu_buffer, block_ids, valid, load=True)
                     done = self._device_mod.Event()
                     done.record(self._load_stream)
                 done.synchronize()
@@ -709,6 +810,8 @@ class DataTransferManager:
         block_ids: List[int],
         num_blocks: int,
         report_failures: bool = True,
+        *,
+        report_request_failure: bool = False,
     ) -> Callable[[List[Optional[bool]]], None]:
         """A manager block is loaded only if every group that had data for it
         succeeded.
@@ -717,15 +820,10 @@ class DataTransferManager:
         (mamba "align" interior blocks, see load_task) and are skipped, exactly
         as in the save callback.
 
-        block_ids is the block table used to report vLLM-visible invalid block
-        ids. vLLM's invalid-block recovery unpacks a single-group block table
-        (https://github.com/vllm-project/vllm/blob/releases/v0.26.0/vllm/v1/core/sched/scheduler.py#L2693,
-        "TODO (davidb): add support for hybrid memory allocator"); for a
-        multi-group (hybrid) model the unpack raises ValueError and crashes
-        the scheduler, so hybrid connectors pass report_failures=False: the
-        failure is logged, vLLM keeps the partially loaded KV, and the request
-        may produce corrupt output -- the contained alternative to an
-        engine-wide crash. See start_load_kv for the full trade-off."""
+        Single-group engines use invalid block ids to recover a valid prefix.
+        Multi-group engines with request-level recovery do not accept block ids:
+        a failed request must discard the entire external prefix.
+        """
 
         def cb(flat: List[Optional[bool]]) -> None:
             merged = [None] * num_blocks
@@ -745,11 +843,13 @@ class DataTransferManager:
                 ]
             elif not all(merged):
                 logger.warning(
-                    "load failed for %d/%d blocks of req %s (hybrid: "
-                    "not reporting invalid block ids)",
+                    "load failed for %d/%d blocks of req %s (%s)",
                     merged.count(False),
                     num_blocks,
                     req_id,
+                    "reporting request failure"
+                    if report_request_failure
+                    else "hybrid: not reporting invalid block ids",
                 )
             msg = CoordinateMessage(
                 time.time(),
@@ -758,6 +858,7 @@ class DataTransferManager:
                     tp_rank=tp_rank,
                     epoch=epoch,
                     failed_block_idxs=failed,
+                    load_failed=report_request_failure and not all(merged),
                 ),
             )
             self._coordinator_client.send(CoordinateMsgSerializer.dumps(msg))

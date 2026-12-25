@@ -3,12 +3,10 @@
 Owns the transfer client and the paged-cache views (TransferGroups). Every
 instruction arriving through the metadata is self-contained (LoadRequest /
 SaveRequest carry their own block tables), so the worker keeps no mirrored
-request state -- tp0's per-request save-session ledger is the only
-request-level bookkeeping. Per-step metadata is passed in explicitly by the
+request block tables. Rank 0 tracks load epochs and pending save sessions. Per-step metadata is passed in explicitly by the
 shell.
 """
 
-import copy
 import json
 import typing
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -18,6 +16,7 @@ from kv_cache_manager.client.pybind import kvcm_py_client  # ty: ignore[unresolv
 
 import torch
 from vllm.distributed import get_tensor_model_parallel_rank
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 
 from kv_cache_manager.py_connector.common.logger import logger
 from kv_cache_manager.py_connector.common.manager_client import KvCacheManagerClient
@@ -32,10 +31,14 @@ from kv_cache_manager.py_connector.vllm.data_transfer import (
     DataTransferManager,
     _get_device_module,
 )
-from kv_cache_manager.py_connector.vllm.metadata import TairKvCacheConnectorMetadata
+from kv_cache_manager.py_connector.vllm.metadata import (
+    SavePinCompletions,
+    TairKvCacheConnectorMetadata,
+)
 from kv_cache_manager.py_connector.vllm.transfer_types import (
     AttentionTransferGroup,
     KVCacheInfo,
+    PageTransferGroup,
     StateTransferGroup,
     TransferGroup,
     TransferPlan,
@@ -43,8 +46,10 @@ from kv_cache_manager.py_connector.vllm.transfer_types import (
 from kv_cache_manager.py_connector.vllm.vllm_common import (
     AttentionGroupMeta,
     GroupMeta,
+    PageGroupMeta,
     StateGroupMeta,
     attn_kv_views,
+    attention_page_view,
     spec_name,
     state_kv_view,
 )
@@ -60,6 +65,8 @@ if typing.TYPE_CHECKING:
 class ConnectorWorker:
     """State and hooks for the worker-role connector instance (one per TP rank)."""
 
+    _whole_page_mode = False
+
     def __init__(
         self,
         extra_config: TairKvCacheConnectorExtraConfig,
@@ -73,6 +80,9 @@ class ConnectorWorker:
     ) -> None:
         self._extra_config = extra_config
         self._group_metas = group_metas
+        self._whole_page_mode = any(
+            isinstance(meta, PageGroupMeta) for meta in group_metas
+        )
         self._num_groups = len(group_metas)
         self._manager_block_size = manager_block_size
         self._tp_size = tp_size
@@ -80,14 +90,23 @@ class ConnectorWorker:
         self._coordinator_client = coordinator_client
 
         # Per-request in-flight save sessions (write_session granularity).
-        # tp0 only; this is the worker's whole request-level state -- there is
-        # no mirrored request table (every instruction is self-contained).
+        # Rank 0 accounts for sessions across all peers. Instructions carry
+        # their own block tables, independently of completion bookkeeping.
         self._pending_saves: dict = {}
-        self._finish_pending: set = set()
+        self._finish_pending: Dict[str, bool] = {}
+        # Rank 0 alone reports to vLLM. Keep failures and retirement behind the
+        # barrier for the exact generation whose device writes were submitted.
+        self._active_load_epochs: Dict[str, int] = {}
+        self._aborted_loads: set[str] = set()
+        self._load_errors: set[int] = set()
+        self._failed_receives: set[str] = set()
+        self._save_pin_ids: Dict[str, int] = {}
+        self._finished_save_pins: set[int] = set()
         # Epoch of the last metadata whose saves were submitted. vLLM skips
         # wait_for_save on steps with no scheduled tokens
         # (kv_connector_no_forward), so get_finished submits them instead.
         self._saves_submitted_epoch: Optional[int] = None
+        self._saves_accounted_epoch: Optional[int] = None
 
         self._tp_rank = get_tensor_model_parallel_rank()
         # torch device module (torch.cuda / torch.musa / ...), set in
@@ -96,11 +115,16 @@ class ConnectorWorker:
         port = extra_config.coordinator_base_port
         if self._tp_rank == 0:
             self._coordinator_server = TpCoordinatorServer(
-                host_ip, port, tp_size, self.on_save_finished
+                host_ip,
+                port,
+                tp_size,
+                self.on_save_finished,
             )
 
         self._self_spec_names = {
-            meta.group_idx: spec_name(self._tp_rank, meta.group_idx)
+            meta.group_idx: spec_name(
+                self._tp_rank, meta.group_idx, whole_page=self._whole_page_mode
+            )
             for meta in self._group_metas
         }
         max_group_bytes = max(m.per_block_bytes for m in self._group_metas)
@@ -190,14 +214,12 @@ class ConnectorWorker:
 
         groups: List[TransferGroup] = []
         for meta in self._group_metas:
-            if isinstance(meta, AttentionGroupMeta):
+            if isinstance(meta, PageGroupMeta):
+                groups.append(self._build_page_group(meta, kv_caches))
+            elif isinstance(meta, AttentionGroupMeta):
                 groups.append(self._build_attention_group(meta, kv_caches))
-            else:
-                # parse_groups only produces attention/state GroupMetas;
-                # ty cannot infer that the complement is StateGroupMeta.
-                groups.append(
-                    self._build_state_group(meta, kv_caches)  # ty: ignore[invalid-argument-type]
-                )
+            elif isinstance(meta, StateGroupMeta):
+                groups.append(self._build_state_group(meta, kv_caches))
 
         self._kvcache_info = KVCacheInfo(
             tp_rank=self._tp_rank,
@@ -220,6 +242,28 @@ class ConnectorWorker:
                 (g.spec_name, type(g).__name__, g.layer_num, g.per_block_bytes)
                 for g in groups
             ],
+        )
+
+    def _build_page_group(
+        self, meta: PageGroupMeta, kv_caches: Dict[str, Any]
+    ) -> PageTransferGroup:
+        kernel_sizes = getattr(kv_caches, "kernel_block_sizes", None)
+        if kernel_sizes is not None and kernel_sizes[meta.group_idx] != meta.block_size:
+            raise NotImplementedError(
+                f"group {meta.group_idx}: split kernel pages are unsupported"
+            )
+        views = [
+            attention_page_view(kv_caches[name], size)
+            for name, size in zip(meta.layer_names, meta.layer_page_bytes, strict=True)
+        ]
+        return PageTransferGroup(
+            meta.group_idx,
+            self._self_spec_names[meta.group_idx],
+            meta.layer_names,
+            meta.block_size,
+            meta.per_block_bytes,
+            len(views),
+            views,
         )
 
     def _build_attention_group(
@@ -343,27 +387,18 @@ class ConnectorWorker:
         manager_block_idxes: Sequence[int],
         block_table: List[int],
     ) -> List[int]:
-        """Map manager blocks to block ids of a state (mamba) group.
-
-        State is stored once per group block and covers the whole prefix up to
-        that block, so the manager block's last token selects the block.
-
-        KNOWN LIMITATION (mamba_cache_mode="none"): without prefix caching
-        vLLM keeps only one resident state block per request, so every manager
-        block resolves to that same block id here. Saves then publish the
-        *current* state bytes under every manager block's key (mislabeled as
-        earlier prefixes) and loads overwrite one block repeatedly (last write
-        wins). Hybrid serving is only supported with prefix caching enabled
-        (mamba_cache_mode="align"), where the table is position-indexed."""
+        """Select the state slot ending exactly at each manager block's boundary."""
         mbs = self._manager_block_size
         gbs = group.block_size
         out = []
         for mb in manager_block_idxes:
-            logical = ((mb + 1) * mbs - 1) // gbs
-            assert logical < len(block_table), (
-                f"group block {logical} out of range (len={len(block_table)})"
+            boundary = (mb + 1) * mbs
+            slot = boundary // gbs - 1
+            out.append(
+                block_table[slot]
+                if boundary % gbs == 0 and 0 <= slot < len(block_table)
+                else 0
             )
-            out.append(block_table[logical])
         return out
 
     # ------------------------------------------------------------------ #
@@ -401,6 +436,8 @@ class ConnectorWorker:
         locations: List[Dict[str, Any]],
         manager_block_idxes: Sequence[int],
         block_ids_per_group: List[List[int]],
+        *,
+        require_state_tip: bool = False,
     ) -> Optional[List[TransferPlan]]:
         """Build the per-group TransferPlans for a set of manager blocks.
 
@@ -409,8 +446,7 @@ class ConnectorWorker:
         (hybrid per-block spec coverage, see ``build_spec_groups``). Deciding
         what a hole means is the transfer task's job: for attention groups a
         hole is a failure, for state groups it must agree with the block
-        table (a null state block). Returns None only if the manager returned
-        the wrong number of locations altogether.
+        table (a null state block). Return None for an invalid transfer plan.
         """
         num_blocks = len(manager_block_idxes)
         if len(locations) != num_blocks:
@@ -422,10 +458,20 @@ class ConnectorWorker:
         # per-group extraction below then reads by name instead of rescanning
         # every location's spec list for every group.
         per_block_uri_maps = [
-            {s["name"]: s["uri"] for s in location.get("location_specs", [])}
+            {
+                spec.get("name"): spec.get("uri") or None
+                for spec in location.get("location_specs", [])
+            }
             for location in locations
         ]
-        self._check_block_table_covers(block_ids_per_group)
+        if self._whole_page_mode:
+            if not manager_block_idxes or any(
+                group.group_idx >= len(block_ids_per_group)
+                for group in self._kvcache_info.groups
+            ):
+                return None
+        else:
+            self._check_block_table_covers(block_ids_per_group)
         plans = []
         for group in self._kvcache_info.groups:
             uris = [m.get(group.spec_name) for m in per_block_uri_maps]
@@ -441,20 +487,27 @@ class ConnectorWorker:
                         ),
                     )
                 )
-            else:
-                # KVCacheInfo groups are only attention or state groups;
-                # ty cannot infer that the complement is StateTransferGroup.
-                plans.append(
-                    TransferPlan(
-                        group=group,
-                        uris=uris,
-                        block_ids=self._state_block_ids(
-                            group,  # ty: ignore[invalid-argument-type]
-                            manager_block_idxes,
-                            block_table,
-                        ),
+            elif isinstance(group, StateTransferGroup):
+                pages = self._state_block_ids(group, manager_block_idxes, block_table)
+                if require_state_tip and (not pages or pages[-1] <= 0 or not uris[-1]):
+                    logger.warning(
+                        "group %s: missing recurrent load endpoint", group.spec_name
                     )
-                )
+                    return None
+                plans.append(TransferPlan(group=group, uris=uris, block_ids=pages))
+            elif isinstance(group, PageTransferGroup):
+                if any(not 0 <= idx < len(block_table) for idx in manager_block_idxes):
+                    logger.warning(
+                        "group %s: incomplete full-prefix block table", group.spec_name
+                    )
+                    return None
+                pages = [block_table[idx] for idx in manager_block_idxes]
+                if any(page <= 0 for page in pages) or not all(uris):
+                    logger.warning(
+                        "group %s: missing full-prefix page or URI", group.spec_name
+                    )
+                    return None
+                plans.append(TransferPlan(group=group, uris=uris, block_ids=pages))
         return plans
 
     def _check_block_table_covers(self, block_ids_per_group: List[List[int]]) -> None:
@@ -480,69 +533,53 @@ class ConnectorWorker:
         **kwargs: Any,
     ) -> None:
         for load_req in meta.to_load_requests:
-            if not load_req.need_load_locations:
+            if not self._whole_page_mode and not load_req.need_load_locations:
                 continue
+            if self._tp_rank == 0:
+                self._active_load_epochs[load_req.req_id] = meta.epoch
             num_blocks = len(load_req.manager_block_idxes)
             plans = self._plan_group_transfers(
                 load_req.need_load_locations,
                 load_req.manager_block_idxes,
                 load_req.all_block_ids,
+                require_state_tip=self._whole_page_mode,
             )
 
-            # Report failures against the block table vLLM can act on: map each
-            # manager block to the logical block holding its first token. vLLM
-            # truncates computed tokens at the first invalid block, so this is
-            # sufficient for recovery.
-            #
-            # UPSTREAM LIMITATION: vLLM's invalid-block recovery
-            # (Scheduler._update_requests_with_invalid_blocks, vllm/v1/core/
-            # sched/scheduler.py) unpacks a single-group block table --
-            # "(req_block_ids,) = ...get_block_ids(req_id)" under
-            # "TODO (davidb): add support for hybrid memory allocator" -- so
-            # for multi-group models (hybrid attn+mamba, or any model whose
-            # vLLM block table has more than one entry -- skipped EAGLE/MTP
-            # drafter groups still count) a failed load CANNOT be reported
-            # and is only logged; vLLM then decodes from whatever bytes the
-            # partial load left in the paged cache, which can produce corrupt
-            # output. Gate on the block-table shape (all_block_ids is the
-            # snapshot of kv_cache_manager.get_block_ids -- the very table
-            # the recovery path unpacks), not on is_hybrid: a multi-group
-            # attention-only model is not hybrid yet still breaks the unpack.
-            # Remove the gating once upstream supports multi-group
-            # invalid-block recovery.
+            # Block IDs are usable for a single attention table. With multiple
+            # groups, the nightly reports a failed request instead of IDs that
+            # may alias between tables.
             report_ids = []
-            report_failures = len(load_req.all_block_ids) == 1
-            if report_failures:
-                # With exactly one vLLM block table the transferred group is
-                # group 0, and it must be an attention group: a lone state
-                # group would feed state block ids into upstream's
-                # token-granular recovery math (it divides by block_size).
-                # Both hold for every supported single-group model today;
-                # assert so a future unsupported shape fails loudly instead
-                # of reporting nonsense.
-                only = self._group_metas[0]
-                assert isinstance(only, AttentionGroupMeta), (
-                    f"single vLLM block table but the transferred group is "
-                    f"{type(only).__name__}, not attention; cannot report "
-                    f"invalid blocks"
-                )
-                assert only.group_idx == 0, (
-                    f"single vLLM block table but the transferred group is "
-                    f"group {only.group_idx}; group-index alignment broken"
-                )
+            attention = next(
+                (
+                    group
+                    for group in self._group_metas
+                    if isinstance(group, AttentionGroupMeta)
+                ),
+                None,
+            )
+            report_failures = (
+                not self._whole_page_mode
+                and len(load_req.all_block_ids) == 1
+                and attention is not None
+                and attention.group_idx == 0
+            )
+            if report_failures and attention is not None:
                 table = load_req.all_block_ids[0]
-                gbs = only.block_size
                 report_ids = [
-                    table[(mb * self._manager_block_size) // gbs]
+                    table[(mb * self._manager_block_size) // attention.block_size]
                     for mb in load_req.manager_block_idxes
                 ]
             done_cb = self._data_transfer.create_load_done_callback(
                 load_req.req_id,
                 self._tp_rank,
                 meta.epoch,
-                copy.copy(report_ids),
+                report_ids,
                 num_blocks,
                 report_failures=report_failures,
+                report_request_failure=(
+                    not report_failures
+                    and hasattr(KVConnectorBase_V1, "get_transfer_results")
+                ),
             )
 
             if plans is None:
@@ -572,7 +609,19 @@ class ConnectorWorker:
     ) -> None:
         pass
 
+    def _account_saves(self, meta: TairKvCacheConnectorMetadata) -> None:
+        if self._tp_rank != 0 or self._saves_accounted_epoch == meta.epoch:
+            return
+        self._saves_accounted_epoch = meta.epoch
+        for save_req in meta.to_save_requests:
+            if save_req.pin_id is not None:
+                self._save_pin_ids[save_req.write_session_id] = save_req.pin_id
+            self._pending_saves[save_req.req_id] = (
+                self._pending_saves.get(save_req.req_id, 0) + 1
+            )
+
     def wait_for_save(self, meta: TairKvCacheConnectorMetadata) -> None:
+        self._account_saves(meta)
         if not meta.to_save_requests or self._saves_submitted_epoch == meta.epoch:
             return
         self._saves_submitted_epoch = meta.epoch
@@ -601,19 +650,18 @@ class ConnectorWorker:
             )
             multi_result = MultiResult(len(chunks), done_cb)
             for task_idx, chunk in enumerate(chunks):
-                self._data_transfer.submit_task(
-                    self._data_transfer.save_task,
-                    multi_result,
-                    task_idx,
-                    *chunk,
-                    ready_event,
-                )
-            if self._tp_rank == 0:
-                # One session in flight; the coordinator's completion event
-                # for this req decrements it (see get_finished).
-                self._pending_saves[save_req.req_id] = (
-                    self._pending_saves.get(save_req.req_id, 0) + 1
-                )
+                if self._whole_page_mode:
+                    self._data_transfer.stage_page_save(
+                        multi_result, task_idx, *chunk, ready_event
+                    )
+                else:
+                    self._data_transfer.submit_task(
+                        self._data_transfer.save_task,
+                        multi_result,
+                        task_idx,
+                        *chunk,
+                        ready_event,
+                    )
 
     def on_save_finished(
         self, write_session_id: str, save_context: SaveContext
@@ -645,8 +693,20 @@ class ConnectorWorker:
                 "finish_write_cache failed, session: %s, error: %s", write_session_id, e
             )
 
+    def shutdown(self) -> None:
+        data_transfer = getattr(self, "_data_transfer", None)
+        if data_transfer is not None:
+            data_transfer.shutdown()
+        if self._tp_rank == 0:
+            self._coordinator_server.close()
+        self._coordinator_client.close()
+
     def get_finished(
-        self, finished_req_ids: set, meta: TairKvCacheConnectorMetadata
+        self,
+        finished_req_ids: set,
+        meta: TairKvCacheConnectorMetadata,
+        *,
+        submit_saves: bool = True,
     ) -> Tuple[Optional[set], Optional[set]]:
         """Report request completion to vLLM.
 
@@ -655,45 +715,84 @@ class ConnectorWorker:
         finish_write_cache). The scheduler's FinishRequest -- sent when its
         own ledger says the request is settled -- either reports immediately
         or defers until the last session lands."""
-        # A step with no scheduled tokens runs kv_connector_no_forward, which
-        # calls get_finished but not wait_for_save. A save session handed over
-        # on such a step -- typically the last one of a request that finished
-        # in its prefill step while the engine is otherwise idle -- would never
-        # be submitted nor committed. Submitting it here also counts it in
-        # _pending_saves, so the request's FinishRequest (a later step) waits
-        # for it and the blocks stay allocated until the save lands.
-        self.wait_for_save(meta)
+        # A no-forward step can carry a save from a previous step but skip
+        # wait_for_save. Only a real forward may defer staging until draft ends.
+        self._account_saves(meta)
+        if submit_saves or meta.no_forward:
+            self.wait_for_save(meta)
+        # Every rank submits transfers above. Only rank 0 tracks requests
+        # and reports completion after collecting all rank events.
         if self._tp_rank != 0:
-            for finish_req in meta.to_finish_requests:
-                self._pending_saves.pop(finish_req.req_id, None)
-                self._finish_pending.discard(finish_req.req_id)
             return None, None
-
-        finished_saving = []
-        finished_saving_tasks, finished_loading_tasks = (
-            self._coordinator_server.get_finished_tasks()
+        finish_ids = {finish_req.req_id for finish_req in meta.to_finish_requests}
+        self._finish_pending.update(
+            (finish_req.req_id, finish_req.receive_owns_retirement)
+            for finish_req in meta.to_finish_requests
         )
-        for req_id in finished_saving_tasks:
+
+        self._aborted_loads.update(
+            (finished_req_ids | finish_ids) & self._active_load_epochs.keys()
+        )
+        self._load_errors.clear()
+        self._failed_receives.clear()
+        finished_loading = set()
+        finished_saving_tasks, completed_loads = (
+            self._coordinator_server.drain_finished_tasks()
+        )
+        for completion in completed_loads:
+            req_id = completion.load_id.request_id
+            if self._active_load_epochs.get(req_id) != completion.load_id.epoch:
+                continue
+            del self._active_load_epochs[req_id]
+            if req_id not in self._aborted_loads:
+                finished_loading.add(req_id)
+                self._load_errors.update(completion.failed_block_idxs)
+                if completion.load_failed:
+                    self._failed_receives.add(req_id)
+
+        for save_id in finished_saving_tasks:
+            pin_id = self._save_pin_ids.pop(save_id.write_session_id, None)
+            if pin_id is not None:
+                self._finished_save_pins.add(pin_id)
+            req_id = save_id.request_id
             remaining = self._pending_saves.get(req_id, 0) - 1
             if remaining > 0:
                 self._pending_saves[req_id] = remaining
                 continue
             self._pending_saves.pop(req_id, None)
-            if req_id in self._finish_pending:
-                self._finish_pending.discard(req_id)
-                finished_saving.append(req_id)
 
-        for finish_req in meta.to_finish_requests:
-            if finish_req.req_id not in self._pending_saves:
-                finished_saving.append(finish_req.req_id)
-            else:
-                self._finish_pending.add(finish_req.req_id)
-        return set(finished_saving), set(finished_loading_tasks)
+        retired = (
+            self._finish_pending.keys()
+            - self._pending_saves.keys()
+            - self._active_load_epochs.keys()
+        )
+        # An aborted load has a single owner for engine retirement even when
+        # the receive was already emitted and the scheduler has yet to see it.
+        receive_owned = {
+            req_id for req_id in retired if self._finish_pending.pop(req_id)
+        }
+        # An engine abort can arrive without a FinishRequest. It still owns
+        # one receive completion after the load and any saves have settled.
+        aborted = (
+            self._aborted_loads
+            - self._active_load_epochs.keys()
+            - self._pending_saves.keys()
+        )
+        self._aborted_loads.difference_update(aborted)
+        return retired - receive_owned - aborted, finished_loading | aborted
 
-    def get_block_ids_with_load_errors(self) -> set:
-        if self._tp_rank != 0:
-            return set()
-        failed = self._coordinator_server.get_failed_loading_block_idxs()
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        failed, self._load_errors = self._load_errors, set()
         if failed:
             logger.warning("block_ids_with_load_errors: %s", failed)
         return failed
+
+    def get_failed_receives(self) -> set[str]:
+        failed, self._failed_receives = self._failed_receives, set()
+        return failed
+
+    def build_connector_worker_meta(self) -> Optional[SavePinCompletions]:
+        if not self._finished_save_pins:
+            return None
+        completed, self._finished_save_pins = self._finished_save_pins, set()
+        return SavePinCompletions(completed)
