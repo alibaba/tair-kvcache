@@ -493,6 +493,95 @@ TEST_F(BackendGcDeleteTest, DemotionDrainsInFlightDeferredPrune) {
     EXPECT_EQ((std::vector<std::string>{"nfs://files/1"}), DeletedUris(*backend));
 }
 
+TEST_F(BackendGcDeleteTest, CachedTrimRequiresMatchingUnaliasedAndConfirmedPrimaryRows) {
+    struct TrimPrimary : MetaLocalBackend {
+        std::vector<ErrorCode> Upsert(RequestContext *ctx,
+                                      const KeyTypeVec &keys,
+                                      const CacheLocationMapVector &locations,
+                                      const PropertyMapVector &properties) noexcept override {
+            if (drop_upsert) {
+                return std::vector<ErrorCode>(keys.size(), EC_OK);
+            }
+            return MetaLocalBackend::Upsert(ctx, keys, locations, properties);
+        }
+        bool drop_upsert = false;
+    };
+    const auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
+    auto primary = std::make_unique<TrimPrimary>();
+    auto *persistent = primary.get();
+    auto hot = std::make_unique<MetaLocalBackend>();
+    ASSERT_EQ(EC_OK, primary->Init(kTestInstanceName, config));
+    ASSERT_EQ(EC_OK, primary->Open());
+    ASSERT_EQ(EC_OK, hot->Init(kTestInstanceName, config));
+    ASSERT_EQ(EC_OK, hot->Open());
+    auto &manager = *indexer->backend_manager_;
+    manager.persistent_backend_->Close();
+    manager.persistent_backend_ = std::move(primary);
+    manager.cache_backend_ = std::move(hot);
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+
+    const auto storage_type = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    auto backend = AddBackend("files", storage_type);
+    const auto rows = [storage_type](const std::string &source_uri,
+                                     const std::string &target_uri,
+                                     CacheLocationStatus target_status) {
+        return CacheLocationMap{
+            {"source",
+             std::make_shared<CacheLocation>(
+                 "source", CLS_SERVING, storage_type, 1, std::vector<LocationSpec>{{"tp0", source_uri}})},
+            {"target",
+             std::make_shared<CacheLocation>(
+                 "target", target_status, storage_type, 1, std::vector<LocationSpec>{{"tp0", target_uri}})}};
+    };
+    const std::string old_uri = "nfs://files/old?size=4";
+    const std::string new_uri = "nfs://files/new?size=4";
+    const auto before = rows(old_uri, new_uri, CLS_WRITING);
+    const auto after = rows(new_uri, old_uri, CLS_DELETING);
+    const auto aliased = rows(new_uri, new_uri, CLS_WRITING);
+    struct Scenario {
+        const char *name;
+        const CacheLocationMap &hot_rows;
+        const CacheLocationMap &primary_rows;
+        bool drop_upsert;
+        bool should_delete;
+    };
+    const std::vector<Scenario> scenarios{{"hot ahead", after, before, false, false},
+                                          {"hot behind", before, after, false, false},
+                                          {"primary alias", aliased, aliased, false, false},
+                                          {"lost status write", before, before, true, false},
+                                          {"verified target", before, before, false, true}};
+    int64_t key = 40;
+    for (const auto &scenario : scenarios) {
+        SCOPED_TRACE(scenario.name);
+        ++key;
+        persistent->drop_upsert = scenario.drop_upsert;
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, persistent->Put(&context, {key}, {scenario.primary_rows}, {{}}));
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+                  manager.cache_backend_->Put(&context, {key}, {scenario.hot_rows}, {{}}));
+        const auto &target = scenario.hot_rows.at("target");
+        CacheLocationDelRequest request{kTestInstanceName, {key}, {{"target"}}};
+        DeleteDemand demand;
+        demand.Add(executor->Deletes().Describe(*target, kTestInstanceName.size(), DeleteSource::Trim, {}, demand));
+        request.reservation = executor->Deletes().TryReserve(DeleteSource::Trim, demand);
+        ASSERT_NE(nullptr, request.reservation);
+        request.free_busy = request.reservation->protocol;
+        SchedulePlanExecutor::TrimBatch batch{indexer, {{{"target", target}}}};
+        const auto result = executor->SubmitLocationDelete(request, ScheduleTaskClass::kSystem, &batch).get();
+        CacheLocationMapVector stored;
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, persistent->GetLocations(&context, {key}, stored));
+        EXPECT_TRUE(stored[0].at("source")->Equals(*scenario.primary_rows.at("source")));
+        if (scenario.should_delete) {
+            EXPECT_EQ(EC_OK, result.status) << result.error_message;
+            EXPECT_EQ((std::vector<std::string>{new_uri}), DeletedUris(*backend));
+            EXPECT_EQ(0u, stored[0].count("target"));
+        } else {
+            EXPECT_NE(EC_OK, result.status);
+            EXPECT_TRUE(DeletedUris(*backend).empty());
+            EXPECT_TRUE(stored[0].at("target")->Equals(*scenario.primary_rows.at("target")));
+        }
+    }
+}
+
 TEST_F(BackendGcDeleteTest, MalformedKvMetaUriDoesNotContributeReclaimedBytes) {
     const auto type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
     auto backend = AddBackend("pace_gc", type);

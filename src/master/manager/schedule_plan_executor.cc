@@ -1353,8 +1353,12 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
     }
 
     std::vector<std::vector<ErrorCode>> batch_results;
-    ErrorCode update_ec = meta_searcher.BatchCASLocationStatus(
-        request_context.get(), batch_cas_block_keys, batch_cas_tasks, batch_results, authoritative_read);
+    ErrorCode update_ec = meta_searcher.BatchCASLocationStatus(request_context.get(),
+                                                               batch_cas_block_keys,
+                                                               batch_cas_tasks,
+                                                               batch_results,
+                                                               authoritative_read,
+                                                               /*verify_primary_trim=*/trim_batch != nullptr);
     if (update_ec != ErrorCode::EC_OK) {
         KVCM_LOG_DEBUG("Location status BatchCASLocationStatus not ok, ec: %d", update_ec);
     }
@@ -1389,6 +1393,9 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
         return admission_result;
     }
 
+    if (trim_batch && update_ec != EC_OK) {
+        admission_result.result = MakeErrorResult(update_ec, "Trim could not confirm all location status updates");
+    }
     admission_result.indexer = std::move(indexer);
     admission_result.needs_physical_delete = true;
     return admission_result;
@@ -1400,7 +1407,7 @@ void SchedulePlanExecutor::RunDeleteAdmission(const std::shared_ptr<PromiseCompl
                                               ScheduleTaskClass task_class) {
     try {
         auto admission_result = prepare();
-        if (admission_result.result.status != ErrorCode::EC_OK || !admission_result.needs_physical_delete) {
+        if (!admission_result.needs_physical_delete) {
             completion->Complete(std::move(admission_result.result));
             return;
         }
@@ -1409,14 +1416,24 @@ void SchedulePlanExecutor::RunDeleteAdmission(const std::shared_ptr<PromiseCompl
                        static_cast<long long>(delay.count()));
         auto actual_task = std::move(admission_result.actual_task);
         auto indexer = std::move(admission_result.indexer);
-        auto execute_task = [this, completion, actual_task = std::move(actual_task), indexer = std::move(indexer)]() {
+        auto finish = [completion, admission = std::move(admission_result.result)](PlanExecuteResult done) {
+            if (done.status == EC_OK && admission.status != EC_OK) {
+                done.status = admission.status;
+                done.error_message = admission.error_message;
+                done.error_logged = admission.error_logged;
+            }
+            completion->Complete(std::move(done));
+        };
+        auto execute_task = [this,
+                             completion,
+                             actual_task = std::move(actual_task),
+                             indexer = std::move(indexer),
+                             finish = std::move(finish)]() {
             try {
                 if (actual_task.free_busy) {
-                    RunReclaimDeleteTask(actual_task, indexer, [completion](PlanExecuteResult done) {
-                        completion->Complete(std::move(done));
-                    });
+                    RunReclaimDeleteTask(actual_task, indexer, finish);
                 } else {
-                    completion->Complete(DoLocationDelTask(actual_task, indexer));
+                    finish(DoLocationDelTask(actual_task, indexer));
                 }
             } catch (const std::exception &e) {
                 completion->Complete(ErrorCode::EC_ERROR,

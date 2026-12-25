@@ -59,6 +59,35 @@ void FillBatchKeys(const std::vector<int32_t> &global_indices, const KeyVector &
     }
 }
 
+bool MatchesTrimPrimaryLocation(const CacheLocation &expected, const CacheLocationMap &primary) {
+    const auto row = primary.find(expected.id());
+    if (row == primary.end() || !row->second || !expected.Equals(*row->second)) {
+        return false;
+    }
+    if (IsEventReportStorageType(expected.type())) {
+        return true;
+    }
+    std::string expected_scratch;
+    std::string sibling_scratch;
+    for (const auto &[id, sibling] : primary) {
+        if (id == expected.id()) {
+            continue;
+        }
+        if (!sibling) {
+            return false;
+        }
+        for (size_t i = 0; i < expected.SpecCount(); ++i) {
+            const auto uri = expected.SpecUriView(i, expected_scratch);
+            for (size_t j = 0; j < sibling->SpecCount(); ++j) {
+                if (uri == sibling->SpecUriView(j, sibling_scratch)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 struct PrefixLocationScratch {
     bool in_use = false;
     CompactLocationsPerKey locations;
@@ -973,6 +1002,22 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocation(RequestContext 
         request_context, keys, location_ids, modifier, adjust_reclaimed_key_count, false, fill_missing_cache, false);
 }
 
+MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteTrimLocations(RequestContext *request_context,
+                                                                      const KeyVector &keys,
+                                                                      const LocationIdsPerKey &location_ids,
+                                                                      const LocationModifierFunc &modifier) noexcept {
+    return ReadModifyWriteLocationImpl(request_context,
+                                       keys,
+                                       location_ids,
+                                       modifier,
+                                       /*adjust_reclaimed_key_count=*/true,
+                                       /*track_created_key_count=*/false,
+                                       /*fill_missing_cache=*/false,
+                                       /*maintenance_no_touch=*/false,
+                                       /*allow_whole_key_delete=*/true,
+                                       /*verify_primary_trim=*/true);
+}
+
 MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationsForMaintenance(RequestContext *request_context,
                                                                                 const KeyVector &keys,
                                                                                 const LocationIdsPerKey &location_ids,
@@ -1005,7 +1050,8 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                                                                      bool track_created_key_count,
                                                                      bool fill_missing_cache,
                                                                      bool maintenance_no_touch,
-                                                                     bool allow_whole_key_delete) noexcept {
+                                                                     bool allow_whole_key_delete,
+                                                                     bool verify_primary_trim) noexcept {
     if (!modifier) {
         return LocationResult(EC_BADARGS);
     }
@@ -1032,6 +1078,15 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
     std::vector<IndexBatch> batches = MakeBatches(keys);
     KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, query_batch_num, batches.size());
 
+    const bool verify_trim =
+        verify_primary_trim && backend_manager_->HasCacheBackend() && !backend_manager_->IsMemoryPrimary();
+    const auto read_trim_primary = [&](const KeyVector &checked_keys, CacheLocationMapVector &locations) {
+        if (!backend_manager_->Sync(checked_keys)) {
+            locations.resize(checked_keys.size());
+            return std::vector<ErrorCode>(checked_keys.size(), EC_TIMEOUT);
+        }
+        return backend_manager_->GetLocationsFromPrimary(&ephemeral_request_context, checked_keys, locations);
+    };
     LocationResult location_result(location_ids);
     Result rmw_result(keys.size());
     // The aggregate result reports whether the RMW machinery completed for
@@ -1135,6 +1190,12 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
             }
         }
 
+        CacheLocationMapVector trim_primary_locations;
+        std::vector<ErrorCode> trim_primary_ecs;
+        if (verify_trim) {
+            trim_primary_ecs = read_trim_primary(batch_keys, trim_primary_locations);
+        }
+
         // 2. Per-key modifier dispatch -> bucket each key into the upsert sub-batch or the delete sub-batch.
         stats.upsert_location_deltas.clear();
         stats.delete_location_counts.clear();
@@ -1190,6 +1251,25 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                 location_result.per_location_error_codes[global_idx].assign(loc_ids.size(), EC_MISMATCH);
                 key_level_failures[global_idx] = true;
                 continue;
+            }
+            if (verify_trim) {
+                const auto primary_ec = trim_primary_ecs[i];
+                const auto &primary = trim_primary_locations[i];
+                ErrorCode error = primary_ec == EC_NOENT ? EC_OK : primary_ec;
+                for (size_t slot = 0; error == EC_OK && slot < loc_ids.size(); ++slot) {
+                    if (get_ecs[slot] == EC_NOENT && !loc_values[slot] && primary.count(loc_ids[slot]) == 0) {
+                        continue;
+                    }
+                    if (primary_ec != EC_OK || get_ecs[slot] != EC_OK || !loc_values[slot] ||
+                        !MatchesTrimPrimaryLocation(*loc_values[slot], primary)) {
+                        error = EC_MISMATCH;
+                    }
+                }
+                if (error != EC_OK) {
+                    location_result.per_location_error_codes[global_idx].assign(loc_ids.size(), error);
+                    key_level_failures[global_idx] = true;
+                    continue;
+                }
             }
             PropertyMap upsert_property_map;
             LocationModifierResult modified =
@@ -1290,6 +1370,27 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                                                                        rmw_result,
                                                                        track_created_key_count);
         (void)upsert_errs;
+        if (verify_trim && !upsert_batch.batch_keys.empty()) {
+            // Queue admission alone does not authorize releasing storage.
+            CacheLocationMapVector confirmed;
+            const auto confirmation_ecs = read_trim_primary(upsert_batch.batch_keys, confirmed);
+            for (size_t i = 0; i < upsert_batch.batch_keys.size(); ++i) {
+                auto &write_ec = rmw_result.error_codes[upsert_batch.batch_indexs[i]];
+                if (write_ec != EC_OK) {
+                    continue;
+                }
+                if (confirmation_ecs[i] != EC_OK) {
+                    write_ec = confirmation_ecs[i] == EC_NOENT ? EC_MISMATCH : confirmation_ecs[i];
+                    continue;
+                }
+                const auto &expected = upsert_batch.batch_locations[i];
+                if (!std::all_of(expected.begin(), expected.end(), [&](const auto &entry) {
+                        return MatchesTrimPrimaryLocation(*entry.second, confirmed[i]);
+                    })) {
+                    write_ec = EC_MISMATCH;
+                }
+            }
+        }
         const std::pair<int32_t, int32_t> deleted = ExecuteRmwDelete(trace_id,
                                                                      &ephemeral_request_context,
                                                                      delete_batch,

@@ -240,10 +240,11 @@ Only an exact migration cleanup request carries the identity of its copy task. I
 pass that task's fence even if the executor processes it before completion removes the
 entry. It does not bypass a successor's fence or the fence on an unresolved swap.
 
-Teardown is exempt only where it owns its own convergence. Trim owns its generation and
-cancellation, so fencing it would strand whole pages. `SubmitMetaDelete` is not a pure teardown
-path — the client-facing `RemoveCache` uses it as well — so it consults the same fence and skips
-fenced rows per slot.
+Online trim uses its own cancellation generation. With a cached persistent primary, it
+compares each selected hot row with the durable row under the shard lock. It rejects a row
+if a durable sibling still names any of its addresses. After the status write, it reads
+back the matching durable `DELETING` row before admitting physical release.
+`SubmitMetaDelete`, which also serves `RemoveCache`, still skips fenced rows.
 
 Read-path prune carries the probed location snapshot as the delete expectation, and reads the
 authoritative view for its preflight. Serialization happens only for locations confirmed
