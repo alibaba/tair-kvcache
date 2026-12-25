@@ -250,7 +250,9 @@ and its `Sync` would otherwise block a read or write that merely found missing d
 no node draining. `ReclaimerTaskSupervisor::SubmitDeferred` hands the request to a system-class
 worker, deduplicates targets already in flight by `(instance, block, location)`, and sheds a
 whole request above 65536 in-flight locations. Shedding is safe: later reads and writes
-recollect the same targets, and the garbage collector rescans every round.
+recollect the same targets, and the garbage collector rescans every round. Prune admission
+and release run only in the generation that accepted the request. Demotion rejects stale
+queued work and drains admitted work before detaching indexers.
 
 Residuals: a stranded DELETING tombstone can retain its byte charge. There is no general
 sweep. Hot convergence without confirmed publication or retirement can drop the fence while

@@ -108,7 +108,7 @@ tombstone 在同一次写入中被置为 CLS_DELETING。该状态有两项作用
 
 读路径 prune 携带探测时的 location 快照作为删除期望值，其预读按权威视图进行。序列化只发生在确认缺失、即将被 prune 的 location 上，不发生在普通读取上。写路径 prune 携带相同期望值，两处 `FilterWriteCache` 站点均已覆盖。
 
-prune 准入在有界的后台路径上执行，不在请求线程上执行。否则预读及其 `Sync` 会阻塞一次仅发现数据缺失的读或写，即使没有任何节点正在排空。`ReclaimerTaskSupervisor::SubmitDeferred` 把请求交给 system 类别的 worker，按 `(instance, block, location)` 对已在途的目标去重，并在在途 location 数超过 65536 时整批丢弃。丢弃是安全的：后续读写会重新收集同一批目标，垃圾回收每轮也会重扫。
+prune 准入在有界的后台路径上执行，不在请求线程上执行。否则预读及其 `Sync` 会阻塞一次仅发现数据缺失的读或写，即使没有任何节点正在排空。`ReclaimerTaskSupervisor::SubmitDeferred` 把请求交给 system 类别的 worker，按 `(instance, block, location)` 对已在途的目标去重，并在在途 location 数超过 65536 时整批丢弃。丢弃是安全的：后续读写会重新收集同一批目标，垃圾回收每轮也会重扫。缺失清理的准入和释放操作仅在受理请求的任期内启动；降级使原任期的排队工作失效，并在摘除索引器前等待已准入的操作结束。
 
 残留事项：滞留的 DELETING tombstone 可能继续计费，目前没有通用清理流程。若热视图已收敛，但发布或退休尚未确认，围栏可能移除，去重标记仍保留。后续的 `RemoveCache` 或 trim 可能提交已放弃地址的物理删除；退休路径本身不会提交此类删除。若一次未收到响应的删除未留下相匹配的热行可供移除，则其字节计费可能仍未结算。完成路径通过 `replica_target_retire_pending` 记录未确认的退休。
 

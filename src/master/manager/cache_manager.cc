@@ -6198,6 +6198,9 @@ ErrorCode CacheManager::DoCleanup() {
         cache_garbage_collector_->Stop();
     }
     StopRecoverRetryLoop();
+    if (schedule_plan_executor_) {
+        schedule_plan_executor_->DrainDeferredPrunes();
+    }
     // Join retry before locking: it may be waiting to enter DoRecoverOnce.
     std::lock_guard<std::mutex> recover_guard(recover_run_mutex_);
     ClearEventCleanupCallbacks();

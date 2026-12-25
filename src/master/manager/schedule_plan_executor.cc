@@ -229,6 +229,24 @@ void SchedulePlanExecutor::Stop() {
 
 SchedulePlanExecutor::~SchedulePlanExecutor() { Stop(); }
 
+void SchedulePlanExecutor::DrainDeferredPrunes() {
+    delete_admission_->SetPaused(true);
+    std::unique_lock lock(deferred_prune_lifecycle_mutex_);
+}
+
+bool SchedulePlanExecutor::AcquireDeferredPruneLease(const CacheLocationDelRequest &task,
+                                                     std::shared_lock<std::shared_mutex> &lease) {
+    if (!task.deferred_prune_generation) {
+        return true;
+    }
+    const auto generation = *task.deferred_prune_generation;
+    if (!delete_admission_->Accepting(generation)) {
+        return false;
+    }
+    lease = std::shared_lock(deferred_prune_lifecycle_mutex_);
+    return delete_admission_->Accepting(generation);
+}
+
 bool SchedulePlanExecutor::IsMigrationTaskClass(ScheduleTaskClass task_class) {
     return task_class == ScheduleTaskClass::kMigrationPrepare ||
            task_class == ScheduleTaskClass::kMigrationContinuation;
@@ -328,6 +346,10 @@ void SchedulePlanExecutor::WorkerRoutine() {
 PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDelRequest &task,
                                                           const std::shared_ptr<MetaIndexer> &indexer,
                                                           ReclaimDeleteLocations *adaptive_locations) {
+    std::shared_lock<std::shared_mutex> prune_lease;
+    if (!AcquireDeferredPruneLease(task, prune_lease)) {
+        return MakeErrorResult(EC_SERVICE_NOT_LEADER, "Deferred prune cancelled after leader change");
+    }
     if (task.cancel_before_physical && task.cancel_before_physical->load(std::memory_order_acquire)) {
         return MakeErrorResult(EC_SERVICE_NOT_LEADER, "KVMeta delete cancelled after leader change");
     }
@@ -1072,6 +1094,13 @@ SchedulePlanExecutor::PrepareDeleteTask(const CacheMetaDelRequest &task) {
 
 SchedulePlanExecutor::LocationDelAdmissionResult
 SchedulePlanExecutor::PrepareDeleteTask(const CacheLocationDelRequest &task, const TrimBatch *trim_batch) {
+    std::shared_lock<std::shared_mutex> prune_lease;
+    if (!AcquireDeferredPruneLease(task, prune_lease)) {
+        LocationDelAdmissionResult admission_result;
+        admission_result.result =
+            MakeErrorResult(EC_SERVICE_NOT_LEADER, "Deferred prune cancelled after leader change");
+        return admission_result;
+    }
     if ((!task.expected_location_values.empty() && !task.expected_locations.empty()) ||
         task.block_keys.size() != task.location_ids.size() ||
         (!task.migration_cleanup_task_ids.empty() &&
@@ -1134,6 +1163,7 @@ SchedulePlanExecutor::PrepareDeleteTask(const CacheLocationDelRequest &task, con
     result.actual_task.confirmed_missing_uris = task.confirmed_missing_uris;
     result.actual_task.cancel_before_physical = task.cancel_before_physical;
     result.actual_task.authoritative_read = task.authoritative_read;
+    result.actual_task.deferred_prune_generation = task.deferred_prune_generation;
     return result;
 }
 

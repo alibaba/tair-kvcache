@@ -69,6 +69,11 @@ void ReclaimerTaskSupervisor::ErasePending(const std::vector<std::tuple<std::str
 }
 
 void ReclaimerTaskSupervisor::SubmitDeferred(const std::string &trace_id, CacheLocationDelRequest &&request) {
+    const auto generation = schedule_plan_executor_->Deletes().Generation();
+    if (!schedule_plan_executor_->Deletes().Accepting(generation)) {
+        return;
+    }
+    request.deferred_prune_generation = generation;
     // 上限按 worker 数 × 每批 location 数估算（64 × 1000）；每条期望值 JSON 约 1KiB，
     // 因此在途期望值驻留不超过约 64MiB。超限整批丢弃，由后续读写与 GC 重扫重新发现。
     constexpr size_t kMaxPendingPruneLocations = 65536;

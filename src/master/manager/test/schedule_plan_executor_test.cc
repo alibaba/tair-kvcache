@@ -434,6 +434,65 @@ public:
     std::unique_ptr<SchedulePlanExecutor> executor;
 };
 
+TEST_F(BackendGcDeleteTest, DeferredPruneRejectsStaleGenerationBeforeMetadataAdmission) {
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    auto backend = AddBackend("files", type);
+    SetLocation(1, "prune", type, {"nfs://files/1"});
+    auto request = Request(1, {"prune"}, {});
+    request.deferred_prune_generation = executor->Deletes().Generation();
+
+    executor->DrainDeferredPrunes();
+    executor->Deletes().SetPaused(false);
+
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, Run(request).status);
+    EXPECT_EQ(CLS_SERVING, Locations(1).at("prune")->status());
+    EXPECT_TRUE(DeletedUris(*backend).empty());
+}
+
+TEST_F(BackendGcDeleteTest, AdmittedDeferredPruneRejectsStaleGenerationBeforeRelease) {
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    auto backend = AddBackend("files", type);
+    SetLocation(1, "prune", type, {"nfs://files/1"});
+    auto request = Request(1, {"prune"}, {});
+    request.deferred_prune_generation = executor->Deletes().Generation();
+    auto admitted = executor->PrepareDeleteTask(request);
+    ASSERT_EQ(EC_OK, admitted.result.status);
+    ASSERT_TRUE(admitted.needs_physical_delete);
+
+    executor->DrainDeferredPrunes();
+    executor->Deletes().SetPaused(false);
+
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, executor->DoLocationDelTask(admitted.actual_task, admitted.indexer).status);
+    EXPECT_EQ(CLS_DELETING, Locations(1).at("prune")->status());
+    EXPECT_TRUE(DeletedUris(*backend).empty());
+}
+
+TEST_F(BackendGcDeleteTest, DemotionDrainsInFlightDeferredPrune) {
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    auto backend = AddBackend("files", type);
+    SetLocation(1, "prune", type, {"nfs://files/1"});
+    auto request = Request(1, {"prune"}, {});
+    request.deferred_prune_generation = executor->Deletes().Generation();
+    std::promise<void> entered_delete;
+    auto entered = entered_delete.get_future();
+    std::promise<void> resume_delete;
+    auto resume = resume_delete.get_future();
+    backend->on_delete = [&]() {
+        entered_delete.set_value();
+        resume.wait();
+    };
+    auto submitted = executor->SubmitAsync(request);
+    ASSERT_TRUE(submitted.accepted);
+    const bool entered_before_drain = entered.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    auto drain = std::async(std::launch::async, [&]() { executor->DrainDeferredPrunes(); });
+    EXPECT_TRUE(entered_before_drain);
+    EXPECT_EQ(std::future_status::timeout, drain.wait_for(std::chrono::milliseconds(50)));
+    resume_delete.set_value();
+    drain.get();
+    EXPECT_EQ(EC_OK, submitted.future.get().status);
+    EXPECT_EQ((std::vector<std::string>{"nfs://files/1"}), DeletedUris(*backend));
+}
+
 TEST_F(BackendGcDeleteTest, MalformedKvMetaUriDoesNotContributeReclaimedBytes) {
     const auto type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
     auto backend = AddBackend("pace_gc", type);

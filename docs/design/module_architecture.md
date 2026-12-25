@@ -407,7 +407,7 @@ flowchart LR
 
 ### 4.9 HA 故障转移
 
-`LeaderElector`（config）基于 `CoordinationBackend`（memory/file/redis/nacos）的分布式锁选主。Follower 不处理元数据面/管控面业务读写，只服务 `GetClusterInfo`、健康检查、集群监控和 Leader 运维类请求。`Server` 在成为 Leader 时调用 `CacheManager::DoRecover` 恢复状态，随后启动 GC、恢复 Reclaimer、依次启动 `MigrationManager` 和 `ReplicationTrigger`，并在持锁轮次与租约仍有效时开放 leader-only 请求。失锁时先同步关闭请求入口；选主层暂停本节点竞选，等待已开始的恢复返回并串行清理，同时继续刷新主节点发现信息。降级回调通知 GC/Reclaimer 停止新工作并排空 leader-only 请求，再等待 GC 结束、依次停止 `ReplicationTrigger` 和 `MigrationManager`，最后调用 `DoCleanup` 清理运行时状态（正在进行的写入按失败处理）。迁移停止时，旧任期排队的副本收敛任务失效，已准入的收敛任务在索引器摘除前结束。Python `KvCacheManagerClient` 使用服务发现 URL 时，会在每次 Leader 刷新前重新选择一个 Manager 发现端点，避免把 Leader 查询入口固定在单个节点上；Java `AutoFailoverClient` 在收到 `SERVER_NOT_LEADER` 或连接失败后也会重新发现 Leader 并重试。
+`LeaderElector`（config）基于 `CoordinationBackend`（memory/file/redis/nacos）的分布式锁选主。Follower 不处理元数据面/管控面业务读写，只服务 `GetClusterInfo`、健康检查、集群监控和 Leader 运维类请求。`Server` 在成为 Leader 时调用 `CacheManager::DoRecover` 恢复状态，随后启动 GC、恢复 Reclaimer、依次启动 `MigrationManager` 和 `ReplicationTrigger`，并在持锁轮次与租约仍有效时开放 leader-only 请求。失锁时先同步关闭请求入口；选主层暂停本节点竞选，等待已开始的恢复返回并串行清理，同时继续刷新主节点发现信息。降级回调通知 GC/Reclaimer 停止新工作并排空 leader-only 请求，再等待 GC 结束、依次停止 `ReplicationTrigger` 和 `MigrationManager`，最后调用 `DoCleanup` 清理运行时状态（正在进行的写入按失败处理）。迁移停止时，旧任期排队的副本收敛任务失效，已准入的收敛任务在索引器摘除前结束。后台缺失清理同样按任期拒绝旧任务，并在索引器摘除前等待在途操作结束。Python `KvCacheManagerClient` 使用服务发现 URL 时，会在每次 Leader 刷新前重新选择一个 Manager 发现端点，避免把 Leader 查询入口固定在单个节点上；Java `AutoFailoverClient` 在收到 `SERVER_NOT_LEADER` 或连接失败后也会重新发现 Leader 并重试。
 
 `CacheManager` 使用独立的有界 worker 恢复 Instance，每任务持有自己的 `RequestContext`，执行前在 CacheManager 的
 `metrics_lifecycle` 共享锁内重新读取 Registry；已删除的快照条目直接跳过，不重新注册。

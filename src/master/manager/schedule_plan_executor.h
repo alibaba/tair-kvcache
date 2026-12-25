@@ -10,7 +10,9 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -113,6 +115,7 @@ struct CacheLocationDelRequest {
     std::shared_ptr<DeleteReservation> reservation;
     // Nonzero owners authorize one explicit location at the corresponding block index.
     std::vector<std::uint64_t> migration_cleanup_task_ids;
+    std::optional<std::uint64_t> deferred_prune_generation;
 };
 
 struct EventReportMetadataDeleteTarget {
@@ -189,6 +192,7 @@ public:
                                   DeleteLimits delete_limits = {});
     ~SchedulePlanExecutor();
     void Stop();
+    void DrainDeferredPrunes();
     DeleteAdmission &Deletes() const { return *delete_admission_; }
     // 删除准入的活跃复制围栏。副本复制就地改写源 location 的分片地址，因此源行内容在任务
     // 活跃期间可变；按热视图快照授权的删除会把陈旧地址写回并覆盖已采纳的源。围栏在准入的
@@ -240,7 +244,10 @@ private:
         bool needs_physical_delete{false};
     };
 
+    bool AcquireDeferredPruneLease(const CacheLocationDelRequest &task, std::shared_lock<std::shared_mutex> &lease);
+
     const std::shared_ptr<DeleteAdmission> delete_admission_;
+    std::shared_mutex deferred_prune_lifecycle_mutex_;
     std::shared_ptr<MetaIndexerManager> meta_manager_;
     std::shared_ptr<DataStorageManager> data_storage_manager_;
     ReplicaSwapFence replica_swap_fence_;

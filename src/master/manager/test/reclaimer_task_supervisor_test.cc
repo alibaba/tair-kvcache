@@ -193,6 +193,7 @@ TEST_F(ReclaimerTaskSupervisorTest, TestSubmitDeferredDedupsPendingTargets) {
         std::lock_guard<std::mutex> lock{async_loc_mut};
         const auto &second = submitted_async_loc_reqs[1];
         ASSERT_EQ(1u, second.block_keys.size());
+        EXPECT_TRUE(second.deferred_prune_generation.has_value());
         ASSERT_EQ(1u, second.location_ids.size());
         EXPECT_EQ((std::vector<std::string>{"loc_b"}), second.location_ids[0]);
     }
