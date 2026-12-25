@@ -98,7 +98,6 @@ struct CacheReclaimerGroupLruConfig {
     // task aligns with a single Redis RANDOMKEY batch (0 disables the cap).
     std::size_t recover_sampling_size_per_task{250};
     std::size_t cron_thread_count{4};
-    std::size_t max_slices_per_group{4};
 };
 
 /**
@@ -352,8 +351,8 @@ private:
     };
     static thread_local const RoundContext *round_;
     bool RoundActive() const noexcept;
-    std::size_t Parallelism() const noexcept;
-    std::size_t LocalPartitions(std::size_t count) const noexcept;
+    std::size_t Parallelism(std::size_t max_slices) const noexcept;
+    std::size_t LocalPartitions(std::size_t count, std::size_t max_slices) const noexcept;
     std::vector<std::thread> reclaim_threads_;
     mutable std::mutex schedule_mutex_;
     std::condition_variable cv_job_state_;
@@ -405,6 +404,7 @@ private:
     bool SubmitTask(std::function<void()> task, bool filter = false);
     void FinishTask(bool filter);
     std::size_t AvailableWorkers() const noexcept;
+    bool WaitForWorkerUntil(std::chrono::steady_clock::time_point deadline);
     std::atomic<std::size_t> active_filter_tasks_{0};
 
     // tracks the number of sampling tasks currently executing on
@@ -832,9 +832,10 @@ private:
 
     // Retain the current window so a quota deferral can resume the same cold scan.
     struct GroupLruCandidatePool {
-        explicit GroupLruCandidatePool(std::size_t size);
+        GroupLruCandidatePool(std::size_t size, std::size_t max_slices);
 
         const std::size_t window_size;
+        const std::size_t max_slices;
         std::vector<GroupLruInstanceState> states;
         std::vector<GroupLruCandidate> samples;
         std::vector<GroupLruSelectedCandidate> selected;

@@ -92,7 +92,7 @@ flowchart TD
 1. **跨 Group 层（`reclaim_threads_`，默认 `M = 4`）**：
    将原先单条 `reclaimer_` 升级为 `M` 条常驻 Group 驱动线程，从共享的 `GroupScheduleSlot` 表中抢占就绪的 `InstanceGroup`。**同一个 `InstanceGroup` 同一时刻最多由 1 条驱动线程执行逻辑轮次（Per-Group Single-Flight）**，不同组之间无需等待整轮结束。驱动线程共享一次 Registry 刷新得到的就绪队列，按 `next_run_time` 从早到晚稳定排序。队列耗尽后再刷新，跳过仍在执行的组。
 2. **组内采用单向投递，取消 Caller-Participates**。`reclaim_threads_` 负责调度和汇总，`workers_` 只执行叶节点任务，禁止向同一线程池嵌套投递并等待。
-   - **采样**。即使只有一个任务，也交给 `workers_` 执行。驱动线程通过 `wait_until(deadline)` 等待回收采样结果。这样即使第 0 片阻塞在 Redis I/O，驱动线程也能到期停止等待。线程池饱和时沿用无进展退避，不接手采样。
+   - **采样**。即使只有一个任务，也交给 `workers_` 执行。驱动线程通过 `wait_until(deadline)` 等待回收采样结果。这样即使第 0 片阻塞在 Redis I/O，驱动线程也能到期停止等待。首波无空闲 worker 时直接退避，跨波次等待沿用原有截止时间（见第 4.1 节）。
    - **初筛**。阶段 3 的并行波次将全部分片（含第 0 片）投递给 `workers_`。`K == 1` 和网格尾窗沿用驱动线程串行初筛，两种路径均由驱动线程按全局冷序选取候选。
    - **轮次收尾**。采样到期可停止等待，迟到结果直接丢弃，任务仍占用物理名额。已投递的初筛任务须全部返回或取消后才能释放本波缓冲区。驱动线程完成保序提交和迁移检查，退出 `TryReclaimOnGroup()` 后才释放 Group 槽位。HA 降主和停机仍须排空物理任务（见第 8 节）。
    - **白盒测试**。未调用 `Start()` 时，测试调用线程充当驱动线程，使用构造时启动的 `workers_`，执行相同的投递和等待逻辑。
@@ -140,18 +140,21 @@ struct GroupScheduleSlot {
 
 ### 4.1 三层并发度配额计算
 
-不采用“每个 Instance 固定几并发”（避免 500 个 Instance 时并发爆炸与请求碎片化），而是由全局池向活跃 Group 动态分配 2 的幂并行度 `K`：
+所有 Group 共享进程内的 worker 池。每个 Group 独立配置分片上限，实际并行度 `K` 随可用资源和采样预算调整。
 
 1. **进程全局硬上限**：驱动线程池 `M = cron_thread_count`（默认 `4`）+ 工作线程池 `W = worker_size`（默认 `16`）。
-2. **单 Group 本轮分片并行度 `K`（控制单 Local 实例最大 Shard 分区数与阶段 3 并行初筛路数，约束为 2 的幂：`1 / 2 / 4 / 8 / 16 / 32 / 64`）**：
-   设单 Group 最大分片并行度配置为 `max_slices_per_group`（默认 `4`），当前已认领且尚未退出的 Group 数为 `G`（`G >= 1`），当前空闲 worker 数为 `W_avail`：
+2. **单个 Local 实例的分区上限与阶段 3 的初筛路数**。从本轮 Group 快照读取 `cache_config.reclaim_strategy.max_slices_per_group`（默认 `4`）。令 `G` 为已认领且尚未退出的 Group 数，`W_avail` 为空闲 worker 数。开始拆分实例采样任务和进入初筛时分别计算 `K_worker`。
    ```text
-   K_worker = floor_pow2(clamp(min(W / G, W_avail), 1, max_slices_per_group))  // W_avail > 0
+   limit    = min(W / max(1, G), W_avail, max_slices_per_group)
+   K_worker = floor_pow2(max(1, limit))
    ```
-   `W_avail` 只统计可用的 worker，扣除排队中、执行中及超时未退出的任务。驱动线程不计入并行度。`W_avail == 0` 时暂停派发，若本轮无在途任务可等待则退避。派发前在 `schedule_mutex_` 内复核余量并登记计数（见第 8.2 节）。
+   `W_avail` 扣除排队中、执行中及超时未退出的任务。驱动线程不计入并行度。分片上限在一轮内固定，实际 `K_worker` 可随资源变化。`W_avail = 0` 时计算结果为 `1`，投递仍需空闲 worker。派发前在 `schedule_mutex_` 内复核余量并登记计数（见第 8.2 节）。
+
+   首波没有拿到 worker 时直接退避。若实例已经完成部分采样分片，下一波的空位被其他组占用，驱动线程通过 `cv_idle_` 等待空位，沿用采样开始时的 `deadline`。暂停、停机或任期失效时退出等待。`GROUP_LRU` 若已有完整且非空的实例样本，则直接用它们继续初筛，不为其他实例的剩余分片等待空位。
+
    对阶段 1 中单个稳态 Local 实例 `i`（采样预算 `S_i`），其实际拆分分区数为 `K_i = floor_pow2(min(K_worker, max(1, S_i / kMinSamplesPerSlice)))`（`kMinSamplesPerSlice` 默认 `256`）：
-   - 单大 Group 单大实例（`G = 1, S_i = 4000`）：获得 `K_i = max_slices_per_group`（如 `4` 或 `8`）路分片并行采样与 `K_worker` 路并行初筛；
-   - 多 Group 同时超水位（如 `G >= 8`）时，`K_worker` 收敛至 `2` 或 `1`。该值只限制单 Local 实例的分区数和初筛路数，多实例及 Redis 采样仍共享全局 worker 池。
+   - 单组单个大实例，`G = 1, W = W_avail = 16, S_i = 4000`。组上限设为 `6` 时，`K_worker = K_i = 4`。上限设为 `32` 时，`K_worker = 16`，每片最少 256 个样本的要求使 `K_i = 8`。
+   - 多 Group 同时超水位，`W = 16, G >= 8` 时，`K_worker` 收敛至 `2` 或 `1`。该值只限制单 Local 实例的分区数和初筛路数，多实例及 Redis 采样仍共享全局 worker 池。
    - 小预算实例（`S_i < 512`）或 `max_slices_per_group = 1`：`K_i = 1`（单个 Local 实例不拆多 Shard 分区），但**同一个 Group 内的多个 Instance 以及非 Local 实例的 `per_task` 分片仍继续在 `workers_` 中按既有的单实例公平在途份额 `max(1, available_at_start / plan.items.size())` 并行采样**。
 
 ### 4.2 2 的幂分区下的底层分片锁哈希来源与对齐边界
@@ -284,9 +287,10 @@ virtual bool SupportsParallelReclaimSampling() const noexcept { return true; }
 
 ### 6.5 `USAGE_PROPORTIONAL` 与 `FIXED_PER_INSTANCE` 的并行化
 
-这两种策略原本就是各 Instance 拥有独立固定的 `(sampling_size, batch_size)` 配额、不跨 Instance 比较时间戳，但**单个 Instance 内部同样严格遵守“先按 `block_key` 去重（保留最新有效访问时间）排序、再进入 Location 过滤与单驱动保序提交”的不变量**（不将同一 Instance 拆成多个独立提交的并发子任务，防止 Redis 随机重采样下出现 `keep_both` 冷热副本同轮双删）：
-- 对单个大预算 Instance，复用阶段 1（Local 按 `ReclaimShardPartition{0..K-1, K}` 并行采样，Redis 按 `per_task` 并行采样），合入后先按 `block_key` 去重（保留最大 `last_access_time_us`）再按时间升序选出 Top-B，随后执行 Location 过滤与提交；
-- 对多 Instance 组，可预先利用 `workers_` 为后续待轮转的多个 Instance 并行预取采样与去重排序结果，驱动线程按 `PrepareFairExecutionOrder` 轮转顺序逐个执行准入提交与水位复查，一旦水位满足立即停止并推进轮转队列。
+两种策略都只在当前 Instance 内并行采样。Local 按 shard 分区，Redis 按 `per_task` 拆分请求。驱动线程合并分片后按 `block_key` 去重，保留最大的 `last_access_time_us`，再按冷序选出本实例的 Top-B，过滤 Location 并提交。各实例独立选取候选，不跨实例比较时间戳，也不提前采样后续实例。
+
+- `USAGE_PROPORTIONAL` 按用量分配预算，依照 `PrepareFairExecutionOrder` 生成的顺序逐个处理实例。每次尝试后将该实例移至队尾，即使本次没有提交删除请求。水位恢复或触发范围变化时停止本轮。
+- `FIXED_PER_INSTANCE` 按实例列表顺序使用固定预算，在处理每个实例前复查水位，水位恢复时停止本轮。
 
 ---
 
@@ -368,8 +372,9 @@ Server::OnNoLongerLeader()
    - 在 `Server::OnNoLongerLeader()` 的 `JoinCacheGarbageCollector()` 之后、`CacheManager::DoCleanup()` 之前调用 `cache_manager_->WaitReclaimerIdle()`（并在 `CacheManager::DoCleanup()` 入口幂等调用 `PauseReclaimer() + WaitReclaimerIdle()` 兜底）；
    - **取消超时采样 worker 的排空豁免**：`MetaIndexer::~MetaIndexer()` 析构时会调用 `SaveMetaData()` 将 `key_count`、`location_count`、`storage_usage_data` 无任期校验地写回 Redis 同名 metadata key；若允许旧任期超时 worker 持有最后一个 `shared_ptr<MetaIndexer>` 跨过 `WaitForIdle()` 并在新任期 `DoRecover()` 之后才析构，旧实例的 `SaveMetaData()` 会覆盖新任期的统计数据。因此 `WaitForIdle()` 的完成条件严格定义为：
      ```text
-     active_driver_rounds_ == 0 && active_sampling_tasks_ == 0 && active_filter_tasks_ == 0
+     !refreshing_ && active_driver_rounds_ == 0 && in_flight_sampling_tasks_ == 0 && active_filter_tasks_ == 0
      ```
+   - 驱动线程在认领 Group 前就会解锁调用 `ListInstanceGroup()`。这段时间由 `refreshing_` 标记。若返回时因暂停或代次失效而丢弃快照，清除标记后唤醒排空等待者和其他驱动线程。
    - **协作任务入队前计数，闭包销毁后减计数**。排空计数覆盖排队中、执行中以及超过收集截止时间仍未返回的采样和初筛任务。任务完成、取消或入队失败时，先在锁外销毁闭包（`task = nullptr`）并释放捕获的 `MetaIndexer` 引用，再减计数并通知 `WaitForIdle()`。计数更新与排空条件检查共用 `schedule_mutex_`。
 3. **代次捕获、快照使用与 Group 认领**
    - **读取快照前**，驱动线程在 `schedule_mutex_` 内检查 `job_state_flag_ && !pause_flag_`，通过后在同一临界区捕获 `{reclaimer_gen, admission_gen}`，解锁后调用 `ListInstanceGroup()`。`Resume()` 也在该锁内清除暂停标志，避免驱动线程在暂停期间捕获新代次并读取旧配置。恢复后的首次调度与启动时一样等待一个 `sleep_interval_ms`，避免唤醒所有驱动线程立即抢在本地回填前按恢复期预算发起回收。回填时间仍可能超过该间隔，此时沿用原恢复期预算。
@@ -392,7 +397,7 @@ Server::OnNoLongerLeader()
 
 **已知问题（Known Issue）｜降主时已标记删除的副本可能保留**
 
-如果旧主已把 Location 标为 `CLS_DELETING`，但执行延迟删除前失权，原有 Executor 会取消该批任务并保留目标。Future 终态会释放本地 pending、credit 和重试内存，无法据此判定共享元数据及物理副本已经清理。新主正常回收会跳过这些 Location。本次不引入跨任期重试或接管机制，仍需单独评估此类残留的处理方式。
+如果旧主已把 Location 标为 `CLS_DELETING`，但执行延迟删除前失权，原有 Executor 会取消该批任务并保留目标。Future 终态会释放本地 pending、credit 和重试内存，无法据此判定共享元数据及物理副本已经清理。新主正常回收会跳过这些 Location。跨任期接管或回滚属于[异步删除 V1 的非目标](cache_reclaimer_async_delete.md#22-v1-非目标)，需单独设计。
 
 ### 8.4 进程退出 `Stop()` 强排水
 
@@ -402,15 +407,15 @@ Server::OnNoLongerLeader()
 
 ## 9. 配置与兼容性
 
-新增两个可选服务配置项。两者均设为 `1` 时，跨组调度和初筛恢复串行，采样仍由 `workers_` 执行。
-
-| 配置项 | 默认值 | 合法范围 | 说明 |
+| 配置项 | 默认值 | 作用域 | 说明 |
 |---|---:|---|---|
-| `kvcm.cache_reclaimer.cron_thread_count` | `4` | `[1, 32]` | 常驻 Group 驱动线程数（跨 `InstanceGroup` 并发度）。设为 `1` 时跨 Group 退化为单驱动线程顺序调度。 |
-| `kvcm.cache_reclaimer.max_slices_per_group` | `4` | `[1, 64]` | 限制单个稳态 Local 实例的采样分区数和阶段 3 并行初筛路数。向下取最近的 2 的幂（如 `6 -> 4`），且不超过 `worker_size`。设为 `1` 时仍保留同组多 Instance 及非 Local `per_task` 的并行采样能力。 |
+| `kvcm.cache_reclaimer.worker_size` | `16` | 进程，重启生效 | 所有组共享的 `workers_` 线程数。 |
+| `kvcm.cache_reclaimer.cron_thread_count` | `4` | 进程，重启生效 | 常驻 Group 驱动线程数，取值 `1–32`。设为 `1` 时跨组顺序调度。 |
+| `cache_config.reclaim_strategy.max_slices_per_group` | `4` | InstanceGroup，可热更新 | 取值 `1–64`。限制单个稳态 Local 实例的采样分区数和 `GROUP_LRU` 并行初筛路数。设为 `1` 时保留同组多实例及非 Local `per_task` 并行采样能力。 |
 
-- 支持环境变量 `kvcm_cache_reclaimer_cron_thread_count`、`kvcm_cache_reclaimer_max_slices_per_group` 及 `--env` 覆盖，修改需重启生效。
-- `CacheReclaimer` 构造函数通过带默认值的配置参数接入，所有未传新参数的既有调用方与测试代码零修改编译通过。
+- **配置来源**。`CacheReclaimStrategy` 的 Proto 字段 10 与 Registry JSON 同名。缺省或 `0` 归一化为 `4`，超过 `64` 拒绝。只在组策略中配置该上限，无同名进程配置或环境变量。
+- **在线更新**。`UpdateInstanceGroup` 替换组配置。`ReclaimCron` 下次通过 `ListInstanceGroup()` 刷新快照后，新轮次使用新值，已排队和执行中的轮次沿用原快照。`GROUP_LRU` 在候选池中保留上限，供采样、初筛和补选使用。其他回收策略和迁移采样从同一轮次快照取值。
+- **客户端兼容性**。直接用 HTTP 或 gRPC 更新需提交完整配置。旧客户端若丢失该字段，上限恢复为 `4`。`kvcm_ops update_instance_group` 省略 `--max_slices_per_group` 保留现值，传 `0` 恢复默认值。
 - **监控大盘兼容性**：本设计**不删除、不重命名任何既有监控指标**。阶段耗时与年龄 Gauge 反映最近一次上报的轮次，多个驱动线程可交替更新。
 
 ---
@@ -423,7 +428,8 @@ Server::OnNoLongerLeader()
 | `meta` | `src/master/meta/meta_storage_backend.h`、`meta_indexer.h/.cc`、`meta_storage_backend_manager.h/.cc` | `SampleReclaimCandidates` 增加默认参数 `ReclaimShardPartition = {}`；新增 `SupportsParallelReclaimSampling()` |
 | `meta` | `src/master/meta/meta_local_backend.h/.cc`、`meta_rocks_backend.h` | `MetaLocalBackend::SelectColdestShards` 按 `partition` 步长扫描并按 `1/K` 缩放 `sample_times`；`MetaRocksBackend::SupportsParallelReclaimSampling()` 返回 `false` |
 | `manager` | `src/master/manager/cache_reclaimer.h/.cc`、`cache_reclaimer_group_lru.cc`、`delete_admission.h/.cc` | 1. `reclaim_threads_` 多驱动线程 + Per-Group 单飞无屏障调度 + 逻辑轮次与物理任务解耦；<br>2. `Pause()` 代次递增 + `WaitForIdle()` 排空 + 双层 `generation` 门禁（含 `DeleteAdmission::TryReserve` 锁内 `expected_generation` 原子校验）+ 暂停期持续 `HandleDelRes()`；<br>3. 阶段 1（2 的幂分片/多实例向 `workers_` 单向投递，移除 `DoKeySamplingWithSize` 单任务直接采样分支 + worker 内 `vector` 去重预排 + 保持既有整实例失败丢弃与共享 `deadline` 语义）；<br>4. 阶段 2（整数 `instance_rank` 全局冷序归并，全组共享单一 block 预算与 `max_delete_requests_per_round` 请求预算）；<br>5. 阶段 3（网格对齐必查前缀 `K` 路按 `HashKey` 分桶并行初筛）；<br>6. `PendingLocationIndex` 64 个 `alignas(64)` 分片桶、`state_mutex_` 批级短锁 + `metrics_mutex_` 锁外指标上报、消除 `FilterLocIDImpl` 的 `RegistryManager` 读锁、`GenTraceID` `thread_local` 与超时告警原子限频 |
-| `service` / `manager` | `src/master/service/server_config.h/.cc`、`server.cc`、`src/master/manager/cache_manager.h/.cc`、`docs/configuration.md` | 注册并透传 `cron_thread_count` 与 `max_slices_per_group`；在 `Server::OnNoLongerLeader()` 与 `CacheManager::DoCleanup()` 接入 `WaitReclaimerIdle()` |
+| `service` / `manager` | `src/master/service/server_config.h/.cc`、`server.cc`、`src/master/manager/cache_manager.h/.cc`、`docs/configuration.md` | 注册并透传 `cron_thread_count`，在 `Server::OnNoLongerLeader()` 与 `CacheManager::DoCleanup()` 接入 `WaitReclaimerIdle()` |
+| `config` / `protocol` / `service` / `kvcm_ops` | `cache_reclaim_strategy.h/.cc`、`admin_service.proto`、`manager_message_proto_util.cc`、`package/kvcm_ops/kvcm/instance_group/` | 按 InstanceGroup 校验、持久化并透传 `max_slices_per_group`，支持在线更新 |
 | `test` | `src/master/meta/test/meta_local_backend_test.cc`、`src/master/manager/test/cache_reclaimer_test.cc` | 分区采样不重叠与深度对齐单测、`GROUP_LRU` 跨小实例精确淘汰回归、临界水位单批保序恢复、网格对齐动态缩窗零多读验证、多 Group 快慢隔离、HA 降主 `Pause + WaitForIdle` 排空与 `Pause -> Resume` 跨任期 `generation` 防 ABA 提交单测 |
 
 ---
@@ -439,12 +445,13 @@ Server::OnNoLongerLeader()
 2. **`GROUP_LRU` 跨小 Instance 全局冷热淘汰精度与 Group 请求预算回归（防独立 Slice 退化）**：
    - 构造 4 个等权小 Instance（A、B、C、D 各采样 256 个候选，`B_cfg = 64, K = 4`），A 全部候选冷于 B/C/D：验证本轮 256 个淘汰目标 **100% 选自 A，B/C/D 淘汰数为 0 且不触发多余初筛读取**；
    - 构造临界超水位场景（仅需 1 个请求 batch 即可恢复水位）：验证开启 `K = 4` 后始终淘汰全局最冷前缀，不存在较热实例抢先耗尽 credit；
-   - 验证 `K = 4` 且 `max_delete_requests_per_round = 1` 时，单轮全组最多尝试提交 1 个非空请求（Executor 拒绝亦计入尝试次数），严格不突破 Group 请求上限。
+   - `TestParallelGroupLruRejectedRequestConsumesOnlyAttempt` 覆盖 `K = 4` 且 `max_delete_requests_per_round = 1`，即使首个非空请求被 Executor 拒绝，全组也不能再尝试第二个请求。
 3. **按需初筛（Lazy Eligibility）网格对齐动态缩窗与零多读验证**：
    - 100% 合格场景（`U = 4000, T = 1000, K = 4`）：验证 1 波并行完成初筛，`group_lru_eligibility_read_key_count == 1000`，后 3,000 个较热 key 零读取；
    - 首项不合格边界回归（`U = 4000, T = 1000, W = 256, K = 4`，仅 `samples[0]` 不合格）：验证第 1 波读 `1000` 个、第 2 波按网格对齐尾窗仅读 `24` 个（`[1000, 1024)`），总读取严格等于 `1024`（不越界多读至 `1256`）；
    - 部分合格与多实例交错场景：验证在固定目标、无读取失败条件下，总读取 key 数严格不大于（`<=`）原单线程串行方案，且不可删前缀正常完成 `TouchKeysForMaintenance`。
 4. **单大 Instance 多分片并行、Redis 重复采样 `keep_both` 保护与 RocksDB 防读放大**：
+   - `TestGroupSliceLimitChangesOnNextRegistrySnapshot` 让 A 组在采样期间从 `1` 更新到 `6`，当轮继续串行初筛，下轮按 4 个分区采样并启用并行初筛。B 组两轮均用 2 个分区。另覆盖 JSON、Proto、CLI 和 Registry 重启恢复的默认值与显式值。
    - 构造 `1 Group × 1 大 Local Instance`，开启 `max_slices_per_group = 4`，验证阶段 1 与阶段 3 均拆分为 4 路并行完成且无重复提交；
    - 模拟 Redis 多采样任务对同一 `keep_both` 双副本 block（热副本 `H` + 冷副本 `C`）返回重复 key 且携带不同访问时间：验证去重后保留最新访问时间，且单轮仅淘汰热副本 `H`、完整保留冷副本 `C`（覆盖 `GROUP_LRU` 与 `USAGE_PROPORTIONAL` / `FIXED_PER_INSTANCE`）；
    - 验证 `SupportsParallelReclaimSampling() == false`（RocksDB）时单轮每 Instance 仅触发 1 次 `SampleReclaimCandidates`。
@@ -455,10 +462,11 @@ Server::OnNoLongerLeader()
    - 验证 `cron_thread_count = 1, max_slices_per_group = 1` 时，同组多个 Instance 仍在 `workers_` 中并行采样，初筛按原顺序串行执行。
 6. **分层迁移协同、`InsertBatch / EraseBatch` 并发顺序与暂停期 Future 收割**：
    - 验证 `TryMigrateOnGroup` 快照包含本轮已准入且仍在途的 Location；
-   - 模拟 `SubmitAsync` 立即返回已 `ready` 的 `Future`、同时另一线程并发循环调用 `HandleDelRes()`：验证收敛后 `pending_locations_` 严格清零，无先删后插导致的残留记录；
+   - `TestImmediateDeleteCompletionDuringConcurrentHarvestLeavesNoPendingState` 模拟 `SubmitAsync` 立即返回已完成的 Future，另一线程并发循环调用 `HandleDelRes()`。收尾后检查 pending、credit 和预留配额均已释放。
    - 验证 `IsPaused() == true` 期间，暂停前已提交的 `DeleteHandler` 完成后仍能被 `HandleDelRes()` 正常收割并释放 `pending_locations_` 与 credit；
    - 高并发运行中反复调用 `Pause() / WaitForIdle() / Resume() / Stop()`，配合 ASAN / TSAN 验证无数据竞争、无死锁。
 7. **HA 降主慢 worker 无豁免排空与 `MetaIndexer` 引用释放**：
+   - 在首次 `ListInstanceGroup()` 返回前暂停，验证 `WaitForIdle()` 等到查询返回并丢弃快照后才放行，无需等待下一轮回收。
    - 构造慢采样 / 慢初筛 worker 持有 `shared_ptr<MetaIndexer>` 阻塞在后端读取（含超过收集 `deadline` 场景），触发 `Pause()` 后调用 `WaitForIdle()`：验证在慢 worker 实际返回且闭包销毁释放 `MetaIndexer` 引用（`use_count` 下降）之前，`WaitForIdle()` 绝不提前放行。
    - 让驱动轮次先退出，保留一个已入队但尚未执行的采样任务。验证 `WaitForIdle()` 持续等待，直到任务执行完毕或取消并释放闭包引用。
 8. **跨任期重晋升 `expected_generation` 与预取快照防 ABA 准入**：

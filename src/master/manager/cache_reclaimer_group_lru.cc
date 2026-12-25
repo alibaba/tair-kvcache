@@ -262,9 +262,10 @@ std::size_t CacheReclaimer::GroupLruBatchSize(const GroupLruPlan &plan, std::siz
     return std::min(plan.theoretical_batch_size, std::max(std::size_t{1}, static_cast<std::size_t>(scaled)));
 }
 
-CacheReclaimer::GroupLruCandidatePool::GroupLruCandidatePool(std::size_t size)
+CacheReclaimer::GroupLruCandidatePool::GroupLruCandidatePool(std::size_t size, std::size_t max_slices)
     : window_size(size == 0 ? CacheReclaimStrategy::kDefaultGroupLruLocationReadBatchSize
-                            : std::min<std::size_t>(size, CacheReclaimStrategy::kMaxGroupLruLocationReadBatchSize)) {}
+                            : std::min<std::size_t>(size, CacheReclaimStrategy::kMaxGroupLruLocationReadBatchSize))
+    , max_slices(max_slices) {}
 
 void CacheReclaimer::ReadEligibilityBatch(RequestContext *context,
                                           const WaterLevelExceed &scope,
@@ -303,7 +304,7 @@ void CacheReclaimer::ReadEligibilityBatch(RequestContext *context,
         read.state = State::TimedOut;
         return;
     }
-    if (!ok) {
+    if (!ok || !RoundActive()) {
         read.state = State::Failed;
         return;
     }
@@ -370,8 +371,8 @@ CacheReclaimer::EligibilityLanes CacheReclaimer::ReadEligibilityWave(const Reque
                 done.push_back(std::move(future));
                 break;
             }
-            std::unique_lock<std::mutex> lock(schedule_mutex_);
-            cv_idle_.wait_until(lock, deadline, [&] { return AvailableWorkers() || !RoundActive(); });
+            if (!WaitForWorkerUntil(deadline))
+                break;
         }
     }
     // The buffers belong to this round. A timeout cannot detach readers.
@@ -435,7 +436,7 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
         }
     };
     using ReadState = EligibilityRead::State;
-    const auto k = Parallelism();
+    const auto k = Parallelism(pool.max_slices);
     auto &pos = pool.next;
     auto &eligible = pool.eligible;
     auto &window_locations = pool.window_locations;
@@ -463,8 +464,6 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
             }
             if (parallel) {
                 const auto lanes = ReadEligibilityWave(*request_context, scope, plan, pool, touched, k);
-                if (!RoundActive())
-                    return false;
                 const EligibilityRead *late = nullptr;
                 bool interrupted = false;
                 bool failed = false;
@@ -495,6 +494,9 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
                         }
                     }
                 }
+                // Account for issued reads even if the round ended during I/O.
+                if (!RoundActive())
+                    return false;
                 if (late)
                     record_timeout(late->instance_index, late->positions.size());
                 if (interrupted) {
@@ -555,7 +557,7 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
                 ++stats.eligibility_read_batches;
             }
             if (!RoundActive()) {
-                state.failed = true;
+                state.failed = read.state != ReadState::NotStarted;
                 return false;
             }
             if (read.state == ReadState::NotStarted) {
@@ -687,7 +689,7 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
             if (state.partition.index == 0 && state.remaining == plan.items[index].sampling_size) {
                 state.local = indexer->PreferSingleTaskReclaimSampling();
                 if (state.local) {
-                    state.partition.count = LocalPartitions(state.remaining);
+                    state.partition.count = LocalPartitions(state.remaining, pool.max_slices);
                 }
             }
             const auto partition = state.partition;
@@ -776,10 +778,17 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
         }
         tasks.erase(std::remove_if(tasks.begin(), tasks.end(), [](const auto &task) { return !task.future.valid(); }),
                     tasks.end());
-        if (tasks.empty() && (ready.empty() || !AvailableWorkers())) {
-            // No task owned by this collector can release capacity: the pool
-            // is saturated by earlier rounds, or there is no remaining work.
-            break;
+        if (tasks.empty() && !ready.empty() && !AvailableWorkers()) {
+            // Keep complete samples moving. Wait only if losing the last slot
+            // would discard all progress on an unfinished Instance.
+            const bool partial = std::any_of(ready.begin(), ready.end(), [&](auto i) {
+                return states[i].started && !states[i].failed;
+            });
+            const bool usable = std::any_of(states.begin(), states.end(), [](const auto &state) {
+                return !state.remaining && !state.runs.empty();
+            });
+            if (!partial || usable || !WaitForWorkerUntil(deadline))
+                break;
         }
         if (!received && !tasks.empty()) {
             // Wake immediately when any sampling task finishes instead of
@@ -974,7 +983,8 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
     }
     METRICS_(cache_reclaimer, group_lru_plan_count) += 1;
     METRICS_(cache_reclaimer, group_lru_eligible_instance_count) += plan.eligible_instance_count;
-    GroupLruCandidatePool pool(reclaim_strategy->group_lru_location_read_batch_size());
+    GroupLruCandidatePool pool(reclaim_strategy->group_lru_location_read_batch_size(),
+                               reclaim_strategy->max_slices_per_group());
     auto &candidates = pool.selected;
     const auto &stats = pool.stats;
     const bool collected = CollectGroupLruCandidates(request_context, *initial, plan, pool);

@@ -1986,6 +1986,9 @@ ErrorCode MetaLocalBackend::SampleReclaimPartition(RequestContext *,
                                                    bool require_read_success,
                                                    ReclaimShardPartition partition) noexcept {
     out_candidates.clear();
+    if (partition.count == 0 || partition.index >= partition.count) {
+        return EC_BADARGS;
+    }
     if (!cache_) {
         KVCM_LOG_ERROR("local backend not inited");
         return EC_ERROR;

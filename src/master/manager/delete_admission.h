@@ -36,7 +36,8 @@ struct DeleteTargetCost {
 enum class DeleteBlockReason {
     Limit,
     Busy,
-    Memory
+    Memory,
+    Inactive
 };
 
 struct DeleteDemand {

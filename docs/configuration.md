@@ -41,9 +41,9 @@ redis://[auth_token@]host:port/?db=<non-negative-integer>[&param=value...]
 | 配置 | 默认值 | 说明 |
 |---|---|---|
 | `kvcm.cache_reclaimer.cron_thread_count` | 4 | 跨 Group 驱动线程数，范围 1–32。同一 Group 每次只运行一轮。 |
-| `kvcm.cache_reclaimer.max_slices_per_group` | 4 | 单个 Local 实例的采样分区和组内初筛并行上限，范围 1–64。按可用 worker 数限制后向下取 2 的幂。 |
+| `kvcm.cache_reclaimer.worker_size` | 16 | 进程内所有 Group 共享的采样和初筛工作线程数。 |
 
-重启生效。两项均设为 1 时，组间调度和初筛串行，采样仍使用 worker 池。详见[并行回收设计](design/cache_reclaimer_parallel.md)。
+以上进程配置重启生效。每个 InstanceGroup 可通过 `cache_config.reclaim_strategy.max_slices_per_group` 在线调整分片上限。详见[并行回收设计](design/cache_reclaimer_parallel.md#9-配置与兼容性)。
 
 ### Registry 首次初始化与升级
 
@@ -498,6 +498,7 @@ arena 数量自动读取；未使用 jemalloc、只有一个 arena 或启用 per
                 },
                 "delay_before_delete_ms": 1000, # 控制从提交删除请求到实际执行删除动作的间隔，类似于租约概念
                 "group_lru_location_read_batch_size": 256, # Group LRU 初筛窗口的 key 数
+                "max_slices_per_group": 4, # 单个 Local 实例采样分区数和 Group LRU 并行初筛路数的上限
                 "instance_reclaim_budget_policy": 2 # 2=GROUP_LRU（默认，跨 Instance 按访问时间逐出）；0=USAGE_PROPORTIONAL；1=FIXED_PER_INSTANCE
             },
             # cache_prefer_strategy与storage candidates一起控制storage backend选择策略，可选值如下：
@@ -573,15 +574,19 @@ kvcm_ops 的 CLI 参数为 `--meta_storage_backend_config 'cached,redis://redis-
 
 容量比例模式中，服务级 `key_sampling_size_total` 和 `del_batch_size` 仍限制每个 Instance 的单次采样 / 删除预算，倾斜产生的超额份额留给后续轮次。Group LRU 则将两者作为单 Instance 基准，按有效 Instance 数 `N` 计算理论总量 `S*N`、`B*N`，在 Group 内统一选择 victim；一次请求仍不超过 `B`，同一 Instance 一轮可以收到多次请求。它不承诺每轮必须删满理论预算。
 
-`cache_config.reclaim_strategy.group_lru_location_read_batch_size` 按 InstanceGroup 设置 Group LRU 的 Location 初筛窗口。取值为 `1` 到 `65536`，缺省或 `0` 使用 `256`。每轮回收开始时读取一次，更新从该组下一轮生效。采样分片、删除目标和提交复核批量保持不变。
+`cache_config.reclaim_strategy.max_slices_per_group` 按 InstanceGroup 限制单个稳态 Local 实例的采样分区数（含迁移采样）和 `GROUP_LRU` 的并行初筛路数。取值为 `1` 到 `64`，缺省或 `0` 使用 `4`。实际并行度还受共享线程池、活跃组数和空闲 worker 数限制，向下取 2 的幂。例如配置 `6` 时最多用 4 路。Local 采样还会按样本量减少分区，每个分区至少分到 256 个采样名额才拆分。设为 `1` 时该组单个 Local 实例不拆分，初筛串行，同组多实例及 Redis 分批采样仍可并行。
 
-例如将 `test_group` 的窗口调到 1024 个 key，其他组保持原值。
+`cache_config.reclaim_strategy.group_lru_location_read_batch_size` 按 InstanceGroup 设置 Group LRU 的 Location 初筛窗口。取值为 `1` 到 `65536`，缺省或 `0` 使用 `256`。采样分片、删除目标和提交复核批量保持不变。
+
+例如将 `test_group` 的分片上限调到 8 路，初筛窗口调到 1024 个 key，其他组保持原值。
 
 ```bash
-python3 -m kvcm_ops update_instance_group -n test_group --group_lru_location_read_batch_size 1024
+python3 -m kvcm_ops update_instance_group -n test_group --max_slices_per_group 8 --group_lru_location_read_batch_size 1024
 ```
 
-CLI 更新时省略参数会保留现值，传 `0` 恢复默认值。直接调用 `UpdateInstanceGroup` 时需传完整配置，旧客户端若丢失此字段会恢复默认值。多个 Instance 冷序交错、恢复期间需要回查 Redis 时，调大窗口可以减少串行请求，也会增加单批内存和末批多读的 key 数。可对比 `group_lru_eligibility_read_batch_count` 和 `group_lru_eligibility_read_key_count` 的增量。
+这两项配置在调度器下次刷新组快照后生效，已排队和执行中的轮次沿用原快照。CLI 更新时省略参数会保留现值，传 `0` 恢复默认值。直接调用 `UpdateInstanceGroup` 时需传完整配置，旧客户端若丢失字段会恢复相应默认值。
+
+多个 Instance 冷序交错、恢复期间需要回查 Redis 时，调大窗口可以减少串行请求，也会增加单批内存和末批多读的 key 数。可对比 `group_lru_eligibility_read_batch_count` 和 `group_lru_eligibility_read_key_count` 的增量。
 
 Group LRU 及恢复期采样相关进程级参数（未特别注明时均须为正整数）：
 

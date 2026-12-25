@@ -106,6 +106,11 @@ class ParseInstanceGroupArgsTest(unittest.TestCase):
         self.assertEqual(1024, args.group_lru_location_read_batch_size)
         self.assertFalse(hasattr(self._parse(False), "group_lru_location_read_batch_size"))
 
+    def test_max_slices_per_group(self):
+        self.assertEqual(0, self._parse(True).max_slices_per_group)
+        self.assertEqual(6, self._parse(True, "--max_slices_per_group", "6").max_slices_per_group)
+        self.assertFalse(hasattr(self._parse(False), "max_slices_per_group"))
+
     def test_create_accepts_fixed_per_instance(self):
         self.assertEqual(
             "FIXED_PER_INSTANCE",
@@ -155,10 +160,15 @@ class UpdateInstanceGroupTest(unittest.TestCase):
                 "instance_reclaim_budget_policy"]
 
     def test_group_lru_window_can_be_preserved_updated_and_reset(self):
-        field = "group_lru_location_read_batch_size"
+        self._check_reclaim_setting("group_lru_location_read_batch_size", 1024, 512, 65536)
+
+    def test_max_slices_per_group_can_be_preserved_updated_and_reset(self):
+        self._check_reclaim_setting("max_slices_per_group", 6, 64, 64)
+
+    def _check_reclaim_setting(self, field, current, new_value, maximum):
         group = _make_instance_group("GROUP_LRU").to_json_data()
-        group["cache_config"]["reclaim_strategy"][field] = 1024
-        for args, expected in ((["--user_data", "update"], 1024), (["--" + field, "512"], 512),
+        group["cache_config"]["reclaim_strategy"][field] = current
+        for args, expected in ((["--user_data", "update"], current), (["--" + field, str(new_value)], new_value),
                                (["--" + field, "0"], None)):
             with patch("sys.argv", ["prog", "--name", "g1", *args]), \
                     patch.object(update_instance_group, "http_post") as post:
@@ -167,7 +177,7 @@ class UpdateInstanceGroupTest(unittest.TestCase):
                 update_instance_group.main()
                 updated = post.call_args_list[1].args[2]["instance_group"]
                 self.assertEqual(expected, updated["cache_config"]["reclaim_strategy"].get(field))
-        for value in (-1, 65537):
+        for value in (-1, maximum + 1):
             with self.assertRaises(RuntimeError):
                 self._run_update("GROUP_LRU", "--" + field, str(value))
 

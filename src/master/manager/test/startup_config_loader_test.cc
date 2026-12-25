@@ -80,6 +80,7 @@ TEST_F(StartupConfigLoaderTest, TestStartupConfigJsonize) {
     ASSERT_EQ(reclaim1.delay_before_delete_ms(), reclaim2.delay_before_delete_ms());
     ASSERT_EQ(reclaim1.instance_reclaim_budget_policy(), reclaim2.instance_reclaim_budget_policy());
     ASSERT_EQ(reclaim1.group_lru_location_read_batch_size(), reclaim2.group_lru_location_read_batch_size());
+    ASSERT_EQ(reclaim1.max_slices_per_group(), reclaim2.max_slices_per_group());
 
     // Compare TriggerStrategy
     const TriggerStrategy &trigger1 = reclaim1.trigger_strategy();
@@ -191,6 +192,7 @@ InstanceGroup StartupConfigLoaderTest::MakeInstanceGroup() {
     reclaim_strategy->set_delay_before_delete_ms(1000);
     reclaim_strategy->set_instance_reclaim_budget_policy(InstanceReclaimBudgetPolicy::FIXED_PER_INSTANCE);
     reclaim_strategy->set_group_lru_location_read_batch_size(1024);
+    reclaim_strategy->set_max_slices_per_group(6);
 
     // Create meta storage backend config
     auto meta_storage_backend_config = std::make_shared<MetaStorageBackendConfig>();

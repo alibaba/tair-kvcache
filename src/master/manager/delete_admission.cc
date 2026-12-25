@@ -580,6 +580,9 @@ std::shared_ptr<DeleteReservation> DeleteAdmission::TryReserve(DeleteSource sour
                                                                std::optional<uint64_t> expected_generation) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (paused_ || (expected_generation && *expected_generation != Generation())) {
+        if (reason) {
+            *reason = DeleteBlockReason::Inactive;
+        }
         return nullptr;
     }
     return TryReserveLocked(source, demand, reason);

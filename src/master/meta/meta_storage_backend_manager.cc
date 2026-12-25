@@ -2225,7 +2225,7 @@ ErrorCode MetaStorageBackendManager::SampleReclaimCandidates(RequestContext *req
     }
     if (recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning) {
         auto *source = cache_backend_ ? cache_backend_.get() : persistent_backend_.get();
-        if (partition.count == 1) {
+        if (partition.count == 1 && partition.index == 0) {
             return source->SampleReclaimCandidates(request_context, count, out_candidates, require_read_success);
         }
         return source->SampleReclaimPartition(request_context, count, out_candidates, require_read_success, partition);

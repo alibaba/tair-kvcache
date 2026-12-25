@@ -603,7 +603,6 @@ CacheReclaimer::~CacheReclaimer() {
 
 ErrorCode CacheReclaimer::Start() noexcept {
     if (group_lru_config_.cron_thread_count == 0 || group_lru_config_.cron_thread_count > 32 ||
-        group_lru_config_.max_slices_per_group == 0 || group_lru_config_.max_slices_per_group > 64 ||
         group_lru_config_.max_sampling_size == 0 || group_lru_config_.max_delete_requests_per_round == 0 ||
         group_lru_config_.min_sampling_ratio == 0 ||
         (group_lru_config_.recover_sampling_ratio_pct != 0 && group_lru_config_.recover_sampling_ratio_pct < 100)) {
@@ -770,8 +769,9 @@ void CacheReclaimer::Pause() noexcept {
 
 void CacheReclaimer::WaitForIdle() noexcept {
     std::unique_lock<std::mutex> lock(schedule_mutex_);
-    cv_idle_.wait(lock,
-                  [this] { return !active_driver_rounds_ && !in_flight_sampling_tasks_ && !active_filter_tasks_; });
+    cv_idle_.wait(lock, [this] {
+        return !refreshing_ && !active_driver_rounds_ && !in_flight_sampling_tasks_ && !active_filter_tasks_;
+    });
 }
 
 void CacheReclaimer::Resume() noexcept {
@@ -1158,11 +1158,17 @@ std::size_t CacheReclaimer::AvailableWorkers() const noexcept {
     return workers_.size() - std::min(workers_.size(), busy);
 }
 
-std::size_t CacheReclaimer::Parallelism() const noexcept {
+bool CacheReclaimer::WaitForWorkerUntil(std::chrono::steady_clock::time_point deadline) {
+    std::unique_lock<std::mutex> lock(schedule_mutex_);
+    cv_idle_.wait_until(lock, deadline, [this] { return AvailableWorkers() || !RoundActive(); });
+    // Another driver can still win the slot. SubmitTask rechecks capacity.
+    return RoundActive() && std::chrono::steady_clock::now() < deadline;
+}
+
+std::size_t CacheReclaimer::Parallelism(std::size_t max_slices) const noexcept {
     std::lock_guard<std::mutex> lock(schedule_mutex_);
-    const auto limit = std::min({workers_.size() / std::max<size_t>(1, active_driver_rounds_),
-                                 AvailableWorkers(),
-                                 group_lru_config_.max_slices_per_group});
+    const auto limit =
+        std::min({workers_.size() / std::max<size_t>(1, active_driver_rounds_), AvailableWorkers(), max_slices});
     size_t k = 1;
     while (k * 2 <= limit) {
         k *= 2;
@@ -1170,9 +1176,9 @@ std::size_t CacheReclaimer::Parallelism() const noexcept {
     return k;
 }
 
-std::size_t CacheReclaimer::LocalPartitions(std::size_t count) const noexcept {
+std::size_t CacheReclaimer::LocalPartitions(std::size_t count, std::size_t max_slices) const noexcept {
     // Amortize the dispatch and heap setup over at least 256 samples per slice.
-    size_t k = Parallelism();
+    size_t k = Parallelism(max_slices);
     while (k > 1 && count / k < 256) {
         k /= 2;
     }
@@ -1219,8 +1225,12 @@ void CacheReclaimer::ReclaimCron() noexcept {
                 lock.lock();
                 refreshing_ = false;
                 if (!IsRunning() || IsPaused() || generation != reclaim_generation_ ||
-                    !admission.Accepting(admission_generation))
+                    !admission.Accepting(admission_generation)) {
+                    // A discarded refresh has no Group round to signal completion.
+                    cv_idle_.notify_all();
+                    cv_job_state_.notify_all();
                     continue;
+                }
                 const auto now = Clock::now();
                 next_refresh_ = now + poll;
                 if (ec != EC_OK) {
@@ -1320,7 +1330,12 @@ bool CacheReclaimer::DoKeySamplingWithSize(const std::shared_ptr<RequestContext>
         sampling_sz_per_task = std::min(sampling_sz_per_task, recover_per_task);
     }
     const bool local = meta_indexer->PreferSingleTaskReclaimSampling();
-    const size_t partitions = local ? LocalPartitions(total_sampling_sz) : 1;
+    size_t partitions = 1;
+    if (local) {
+        const auto max_slices = round_ ? round_->group->cache_config()->reclaim_strategy()->max_slices_per_group()
+                                       : CacheReclaimStrategy::kDefaultMaxSlicesPerGroup;
+        partitions = LocalPartitions(total_sampling_sz, max_slices);
+    }
     if (local || !sampling_sz_per_task || !meta_indexer->SupportsParallelReclaimSampling()) {
         sampling_sz_per_task = total_sampling_sz;
     }
@@ -1366,7 +1381,12 @@ bool CacheReclaimer::DoKeySamplingWithSize(const std::shared_ptr<RequestContext>
             wave.emplace_back(std::move(future));
         }
         if (wave.empty()) {
-            return false;
+            // Back off on initial saturation. A completed Local partition can
+            // be empty, so measure progress by the remaining sampling budget.
+            if (remaining == total_sampling_sz || !WaitForWorkerUntil(deadline)) {
+                return false;
+            }
+            continue;
         }
         for (auto &future : wave) {
             if (future.wait_until(deadline) != std::future_status::ready ||

@@ -2756,6 +2756,20 @@ TEST_F(MetaLocalBackendTest, TestBatchedGetMethodsRecordRevisitHistogramAndHandl
     ASSERT_EQ(EC_OK, meta_storage_backend_->Close());
 }
 
+TEST_F(MetaLocalBackendTest, TestReclaimShardPartitionRejectsInvalidBounds) {
+    meta_storage_backend_config_->SetStorageUri("local://?capacity=64&num_shard_bits=0&sample_times=1");
+    ASSERT_EQ(EC_OK, meta_storage_backend_->Init("invalid_partition", meta_storage_backend_config_));
+    auto *backend = GetLocalBackend();
+    for (auto partition : {ReclaimShardPartition{0, 0}, ReclaimShardPartition{1, 1}, ReclaimShardPartition{5, 2}}) {
+        ReclaimCandidateVector candidates{{1, 1}};
+        EXPECT_EQ(EC_BADARGS, backend->SampleReclaimPartition(nullptr, 1, candidates, true, partition));
+        EXPECT_TRUE(candidates.empty());
+    }
+    ReclaimCandidateVector empty;
+    EXPECT_EQ(EC_OK, backend->SampleReclaimPartition(nullptr, 1, empty, true, {3, 4}));
+    EXPECT_TRUE(empty.empty());
+}
+
 TEST_F(MetaLocalBackendTest, TestReclaimShardPartitionsAreDisjointEvenOnSparseFallback) {
     meta_storage_backend_config_->SetStorageUri("local://?capacity=4096&num_shard_bits=10&sample_times=16");
     ASSERT_EQ(EC_OK, meta_storage_backend_->Init("partition", meta_storage_backend_config_));
