@@ -16284,6 +16284,15 @@ protected:
         ASSERT_EQ(EC_OK, event_backend_->RegisterNode("test_instance", host_, {"mem", "disk", "ssd"}));
     }
 
+    static void AppendDelete(proto::meta::ReportEventRequest &request, int64_t key, const std::string &spec) {
+        auto *event = request.add_events();
+        event->set_event_type(proto::meta::EVENT_BLOCK_DELETE);
+        auto *remove = event->mutable_block_delete();
+        remove->set_block_key(std::to_string(key));
+        remove->set_medium("mem");
+        remove->add_spec_names(spec);
+    }
+
     void StopIndexWrites() {
         cache_manager_->PauseReclaimer();
         UpdateIndexBackend("local",
@@ -16348,16 +16357,13 @@ TEST_F(SnapshotBatchTest, IndexWatermarkTracksDeltaLocationsAndPreservesIndepend
     ASSERT_EQ(EC_OK, CallReportEvent(baseline, "delta_shrink").first);
 
     auto mixed = MakeAddRequest(host_, 104, "blocked");
-    auto *remove = mixed.add_events();
-    remove->set_event_type(proto::meta::EVENT_BLOCK_DELETE);
-    remove->mutable_block_delete()->set_block_key("102");
-    remove->mutable_block_delete()->set_medium("mem");
-    remove->mutable_block_delete()->add_spec_names("tp0");
+    AppendDelete(mixed, 102, "tp0");
     auto *heartbeat = mixed.add_events();
     heartbeat->set_event_type(proto::meta::EVENT_HEARTBEAT);
     heartbeat->mutable_heartbeat();
     const auto [ec, response] = CallReportEvent(mixed, "watermark_mixed");
     EXPECT_EQ(EC_PARTIAL_OK, ec);
+    EXPECT_NE(std::string::npos, response.header().status().message().find("stop watermark"));
     ASSERT_EQ(3, response.item_results_size());
     EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, response.item_results(0));
     EXPECT_EQ(proto::meta::OK, response.item_results(1));
@@ -16370,6 +16376,85 @@ TEST_F(SnapshotBatchTest, IndexWatermarkTracksDeltaLocationsAndPreservesIndepend
     UpdateIndexBackend("local", "local://?capacity=16");
     EXPECT_EQ(EC_OK, CallReportEvent(MakeAddRequest(host_, 104, "resumed"), "watermark_resumed").first);
     EXPECT_EQ(1u, QueryEventReportUris({104}).size());
+}
+
+TEST_F(SnapshotBatchTest, IndexWatermarkAllowsIndependentDeleteAtSameLocationInEitherOrder) {
+    const auto baseline = MakeSnapshotRequest(host_, {{101, "one"}, {102, "two"}});
+    ASSERT_EQ(EC_OK, CallReportEvent(baseline, "baseline").first);
+    ASSERT_NO_FATAL_FAILURE(StopIndexWrites());
+
+    for (bool delete_first : {false, true}) {
+        SCOPED_TRACE(delete_first);
+        const int64_t key = delete_first ? 102 : 101;
+        auto mixed = MakeAddRequest(host_, key, "blocked");
+        mixed.mutable_events(0)->mutable_block_add()->mutable_specs(0)->set_name("tp1");
+        AppendDelete(mixed, key, "tp0");
+        if (delete_first) {
+            mixed.mutable_events()->SwapElements(0, 1);
+        }
+
+        const auto [ec, response] = CallReportEvent(mixed, "independent_specs");
+        EXPECT_EQ(EC_PARTIAL_OK, ec);
+        ASSERT_EQ(2, response.item_results_size());
+        EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, response.item_results(delete_first ? 1 : 0));
+        EXPECT_EQ(proto::meta::OK, response.item_results(delete_first ? 0 : 1));
+        EXPECT_TRUE(QueryRawEventReportUris(key).empty());
+    }
+}
+
+TEST_F(SnapshotBatchTest, IndexWatermarkChecksOnlyTheFinalOperationOnTheSameSpec) {
+    ASSERT_EQ(EC_OK, CallReportEvent(MakeAddRequest(host_, 101, "old"), "baseline").first);
+    const auto original = QueryRawEventReportUris(101);
+    ASSERT_EQ(1u, original.size());
+    ASSERT_NO_FATAL_FAILURE(StopIndexWrites());
+
+    auto request = MakeAddRequest(host_, 101, "new");
+    AppendDelete(request, 101, "tp0");
+    request.mutable_events()->SwapElements(0, 1);
+    const auto [blocked_ec, blocked] = CallReportEvent(request, "delete_then_add");
+    EXPECT_EQ(EC_PARTIAL_OK, blocked_ec);
+    ASSERT_EQ(2, blocked.item_results_size());
+    EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, blocked.item_results(0));
+    EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, blocked.item_results(1));
+    EXPECT_EQ(original, QueryRawEventReportUris(101));
+
+    request.mutable_events()->SwapElements(0, 1);
+    const auto [ec, response] = CallReportEvent(request, "add_then_delete");
+    EXPECT_EQ(EC_OK, ec);
+    EXPECT_EQ(0, response.item_results_size());
+    EXPECT_TRUE(QueryRawEventReportUris(101).empty());
+}
+
+TEST_F(SnapshotBatchTest, IndexWatermarkKeepsOnlyOverlappingSpecsTogetherForRetry) {
+    auto baseline = MakeAddRequest(host_, 101, "old");
+    auto *tp2 = baseline.mutable_events(0)->mutable_block_add()->add_specs();
+    tp2->set_name("tp2");
+    tp2->set_uri("event_report://" + host_ + "/mem?source=other");
+    ASSERT_EQ(EC_OK, CallReportEvent(baseline, "baseline").first);
+    ASSERT_NO_FATAL_FAILURE(StopIndexWrites());
+
+    auto request = MakeAddRequest(host_, 101, "new");
+    auto *tp1 = request.mutable_events(0)->mutable_block_add()->add_specs();
+    tp1->set_name("tp1");
+    tp1->set_uri("event_report://" + host_ + "/mem?source=added");
+    AppendDelete(request, 101, "tp0");
+    AppendDelete(request, 101, "tp2");
+
+    // Retrying the whole ADD without DELETE(tp0) would resurrect tp0. DELETE(tp2) is independent.
+    const auto [ec, response] = CallReportEvent(request, "mixed_specs");
+    EXPECT_EQ(EC_PARTIAL_OK, ec);
+    ASSERT_EQ(3, response.item_results_size());
+    EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, response.item_results(0));
+    EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, response.item_results(1));
+    EXPECT_EQ(proto::meta::OK, response.item_results(2));
+    EXPECT_TRUE(QueryRawEventReportUris(101).empty());
+
+    UpdateIndexBackend("local", "local://?capacity=16");
+    request.mutable_events()->RemoveLast();
+    ASSERT_EQ(EC_OK, CallReportEvent(request, "retry_failed_items").first);
+    const auto visible = QueryRawEventReportUris(101);
+    ASSERT_EQ(1u, visible.size());
+    EXPECT_NE(std::string::npos, visible.front().find("source=added"));
 }
 
 TEST_F(SnapshotBatchTest, RejectsInvalidTailBeforeWritingAnyBatch) {

@@ -418,6 +418,14 @@ ADD A -> DELETE A -> ADD A(new URI)
 
 最终保存最后一次 ADD 的 URI。被折叠的事件共享最终 metadata 写入结果。
 
+组索引停写期间，Master 先按上述规则合并合法增量，再执行最终的 DELETE，拒绝最终的 ADD。
+同一位置的两条独立事件 `ADD A` 和 `DELETE B` 分别返回 `REACH_MAX_ENTITY_CAPACITY` 和实际删除结果。
+`ADD A → DELETE A` 共享删除结果，`DELETE A → ADD A` 都返回超限并保留原值。
+
+`item_results` 按原始事件返回。若一条事件包含多个 spec，共用 spec 的事件可能需要一起重试。
+例如 `ADD [A, B] → DELETE A` 中，B 被拒绝时仍会执行删除 A，但两条事件都返回失败。
+调用方应按原顺序重试这两条事件，避免单独重试 ADD 使 A 重新出现。
+
 不同请求之间没有为相同逻辑 spec 提供全局事件序号。调用方必须保证同一 reporter 的相同
 `block_key + medium + spec.name` 按正确顺序送达；并发更新不同 spec name 可以安全 merge。
 

@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <string>
@@ -4096,6 +4097,7 @@ private:
     };
     struct DeltaSpecMutation {
         bool is_add = false;
+        int event_index = 0;
         LocationSpec spec;
         std::string_view delete_spec_name;
         std::uint64_t size = 0;
@@ -4517,7 +4519,21 @@ private:
         return {location_index, event_mutation_index};
     }
 
+    int StoppedRetryRoot(int event) {
+        int root = event;
+        while (stopped_retry_parents_[root] != root) {
+            root = stopped_retry_parents_[root];
+        }
+        while (event != root) {
+            const int next = stopped_retry_parents_[event];
+            stopped_retry_parents_[event] = root;
+            event = next;
+        }
+        return root;
+    }
+
     void ApplyDeltaSpec(DeltaLocationMutation &location,
+                        int event_index,
                         bool is_add,
                         LocationSpec spec,
                         std::string_view delete_spec_name,
@@ -4531,11 +4547,21 @@ private:
             if (mutation.SpecName() != target_name) {
                 continue;
             }
+            if (index_write_stopped_) {
+                // A retry replays a whole event. Join only events sharing a spec, including
+                // transitive overlaps through multi-spec events. The newest event is a root.
+                if (stopped_retry_parents_.empty()) {
+                    stopped_retry_parents_.resize(event_count_);
+                    std::iota(stopped_retry_parents_.begin(), stopped_retry_parents_.end(), 0);
+                }
+                stopped_retry_parents_[StoppedRetryRoot(mutation.event_index)] = event_index;
+            }
             // An ADD without checksum retains an earlier ADD's checksum in this batch.
             if (is_add && mutation.is_add && mutation.spec.has_checksum() && !spec.has_checksum()) {
                 spec.set_checksum(mutation.spec.checksum());
             }
             mutation.is_add = is_add;
+            mutation.event_index = event_index;
             mutation.spec = std::move(spec);
             mutation.delete_spec_name = delete_spec_name;
             mutation.size = size;
@@ -4543,7 +4569,7 @@ private:
         }
         const size_t mutation_index = delta_spec_mutations_.size();
         delta_spec_mutations_.push_back(
-            DeltaSpecMutation{is_add, std::move(spec), delete_spec_name, size, kInvalidDeltaIndex});
+            DeltaSpecMutation{is_add, event_index, std::move(spec), delete_spec_name, size, kInvalidDeltaIndex});
         if (location.first_spec == kInvalidDeltaIndex) {
             location.first_spec = mutation_index;
         } else {
@@ -4677,7 +4703,10 @@ private:
         const size_t event_mutation_index = indices.second;
         DeltaLocationMutation &location_mutation = delta_locations_[location_mutation_index];
         if (index_write_stopped_) {
-            per_item_ec_[i] = EC_OUT_OF_LIMIT;
+            // Fold names only. A rejected ADD must not register the reporter or create a generation.
+            for (size_t n = 0; n < specs.Size(); ++n) {
+                ApplyDeltaSpec(location_mutation, i, true, LocationSpec(specs.At(n).name_id, {}), {}, 0);
+            }
             return;
         }
         const ErrorCode ensure_node_ec = EnsureNodeMedium(params.medium(), medium_state);
@@ -4719,7 +4748,7 @@ private:
             if (!spec.checksum.empty()) {
                 versioned_spec.set_checksum(spec.checksum);
             }
-            ApplyDeltaSpec(location_mutation, true, std::move(versioned_spec), std::string_view{}, spec.size);
+            ApplyDeltaSpec(location_mutation, i, true, std::move(versioned_spec), std::string_view{}, spec.size);
         }
         if (event_mutation_index == kInvalidDeltaIndex) {
             location_mutation.first_event_materialized = true;
@@ -4777,7 +4806,7 @@ private:
             request_created_generation_ = true;
         }
         for (const std::string &spec_name : params.spec_names()) {
-            ApplyDeltaSpec(location_mutation, false, LocationSpec(), spec_name, 0);
+            ApplyDeltaSpec(location_mutation, i, false, LocationSpec(), spec_name, 0);
         }
         if (event_mutation_index == kInvalidDeltaIndex) {
             location_mutation.first_event_materialized = true;
@@ -5040,7 +5069,7 @@ private:
                       });
         }
 
-        if (has_materialized_delta_add_) {
+        if (has_materialized_delta_add_ && !index_write_stopped_) {
             add_keys_aggr_.reserve(delta_locations_.size());
             merge_tasks_.reserve(delta_locations_.size());
             merge_task_offsets_.reserve(delta_locations_.size() + 1);
@@ -5078,6 +5107,10 @@ private:
                      mutation_index = delta_spec_mutations_[mutation_index].next) {
                     DeltaSpecMutation &mutation = delta_spec_mutations_[mutation_index];
                     if (mutation.is_add) {
+                        if (index_write_stopped_) {
+                            per_item_ec_[mutation.event_index] = EC_OUT_OF_LIMIT;
+                            continue;
+                        }
                         if (mutation.size > std::numeric_limits<std::uint64_t>::max() - add_task_total_size) {
                             add_task_size_overflow = true;
                         } else {
@@ -5590,6 +5623,22 @@ private:
     }
 
     void PropagateDeltaFailures() {
+        if (index_write_stopped_) {
+            // Independent DELETEs keep their actual outcome. Only folded events need
+            // a shared retry result, even when some deletes have already succeeded.
+            for (size_t i = 0; i < stopped_retry_parents_.size(); ++i) {
+                ErrorCode &failure = per_item_ec_[StoppedRetryRoot(static_cast<int>(i))];
+                if (failure == EC_OK) {
+                    failure = per_item_ec_[i];
+                }
+            }
+            for (size_t i = 0; i < stopped_retry_parents_.size(); ++i) {
+                if (per_item_ec_[i] == EC_OK) {
+                    per_item_ec_[i] = per_item_ec_[stopped_retry_parents_[i]];
+                }
+            }
+            return;
+        }
         for (const DeltaLocationMutation &location : delta_locations_) {
             ErrorCode group_failure = location.first_event_index != kInvalidDeltaEventIndex
                                           ? per_item_ec_[location.first_event_index]
@@ -5760,6 +5809,7 @@ private:
     std::vector<DeltaLocationMutation> delta_locations_;
     std::vector<DeltaSpecMutation> delta_spec_mutations_;
     std::vector<DeltaEventMutation> delta_event_mutations_;
+    std::vector<int> stopped_retry_parents_;
     bool has_materialized_delta_add_ = false;
     bool has_materialized_delta_delete_ = false;
     size_t delta_slot_mask_ = 0;
