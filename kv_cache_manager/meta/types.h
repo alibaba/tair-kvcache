@@ -91,6 +91,12 @@ struct MaintenanceScanBatch {
 };
 
 // ---------- Read-Modify-Write helpers ----------
+enum class LocationDeleteCheck {
+    kNone,
+    kAdmission,
+    kTrim
+};
+
 // Action codes shared by both block-level and location-level RMW modifiers.
 enum ModifierAction {
     MA_OK = 1,

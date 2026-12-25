@@ -428,7 +428,7 @@ TEST_F(ReplicationTriggerTest, TestUnknownDeadlineFallsBackToGrace) {
 }
 
 // 一个 location 的多 spec 可能落在不同节点：只要任一 spec 排空就复制，
-// 截止时间取非零值的最小值——复制要读全部源 spec，最早排空的节点先退出，窗口由它约束；
+// 截止时间取非零值的最小值——复制要读全部被搬迁的 spec，最早排空的节点先退出，窗口由它约束；
 // 取 max 会放行「最早源已来不及读完」的复制（0 表示该 spec 所在节点未排空）。
 TEST_F(ReplicationTriggerTest, TestDeadlineIsMinOverDrainingSpecs) {
     ScopedEnv min_remaining("kvcm.replication.min_remaining_ms", "1000");
@@ -441,7 +441,7 @@ TEST_F(ReplicationTriggerTest, TestDeadlineIsMinOverDrainingSpecs) {
     Serve({12}, {location});
     ASSERT_EQ(1u, trigger_->queue_.size());
     ASSERT_EQ(now_ms + 5000, trigger_->queue_.front().deadline_ms);
-    // src_specs 必须逐个拷全：BatchSubmit 依据它决定复制哪些 spec，少一个就少一份数据。
+    // 三个 spec 全部排空：搬迁集合就是整个 location，逐个拷全。
     const auto &task = trigger_->queue_.front();
     ASSERT_EQ(3u, task.src_specs.size());
     for (size_t i = 0; i < task.src_specs.size(); ++i) {
@@ -449,17 +449,99 @@ TEST_F(ReplicationTriggerTest, TestDeadlineIsMinOverDrainingSpecs) {
         EXPECT_EQ(MakeBackendUri(12, static_cast<int>(i) + 1), task.src_specs[i].uri());
     }
 
-    // 混合：0 哨兵（未排空）须被跳过，取非零最小值而非最大值。
+    // 混合：0 哨兵（未排空）须被跳过，取非零最小值而非最大值；
+    // 且只有排空的 spec 进入搬迁集合，健康 spec 留在源 location。
     draining_backend_->SetDeadlinePattern({0, now_ms + 7000, now_ms + 9000});
     Serve({14},
           {MakeMultiSpecLocation("loc_14", {MakeBackendUri(14, 1), MakeBackendUri(14, 2), MakeBackendUri(14, 3)})});
     ASSERT_EQ(2u, trigger_->queue_.size());
-    ASSERT_EQ(now_ms + 7000, trigger_->queue_.back().deadline_ms);
+    const auto &mixed = trigger_->queue_.back();
+    ASSERT_EQ(now_ms + 7000, mixed.deadline_ms);
+    ASSERT_EQ(2u, mixed.src_specs.size());
+    EXPECT_EQ("TP1", mixed.src_specs[0].name());
+    EXPECT_EQ(MakeBackendUri(14, 2), mixed.src_specs[0].uri());
+    EXPECT_EQ("TP2", mixed.src_specs[1].name());
+    EXPECT_EQ(MakeBackendUri(14, 3), mixed.src_specs[1].uri());
 
     // 全部 spec 都未排空时不复制。
     draining_backend_->SetDeadlinePattern({0, 0, 0});
     Serve({13}, {MakeMultiSpecLocation("loc_13", {MakeBackendUri(13, 1), MakeBackendUri(13, 2)})});
     ASSERT_EQ(2u, trigger_->queue_.size());
+}
+
+// 一个排空节点 + 两个健康节点：任务只持有那一个排空 spec。这是收窄的核心用例——
+// 按整个 location 复制会把搬迁量放大到源持有量的数倍。
+TEST_F(ReplicationTriggerTest, TestOnlyDrainingSpecsAreCopied) {
+    ScopedEnv min_remaining("kvcm.replication.min_remaining_ms", "1000");
+    ASSERT_TRUE(MakeTrigger(true, 0) != nullptr);
+    const int64_t now_ms = TimestampUtil::GetCurrentTimeMs();
+    draining_backend_->SetDeadlinePattern({0, now_ms + 60000, 0});
+
+    Serve({15},
+          {MakeMultiSpecLocation("loc_15", {MakeBackendUri(15, 1), MakeBackendUri(15, 2), MakeBackendUri(15, 3)})});
+    ASSERT_EQ(1u, trigger_->queue_.size());
+    const auto &task = trigger_->queue_.front();
+    ASSERT_EQ(now_ms + 60000, task.deadline_ms);
+    ASSERT_EQ(1u, task.src_specs.size());
+    EXPECT_EQ("TP1", task.src_specs[0].name());
+    EXPECT_EQ(MakeBackendUri(15, 2), task.src_specs[0].uri());
+    // 源快照的其余字段仍取自整个 location，完成校验与元数据继承依赖它们。
+    EXPECT_EQ("loc_15", task.src_location_id);
+    EXPECT_EQ(4321, task.src_create_time);
+}
+
+// 交换之后源 location 的 id 与分片个数都不变，只有被搬分片的 URI 换成健康节点。
+// 去重键若继续粘性保留，同一排空窗口内第二个 provider 的搬迁会被永久抑制；那批 spec
+// 随节点退出后，prune 会连源上其余健康分片一起删掉。因此新地址换入源之后必须释放去重键。
+TEST_F(ReplicationTriggerTest, TestAdoptedSourceReleasesDedupForSecondDrainWave) {
+    ScopedEnv min_remaining("kvcm.replication.min_remaining_ms", "1000");
+    ASSERT_TRUE(MakeTrigger(true, 0) != nullptr);
+    trigger_->RegisterReplicaMarkReleaseCallback();
+    Stub stub;
+    stub.set(ADDR(MigrationManager, SubmitReplicaBatch), replication_capture_stub::SubmitReplicaBatch_stub);
+    const int64_t now_ms = TimestampUtil::GetCurrentTimeMs();
+
+    // 第一波：三个 spec 中只有 TP1 所在节点排空。
+    draining_backend_->SetDeadlinePattern({0, now_ms + 60000, 0});
+    Serve({16},
+          {MakeMultiSpecLocation("loc_16", {MakeBackendUri(16, 1), MakeBackendUri(16, 2), MakeBackendUri(16, 3)})});
+    ASSERT_EQ(1u, trigger_->queue_.size());
+    ASSERT_EQ(1u, trigger_->queue_.front().src_specs.size());
+    replication_capture_stub::g_results = {EC_OK};
+    EXPECT_FALSE(trigger_->SubmitBatch(TakeQueuedBatch()));
+    ASSERT_EQ(1u, GetAdmission()->marks.size()); // 受理：粘性保留
+    ASSERT_TRUE(GetAdmission()->pending.empty());
+
+    // 复制完成：TP1 的新地址换入源，源仍是完整的三个分片，id 与 create_time 不变。
+    // 第二波：TP2 所在节点开始排空（按展平下标，pattern 的第三位非零）。
+    std::vector<LocationSpec> adopted_specs;
+    adopted_specs.emplace_back("TP0", MakeBackendUri(16, 1));
+    adopted_specs.emplace_back("TP1", MakeBackendUri(16, 9));
+    adopted_specs.emplace_back("TP2", MakeBackendUri(16, 3));
+    auto adopted = std::make_shared<CacheLocation>(
+        "loc_16", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, adopted_specs.size(), adopted_specs);
+    adopted->set_create_time(4321);
+    draining_backend_->SetDeadlinePattern({0, 0, now_ms + 60000});
+
+    // 键未释放前仍被抑制——这正是要修的缺口。
+    Serve({16}, {adopted});
+    ASSERT_TRUE(trigger_->queue_.empty());
+    ASSERT_EQ(1u, GetAdmission()->marks.size());
+
+    // 完成路径释放去重键后，同一次读即产生针对 TP2 的新任务。
+    MigrationManager::CopyTaskContext adopted_ctx;
+    adopted_ctx.instance_id = kInstance;
+    adopted_ctx.block_key = 16;
+    adopted_ctx.src_location_id = "loc_16";
+    adopted_ctx.replica_generation = GetAdmission()->id;
+    migration_manager_->NotifyReplicaMarkRelease(adopted_ctx);
+    ASSERT_TRUE(GetAdmission()->marks.empty());
+    Serve({16}, {adopted});
+    ASSERT_EQ(1u, trigger_->queue_.size());
+    const auto &second = trigger_->queue_.front();
+    ASSERT_EQ(1u, second.src_specs.size());
+    EXPECT_EQ("TP2", second.src_specs[0].name());
+    EXPECT_EQ(MakeBackendUri(16, 3), second.src_specs[0].uri());
 }
 
 // spec 零拷贝快路径：后端支持按 spec 查截止时间时，一次 URI 重组都不做，
@@ -486,9 +568,11 @@ TEST_F(ReplicationTriggerTest, TestSpecsFastPathAvoidsUriRecomposition) {
     ASSERT_EQ(now_ms + 700000, trigger_->queue_[0].deadline_ms);
     ASSERT_EQ(1u, trigger_->queue_[0].src_specs.size());
     ASSERT_EQ("loc_91_b", trigger_->queue_[1].src_location_id);
-    // 0 哨兵（未排空）跳过，取非零最小值。
+    // 0 哨兵（未排空）跳过，取非零最小值；loc_91_b 的 spec 0 健康，只搬 spec 1、2。
     ASSERT_EQ(now_ms + 800000, trigger_->queue_[1].deadline_ms);
-    ASSERT_EQ(3u, trigger_->queue_[1].src_specs.size());
+    ASSERT_EQ(2u, trigger_->queue_[1].src_specs.size());
+    EXPECT_EQ("TP1", trigger_->queue_[1].src_specs[0].name());
+    EXPECT_EQ("TP2", trigger_->queue_[1].src_specs[1].name());
 }
 
 // 快路径下 -1（排空但截止时间未知）同样用「首次观察时刻 + 兜底宽限」推算。
@@ -868,7 +952,7 @@ TEST_F(ReplicationTriggerTest, TestBusySourceRetriesWithoutAnotherRead) {
 // 去重粒度到源 location：同一 block 的不同源各持不相交 spec，回调只清对应那一个。
 TEST_F(ReplicationTriggerTest, TestAsyncReplicaFailureReleasesDedup) {
     ASSERT_TRUE(MakeTrigger(true, 0) != nullptr);
-    trigger_->RegisterReplicaTerminalCallback();
+    trigger_->RegisterReplicaMarkReleaseCallback();
     GetAdmission()->marks.insert(ReplicationTrigger::DedupKey{kInstance, 61, "loc_61_a"});
     GetAdmission()->marks.insert(ReplicationTrigger::DedupKey{kInstance, 61, "loc_61_b"});
     ASSERT_EQ(2u, GetAdmission()->marks.size());
@@ -879,7 +963,7 @@ TEST_F(ReplicationTriggerTest, TestAsyncReplicaFailureReleasesDedup) {
     failed.block_key = 61;
     failed.src_location_id = "loc_61_a";
     failed.replica_generation = GetAdmission()->id;
-    migration_manager_->NotifyReplicaTerminalFailure(failed);
+    migration_manager_->NotifyReplicaMarkRelease(failed);
     ASSERT_EQ(1u, GetAdmission()->marks.size());
     ASSERT_EQ(0u, GetAdmission()->marks.count(ReplicationTrigger::DedupKey{kInstance, 61, "loc_61_a"}));
     ASSERT_EQ(1u, GetAdmission()->marks.count(ReplicationTrigger::DedupKey{kInstance, 61, "loc_61_b"}));
@@ -890,7 +974,7 @@ TEST_F(ReplicationTriggerTest, TestAsyncReplicaFailureReleasesDedup) {
     failed.block_key = 62;
     failed.src_location_id = "loc_62";
     failed.replica_generation = GetAdmission()->id;
-    migration_manager_->NotifyReplicaTerminalFailure(failed);
+    migration_manager_->NotifyReplicaMarkRelease(failed);
     ASSERT_EQ(1u, GetAdmission()->marks.size());
     ASSERT_EQ(1u, GetAdmission()->marks.count(ReplicationTrigger::DedupKey{kInstance, 62, "loc_62"}));
 }
@@ -898,12 +982,12 @@ TEST_F(ReplicationTriggerTest, TestAsyncReplicaFailureReleasesDedup) {
 // 回调 wiring 经 Start() 建立，并走真实终态收尾路径 FinishCopyTaskAsFailed 验证：
 // 受理后失败释放去重键；受理前拒绝（record_completion=false）与「副本已存在」
 // （promotion_sync_unconfirmed，notify_replica_failure=false）都不释放，保持粘性。
-TEST_F(ReplicationTriggerTest, TestReplicaTerminalCallbackThroughStartAndRealFailure) {
+TEST_F(ReplicationTriggerTest, TestReplicaMarkReleaseCallbackThroughStartAndRealFailure) {
     ScopedEnv enabled("kvcm.replication.enabled", "true");
     draining_backend_->SetDraining(true);
     draining_backend_->SetDeadlineMs(TimestampUtil::GetCurrentTimeMs() + 600000);
     trigger_ = std::make_shared<ReplicationTrigger>(migration_manager_, data_storage_manager_, metrics_registry_);
-    trigger_->Start(); // Start 内部注册终态回调
+    trigger_->Start(); // Start 内部注册去重键释放回调
     ASSERT_TRUE(trigger_->IsRunning());
 
     MigrationManager::CopyTaskContext ctx;
@@ -925,7 +1009,8 @@ TEST_F(ReplicationTriggerTest, TestReplicaTerminalCallbackThroughStartAndRealFai
     ASSERT_EQ(1u, GetAdmission()->marks.count(key));
 
     // 副本已存在（promotion_sync_unconfirmed）：notify_replica_failure=false，保持粘性，
-    // 否则会反复重复复制。成功终态同理不通知（CompleteCopyTaskAsSucceeded 无 notify）。
+    // 否则会反复重复复制。本 ctx 无 moved_specs，走旧 CAS 提升路径，成功终态同样不通知；
+    // 采纳新地址的成功终态由 TestAdoptedSourceReleasesDedupForSecondDrainWave 覆盖。
     migration_manager_->FinishCopyTaskAsFailed(
         ctx, "promotion_sync_unconfirmed", /*record_completion=*/true, /*notify_replica_failure=*/false);
     ASSERT_EQ(1u, GetAdmission()->marks.count(key));
@@ -1015,7 +1100,7 @@ TEST_F(ReplicationTriggerTest, TestResetIsolatesOutstandingReservations) {
 
 TEST_F(ReplicationTriggerTest, TestLateFailureCannotEraseNewGenerationMark) {
     ASSERT_TRUE(MakeTrigger(true, TimestampUtil::GetCurrentTimeMs() + 600000) != nullptr);
-    trigger_->RegisterReplicaTerminalCallback();
+    trigger_->RegisterReplicaMarkReleaseCallback();
     trigger_->ResetDrainingState();
     trigger_->RefreshDrainingSnapshot();
 
@@ -1040,12 +1125,12 @@ TEST_F(ReplicationTriggerTest, TestLateFailureCannotEraseNewGenerationMark) {
     Serve({7}, {loc});
     const auto current = GetAdmission();
     ASSERT_NE(failed.replica_generation, current->id);
-    migration_manager_->NotifyReplicaTerminalFailure(failed);
+    migration_manager_->NotifyReplicaMarkRelease(failed);
     EXPECT_EQ(1u, current->marks.size());
     EXPECT_EQ(1u, current->pending.size());
 
     failed.replica_generation = current->id;
-    migration_manager_->NotifyReplicaTerminalFailure(failed);
+    migration_manager_->NotifyReplicaMarkRelease(failed);
     EXPECT_TRUE(current->marks.empty());
     EXPECT_EQ(1u, current->pending.size());
 }
