@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/master/common/loop_thread.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/timestamp_util.h"
 #include "src/master/common/unittest.h"
@@ -1462,6 +1463,9 @@ TEST_F(KvMetaManagerTest, IndexWatermarkStopsNewObjectsAndTriggersReclaimBelowSt
     cache_manager_->cache_reclaimer()->SetSleepIntervalMs(&context_, 10);
     ASSERT_TRUE(manager_->ResumeMaintenance());
     ASSERT_TRUE(WaitUntil([&]() { return Indexer(kInstance)->GetStorageUsage() == 0; }, std::chrono::seconds(3)));
+    // Sample after deletion without waiting for the periodic budget check.
+    ASSERT_TRUE(cache_manager_->index_budget_monitor_);
+    cache_manager_->index_budget_monitor_->RunOnce();
     ASSERT_TRUE(WaitUntil([&]() { return !group->cache_budget()->WriteStopped(); }, std::chrono::seconds(3)));
     EXPECT_EQ(1u, pace_backend_->delete_count());
     EXPECT_EQ(12u, Indexer(kDefaultInstance)->GetStorageUsage());
@@ -1506,13 +1510,17 @@ TEST_F(KvMetaManagerTest, ReclaimSkipsRegisteredInstanceWithoutIndexer) {
     policy.stop_write_ratio = 0.00003;
     ASSERT_GT(budget->MeasureUsage(), CapacityBytes(budget->CapacityBytes(), policy.stop_write_ratio));
     budget->Update(policy);
-    const auto drained = [&]() { return Indexer(kReady)->GetStorageUsage() == 0 && !budget->WriteStopped(); };
-    ASSERT_TRUE(WaitUntil(drained, std::chrono::seconds(3)));
+    const auto storage_empty = [&]() { return Indexer(kReady)->GetStorageUsage() == 0; };
+    ASSERT_TRUE(WaitUntil(storage_empty, std::chrono::seconds(3)));
+    ASSERT_TRUE(cache_manager_->index_budget_monitor_);
+    cache_manager_->index_budget_monitor_->RunOnce();
+    ASSERT_TRUE(WaitUntil([&]() { return !budget->WriteStopped(); }, std::chrono::seconds(3)));
 
     // The healthy member can write again and storage pressure alone can reclaim it.
     budget->Update(original);
     Commit(kReady, "next", 90);
-    ASSERT_TRUE(WaitUntil(drained, std::chrono::seconds(3)));
+    ASSERT_TRUE(WaitUntil(storage_empty, std::chrono::seconds(3)));
+    ASSERT_FALSE(budget->WriteStopped());
     ASSERT_TRUE(registry_manager_->GetInstanceInfo(&context_, missing_id));
     ASSERT_FALSE(Indexer(kMissing));
     ASSERT_EQ(EC_OK, manager_->RegisterInstance(&context_, kGroup, kMissing, "emb-test").first);

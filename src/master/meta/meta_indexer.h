@@ -241,6 +241,8 @@ public:
     // Return true for a RocksDB instance, including diskless takeover. Check out.available for a valid sample.
     bool GetRocksStorageStats(MetaRocksBackend::StorageStats &out) const noexcept;
     bool RecoveredReporter(DataStorageType type, const std::string &host) const;
+    // Bound full-record reads before admitting a recovery snapshot.
+    size_t GetRecoveryBatchKeySize() const noexcept;
     // Includes any full records a snapshot would backfill, without changing the local cache.
     bool EstimateRecoveryGrowth(RequestContext *request_context,
                                 const KeyVector &keys,
