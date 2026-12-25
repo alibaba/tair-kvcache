@@ -141,7 +141,7 @@ int CommandLine::RunWorker(int argc,
         worker->Wait();
         worker.reset();
     }
-    LoggerBroker::DestroyLogger();
+    LoggerBroker::FlushLoggersForExit();
     return result;
 }
 

@@ -73,6 +73,7 @@ cc_test(
     deps = [
         "//src/master/common:logger",
         "//src/master/common:unittest",
+        "@havenask//aios/alog",
     ],
 )
 

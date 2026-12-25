@@ -127,6 +127,8 @@ public:
     static bool InitLoggerForClient();
     static void InitLoggerForClientOnce();
     static void DestroyLogger();
+    // Process exit only: SDK threads may still hold raw pointers into the shared alog registry.
+    static void FlushLoggersForExit();
     static void SetLogLevel(uint32_t level);
     static void Log(int level, const char *file, int line, const char *func, const char *format, ...)
         __attribute__((format(printf, 5, 6)));

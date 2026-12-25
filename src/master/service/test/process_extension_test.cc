@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <fstream>
 #include <getopt.h>
 #include <gtest/gtest.h>
 #include <netinet/in.h>
@@ -6,11 +8,16 @@
 #include <unistd.h>
 #include <vector>
 
+#include "alog/Appender.h"
+#include "alog/Logger.h"
 #include "src/master/service/command_line.h"
 #include "src/master/service/process_extension.h"
 
 namespace kv_cache_manager {
 namespace {
+constexpr char kExtensionLogger[] = "process-extension-test";
+constexpr char kExitLog[] = "process extension stopped";
+
 enum class Failure {
     START,
     EXCEPTION,
@@ -23,9 +30,16 @@ enum class Failure {
 
 class RecordingExtension final : public ProcessExtension {
 public:
-    RecordingExtension(std::vector<std::string> &events, Failure failure) : events_(events), failure_(failure) {}
+    RecordingExtension(std::vector<std::string> &events, Failure failure, const std::string &log_file)
+        : events_(events), failure_(failure), log_file_(log_file) {}
     ~RecordingExtension() override { events_.push_back("destroy"); }
     bool Start(const ProcessExtensionContext &context) override {
+        logger_ = alog::Logger::getLogger(kExtensionLogger, false);
+        logger_->setLevel(alog::LOG_LEVEL_WARN);
+        auto *appender = static_cast<alog::FileAppender *>(alog::FileAppender::getAppender(log_file_.c_str()));
+        // The record stays buffered until the runner explicitly flushes it.
+        appender->setAsyncFlush(true);
+        logger_->setAppender(appender);
         events_.push_back("start");
         if (!context.config_file.empty() || context.overrides.at("test.option") != "test-value") {
             throw std::runtime_error("context lost");
@@ -39,7 +53,10 @@ public:
         }
         return failure_ != Failure::START;
     }
-    void Stop() noexcept override { events_.push_back("stop"); }
+    void Stop() noexcept override {
+        events_.push_back("stop");
+        logger_->log(alog::LOG_LEVEL_WARN, "%s", kExitLog);
+    }
     void OnServerReady(std::shared_ptr<MetricsRegistry> metrics_registry) override {
         events_.push_back(metrics_registry ? "server_ready" : "server_ready_null");
         if (failure_ == Failure::ON_READY_EXCEPTION) {
@@ -56,13 +73,22 @@ public:
 private:
     std::vector<std::string> &events_;
     Failure failure_;
+    const std::string &log_file_;
+    alog::Logger *logger_ = nullptr;
 };
 
 void RunFailure(Failure failure) {
+    const char *test_tmpdir = std::getenv("TEST_TMPDIR");
+    std::string log_file = std::string(test_tmpdir ? test_tmpdir : ".") + "/process-extension-exit-XXXXXX";
+    const int log_fd = mkstemp(log_file.data());
+    if (log_fd < 0) {
+        _exit(2);
+    }
+    close(log_fd);
     std::vector<std::string> events;
     int result = 0;
     {
-        CommandLine command(std::make_unique<RecordingExtension>(events, failure));
+        CommandLine command(std::make_unique<RecordingExtension>(events, failure, log_file));
         // Invalid URI forces Server::Init failure, after extension startup.
         const char *uri = (failure == Failure::SERVER_INIT || failure == Failure::SHUTDOWN_EXCEPTION)
                               ? "kvcm.coordination.uri=unsupported://"
@@ -112,7 +138,12 @@ void RunFailure(Failure failure) {
     expected.push_back("stop");
     expected.push_back("destroy");
     const int expected_result = failure == Failure::TERMINATE_DURING_START ? 0 : -1;
-    _exit(result == expected_result && events == expected ? 0 : 1);
+    const bool logger_retained = alog::Logger::getLogger(kExtensionLogger, false)->getLevel() == alog::LOG_LEVEL_WARN;
+    std::ifstream input(log_file);
+    std::string line;
+    const bool exit_log_flushed = std::getline(input, line) && line.find(kExitLog) != std::string::npos;
+    unlink(log_file.c_str());
+    _exit(result == expected_result && events == expected && logger_retained && exit_log_flushed ? 0 : 1);
 }
 
 TEST(ProcessExtensionTest, FailedStartReleasesPartialResources) {

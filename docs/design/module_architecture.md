@@ -44,7 +44,7 @@ KVCache Manager 采用中心化元数据管理 + 去中心化数据搬运：KVCM
 
 需要共用外部 gRPC Server 时，宿主在 `Init()` 后调用 `RegisterGrpcServices()`，监听成功后调用 `Start()`。若端口与配置不同（如绑定 `:0`），在 `Start()` 前用 `SetBoundGrpcPorts()` 传入实际端口。此模式下 HTTP 可选，须在 `Init()` 成功后、`Start()` 前调用一次 `StartHttpServer()` 才会启用。退出时，宿主先调用 `BeginShutdown()`，再关闭外部 gRPC Server，最后调用 `Stop()` 和 `Wait()`。
 
-进程装配由 `CommandLine` 管理：先启动可选 `ProcessExtension`，再初始化 Server；Server 初始化成功后、Start 前经 `OnServerReady` 把 Server 的 MetricsRegistry 借给扩展（扩展自有指标与 Server 同 registry 导出），退出或启动失败时先停止、等待 Server，经 `OnServerShutdown` 让扩展释放 registry 引用后再销毁 Server，再关闭扩展，最后释放日志设施；`OnServerShutdown` 抛异常被宿主 containment 记录日志，不跳过其余 teardown。扩展接口和默认空实现均由本仓提供，使用方通过公开的 Bazel label flag 选择自己的工厂实现；公共构建不反向引用使用方仓库。此生命周期独立于分片选主与 Storage 实例，接口和失败处理约束见 [进程扩展](../develop/process_extensions.md)。
+进程装配由 `CommandLine` 管理：先启动可选 `ProcessExtension`，再初始化 Server；Server 初始化成功后、Start 前经 `OnServerReady` 把 Server 的 MetricsRegistry 借给扩展（扩展自有指标与 Server 同 registry 导出），退出或启动失败时先停止、等待 Server，经 `OnServerShutdown` 让扩展释放 registry 引用后再销毁 Server，再关闭扩展，最后写出缓冲日志并释放 `LoggerBroker` 持有的句柄。此时第三方 SDK 线程可能仍持有日志记录器指针，因此保留 alog 共享注册表。若 `OnServerShutdown` 抛出异常，宿主即记录异常并继续清理。扩展接口和默认空实现均由本仓提供，使用方通过公开的 Bazel label flag 选择自己的工厂实现；公共构建不反向引用使用方仓库。此生命周期独立于分片选主与 Storage 实例，接口和失败处理约束见 [进程扩展](../develop/process_extensions.md)。
 
 以下服务端、通用支撑与客户端模块均位于 `kv_cache_manager/` 下；仿真、优化与工具链见本节末尾。
 

@@ -313,6 +313,17 @@ void LoggerBroker::DestroyLogger() {
     alog::Logger::shutdown();
 }
 
+void LoggerBroker::FlushLoggersForExit() {
+    std::lock_guard<std::recursive_mutex> logger_guard(logger_mutex_);
+    alog::Logger::flushAll();
+    logger_.reset();
+    access_logger_.reset();
+    metrics_logger_.reset();
+    publisher_logger_.reset();
+    publisher_log_settings_ = PublisherLogSettings{};
+    base_log_level_ = 0;
+}
+
 void LoggerBroker::SetLogLevel(uint32_t level) {
     if (level < Logger::LEVEL_ERROR || level > Logger::LEVEL_DEBUG) {
         std::cerr << "Invalid log level: " << level << std::endl;

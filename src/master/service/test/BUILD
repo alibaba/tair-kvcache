@@ -65,6 +65,7 @@ cc_test(
         "//src/master/service",
         "//src/master/service:process_extension",
         "@com_google_googletest//:gtest",
+        "@havenask//aios/alog",
     ],
 )
 

@@ -28,8 +28,10 @@ never called, so implementations must tolerate a never-acquired registry
 there (release nothing / stop writing unconditionally).
 
 A separate executable can call `CommandLine::RunWorker` with its own configuration
-and worker factory. The master entry point supplies the extension when it constructs
-`MasterWorker`. This keeps extension startup and metrics callbacks specific to the master.
+and worker factory. The function returns to the process entry point for exit. It
+leaves the alog registry alive. The master entry point supplies the extension when
+it constructs `MasterWorker`. This keeps extension startup and metrics callbacks
+specific to the master.
 
 The master follows this lifecycle.
 
@@ -38,13 +40,17 @@ The master follows this lifecycle.
 3. Create and initialize the Server. After initialization succeeds, pass its metrics registry to the extension via `OnServerReady` and start the Server. The runner then waits for a termination signal.
 4. Stop and join the Server, call `OnServerShutdown` so the extension releases
    registry references, then destroy the Server, including active election callbacks.
-5. Stop and destroy the extension, then destroy logging.
+5. Stop and destroy the extension. Flush logs and release the broker's handles.
+   Keep the shared alog registry alive because SDK threads may still hold logger pointers.
+
+This preserves the loggers during worker shutdown and return to the entry point.
+Static destruction still stops the alog I/O thread. The flush does not make
+concurrent appender use safe during static destruction.
 
 Failed or throwing extension startup prevents Server initialization and still
 calls `Stop`. Server initialization/start failure uses the same cleanup order.
 A throwing `OnServerReady` is treated as startup failure and follows that order.
-A throwing `OnServerShutdown` is contained and logged by the host; the remaining
-teardown (Server destruction, extension `Stop`, logger destruction) still runs.
+If `OnServerShutdown` throws, the host logs the exception and continues cleanup.
 `Stop` must drain outstanding work, tolerate partial startup and repeated calls,
 and must not throw. The host serializes lifecycle calls. Extensions must not
 daemonize or install process signal handlers. Shard leadership changes and

@@ -1,3 +1,4 @@
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -5,6 +6,8 @@
 #include <thread>
 #include <unistd.h>
 
+#include "alog/Appender.h"
+#include "alog/Logger.h"
 #include "src/master/common/env_util.h"
 #include "src/master/common/logger.h"
 #include "src/master/common/unittest.h"
@@ -398,4 +401,65 @@ TEST_F(LoggerTest, TestLogFileOverrideAndInvalidDirectory) {
     }
 
     std::filesystem::remove_all(base_dir, ec);
+}
+
+TEST_F(LoggerTest, FlushLoggersForExitFlushesAndKeepsThirdPartyLogger) {
+    LoggerBroker::DestroyLogger();
+    ASSERT_TRUE(LoggerBroker::InitLogger(""));
+    auto *sdk_logger = alog::Logger::getLogger("third-party-sdk", false);
+    sdk_logger->setLevel(alog::LOG_LEVEL_WARN);
+
+    const auto log_file = std::filesystem::path(GetPrivateTestRuntimeDataPath()) / "sdk.log";
+    auto *appender = static_cast<alog::FileAppender *>(alog::FileAppender::getAppender(log_file.c_str()));
+    // Do not register the appender for background flushing; only the exit flush can drain it here.
+    appender->setAsyncFlush(true);
+    sdk_logger->setAppender(appender);
+    sdk_logger->log(alog::LOG_LEVEL_WARN, "pending SDK record");
+    EXPECT_EQ(0u, std::filesystem::file_size(log_file));
+
+    LoggerBroker::FlushLoggersForExit();
+
+    std::ifstream input(log_file);
+    std::ostringstream contents;
+    contents << input.rdbuf();
+    EXPECT_NE(std::string::npos, contents.str().find("pending SDK record"));
+    const auto *registered_logger = alog::Logger::getLogger("third-party-sdk", false);
+    EXPECT_EQ(sdk_logger, registered_logger);
+    EXPECT_EQ(alog::LOG_LEVEL_WARN, registered_logger->getLevel());
+    LoggerBroker::DestroyLogger();
+}
+
+TEST_F(LoggerTest, FlushLoggersForExitSurvivesConcurrentThirdPartyLogging) {
+    LoggerBroker::DestroyLogger();
+    ASSERT_TRUE(LoggerBroker::InitLogger(""));
+    auto *sdk_logger = alog::Logger::getLogger("third-party-sdk-thread", false);
+    sdk_logger->setLevel(alog::LOG_LEVEL_INFO);
+    const auto log_file = std::filesystem::path(GetPrivateTestRuntimeDataPath()) / "sdk.log";
+    auto *appender = alog::FileAppender::getAppender(log_file.c_str());
+    appender->setAutoFlush(true);
+    sdk_logger->setAppender(appender);
+
+    std::promise<void> first_log;
+    auto started = first_log.get_future();
+    std::atomic<bool> flushed{false};
+    std::thread worker([&] {
+        sdk_logger->log(alog::LOG_LEVEL_INFO, "SDK log before exit flush");
+        first_log.set_value();
+        while (!flushed.load()) {
+            sdk_logger->log(alog::LOG_LEVEL_DEBUG, "SDK log attempt during exit flush");
+            std::this_thread::yield();
+        }
+        sdk_logger->log(alog::LOG_LEVEL_INFO, "SDK log after exit flush");
+    });
+
+    started.wait();
+    LoggerBroker::FlushLoggersForExit();
+    flushed.store(true);
+    worker.join();
+
+    std::ifstream input(log_file);
+    std::ostringstream contents;
+    contents << input.rdbuf();
+    EXPECT_NE(std::string::npos, contents.str().find("SDK log after exit flush"));
+    LoggerBroker::DestroyLogger();
 }
