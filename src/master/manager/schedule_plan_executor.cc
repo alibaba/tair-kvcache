@@ -837,6 +837,59 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::Submit(const CacheMetaDelRe
     return SubmitMetaDelete(task, ScheduleTaskClass::kSystem, std::move(indexer), /*reject_fenced=*/false);
 }
 
+std::pair<std::size_t, KeyType>
+SchedulePlanExecutor::FilterCopyFencedDeletes(const std::string &instance_id,
+                                              KeyVector &keys,
+                                              std::vector<std::vector<MetaSearcher::LocationCASTask>> &tasks,
+                                              const std::vector<std::uint64_t> &cleanup_task_ids,
+                                              std::vector<const CacheLocationMap *> *snapshots) {
+    if (!copy_fence_snapshot_reader_ || keys.empty()) {
+        return {};
+    }
+    const auto fences = copy_fence_snapshot_reader_(instance_id, keys);
+    if (fences.empty()) {
+        return {};
+    }
+    const bool carry_snapshots = snapshots && !snapshots->empty();
+    size_t kept = 0;
+    size_t fenced_locations = 0;
+    KeyType first_fenced_key = 0;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto it = fences.find(keys[i]);
+        if (it != fences.end()) {
+            const auto cleanup_task_id = cleanup_task_ids.empty() ? 0 : cleanup_task_ids[i];
+            auto &key_tasks = tasks[i];
+            const auto original_size = key_tasks.size();
+            const auto end = std::remove_if(key_tasks.begin(), key_tasks.end(), [&](const auto &task) {
+                return it->second.FencesDelete(task.location_id, cleanup_task_id);
+            });
+            key_tasks.erase(end, key_tasks.end());
+            const auto removed = original_size - key_tasks.size();
+            if (removed > 0 && fenced_locations == 0) {
+                first_fenced_key = keys[i];
+            }
+            fenced_locations += removed;
+        }
+        if (tasks[i].empty()) {
+            continue;
+        }
+        if (kept != i) {
+            keys[kept] = keys[i];
+            tasks[kept] = std::move(tasks[i]);
+            if (carry_snapshots) {
+                (*snapshots)[kept] = (*snapshots)[i];
+            }
+        }
+        ++kept;
+    }
+    keys.resize(kept);
+    tasks.resize(kept);
+    if (carry_snapshots) {
+        snapshots->resize(kept);
+    }
+    return {fenced_locations, first_fenced_key};
+}
+
 std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const CacheMetaDelRequest &task,
                                                                       ScheduleTaskClass task_class,
                                                                       std::shared_ptr<MetaIndexer> indexer,
@@ -894,27 +947,14 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
     std::vector<int64_t> batch_cas_block_keys;
     std::vector<std::vector<MetaSearcher::LocationCASTask>> batch_cas_tasks;
     std::unordered_map<std::string, bool> deferred_by_storage;
-    size_t fenced_locations = 0;
+    bool storage_not_ready = false;
     for (size_t block_key_idx = 0; block_key_idx < block_keys.size(); ++block_key_idx) {
         std::vector<MetaSearcher::LocationCASTask> cas_tasks;
         for (const CacheLocationMap::value_type &loc_kv : location_maps[block_key_idx]) {
             if (!loc_kv.second) {
                 continue;
             }
-            if (ShouldDeferDelete(*loc_kv.second, deferred_by_storage, /*trim=*/true)) {
-                return fail_admission(EC_ERROR, "Storage still opening during cache deletion");
-            }
-            if (replica_swap_fence_ &&
-                replica_swap_fence_(task.instance_id, block_keys[block_key_idx], loc_kv.first, 0)) {
-                if (reject_fenced) {
-                    return fail_admission(EC_EXIST,
-                                          "Retry cache removal after the active copy finishes, instance[%s] key[%ld]",
-                                          task.instance_id.c_str(),
-                                          block_keys[block_key_idx]);
-                }
-                ++fenced_locations;
-                continue;
-            }
+            storage_not_ready = storage_not_ready || ShouldDeferDelete(*loc_kv.second, deferred_by_storage, true);
             cas_tasks.push_back({loc_kv.first, loc_kv.second->status(), CLS_DELETING});
         }
         if (cas_tasks.empty()) {
@@ -922,6 +962,17 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
         }
         batch_cas_block_keys.emplace_back(block_keys[block_key_idx]);
         batch_cas_tasks.emplace_back(std::move(cas_tasks));
+    }
+    const auto [fenced_locations, fenced_key] =
+        FilterCopyFencedDeletes(task.instance_id, batch_cas_block_keys, batch_cas_tasks);
+    if (reject_fenced && fenced_locations > 0) {
+        return fail_admission(EC_EXIST,
+                              "Retry cache removal after the active copy finishes, instance[%s] key[%ld]",
+                              task.instance_id.c_str(),
+                              fenced_key);
+    }
+    if (storage_not_ready) {
+        return fail_admission(EC_ERROR, "Storage still opening during cache deletion");
     }
     if (fenced_locations > 0) {
         KVCM_INTERVAL_LOG_WARN(10,
@@ -1243,8 +1294,8 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
     std::vector<int64_t> batch_cas_block_keys;
     std::vector<std::vector<MetaSearcher::LocationCASTask>> batch_cas_tasks;
     std::vector<const CacheLocationMap *> batch_snapshots;
+    std::vector<std::uint64_t> cleanup_task_ids;
     size_t deferred_locations = 0;
-    size_t fenced_locations = 0;
     std::unordered_map<std::string, bool> deferred_by_storage;
     const bool trim = reservation && reservation->source == DeleteSource::Trim;
     // A null target list represents CacheMetaDelRequest and selects every non-deleting location.
@@ -1274,7 +1325,6 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
             }
         }
         const KeyType block_key = block_keys[block_key_idx];
-        const auto cleanup_task_id = migration_cleanup_task_ids.empty() ? 0 : migration_cleanup_task_ids[block_key_idx];
         const CacheLocationMap &location_map = location_maps[block_key_idx];
         std::vector<MetaSearcher::LocationCASTask> location_cas_tasks;
         for (const CacheLocationMap::value_type &loc_kv : location_map) {
@@ -1286,15 +1336,6 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                 continue;
             }
             if (target_location_ids != nullptr && target_ids.find(location.id()) == target_ids.end()) {
-                continue;
-            }
-            // 活跃复制围栏：源行的分片地址正被就地改写，目标行正被写入。两者的热视图快照
-            // 都不足以授权删除。逐槽跳过而不改 get_ecs，聚合码保持 EC_OK，兄弟行照常准入。
-            // 仅 trim 例外：它自有 generation/cancel 收敛，围栏会搁死整页。
-            // SubmitMetaDelete 不是纯拆除路径（客户端 RemoveCache 也走它），另有同样的围栏。
-            if (!trim && replica_swap_fence_ &&
-                replica_swap_fence_(instance_id, block_key, location.id(), cleanup_task_id)) {
-                ++fenced_locations;
                 continue;
             }
             if (ShouldDeferDelete(location, deferred_by_storage, trim, reservation)) {
@@ -1337,9 +1378,18 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
         }
         batch_cas_block_keys.push_back(block_key);
         batch_cas_tasks.emplace_back(std::move(location_cas_tasks));
+        if (!migration_cleanup_task_ids.empty()) {
+            cleanup_task_ids.push_back(migration_cleanup_task_ids[block_key_idx]);
+        }
         if (expected_location_values) {
             batch_snapshots.push_back(&location_map);
         }
+    }
+    size_t fenced_locations = 0;
+    if (!trim) {
+        fenced_locations = FilterCopyFencedDeletes(
+                               instance_id, batch_cas_block_keys, batch_cas_tasks, cleanup_task_ids, &batch_snapshots)
+                               .first;
     }
     if (deferred_locations > 0) {
         KVCM_INTERVAL_LOG_WARN(10,

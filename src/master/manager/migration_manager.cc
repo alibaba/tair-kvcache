@@ -3141,31 +3141,8 @@ bool MigrationManager::HasActiveCopySourceLocation(const std::string &instance_i
     return task_iter->second.src_location_id == location_id;
 }
 
-bool MigrationManager::IsCopyLocationFenced(const std::string &instance_id,
-                                            int64_t block_key,
-                                            const std::string &location_id,
-                                            std::uint64_t cleanup_task_id) const {
-    if (location_id.empty()) {
-        return false;
-    }
-    std::lock_guard lock(task_mutex_);
-    const auto instance = active_tasks_by_instance_.find(instance_id);
-    if (instance == active_tasks_by_instance_.end()) {
-        return false;
-    }
-    const auto entry = instance->second.find(block_key);
-    if (entry == instance->second.end()) {
-        return false;
-    }
-    const auto &task = entry->second;
-    if (cleanup_task_id != 0 && task.copy_task_id == cleanup_task_id && !task.replica_swap_unresolved) {
-        return false;
-    }
-    return task.HasUnboundTarget() || location_id == task.src_location_id || location_id == task.dst_location_id;
-}
-
-MigrationManager::CopyLocationFenceSnapshot MigrationManager::SnapshotCopyLocationFences(const std::string &instance_id,
-                                                                                         const KeyVector &keys) const {
+CopyLocationFenceSnapshot MigrationManager::SnapshotCopyLocationFences(const std::string &instance_id,
+                                                                       const KeyVector &keys) const {
     CopyLocationFenceSnapshot snapshot;
     std::lock_guard lock(task_mutex_);
     const auto instance = active_tasks_by_instance_.find(instance_id);
@@ -3176,8 +3153,12 @@ MigrationManager::CopyLocationFenceSnapshot MigrationManager::SnapshotCopyLocati
         const auto entry = instance->second.find(key);
         if (entry != instance->second.end()) {
             const auto &task = entry->second;
-            snapshot.try_emplace(
-                key, CopyLocationFence{task.src_location_id, task.dst_location_id, task.HasUnboundTarget()});
+            snapshot.try_emplace(key,
+                                 CopyLocationFence{task.src_location_id,
+                                                   task.dst_location_id,
+                                                   task.HasUnboundTarget(),
+                                                   task.copy_task_id,
+                                                   task.replica_swap_unresolved});
         }
     }
     return snapshot;

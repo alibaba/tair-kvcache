@@ -657,14 +657,11 @@ public:
     void TearDown() override {}
 
     void AdmitMigrationCleanupInline(Stub &stub, const std::shared_ptr<MigrationManager> &manager) {
-        schedule_plan_executor_->SetReplicaSwapFence(
-            [owner = std::weak_ptr<MigrationManager>(manager)](const std::string &instance_id,
-                                                               int64_t block_key,
-                                                               const std::string &location_id,
-                                                               std::uint64_t cleanup_task_id) {
+        schedule_plan_executor_->SetCopyFenceSnapshotReader(
+            [owner = std::weak_ptr<MigrationManager>(manager)](const std::string &instance_id, const KeyVector &keys) {
                 auto active_manager = owner.lock();
-                return active_manager &&
-                       active_manager->IsCopyLocationFenced(instance_id, block_key, location_id, cleanup_task_id);
+                return active_manager ? active_manager->SnapshotCopyLocationFences(instance_id, keys)
+                                      : CopyLocationFenceSnapshot{};
             });
         cleanup_submission_stub::Install(stub, true, true);
     }
@@ -2914,7 +2911,8 @@ TEST_F(MigrationManagerTest, TestUnresolvedReplicaSwapRetainsFenceAndMark) {
         unresolved_task_id = mgr.active_tasks_by_instance_.at(kInstance).at(block_key).copy_task_id;
     }
     ASSERT_NE(0u, unresolved_task_id);
-    EXPECT_TRUE(mgr.IsCopyLocationFenced(kInstance, block_key, dst_loc, unresolved_task_id));
+    const auto fences = mgr.SnapshotCopyLocationFences(kInstance, {block_key});
+    EXPECT_TRUE(fences.at(block_key).FencesDelete(dst_loc, unresolved_task_id));
     const auto cancel_ecs = mgr.BatchCancel(kInstance, {block_key});
     ASSERT_EQ(1u, cancel_ecs.size());
     EXPECT_TRUE(mgr.HasMigrationTask(kInstance, block_key));
@@ -3553,8 +3551,9 @@ TEST_F(MigrationManagerTest, TestPreparingReservationStateMachine) {
     ASSERT_EQ(EC_OK, mgr.Cancel(kInstance, req.block_key)) << "preparing cancel must be idempotent";
     ASSERT_TRUE(mgr.HasMigrationTask(kInstance, req.block_key));
     ASSERT_TRUE(mgr.HasActiveCopyTargetLocation(kInstance, req.block_key, "not_bound_yet"));
-    EXPECT_TRUE(mgr.IsCopyLocationFenced(kInstance, req.block_key, "not_bound_yet", 0));
-    EXPECT_FALSE(mgr.IsCopyLocationFenced(kInstance, req.block_key, "not_bound_yet", cancelled_task_id));
+    const auto cancelling = mgr.SnapshotCopyLocationFences(kInstance, {req.block_key});
+    EXPECT_TRUE(cancelling.at(req.block_key).FencesDelete("not_bound_yet", 0));
+    EXPECT_FALSE(cancelling.at(req.block_key).FencesDelete("not_bound_yet", cancelled_task_id));
     {
         std::lock_guard<std::mutex> lock(mgr.task_mutex_);
         ASSERT_EQ(MigrationManager::CopyTaskState::kPrepareCancelling,
@@ -3585,8 +3584,9 @@ TEST_F(MigrationManagerTest, TestPreparingReservationStateMachine) {
         ASSERT_NE(cancelled_task_id, prepared.copy_task_id);
         ASSERT_TRUE(mgr.UpdatePreparingTaskLocked(prepared));
     }
-    EXPECT_TRUE(mgr.IsCopyLocationFenced(kInstance, req.block_key, "dst_680", cancelled_task_id));
-    EXPECT_FALSE(mgr.IsCopyLocationFenced(kInstance, req.block_key, "dst_680", prepared.copy_task_id));
+    const auto successor = mgr.SnapshotCopyLocationFences(kInstance, {req.block_key});
+    EXPECT_TRUE(successor.at(req.block_key).FencesDelete("dst_680", cancelled_task_id));
+    EXPECT_FALSE(successor.at(req.block_key).FencesDelete("dst_680", prepared.copy_task_id));
     ASSERT_TRUE(mgr.HasActiveCopyTargetLocation(kInstance, req.block_key, "dst_680"));
     ASSERT_FALSE(mgr.HasActiveCopyTargetLocation(kInstance, req.block_key, "other_dst"));
 

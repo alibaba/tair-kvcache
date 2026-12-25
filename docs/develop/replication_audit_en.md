@@ -235,10 +235,10 @@ would write with the authoritative rows in a batch. It rejects a divergent key r
 a stale row back as `DELETING`. This is a pre-write check, not proof that the status write
 persists.
 
-Capacity reclaim and GC copy the relevant source and target fences under one lock per
-scan batch. These snapshots only filter candidates. Delete admission checks the live fence
-before taking the CAS shard lock. It skips fenced rows; other rows remain eligible for the
-locked comparison.
+Capacity reclaim and GC read one fence snapshot per scan batch to filter candidates. Delete
+admission takes a fresh snapshot for the selected blocks under one lock just before the status
+CAS. It skips fenced rows outside the task-table lock. Other rows still require the comparison
+under the metadata shard lock.
 
 Only an exact migration cleanup request carries the identity of its copy task. It can
 pass that task's fence even if the executor processes it before completion removes the

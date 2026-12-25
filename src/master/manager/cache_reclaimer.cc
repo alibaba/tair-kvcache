@@ -1628,7 +1628,7 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
     }
 
     const auto copy_fences = migration_manager_ ? migration_manager_->SnapshotCopyLocationFences(ins_id, batch)
-                                                : MigrationManager::CopyLocationFenceSnapshot{};
+                                                : CopyLocationFenceSnapshot{};
     const bool in_storage_type_eviction_zone = water_level_exceed.CheckStorageTypeWaterLevelExceed();
     out_loc_ids.reserve(loc_maps.size());
 

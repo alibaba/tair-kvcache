@@ -613,13 +613,13 @@ TEST_F(BackendGcDeleteTest, CachedDeleteRejectsPrimarySwapAfterPreflight) {
         const int64_t key = explicit_remove ? 51 : 50;
         ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, persistent->Put(&context, {key}, {before}, {{}}));
         ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager.cache_backend_->Put(&context, {key}, {before}, {{}}));
-        bool swapped = false;
-        executor->SetReplicaSwapFence([&](const std::string &, int64_t, const std::string &, uint64_t) {
-            if (!swapped) {
-                EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, persistent->Upsert(&context, {key}, {after}, {{}}));
-                swapped = true;
-            }
-            return false;
+        size_t snapshots = 0;
+        executor->SetCopyFenceSnapshotReader([&](const std::string &instance, const KeyVector &keys) {
+            ++snapshots;
+            EXPECT_EQ(kTestInstanceName, instance);
+            EXPECT_EQ(KeyVector{key}, keys);
+            EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, persistent->Upsert(&context, keys, {after}, {{}}));
+            return CopyLocationFenceSnapshot{};
         });
         if (explicit_remove) {
             ErrorCode admission_ec = EC_OK;
@@ -629,7 +629,7 @@ TEST_F(BackendGcDeleteTest, CachedDeleteRejectsPrimarySwapAfterPreflight) {
         } else {
             EXPECT_NE(EC_OK, Run(Request(key, {"source"}, {})).status);
         }
-        EXPECT_TRUE(swapped);
+        EXPECT_EQ(1u, snapshots);
         EXPECT_TRUE(DeletedUris(*backend).empty());
         CacheLocationMapVector stored;
         ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, persistent->GetLocations(&context, {key}, stored));
@@ -638,8 +638,35 @@ TEST_F(BackendGcDeleteTest, CachedDeleteRejectsPrimarySwapAfterPreflight) {
             EXPECT_TRUE(stored[0].at(id)->Equals(*expected));
             EXPECT_TRUE(hot_rows.at(id)->Equals(*before.at(id)));
         }
-        executor->SetReplicaSwapFence({});
+        executor->SetCopyFenceSnapshotReader({});
     }
+}
+
+TEST_F(BackendGcDeleteTest, DeleteAdmissionSnapshotsFencesOnceAndKeepsExpectedRowsAligned) {
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    const auto backend = AddBackend("files", type);
+    SetLocation(11, "protected", type, {"nfs://files/protected-11"});
+    SetLocation(12, "protected", type, {"nfs://files/protected-12"});
+    SetLocation(12, "allowed", type, {"nfs://files/allowed"});
+    auto request = Request(11, {"protected"}, {});
+    const auto second = Request(12, {"protected", "allowed"}, {});
+    request.block_keys.push_back(12);
+    request.location_ids.push_back(second.location_ids.front());
+    request.expected_location_values.push_back(second.expected_location_values.front());
+    size_t snapshots = 0;
+    executor->SetCopyFenceSnapshotReader([&](const std::string &instance_id, const KeyVector &keys) {
+        ++snapshots;
+        EXPECT_EQ(kTestInstanceName, instance_id);
+        EXPECT_EQ((KeyVector{11, 12}), keys);
+        return CopyLocationFenceSnapshot{{11, {.source_id = "protected"}}, {12, {.target_id = "protected"}}};
+    });
+
+    EXPECT_EQ(EC_OK, Run(request).status);
+    EXPECT_EQ(1u, snapshots);
+    EXPECT_EQ((std::vector<std::string>{"nfs://files/allowed"}), DeletedUris(*backend));
+    EXPECT_EQ(1u, Locations(11).count("protected"));
+    EXPECT_EQ(1u, Locations(12).count("protected"));
+    EXPECT_EQ(0u, Locations(12).count("allowed"));
 }
 
 TEST_F(BackendGcDeleteTest, MalformedKvMetaUriDoesNotContributeReclaimedBytes) {
@@ -2036,9 +2063,9 @@ TEST_F(FreeBusyDeleteTest, TrimIsExemptFromTheReplicaSwapFence) {
         SetLocation(key, "target", type, {"pace://t/" + std::to_string(key)});
     }
     size_t fence_calls = 0;
-    executor->SetReplicaSwapFence([&](const std::string &, int64_t, const std::string &, std::uint64_t) {
+    executor->SetCopyFenceSnapshotReader([&](const std::string &, const KeyVector &) {
         ++fence_calls;
-        return true;
+        return CopyLocationFenceSnapshot{{1, {.source_id = "target"}}, {2, {.source_id = "target"}}};
     });
     auto on_submit = [&](std::future<PlanExecuteResult> future) {
         EXPECT_EQ(EC_OK, future.get().status);
@@ -3246,10 +3273,11 @@ TEST_F(SchedulePlanExecutorTest, ReplicaSwapFenceSkipsOnlyFencedSlot) {
     ASSERT_EQ(1u, fenced_ids.size());
     ASSERT_EQ(1u, sibling_ids.size());
 
-    executor.SetReplicaSwapFence(
-        [&](const std::string &instance_id, int64_t block_key, const std::string &id, std::uint64_t) {
-            return instance_id == kTestInstanceName && block_key == 401 && id == fenced_ids[0];
-        });
+    executor.SetCopyFenceSnapshotReader([&](const std::string &instance_id, const KeyVector &keys) {
+        EXPECT_EQ(kTestInstanceName, instance_id);
+        EXPECT_EQ(KeyVector{401}, keys);
+        return CopyLocationFenceSnapshot{{401, {.source_id = fenced_ids[0]}}};
+    });
 
     std::vector<CacheLocationMap> before;
     BlockMask empty_mask;
@@ -3296,34 +3324,37 @@ TEST_F(SchedulePlanExecutorTest, ExplicitMetaDeleteRejectsWholeBatchWhenOneLocat
     ASSERT_EQ(ErrorCode::EC_OK,
               BatchAddLocationForTest(&meta_searcher, request_context.get(), {402}, {fenced}, fenced_ids));
     ASSERT_EQ(ErrorCode::EC_OK,
-              BatchAddLocationForTest(&meta_searcher, request_context.get(), {402}, {sibling}, sibling_ids));
+              BatchAddLocationForTest(&meta_searcher, request_context.get(), {403}, {sibling}, sibling_ids));
 
+    const KeyVector keys{403, 402};
     std::vector<CacheLocationMap> before;
     BlockMask empty_mask;
-    ASSERT_EQ(ErrorCode::EC_OK, meta_searcher.BatchGetLocation(request_context.get(), {402}, empty_mask, before));
-    const auto fenced_status_before = before[0].at(fenced_ids[0])->status();
+    ASSERT_EQ(ErrorCode::EC_OK, meta_searcher.BatchGetLocation(request_context.get(), keys, empty_mask, before));
 
-    executor.SetReplicaSwapFence(
-        [&](const std::string &instance_id, int64_t block_key, const std::string &id, std::uint64_t) {
-            return instance_id == kTestInstanceName && block_key == 402 && id == fenced_ids[0];
-        });
+    size_t snapshots = 0;
+    executor.SetCopyFenceSnapshotReader([&](const std::string &instance_id, const KeyVector &requested) {
+        ++snapshots;
+        EXPECT_EQ(kTestInstanceName, instance_id);
+        EXPECT_EQ(keys, requested);
+        return CopyLocationFenceSnapshot{{402, {.source_id = fenced_ids[0]}}};
+    });
 
     CacheMetaDelRequest request{
         .instance_id = kTestInstanceName,
-        .block_keys = {402},
+        .block_keys = keys,
         .delay = std::chrono::milliseconds(1000),
     };
     ErrorCode admission_ec = EC_OK;
     auto future = executor.Submit(request, &admission_ec);
     EXPECT_EQ(EC_EXIST, admission_ec);
     EXPECT_EQ(EC_EXIST, future.get().status);
+    EXPECT_EQ(1u, snapshots);
 
     std::vector<CacheLocationMap> maps;
-    ASSERT_EQ(ErrorCode::EC_OK, meta_searcher.BatchGetLocation(request_context.get(), {402}, empty_mask, maps));
-    ASSERT_EQ(1u, maps.size());
-    ASSERT_EQ(2u, maps[0].size());
-    EXPECT_EQ(fenced_status_before, maps[0].at(fenced_ids[0])->status());
+    ASSERT_EQ(ErrorCode::EC_OK, meta_searcher.BatchGetLocation(request_context.get(), keys, empty_mask, maps));
+    ASSERT_EQ(2u, maps.size());
     EXPECT_TRUE(maps[0].at(sibling_ids[0])->Equals(*before[0].at(sibling_ids[0])));
+    EXPECT_TRUE(maps[1].at(fenced_ids[0])->Equals(*before[1].at(fenced_ids[0])));
 }
 
 // 测试存储删除功能

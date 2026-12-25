@@ -227,19 +227,6 @@ public:
     bool HasActiveCopySourceLocation(const std::string &instance_id,
                                      int64_t block_key,
                                      const std::string &location_id) const;
-    bool IsCopyLocationFenced(const std::string &instance_id,
-                              int64_t block_key,
-                              const std::string &location_id,
-                              std::uint64_t cleanup_task_id) const;
-    struct CopyLocationFence {
-        std::string source_id;
-        std::string target_id;
-        bool target_unbound = false;
-
-        bool ProtectsSource(const std::string &id) const { return !id.empty() && id == source_id; }
-        bool ProtectsTarget(const std::string &id) const { return !id.empty() && (target_unbound || id == target_id); }
-    };
-    using CopyLocationFenceSnapshot = std::unordered_map<KeyType, CopyLocationFence>;
     // A snapshot can filter candidates but cannot authorize deletion.
     CopyLocationFenceSnapshot SnapshotCopyLocationFences(const std::string &instance_id, const KeyVector &keys) const;
     size_t ActiveTaskCount() const;

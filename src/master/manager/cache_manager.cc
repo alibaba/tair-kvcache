@@ -902,18 +902,13 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
     // instance-group property (IsTieredMigrationEnabled), never expressed via pointer nullness.
     assert(migration_manager_ != nullptr);
 
-    // 删除准入的活跃复制围栏。必须在任何 Start 之前设置：worker 一旦运行就会读它。
-    // 源与目标都要围栏——副本复制就地改写源的分片地址，热视图快照不足以授权删除。
-    // 按 weak_ptr 捕获：MigrationManager 持有 executor 的 shared_ptr，强捕获会成环，
-    // 两者都永不析构。
-    schedule_plan_executor_->SetReplicaSwapFence(
+    // A strong capture would keep both managers alive through an ownership cycle.
+    schedule_plan_executor_->SetCopyFenceSnapshotReader(
         [weak_migration_manager = std::weak_ptr<MigrationManager>(migration_manager_)](const std::string &instance_id,
-                                                                                       int64_t block_key,
-                                                                                       const std::string &location_id,
-                                                                                       std::uint64_t cleanup_task_id) {
+                                                                                       const KeyVector &keys) {
             const auto migration_manager = weak_migration_manager.lock();
-            return migration_manager &&
-                   migration_manager->IsCopyLocationFenced(instance_id, block_key, location_id, cleanup_task_id);
+            return migration_manager ? migration_manager->SnapshotCopyLocationFences(instance_id, keys)
+                                     : CopyLocationFenceSnapshot{};
         });
 
     // 副本复制触发器同样无条件构造，开关由 kvcm.replication.enabled 决定（关闭时 Start 直接返回，
@@ -6736,11 +6731,7 @@ SubmitDelReqFunc CacheManager::GetSubmitDelReqFunc(const std::string &instance_i
         request.location_ids = loc_ids;
         request.expected_location_values = expected_location_values;
         request.metadata_only = metadata_only;
-        // prune 的目标都是早已建立的行，按权威（持久）视图筛选。默认异步路由下分歧方向是
-        // 「热超前、持久落后」：主写入队即返回 EC_OK 并立即施加热镜像，flush 可能稍后失败。
-        // 「热落后」只出现在同步持久提交成功而回包丢失的配置下。预读本身挡不住准入竞态——
-        // 预读在提交之前、CAS 在提交之后时，陈旧热行仍会通过比较。真正关闭该窗口的是
-        // 活跃复制围栏（SetReplicaSwapFence）：源行在任务活跃期间一律拒绝删除准入。
+        // The preflight cannot substitute for validation under the CAS shard lock.
         request.authoritative_read = true;
         if (reclaimer_task_supervisor_) {
             // 准入含持久预读与 Sync，不能在请求线程执行；投递到有界后台准入。

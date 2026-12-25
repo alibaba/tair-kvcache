@@ -46,6 +46,24 @@ class DataStorageManager;
 
 using ReclaimDeleteLocations = std::vector<std::pair<int64_t, CacheLocationConstPtr>>;
 
+struct CopyLocationFence {
+    std::string source_id;
+    std::string target_id;
+    bool target_unbound = false;
+    std::uint64_t copy_task_id = 0;
+    bool replica_swap_unresolved = false;
+
+    bool ProtectsSource(const std::string &id) const { return !id.empty() && id == source_id; }
+    bool ProtectsTarget(const std::string &id) const { return !id.empty() && (target_unbound || id == target_id); }
+    bool FencesDelete(const std::string &id, std::uint64_t cleanup_task_id) const {
+        if (cleanup_task_id != 0 && cleanup_task_id == copy_task_id && !replica_swap_unresolved) {
+            return false;
+        }
+        return ProtectsSource(id) || ProtectsTarget(id);
+    }
+};
+using CopyLocationFenceSnapshot = std::unordered_map<KeyType, CopyLocationFence>;
+
 struct CacheMetaDelRequest {
     std::string instance_id;
     std::vector<int64_t> block_keys;
@@ -194,13 +212,9 @@ public:
     void Stop();
     void DrainDeferredPrunes();
     DeleteAdmission &Deletes() const { return *delete_admission_; }
-    // 删除准入的活跃复制围栏。副本复制就地改写源 location 的分片地址，因此源行内容在任务
-    // 活跃期间可变；按热视图快照授权的删除会把陈旧地址写回并覆盖已采纳的源。围栏在准入的
-    // 同一受锁比较前逐槽拒绝这些行。用 std::function 而非直接依赖 MigrationManager，避免
-    // executor -> migration 的头文件环（migration_manager.h 已包含本头）。
-    // 只在 CacheManager 装配期、Start 之前设置一次。
-    using ReplicaSwapFence = std::function<bool(const std::string &, int64_t, const std::string &, std::uint64_t)>;
-    void SetReplicaSwapFence(ReplicaSwapFence fence) { replica_swap_fence_ = std::move(fence); }
+    using CopyFenceSnapshotReader = std::function<CopyLocationFenceSnapshot(const std::string &, const KeyVector &)>;
+    // Configure before submitting work.
+    void SetCopyFenceSnapshotReader(CopyFenceSnapshotReader reader) { copy_fence_snapshot_reader_ = std::move(reader); }
     ErrorCode SubmitTrimPage(RequestContext *context,
                              const CacheMetaDelRequest &page,
                              const std::shared_ptr<MetaIndexer> &indexer,
@@ -250,7 +264,7 @@ private:
     std::shared_mutex deferred_prune_lifecycle_mutex_;
     std::shared_ptr<MetaIndexerManager> meta_manager_;
     std::shared_ptr<DataStorageManager> data_storage_manager_;
-    ReplicaSwapFence replica_swap_fence_;
+    CopyFenceSnapshotReader copy_fence_snapshot_reader_;
     std::shared_ptr<MetricsRegistry> metrics_registry_;
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_;
@@ -272,6 +286,12 @@ private:
     static bool IsMigrationTaskClass(ScheduleTaskClass task_class);
     static std::size_t TaskClassIndex(ScheduleTaskClass task_class);
     std::size_t WaitingTaskCountLocked() const;
+    std::pair<std::size_t, KeyType>
+    FilterCopyFencedDeletes(const std::string &instance_id,
+                            KeyVector &keys,
+                            std::vector<std::vector<MetaSearcher::LocationCASTask>> &tasks,
+                            const std::vector<std::uint64_t> &cleanup_task_ids = {},
+                            std::vector<const CacheLocationMap *> *snapshots = nullptr);
     static bool FillActualTask(const std::vector<int64_t> &batch_cas_block_keys,
                                const std::vector<std::vector<MetaSearcher::LocationCASTask>> &batch_cas_tasks,
                                const std::vector<std::vector<ErrorCode>> &batch_results,

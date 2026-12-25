@@ -948,7 +948,7 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
 
     const auto copy_fences = migration_manager_
                                  ? migration_manager_->SnapshotCopyLocationFences(instance_id, batch.keys)
-                                 : MigrationManager::CopyLocationFenceSnapshot{};
+                                 : CopyLocationFenceSnapshot{};
     std::map<CandidateKey, DeleteCandidate> candidates;
     std::vector<ServingProbe> serving_probes;
     // Both probe keys and URI views borrow from this batch until MightExist completes.
