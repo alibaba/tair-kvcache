@@ -231,6 +231,8 @@ public:
     size_t GetMaxKeyCount() const noexcept;
     size_t GetMemUsage() const noexcept;
     bool RecoveredReporter(DataStorageType type, const std::string &host) const;
+    // Bound full-record reads before admitting a recovery snapshot.
+    size_t GetRecoveryBatchKeySize() const noexcept;
     // Includes any full records a snapshot would backfill, without changing the local cache.
     bool EstimateRecoveryGrowth(RequestContext *request_context,
                                 const KeyVector &keys,

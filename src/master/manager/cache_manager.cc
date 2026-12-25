@@ -37,7 +37,6 @@
 #include "src/master/config/instance_info.h"
 #include "src/master/config/kv_meta_instance.h"
 #include "src/master/config/meta_cache_sizing.h"
-#include "src/master/config/meta_indexer_config.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/data_storage/data_storage_uri.h"
 #include "src/master/data_storage/event_report_backend.h"
@@ -944,7 +943,7 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
         return false;
     }
     // Sampling must continue while reclaim is paused, stalled on storage or running back-to-back batches.
-    constexpr int64_t kSampleIntervalUs = 100 * 1000;
+    constexpr int64_t kSampleIntervalUs = std::chrono::microseconds(std::chrono::seconds(5)).count();
     index_budget_monitor_ = LoopThread::CreateLoopThread(
         [registry = registry_manager_]() {
             if (!registry) {
@@ -4834,6 +4833,7 @@ private:
         // allocated only after admission, so rejected requests cannot invalidate pending cleanup.
         const std::string version(SnapshotUriUtils::kSnapshotVersionHexLength, '0');
         const size_t available = group.SnapshotGrowthLimit();
+        const size_t batch_size = indexer->GetRecoveryBatchKeySize();
         size_t growth = 0;
         KeyVector keys;
         CacheLocationMapVector locations;
@@ -4851,7 +4851,7 @@ private:
                 location->set_location_specs(std::move(task.specs));
                 locations.back().emplace(task.ResolvedLocationId(), std::move(location));
             }
-            if (keys.size() < MetaIndexerConfig::kDefaultBatchKeySize && i + 1 < snapshot_keys_.size()) {
+            if (keys.size() < batch_size && i + 1 < snapshot_keys_.size()) {
                 continue;
             }
             size_t bytes = 0;

@@ -2715,6 +2715,10 @@ bool MetaIndexer::RecoveredReporter(DataStorageType type, const std::string &hos
     return backend_manager_ && backend_manager_->RecoveredReporter(type, host);
 }
 
+size_t MetaIndexer::GetRecoveryBatchKeySize() const noexcept {
+    return std::clamp<size_t>(batch_key_size_, 1, MetaIndexerConfig::kDefaultBatchKeySize);
+}
+
 bool MetaIndexer::EstimateRecoveryGrowth(RequestContext *request_context,
                                          const KeyVector &keys,
                                          const CacheLocationMapVector &locations,
