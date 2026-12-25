@@ -371,12 +371,14 @@ def _validate_cache_sizing(uri):
         if name == "max_total_capacity_ratio":
             raise BootstrapError("max_total_capacity_ratio must be set in the Master startup configuration")
         if name not in ("capacity", "num_shard_bits", "capacity_ratio",
-                        "reclaim_ratio", "stop_write_ratio", "resume_write_ratio"):
+                        "enable_index_watermarks", "reclaim_ratio", "stop_write_ratio", "resume_write_ratio"):
             continue
         if raw_name != name:
             raise BootstrapError("storage URI query parameter {} must be an unescaped key".format(name))
         query.setdefault(name, []).append(raw_value)
 
+    if _single_query_value(query, "enable_index_watermarks") not in (None, "true", "false"):
+        raise BootstrapError("storage URI query parameter enable_index_watermarks must be true or false")
     ratios = {"capacity_ratio": 0.75, "reclaim_ratio": 0.60, "stop_write_ratio": 0.90, "resume_write_ratio": 0.80}
     for name in ratios:
         raw = _single_query_value(query, name)
@@ -924,7 +926,8 @@ def _restart_sensitive_indexer_view(group):
         # geometry and all other options verbatim when deciding on a rebuild.
         uri = view["meta_storage_uri"] or "local://"
         base, _, query = uri.partition("?")
-        live = {"capacity", "capacity_ratio", "reclaim_ratio", "stop_write_ratio", "resume_write_ratio"}
+        live = {"capacity", "capacity_ratio", "enable_index_watermarks",
+                "reclaim_ratio", "stop_write_ratio", "resume_write_ratio"}
         options = [item for item in query.split("&") if item and item.partition("=")[0] not in live]
         view["meta_storage_uri"] = (base, options)
     return view

@@ -1447,7 +1447,8 @@ TEST_F(KvMetaManagerTest, IndexWatermarkStopsNewObjectsAndTriggersReclaimBelowSt
     ASSERT_TRUE(updated.FromJsonString(group->ToJsonString()));
     updated.set_version(group->version() + 1);
     updated.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig()->SetStorageUri(
-        "local://?capacity=1&reclaim_ratio=0.00001&resume_write_ratio=0.00002&stop_write_ratio=0.00003");
+        "local://?capacity=1&enable_index_watermarks=true&reclaim_ratio=0.00001&resume_write_ratio=0.00002"
+        "&stop_write_ratio=0.00003");
     ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(&context_, updated, group->version()));
     ASSERT_TRUE(group->cache_budget()->WriteStopped());
     ASSERT_EQ(EC_OK, manager_->FinishWrite(&context_, kInstance, pending.write_session_id, {true}));
@@ -1505,6 +1506,7 @@ TEST_F(KvMetaManagerTest, ReclaimSkipsRegisteredInstanceWithoutIndexer) {
     ASSERT_TRUE(budget);
     const auto original = budget->Sizing();
     auto policy = original;
+    policy.enable_index_watermarks = true;
     policy.reclaim_ratio = 0.00001;
     policy.resume_write_ratio = 0.00002;
     policy.stop_write_ratio = 0.00003;
@@ -1536,6 +1538,7 @@ TEST_F(KvMetaManagerTest, StoppedIndexTakesPriorityOverStorageExcess) {
     const auto budget = registry_manager_->GetInstanceGroupConfig(kGroup)->cache_budget();
     ASSERT_TRUE(budget);
     auto policy = budget->Sizing();
+    policy.enable_index_watermarks = true;
     policy.reclaim_ratio = 0.00001;
     policy.resume_write_ratio = 0.00002;
     policy.stop_write_ratio = 0.00003;
@@ -2078,6 +2081,7 @@ TEST_F(KvMetaManagerTest, RecoveringHotCacheAllowsGcOfPersistentOnlyKey) {
     const auto budget = registry_manager_->GetInstanceGroupConfig(name)->cache_budget();
     ASSERT_TRUE(budget);
     auto policy = budget->Sizing();
+    policy.enable_index_watermarks = true;
     policy.reclaim_ratio = 0.00001;
     budget->Update(policy);
     ASSERT_TRUE(budget->ShouldReclaim());

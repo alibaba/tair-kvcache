@@ -282,6 +282,26 @@ TEST_F(MetaCacheSizingTest, StandaloneIndexesRejectRatherThanClampOverBudget) {
     }
 }
 
+TEST_F(MetaCacheSizingTest, IndexWatermarksRequireExplicitOptIn) {
+    std::string error;
+    const std::string prefix = "local://?capacity=10&reclaim_ratio=0.45";
+    for (const auto parse : {ParseSizingPolicy, ParseStoredSizingPolicy}) {
+        const auto legacy = parse(StandardUri(prefix), error);
+        ASSERT_TRUE(legacy) << error;
+        EXPECT_FALSE(legacy->enable_index_watermarks);
+        const auto enabled = parse(StandardUri(prefix + "&enable_index_watermarks=true"), error);
+        ASSERT_TRUE(enabled) << error;
+        EXPECT_TRUE(enabled->enable_index_watermarks);
+        const auto disabled = parse(StandardUri(prefix + "&enable_index_watermarks=false"), error);
+        ASSERT_TRUE(disabled) << error;
+        EXPECT_FALSE(disabled->enable_index_watermarks);
+    }
+    for (const auto *value : {"", "1", "yes"}) {
+        EXPECT_FALSE(ParseSizingPolicy(StandardUri(prefix + "&enable_index_watermarks=" + value), error)) << value;
+    }
+    EXPECT_FALSE(ValidateCapacityQuery(prefix + "&enable_index_watermarks=true&enable_index_watermarks=false", error));
+}
+
 TEST_F(MetaCacheSizingTest, WatermarksAreIndependentOfAutomaticSizing) {
     std::string error;
     for (const auto *type : {"local://?capacity=10&", "redis://host?capacity=auto&"}) {
@@ -327,6 +347,7 @@ TEST_F(MetaCacheSizingTest, GroupUsageIsSampledOnceAcrossLiveIndexes) {
         mutable size_t locked_reads = 0;
     };
     MetaCacheSizing sizing{10, 0};
+    sizing.enable_index_watermarks = true;
     auto group = std::make_shared<GroupCacheBudget>(sizing);
     auto first = std::make_shared<TestCache>();
     auto second = std::make_shared<TestCache>();

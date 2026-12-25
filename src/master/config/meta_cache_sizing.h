@@ -33,6 +33,7 @@ struct MetaCacheSizing {
     double reclaim_ratio = 0.60;
     double stop_write_ratio = 0.90;
     double resume_write_ratio = 0.80;
+    bool enable_index_watermarks = false;
 
     size_t EffectiveCapacityBytes() const { return capacity_mib * kCacheMiB; }
 };
@@ -59,11 +60,16 @@ public:
     size_t SnapshotGrowthLimit() const;
 
     bool WriteStopped() const { return write_stopped_.load(std::memory_order_relaxed); }
-    bool ShouldReclaim() const { return reclaim_requested_.load(std::memory_order_acquire); }
+    // A nonzero token identifies the sample that requested reclaim. An empty scan
+    // may only consume that sample, never a newer monitor tick or resize.
+    uint64_t ReclaimSample() const { return reclaim_sample_.load(std::memory_order_acquire); }
+    bool ShouldReclaim() const { return ReclaimSample() != 0; }
+    void DeferReclaim(uint64_t sample) {
+        reclaim_sample_.compare_exchange_strong(sample, 0, std::memory_order_relaxed);
+    }
     size_t UsageBytes() const { return usage_.load(std::memory_order_relaxed); }
-    // A successful round may immediately start the next one. Wait for a fresh
-    // sample before using the index watermark again. Storage triggers stay live.
-    void OnReclaimSubmitted() { reclaim_requested_.store(false, std::memory_order_relaxed); }
+    // KVMeta uses its own scheduler and waits for the next periodic sample.
+    void OnReclaimSubmitted() { reclaim_sample_.store(0, std::memory_order_relaxed); }
 
 private:
     size_t MeasureUsageLocked(bool sample) const;
@@ -78,7 +84,8 @@ private:
     };
     std::vector<Member> caches_;
     std::atomic<size_t> usage_{0};
-    std::atomic<bool> reclaim_requested_{false};
+    uint64_t sample_id_{0}; // protected by mutex_
+    std::atomic<uint64_t> reclaim_sample_{0};
     std::atomic<bool> write_stopped_{false};
 };
 
