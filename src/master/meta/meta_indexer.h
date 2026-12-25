@@ -240,10 +240,11 @@ public:
     size_t GetMemUsage() const noexcept;
     // Return true for a RocksDB instance, including diskless takeover. Check out.available for a valid sample.
     bool GetRocksStorageStats(MetaRocksBackend::StorageStats &out) const noexcept;
-    // Estimate snapshot upsert growth against the local mirror only, without touching access order.
     bool RecoveredReporter(DataStorageType type, const std::string &host) const;
-    bool EstimateRecoveryGrowth(KeyType key,
-                                const CacheLocationMap &locations,
+    // Includes any full records a snapshot would backfill, without changing the local cache.
+    bool EstimateRecoveryGrowth(RequestContext *request_context,
+                                const KeyVector &keys,
+                                const CacheLocationMapVector &locations,
                                 size_t &growth) const noexcept;
     // Logical location count, maintained with the same consistency boundary as key_count.
     size_t GetLocationCount() const noexcept;
