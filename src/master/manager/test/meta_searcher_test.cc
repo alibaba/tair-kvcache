@@ -1164,9 +1164,11 @@ TEST_F(MetaSearcherTest, TestBatchMergeFlatTasksPreservesPerKeyRangesAndValidate
     flat_tasks.push_back(make_task("kvs#event_report_l2#disk#flat-b:8080", "tp1"));
 
     std::vector<ErrorCode> per_key_ec;
-    ASSERT_EQ(
-        EC_OK,
-        meta_searcher_->BatchMergeLocationSpecsFlat(request_context_.get(), keys, {0, 1, 3}, flat_tasks, per_key_ec));
+    int64_t location_delta = 0;
+    ASSERT_EQ(EC_OK,
+              meta_searcher_->BatchMergeLocationSpecsFlat(
+                  request_context_.get(), keys, {0, 1, 3}, flat_tasks, per_key_ec, nullptr, &location_delta));
+    EXPECT_EQ(3, location_delta);
     EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), per_key_ec);
     EXPECT_EQ(2, borrowed_location_id.use_count());
     EXPECT_EQ("tp0", flat_tasks[0].SpecAt(0).name());
@@ -3677,8 +3679,13 @@ TEST_F(MetaSearcherTest, TestBatchDeleteLocationSpecsPartialDelete) {
         {location_id, {"linear_0"}},
     }};
     std::vector<std::vector<ErrorCode>> delete_results;
-    ASSERT_EQ(EC_OK,
-              meta_searcher_->BatchDeleteLocationSpecs(request_context_.get(), keys, delete_tasks, delete_results));
+    int64_t location_delta = 0;
+    auto remove_specs = [&] {
+        return meta_searcher_->BatchDeleteLocationSpecs(
+            request_context_.get(), keys, delete_tasks, delete_results, nullptr, nullptr, nullptr, &location_delta);
+    };
+    ASSERT_EQ(EC_OK, remove_specs());
+    EXPECT_EQ(0, location_delta);
     ASSERT_EQ(1u, delete_results.size());
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), delete_results[0]);
 
@@ -3706,8 +3713,8 @@ TEST_F(MetaSearcherTest, TestBatchDeleteLocationSpecsPartialDelete) {
     delete_tasks = {{
         {location_id, {"linear_1", "full_3"}},
     }};
-    ASSERT_EQ(EC_OK,
-              meta_searcher_->BatchDeleteLocationSpecs(request_context_.get(), keys, delete_tasks, delete_results));
+    ASSERT_EQ(EC_OK, remove_specs());
+    EXPECT_EQ(-1, location_delta);
     ASSERT_EQ(1u, delete_results.size());
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), delete_results[0]);
     ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), keys, mask, location_maps));
@@ -3718,8 +3725,8 @@ TEST_F(MetaSearcherTest, TestBatchDeleteLocationSpecsPartialDelete) {
         {location_id, {}},
     }};
     ASSERT_EQ(EC_OK, meta_searcher_->BatchMergeLocationSpecs(request_context_.get(), keys, merge_tasks, per_key_ec));
-    ASSERT_EQ(EC_OK,
-              meta_searcher_->BatchDeleteLocationSpecs(request_context_.get(), keys, delete_tasks, delete_results));
+    ASSERT_EQ(EC_OK, remove_specs());
+    EXPECT_EQ(-1, location_delta);
     ASSERT_EQ(1u, delete_results.size());
     ASSERT_EQ((std::vector<ErrorCode>{EC_BADARGS}), delete_results[0]);
     ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), keys, mask, location_maps));

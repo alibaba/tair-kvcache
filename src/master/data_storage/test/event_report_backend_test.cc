@@ -1243,6 +1243,39 @@ TEST(EventReportBackendSnapshotTest, SnapshotCommitPublishesOpaqueToken) {
     backend.EndDeltaMutation(scope);
 }
 
+TEST(EventReportBackendSnapshotTest, ShrinkAdmissionUsesOnlyTheCurrentReporterAndCommittedCount) {
+    EventReportBackend backend(nullptr);
+    backend.SetSnapshotMinIntervalMsForTest(0);
+    const ReporterSnapshotKey reporter{"instance-a", "192.0.2.1:8080"};
+    ASSERT_EQ(EC_OK, backend.RegisterNode(reporter.instance_id, reporter.host_ip_port, {"mem"}));
+    std::string version;
+    uint64_t retry_ms = 0;
+    const auto shrink = [&](size_t count) {
+        return backend.BeginSnapshot(reporter, version, retry_ms, nullptr, count, /*require_shrink=*/true);
+    };
+    EXPECT_EQ(EC_OUT_OF_LIMIT, shrink(1));
+    ASSERT_EQ(EC_OK, backend.BeginSnapshot(reporter, version, retry_ms, nullptr, 80));
+    ASSERT_TRUE(backend.CommitSnapshotVersion(reporter, version));
+    const auto epoch = backend.GetSnapshotAttemptEpoch(reporter);
+    std::string delta;
+    ASSERT_EQ(EC_OK, backend.BeginDeltaMutation(reporter, delta));
+    EXPECT_EQ(EC_SNAPSHOT_IN_PROGRESS, shrink(20));
+    backend.EndDeltaMutation(reporter, 0, delta, -60);
+    EXPECT_EQ(EC_OUT_OF_LIMIT, shrink(20));
+    EXPECT_EQ(epoch, backend.GetSnapshotAttemptEpoch(reporter));
+
+    ASSERT_EQ(EC_OK, shrink(10));
+    backend.AbortSnapshotVersion(reporter, version);
+    ASSERT_EQ(EC_OK, shrink(15));
+    ASSERT_TRUE(backend.CommitSnapshotVersion(reporter, version));
+    EXPECT_EQ(EC_OUT_OF_LIMIT, shrink(15));
+    ASSERT_EQ(EC_OK, backend.UnregisterNode(reporter.instance_id, reporter.host_ip_port));
+    ASSERT_EQ(EC_OK, backend.RegisterNode(reporter.instance_id, reporter.host_ip_port, {"mem"}));
+    EXPECT_EQ(EC_OUT_OF_LIMIT, shrink(1));
+    ASSERT_EQ(EC_OK, shrink(0));
+    ASSERT_TRUE(backend.CommitSnapshotVersion(reporter, version));
+}
+
 TEST(EventReportBackendSnapshotTest, SnapshotCommitRejectsChangedLifecycleGeneration) {
     EventReportBackend backend(nullptr);
     backend.SetSnapshotMinIntervalMsForTest(0);
