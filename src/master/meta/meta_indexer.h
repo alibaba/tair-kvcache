@@ -230,6 +230,11 @@ public:
     // Local container occupancy for monitoring, independent of the persisted logical count.
     size_t GetMaxKeyCount() const noexcept;
     size_t GetMemUsage() const noexcept;
+    // Estimate snapshot upsert growth against the local mirror only, without touching access order.
+    bool RecoveredReporter(DataStorageType type, const std::string &host) const;
+    bool EstimateRecoveryGrowth(KeyType key,
+                                const CacheLocationMap &locations,
+                                size_t &growth) const noexcept;
     // Logical location count, maintained with the same consistency boundary as key_count.
     size_t GetLocationCount() const noexcept;
     int64_t GetOldestAccessTime() const noexcept;

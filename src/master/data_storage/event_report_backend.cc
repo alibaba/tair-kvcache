@@ -480,6 +480,7 @@ ErrorCode EventReportBackend::UnregisterNodeForHostDown(const std::string &insta
         std::unique_lock<std::mutex> state_lock(lifecycle_fence->state_mutex);
         lifecycle_fence->generation = out_generation;
         lifecycle_fence->registered = false;
+        lifecycle_fence->recovery_allowed = false;
         ReleaseSnapshotVersionToken(reporter_key, lifecycle_fence->snapshot_state.committed);
         ReleaseSnapshotVersionToken(reporter_key, lifecycle_fence->snapshot_state.in_flight);
         lifecycle_fence->snapshot_state = {};
@@ -521,6 +522,7 @@ ErrorCode EventReportBackend::UnregisterNodeLocked(const std::string &instance_i
     std::unique_lock<std::mutex> state_lock(lifecycle_fence.state_mutex);
     lifecycle_fence.generation = node_generation_[instance_id][host_ip_port];
     lifecycle_fence.registered = false;
+    lifecycle_fence.recovery_allowed = false;
     const ReporterSnapshotKey reporter_key{instance_id, host_ip_port};
     ReleaseSnapshotVersionToken(reporter_key, lifecycle_fence.snapshot_state.committed);
     ReleaseSnapshotVersionToken(reporter_key, lifecycle_fence.snapshot_state.in_flight);
@@ -1116,12 +1118,22 @@ void EventReportBackend::EndDeltaMutation(const ReporterSnapshotKey &reporter_ke
     }
 }
 
+uint64_t EventReportBackend::SnapshotRecoveryGeneration(const ReporterSnapshotKey &reporter_key) const {
+    const auto fence = FindLifecycleFence(reporter_key);
+    if (!fence) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(fence->state_mutex);
+    return fence->registered && fence->recovery_allowed ? fence->generation : 0;
+}
+
 ErrorCode EventReportBackend::BeginSnapshot(const ReporterSnapshotKey &reporter_key,
                                             std::string &out_candidate_version,
                                             uint64_t &out_retry_after_ms,
                                             uint64_t *out_lifecycle_generation,
                                             size_t location_count,
-                                            bool require_shrink) {
+                                            bool require_shrink,
+                                            uint64_t recovery_generation) {
     out_candidate_version.clear();
     out_retry_after_ms = 0;
     if (reporter_key.instance_id.empty() || reporter_key.host_ip_port.empty()) {
@@ -1160,7 +1172,12 @@ ErrorCode EventReportBackend::BeginSnapshot(const ReporterSnapshotKey &reporter_
             return EC_SNAPSHOT_IN_PROGRESS;
         }
         if (location_count >= static_cast<size_t>(state.estimated_locations)) {
-            return EC_OUT_OF_LIMIT;
+            if (!lifecycle_fence->recovery_allowed || recovery_generation == 0 ||
+                recovery_generation != admitted_lifecycle_generation) {
+                return EC_OUT_OF_LIMIT;
+            }
+            // Consume on admission, not commit. A failed write may already have changed some keys.
+            lifecycle_fence->recovery_allowed = false;
         }
     }
     out_candidate_version = ReserveSnapshotVersionToken(reporter_key);
@@ -1571,6 +1588,7 @@ bool EventReportBackend::CommitSnapshotVersion(const ReporterSnapshotKey &report
     }
     ReleaseSnapshotVersionToken(reporter_key, state.committed);
     state.committed = version;
+    lifecycle_fence->recovery_allowed = false;
     state.estimated_locations = state.candidate_locations;
     state.in_flight.clear();
     state.last_commit_ms = NowMillis();

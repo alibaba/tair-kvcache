@@ -103,6 +103,7 @@ cc_library(
     ],
     deps = [
         "//src/master/config:meta_cache_sizing",
+        "//src/master/data_storage:snapshot_uri_utils",
         ":cache_location",
         ":common",
         ":meta_async_recoverer",

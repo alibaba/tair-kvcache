@@ -52,6 +52,11 @@ public:
     bool HasLiveCaches() const;
     size_t MeasureUsage() const;
     void Refresh();
+    // Only exceptional recovery snapshots contend here. Never hold mutex_ across metadata writes.
+    std::unique_lock<std::mutex> TryLockSnapshotRecovery() {
+        return std::unique_lock<std::mutex>(snapshot_recovery_mutex_, std::try_to_lock);
+    }
+    size_t SnapshotGrowthLimit() const;
 
     bool WriteStopped() const { return write_stopped_.load(std::memory_order_relaxed); }
     bool ShouldReclaim() const { return reclaim_requested_.load(std::memory_order_acquire); }
@@ -65,6 +70,7 @@ private:
     void RefreshLocked();
 
     mutable std::mutex mutex_;
+    std::mutex snapshot_recovery_mutex_;
     MetaCacheSizing sizing_;
     struct Member {
         std::weak_ptr<Cache> cache;
@@ -84,6 +90,7 @@ public:
     MetaCacheSizing sizing() const { return group_->Sizing(); }
     GroupCacheBudget::UsageSample Bind(const std::shared_ptr<Cache> &cache);
     bool HasIndexUsage() const;
+    GroupCacheBudget &Group() const { return *group_; }
     std::optional<MetaCacheSizing> LiveSizing() const;
 
 private:

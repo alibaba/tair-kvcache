@@ -1276,6 +1276,51 @@ TEST(EventReportBackendSnapshotTest, ShrinkAdmissionUsesOnlyTheCurrentReporterAn
     ASSERT_TRUE(backend.CommitSnapshotVersion(reporter, version));
 }
 
+TEST(EventReportBackendSnapshotTest, RecoveryAdmissionIsFencedAndNeverReissuedByRegistrationOrAbort) {
+    EventReportBackend backend(nullptr);
+    backend.SetSnapshotMinIntervalMsForTest(0);
+    const ReporterSnapshotKey reporter{"instance", "192.0.2.40:8080"};
+    auto register_node = [&] { return backend.RegisterNode(reporter.instance_id, reporter.host_ip_port, {"mem"}); };
+    ASSERT_EQ(EC_OK, register_node());
+    const auto stale = backend.SnapshotRecoveryGeneration(reporter);
+    ASSERT_NE(0u, stale);
+    ASSERT_EQ(EC_OK, register_node());
+    std::string version;
+    uint64_t retry = 0;
+    auto admit = [&](uint64_t generation) {
+        return backend.BeginSnapshot(reporter, version, retry, nullptr, 4, true, generation);
+    };
+    EXPECT_EQ(EC_OUT_OF_LIMIT, admit(stale));
+    const auto generation = backend.SnapshotRecoveryGeneration(reporter);
+    ASSERT_NE(0u, generation);
+    ASSERT_EQ(EC_OK, admit(generation));
+    const auto first = version;
+    EXPECT_EQ(EC_SNAPSHOT_IN_PROGRESS, admit(generation));
+    backend.AbortSnapshotVersion(reporter, first);
+    EXPECT_EQ(EC_OUT_OF_LIMIT, admit(generation));
+    ASSERT_EQ(EC_OK, register_node());
+    EXPECT_EQ(0u, backend.SnapshotRecoveryGeneration(reporter));
+    ASSERT_EQ(EC_OK, backend.UnregisterNode(reporter.instance_id, reporter.host_ip_port));
+    ASSERT_EQ(EC_OK, register_node());
+    EXPECT_EQ(0u, backend.SnapshotRecoveryGeneration(reporter));
+}
+
+TEST(EventReportBackendSnapshotTest, RecoveredSnapshotRestoresCountAndRejectsReplay) {
+    EventReportBackend backend(nullptr);
+    backend.SetSnapshotMinIntervalMsForTest(0);
+    const ReporterSnapshotKey reporter{"instance", "192.0.2.41:8080"};
+    ASSERT_EQ(EC_OK, backend.RegisterNode(reporter.instance_id, reporter.host_ip_port, {"mem"}));
+    const auto generation = backend.SnapshotRecoveryGeneration(reporter);
+    std::string version;
+    uint64_t retry = 0;
+    ASSERT_EQ(EC_OK, backend.BeginSnapshot(reporter, version, retry, nullptr, 2, true, generation));
+    ASSERT_TRUE(backend.CommitSnapshotVersion(reporter, version));
+    EXPECT_EQ(0u, backend.SnapshotRecoveryGeneration(reporter));
+    EXPECT_EQ(EC_OUT_OF_LIMIT, backend.BeginSnapshot(reporter, version, retry, nullptr, 2, true, generation));
+    ASSERT_EQ(EC_OK, backend.BeginSnapshot(reporter, version, retry, nullptr, 1, true));
+    ASSERT_TRUE(backend.CommitSnapshotVersion(reporter, version));
+}
+
 TEST(EventReportBackendSnapshotTest, SnapshotCommitRejectsChangedLifecycleGeneration) {
     EventReportBackend backend(nullptr);
     backend.SetSnapshotMinIntervalMsForTest(0);

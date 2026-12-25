@@ -18,6 +18,7 @@
 #include "src/master/common/timestamp_util.h"
 #include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/meta_storage_backend_config.h"
+#include "src/master/data_storage/snapshot_uri_utils.h"
 #include "src/master/meta/common.h"
 #include "src/master/meta/meta_local_backend.h"
 #include "src/master/meta/meta_storage_backend_factory.h"
@@ -251,6 +252,7 @@ ErrorCode MetaStorageBackendManager::Open() noexcept {
         }
         return ec;
     }
+    recovered_reporters_.clear();
     recover_state_.store(RecoverState::kRecover, std::memory_order_release);
     try {
         recoverer_ = CreateRecoverer();
@@ -457,6 +459,7 @@ bool MetaStorageBackendManager::EnsureKeyInCache(RequestContext *request_context
         }
         return false;
     }
+    RecordRecoveredReporters(locations, put_results);
     for (size_t i = 0; i < missing_keys.size(); ++i) {
         if (get_results[i] == EC_NOENT) {
             // The key is genuinely new. The following Upsert can safely
@@ -583,6 +586,7 @@ int64_t MetaStorageBackendManager::BackfillKeysToCache(const KeyTypeVec &keys,
             "backfill PutIfAbsent results[%lu] mismatch keys[%lu], skip accounting", put_results.size(), keys.size());
         return 0;
     }
+    RecordRecoveredReporters(locations, put_results);
     int64_t backfilled_count = 0;
     bool write_complete = true;
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -2489,6 +2493,44 @@ MetaStorageBackend::AsyncWriteStats MetaStorageBackendManager::GetAsyncWriteStat
         return {};
     }
     return persistent_backend_->GetAsyncWriteStats();
+}
+
+void MetaStorageBackendManager::RecordRecoveredReporters(const CacheLocationMapVector &locations,
+                                                          const std::vector<ErrorCode> &results) {
+    // Use string views while deduplicating a batch. Copy only the distinct reporter identities.
+    std::set<std::pair<DataStorageType, std::string_view>> batch;
+    for (size_t i = 0; i < locations.size(); ++i) {
+        if (results[i] != EC_OK) {
+            continue;
+        }
+        for (const auto &[id, location] : locations[i]) {
+            if (!location || !IsEventReportStorageType(location->type())) {
+                continue;
+            }
+            std::string_view type, medium, host;
+            if (SnapshotUriUtils::ParseEventReportLocationIdView(id, type, medium, host)) {
+                batch.emplace(location->type(), host);
+            }
+        }
+    }
+    if (!batch.empty()) {
+        std::lock_guard<std::mutex> lock(recovered_reporters_mutex_);
+        for (const auto &[type, host] : batch) {
+            recovered_reporters_.emplace(type, host);
+        }
+    }
+}
+
+bool MetaStorageBackendManager::RecoveredReporter(DataStorageType type, const std::string &host) const {
+    std::lock_guard<std::mutex> lock(recovered_reporters_mutex_);
+    return recovered_reporters_.count({type, host}) != 0;
+}
+
+bool MetaStorageBackendManager::EstimateRecoveryGrowth(KeyType key,
+                                                       const CacheLocationMap &locations,
+                                                       size_t &growth) const noexcept {
+    const auto *local = dynamic_cast<const MetaLocalBackend *>(cache_backend_.get());
+    return local && local->EstimateRecoveryGrowth(key, locations, growth);
 }
 
 size_t MetaStorageBackendManager::GetMemUsage() const noexcept {

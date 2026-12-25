@@ -829,6 +829,8 @@ TEST_F(MetaStorageBackendManagerTest, TestBackendMetrics) {
         MetaStorageBackendManager mgr;
         ASSERT_EQ(EC_OK, mgr.Init("test", config));
         ASSERT_EQ(EC_OK, mgr.Open());
+        size_t growth = 0;
+        EXPECT_FALSE(mgr.EstimateRecoveryGrowth(11, {{"target", MakeLocation("target", "uri")}}, growth));
         const size_t initial_usage = mgr.GetMemUsage();
         EXPECT_EQ(0u, initial_usage);
         EXPECT_EQ(INT64_MAX, mgr.GetOldestAccessTime());
@@ -1130,6 +1132,57 @@ TEST_F(MetaStorageBackendManagerTest, TestMemoryPrimaryBacksUpOnlySuccessfulLoca
             return gate;
         }));
     EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOSPC, EC_OK}), mgr.Put(nullptr, batch));
+}
+
+TEST_F(MetaStorageBackendManagerTest, OnlyBackfilledReporterIdentitiesQualifyForSnapshotRecovery) {
+    MetaStorageBackendManager mgr;
+    InitMemoryPrimary(mgr);
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2;
+    const std::string host = "192.0.2.10:8080";
+    const auto id = "kvs#event_report_l2#mem#" + host;
+    auto location = std::make_shared<CacheLocation>(*MakeLocation(id, "event_report://" + host + "/mem"));
+    location->set_type(type);
+    const CacheLocationMapVector locations{{{id, location}}};
+    int64_t skipped = 0;
+    bool success = false;
+    EXPECT_EQ(0, mgr.BackfillKeysToCache({1}, locations, {{}}, {EC_NOENT}, 16, 0, skipped, success));
+    EXPECT_FALSE(mgr.RecoveredReporter(type, host));
+    EXPECT_EQ(1, mgr.BackfillKeysToCache({1}, locations, {{}}, {EC_OK}, 16, 0, skipped, success));
+    ASSERT_TRUE(success);
+    EXPECT_TRUE(mgr.RecoveredReporter(type, host));
+    EXPECT_FALSE(mgr.RecoveredReporter(type, "192.0.2.11:8080"));
+    EXPECT_FALSE(mgr.RecoveredReporter(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, host));
+}
+
+TEST_F(MetaStorageBackendManagerTest, RecoveryGrowthUsesOnlyMatchingLocalLocationsWithoutTouchingThem) {
+    MetaStorageBackendManager mgr;
+    auto *backup = InitMemoryPrimary(mgr);
+    const auto previous = std::make_shared<CacheLocation>(*MakeLocation("target", "short"));
+    previous->set_cache_key_meta(std::string(2048, 'm'));
+    const CacheLocationMap initial{{"target", previous}};
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, backup->MetaLocalBackend::Put(nullptr, {7}, {initial}, {{}}));
+
+    size_t growth = 0;
+    ASSERT_TRUE(mgr.EstimateRecoveryGrowth(7, initial, growth));
+    EXPECT_GT(growth, previous->EstimateMemUsage());
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, mgr.cache_backend_->Put(nullptr, {7}, {initial}, {{}}));
+    const auto oldest = mgr.cache_backend_->GetOldestAccessTime();
+    const auto usage = mgr.cache_backend_->GetMemUsage();
+
+    const auto incoming = MakeLocation("target", std::string(512, 'x'));
+    CacheLocation replacement(*incoming);
+    replacement.set_cache_key_meta(previous->cache_key_meta());
+    ASSERT_TRUE(mgr.EstimateRecoveryGrowth(7, {{"target", incoming}}, growth));
+    EXPECT_GT(growth, 0u);
+    EXPECT_EQ(replacement.EstimateMemUsage() - previous->EstimateMemUsage(), growth);
+    const CacheLocationMap other{{"other", MakeLocation("other", "uri")}};
+    ASSERT_TRUE(mgr.EstimateRecoveryGrowth(7, other, growth));
+    EXPECT_GT(growth, 0u);
+    auto both = other;
+    both.emplace("target", incoming);
+    ASSERT_TRUE(mgr.EstimateRecoveryGrowth(7, both, growth));
+    EXPECT_EQ(oldest, mgr.cache_backend_->GetOldestAccessTime());
+    EXPECT_EQ(usage, mgr.cache_backend_->GetMemUsage());
 }
 
 TEST_F(MetaStorageBackendManagerTest, TestMemoryPrimaryMaintenanceUsesLocalAndDoesNotTouchAccessTime) {

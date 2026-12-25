@@ -4553,7 +4553,9 @@ private:
         ++location.spec_count;
     }
 
-    bool BuildSnapshotTask(const ValidatedSnapshotBlock &block, MetaSearcher::ReplaceLocationSpecsTask &task) {
+    bool BuildSnapshotTask(const ValidatedSnapshotBlock &block,
+                           const std::string &version,
+                           MetaSearcher::ReplaceLocationSpecsTask &task) {
         task = {{}, requested_type_, CacheLocationStatus::CLS_SERVING, {}};
         const RequestMediumState &state = GetMediumStateWithLocationId(*block.medium);
         task.borrowed_interned_location_id = &state.location_id;
@@ -4566,13 +4568,13 @@ private:
             std::string versioned_uri;
             if (info.insertion_offset != kLegacySnapshotUri) {
                 if (!SnapshotUriUtils::AddPrevalidatedSnapshotVersionToCanonicalUri(
-                        source.uri(), info, request_snapshot_version_, versioned_uri)) {
+                        source.uri(), info, version, versioned_uri)) {
                     return false;
                 }
             } else {
                 const DataStorageUri uri(source.uri());
                 versioned_uri =
-                    uri.ToUriStringWithExtraParam(SnapshotUriUtils::kSnapshotVersionParam, request_snapshot_version_);
+                    uri.ToUriStringWithExtraParam(SnapshotUriUtils::kSnapshotVersionParam, version);
                 if (versioned_uri.empty()) {
                     return false;
                 }
@@ -4785,6 +4787,52 @@ private:
         return;
     }
 
+    ErrorCode CheckRecoverySnapshot() {
+        const auto indexer = manager_.meta_indexer_manager_->GetMetaIndexer(instance_id_);
+        if (!indexer || !indexer->RecoveredReporter(requested_type_, host_ip_port_)) {
+            snapshot_hint_ = "Group index writes paused. Cannot verify prior locations for this reporter. "
+                             "Retry the full snapshot after index usage reaches the resume watermark.";
+            return EC_OUT_OF_LIMIT;
+        }
+        auto &group = instance_info_->cache_budget()->Group();
+        recovery_lock_ = group.TryLockSnapshotRecovery();
+        if (!recovery_lock_.owns_lock()) {
+            snapshot_hint_ = "Another reporter is recovering this group. Retry the complete snapshot later.";
+            return EC_SNAPSHOT_IN_PROGRESS;
+        }
+        // Estimate one key at a time without materializing a second snapshot. The real token is
+        // allocated only after admission, so rejected requests cannot invalidate pending cleanup.
+        const std::string version(SnapshotUriUtils::kSnapshotVersionHexLength, '0');
+        const size_t available = group.SnapshotGrowthLimit();
+        size_t growth = 0;
+        CacheLocationMap locations;
+        for (size_t i = 0; i < snapshot_keys_.size(); ++i) {
+            locations.clear();
+            for (size_t j = snapshot_block_offsets_[i]; j < snapshot_block_offsets_[i + 1]; ++j) {
+                MetaSearcher::ReplaceLocationSpecsTask task;
+                if (!BuildSnapshotTask(snapshot_blocks_[j], version, task)) {
+                    return EC_BADARGS;
+                }
+                auto location = std::make_shared<CacheLocation>();
+                location->set_id(*task.ResolvedInternedLocationId(), task.location_id_retained);
+                location->set_type(task.type);
+                location->set_location_specs(std::move(task.specs));
+                locations.emplace(task.ResolvedLocationId(), std::move(location));
+            }
+            size_t bytes = 0;
+            if (!indexer->EstimateRecoveryGrowth(snapshot_keys_[i], locations, bytes)) {
+                return EC_OUT_OF_LIMIT;
+            }
+            if (bytes > available - growth) {
+                snapshot_hint_ = "Group index writes paused. Estimated snapshot growth exceeds the recovery budget. "
+                                 "Report removals with DELETE or wait for reclamation before retrying.";
+                return EC_OUT_OF_LIMIT;
+            }
+            growth += bytes;
+        }
+        return EC_OK;
+    }
+
     void PrepareSnapshot(int i) {
         const proto::meta::EventItem &item = request_.events(i);
 
@@ -4900,16 +4948,31 @@ private:
         snapshot_batches_ = meta_searcher_->GetWriteBatches(snapshot_keys_);
 
         uint64_t retry_after_ms = 0;
-        const ErrorCode begin_ec = event_backend_->BeginSnapshot(
-            reporter_key_,
-            request_snapshot_version_,
-            retry_after_ms,
-            &mutation_lifecycle_generation_,
-            snapshot_blocks_.size(),
-            index_write_stopped_);
+        auto begin = [&](uint64_t generation) {
+            return event_backend_->BeginSnapshot(reporter_key_,
+                                                 request_snapshot_version_,
+                                                 retry_after_ms,
+                                                 &mutation_lifecycle_generation_,
+                                                 snapshot_blocks_.size(),
+                                                 index_write_stopped_,
+                                                 generation);
+        };
+        ErrorCode begin_ec = begin(0);
+        if (begin_ec == EC_OUT_OF_LIMIT) {
+            const auto generation = event_backend_->SnapshotRecoveryGeneration(reporter_key_);
+            if (generation != 0) {
+                begin_ec = CheckRecoverySnapshot();
+                if (begin_ec == EC_OK) {
+                    begin_ec = begin(generation);
+                }
+            }
+        }
         if (begin_ec != EC_OK) {
             per_item_ec_[i] = begin_ec;
-            if (begin_ec == EC_SNAPSHOT_RATE_LIMITED) {
+            if (begin_ec == EC_OUT_OF_LIMIT && !snapshot_hint_) {
+                snapshot_hint_ = "Group index writes paused. The snapshot must reduce this reporter's location count. "
+                                 "Report removals with DELETE or retry after writes resume.";
+            } else if (begin_ec == EC_SNAPSHOT_RATE_LIMITED) {
                 response_.set_retry_after_ms(retry_after_ms);
             }
             return;
@@ -5308,7 +5371,7 @@ private:
                         continue;
                     }
                     MetaSearcher::ReplaceLocationSpecsTask task;
-                    if (!BuildSnapshotTask(block, task)) {
+                    if (!BuildSnapshotTask(block, request_snapshot_version_, task)) {
                         per_item_ec_[event_index] = EC_BADARGS;
                         break;
                     }
@@ -5350,7 +5413,7 @@ private:
                          block_index < snapshot_block_offsets_[global_index + 1];
                          ++block_index) {
                         MetaSearcher::ReplaceLocationSpecsTask task;
-                        if (!BuildSnapshotTask(snapshot_blocks_[block_index], task)) {
+                        if (!BuildSnapshotTask(snapshot_blocks_[block_index], request_snapshot_version_, task)) {
                             per_item_ec_[event_index] = EC_BADARGS;
                             task_build_failed = true;
                             break;
@@ -5632,7 +5695,19 @@ private:
                 response_.add_item_results(MapError(ec));
             }
             response_status_.set_code(MapError(first_failure));
-            response_status_.set_message("ReportEvent partially failed; see item_results");
+            std::string message = "ReportEvent partially failed; see item_results";
+            if (snapshot_hint_) {
+                message.append(". ").append(snapshot_hint_);
+            } else if (index_write_stopped_ &&
+                       std::find(per_item_ec_.begin(), per_item_ec_.end(), EC_OUT_OF_LIMIT) != per_item_ec_.end()) {
+                message.append(". Group index writes paused at the stop watermark. Report removals with DELETE "
+                               "or wait for index usage to reach the resume watermark before retrying.");
+            }
+            if (std::find(per_item_ec_.begin(), per_item_ec_.end(), EC_NOSPC) != per_item_ec_.end()) {
+                message.append(". Index capacity exhausted. Check the key limit and local shard capacity "
+                               "before retrying.");
+            }
+            response_status_.set_message(std::move(message));
             return EC_PARTIAL_OK;
         }
         response_status_.set_code(proto::meta::OK);
@@ -5658,6 +5733,8 @@ private:
     bool request_created_generation_ = false;
     bool event_report_gc_cleanup_ = false;
     bool index_write_stopped_ = false;
+    const char *snapshot_hint_ = nullptr;
+    std::unique_lock<std::mutex> recovery_lock_;
     std::shared_ptr<MetaSearcher> meta_searcher_;
     std::shared_ptr<const InstanceInfo> instance_info_;
     std::unordered_map<std::string_view, uint32_t> spec_name_ids_;

@@ -111,8 +111,11 @@ struct MetaMemCacheItem {
 
     size_t EstimateLocationGrowth(const LocationId &id,
                                   const CacheLocationConstPtr &location,
-                                  bool include_inline_conversion) const;
-    size_t EstimateMergeGrowth(const CacheLocationMap &locations, const PropertyMap &properties) const;
+                                  bool include_inline_conversion,
+                                  bool preserve_key_meta = false) const;
+    size_t EstimateMergeGrowth(const CacheLocationMap &locations,
+                               const PropertyMap &properties,
+                               bool preserve_key_meta = false) const;
 
     ssize_t MergeLocations(const CacheLocationMap &locations) {
         return MutateExtra([&] { return locations_.Merge(locations, extra_); });
@@ -398,6 +401,9 @@ public:
 
     // Last group sample of the LRU charge in bytes, or live usage for an unbound cache.
     size_t GetMemUsage() const noexcept override;
+    bool EstimateRecoveryGrowth(KeyType key,
+                                const CacheLocationMap &locations,
+                                size_t &growth) const noexcept;
     ErrorCode CheckWriteCapacity(KeyType key,
                                  const CacheLocationMap &locations,
                                  const PropertyMap &properties,
@@ -419,6 +425,11 @@ private:
         return key;
     }
 
+    size_t EstimateWriteGrowth(KeyType key,
+                               const CacheLocationMap &locations,
+                               const PropertyMap &properties,
+                               bool replace,
+                               bool preserve_key_meta) const noexcept;
     size_t CollectOldestKeysFromShard(uint32_t shard_id, size_t count, std::vector<KeyType> &out_keys);
     ErrorCode CollectOldestCandidatesFromShard(uint32_t shard_id,
                                                size_t count,

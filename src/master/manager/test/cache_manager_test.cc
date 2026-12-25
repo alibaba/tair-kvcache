@@ -6907,6 +6907,7 @@ TEST_F(CacheManagerTest, TestReportEventCapacityFailurePreservesExistingUpdateAn
     // identity to map EC_NOSPC back to only the rejected event.
     EXPECT_EQ(EC_PARTIAL_OK, mixed_ec);
     EXPECT_EQ(proto::meta::INTERNAL_ERROR, mixed_response.header().status().code());
+    EXPECT_NE(std::string::npos, mixed_response.header().status().message().find("Index capacity exhausted"));
     ASSERT_EQ(2, mixed_response.item_results_size());
     EXPECT_EQ(proto::meta::OK, mixed_response.item_results(0));
     EXPECT_EQ(proto::meta::INTERNAL_ERROR, mixed_response.item_results(1));
@@ -16315,6 +16316,7 @@ TEST_F(SnapshotBatchTest, IndexWatermarkAllowsOnlySmallerSnapshotsFromTheSameRep
         EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, rejected.header().status().code());
         ASSERT_EQ(1, rejected.item_results_size());
         EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, rejected.item_results(0));
+        EXPECT_NE(std::string::npos, rejected.header().status().message().find("must reduce"));
         EXPECT_EQ(baseline.committed_snapshot_version(), rejected.committed_snapshot_version());
         EXPECT_EQ(epoch, event_backend_->GetSnapshotAttemptEpoch(reporter));
     }

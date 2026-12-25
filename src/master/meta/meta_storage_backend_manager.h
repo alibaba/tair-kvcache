@@ -4,7 +4,9 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -250,6 +252,10 @@ public:
     MetaStorageBackend::AsyncWriteStats GetAsyncWriteStats() noexcept;
 
     size_t GetMemUsage() const noexcept;
+    bool RecoveredReporter(DataStorageType type, const std::string &host) const;
+    bool EstimateRecoveryGrowth(KeyType key,
+                                const CacheLocationMap &locations,
+                                size_t &growth) const noexcept;
     // Current local view, including partial recovery; never queries persistent key counts.
     int64_t GetOldestAccessTime() const noexcept;
 
@@ -302,6 +308,10 @@ private:
     int32_t MaybeReclaimEmptyKeys(RequestContext *request_context,
                                   const KeyVector &keys,
                                   const std::vector<ErrorCode> &delete_results) noexcept;
+    void RecordRecoveredReporters(const CacheLocationMapVector &locations, const std::vector<ErrorCode> &results);
+    // Per instance, one entry per reporter, independent of key count. No live ADD grants recovery.
+    mutable std::mutex recovered_reporters_mutex_;
+    std::set<std::pair<DataStorageType, std::string>> recovered_reporters_;
     std::string instance_id_;
     std::unique_ptr<MetaStorageBackend> persistent_backend_;
     std::unique_ptr<MetaCacheBaseBackend> cache_backend_;

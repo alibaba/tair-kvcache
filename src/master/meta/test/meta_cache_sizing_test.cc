@@ -1,5 +1,6 @@
 #include <filesystem>
 #include <fstream>
+#include <thread>
 
 #include "src/master/common/cache/advanced_cache.h"
 #include "src/master/common/cgroup_memory.h"
@@ -401,6 +402,27 @@ TEST_F(MetaCacheSizingTest, GroupUsageIsSampledOnceAcrossLiveIndexes) {
     group->Refresh();
     EXPECT_EQ(0u, group->UsageBytes());
     EXPECT_FALSE(group->HasLiveCaches());
+}
+
+TEST_F(MetaCacheSizingTest, SnapshotRecoverySharesHeadroomAcrossInstances) {
+    auto group = std::make_shared<GroupCacheBudget>(MetaCacheSizing{10, 0});
+    auto config = std::make_shared<MetaStorageBackendConfig>();
+    config->SetCacheBudget(std::make_shared<MetaCacheBudget>(group));
+    MetaLocalBackend local;
+    ASSERT_EQ(EC_OK, local.Init("instance", config));
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, local.Put(nullptr, {1}, CacheLocationMapVector(1), PropertyMapVector(1)));
+    const auto used = group->MeasureUsage();
+    ASSERT_GT(used, 0u);
+    EXPECT_EQ(9 * kMiB + kMiB / 2 - used, group->SnapshotGrowthLimit());
+    MetaCacheBudget other(group);
+    auto guard = group->TryLockSnapshotRecovery();
+    ASSERT_TRUE(guard.owns_lock());
+    bool acquired = true;
+    std::thread contender([&] { acquired = other.Group().TryLockSnapshotRecovery().owns_lock(); });
+    contender.join();
+    EXPECT_FALSE(acquired);
+    guard.unlock();
+    EXPECT_TRUE(other.Group().TryLockSnapshotRecovery().owns_lock());
 }
 
 TEST_F(MetaCacheSizingTest, UsageSampleFollowsTheLocalCacheAcrossInstanceRebind) {
