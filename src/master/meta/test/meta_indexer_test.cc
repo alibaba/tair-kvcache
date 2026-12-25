@@ -465,6 +465,76 @@ TEST_F(MetaIndexerTest, UpdateCacheKeyMetaSkipsDivergentReplicaSwapAndWaitsForAc
     EXPECT_TRUE(stored[0].at("target")->Equals(*hot_maps[0].at("target")));
 }
 
+TEST_F(MetaIndexerTest, CachedAsyncRedisRefreshAndDeleteAdmissionUseHotView) {
+    ASSERT_EQ(EC_OK, InitIndexer(R"({
+        "max_key_count":100, "mutex_shard_num":8,
+        "meta_storage_backend_config":{"storage_type":"local"},
+        "meta_cache_policy_config":{"capacity":0}
+    })"));
+    class AsyncRedisPrimary : public DeferredRecoveryRmwBackend {
+    public:
+        std::string GetStorageType() noexcept override { return META_ASYNC_REDIS_BACKEND_TYPE_STR; }
+
+        std::vector<ErrorCode> GetLocations(RequestContext *context,
+                                            const KeyTypeVec &keys,
+                                            CacheLocationMapVector &locations) noexcept override {
+            ++full_read_calls;
+            return MetaLocalBackend::GetLocations(context, keys, locations);
+        }
+
+        int full_read_calls = 0;
+    };
+    auto persistent = std::make_unique<AsyncRedisPrimary>();
+    auto *queued = persistent.get();
+    auto hot = std::make_unique<MetaLocalBackend>();
+    const auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
+    ASSERT_EQ(EC_OK, persistent->Init("persistent", config));
+    ASSERT_EQ(EC_OK, persistent->Open());
+    ASSERT_EQ(EC_OK, hot->Init("hot", config));
+    ASSERT_EQ(EC_OK, hot->Open());
+
+    const KeyVector keys{42};
+    auto row = std::make_shared<CacheLocation>(*MakeLocation("live", "uri"));
+    row->set_status(CLS_SERVING);
+    row->set_cache_key_meta("old");
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, queued->Put(nullptr, keys, {{{"live", row}}}, {{}}));
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, hot->Put(nullptr, keys, {{{"live", row}}}, {{}}));
+    auto &manager = *meta_indexer_->backend_manager_;
+    ASSERT_EQ(EC_OK, manager.persistent_backend_->Close());
+    manager.persistent_backend_ = std::move(persistent);
+    manager.cache_backend_ = std::move(hot);
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+
+    ASSERT_EQ(EC_OK, meta_indexer_->UpdateCacheKeyMeta(request_context_.get(), keys, "refreshed").ec);
+    ASSERT_EQ(1u, queued->pending.size());
+    const auto mark_deleting = [](const std::vector<ErrorCode> &codes,
+                                  const LocationIdVector &,
+                                  size_t,
+                                  CacheLocationVector &locations,
+                                  PropertyMap &) -> LocationModifierResult {
+        if (codes[0] != EC_OK) {
+            return {MA_FAIL, codes};
+        }
+        auto deleting = std::make_shared<CacheLocation>(*locations[0]);
+        deleting->set_status(CLS_DELETING);
+        locations[0] = std::move(deleting);
+        return {MA_OK, {EC_OK}};
+    };
+    const auto admission = meta_indexer_->ReadModifyWriteLocation(
+        request_context_.get(), keys, {{"live"}}, mark_deleting, true, false, LocationDeleteCheck::kAdmission);
+    ASSERT_EQ(EC_OK, admission.ec);
+    EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK}}), admission.per_location_error_codes);
+    EXPECT_EQ(2u, queued->pending.size());
+    CacheLocationMapVector current;
+    ASSERT_EQ(EC_OK, meta_indexer_->GetLocations(request_context_.get(), keys, current).ec);
+    EXPECT_EQ("refreshed", current[0].at("live")->cache_key_meta());
+    EXPECT_EQ(CLS_DELETING, current[0].at("live")->status());
+    EXPECT_EQ(0, queued->sync_calls);
+    EXPECT_EQ(0, queued->full_read_calls);
+    EXPECT_EQ(0, queued->maintenance_read_calls);
+    EXPECT_EQ(0, queued->target_read_calls);
+}
+
 TEST_F(MetaIndexerTest, TestProcessErrorCodesRejectsAbnormalResultCount) {
     const KeyVector keys = {11, 22, 33};
 

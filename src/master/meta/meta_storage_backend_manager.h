@@ -229,6 +229,7 @@ public:
     bool SyncBeforeMaintenanceRead(const KeyVector &keys) noexcept { return cache_backend_ || Sync(keys); }
     bool IsMemoryPrimary() const noexcept { return memory_primary_; }
     bool HasCacheBackend() const noexcept { return cache_backend_ != nullptr; }
+    bool HasCachedAsyncRedisPrimary() const noexcept;
     bool HasSyncRemoteWrites() const noexcept {
         return persistent_backend_ && persistent_backend_->HasSyncPersistentWrites();
     }

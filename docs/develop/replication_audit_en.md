@@ -220,20 +220,23 @@ cancelled drain leaves those addresses unreferenced.
 
 ## Delete admission and the source fence
 
-Refreshing a key label writes complete location rows. On a cached persistent primary, the
-refresh waits for queued writes and compares the complete hot and persistent location maps
-under the shard lock. A divergent key is skipped so the refresh cannot publish just one row
-of a replica swap.
+Refreshing a key label writes complete location rows. On cached persistent primaries other
+than asynchronous Redis, the refresh checks both location maps under the shard lock and skips
+a divergent key so it cannot publish just one row of a replica swap.
 
 Adoption rewrites a serving source's addresses without changing its location ID. A stale
 hot row can match the delete expectation even after the primary has adopted new addresses.
 An authoritative preflight does not close that window: adoption can commit after it.
 
-Ordinary delete admission waits for older writes under the same metadata shard lock as the
-status CAS. With a persistent primary and a hot cache, it also compares the hot rows it
-would write with the authoritative rows in a batch. It rejects a divergent key rather than writing
-a stale row back as `DELETING`. This is a pre-write check, not proof that the status write
-persists.
+Except on cached asynchronous Redis, ordinary delete admission syncs older writes under the
+same shard lock as the status CAS when the persistent backend is authoritative. If it has a
+hot cache, it rejects rows that differ from their persistent values. This pre-write check does
+not prove that the status write persists.
+
+On a cached asynchronous Redis primary, ordinary delete admission and label refresh use the
+hot view without a queue barrier or persistent comparison under the shard lock. These operations
+can miss a difference in the persistent view. Online trim and replica resolution retain their
+own persistence checks.
 
 Capacity reclaim and GC read one fence snapshot per scan batch to filter candidates. Delete
 admission takes a fresh snapshot for the selected blocks under one lock just before the status

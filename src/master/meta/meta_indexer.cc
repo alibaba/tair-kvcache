@@ -823,8 +823,8 @@ MetaIndexer::Result MetaIndexer::ReadModifyWriteBlockImpl(RequestContext *reques
     if (keys.empty()) {
         return Result(EC_OK);
     }
-    const bool verify_primary =
-        require_primary_agreement && backend_manager_->HasCacheBackend() && !backend_manager_->IsMemoryPrimary();
+    const bool verify_primary = require_primary_agreement && backend_manager_->HasCacheBackend() &&
+                                !backend_manager_->IsMemoryPrimary() && !backend_manager_->HasCachedAsyncRedisPrimary();
     const auto &trace_id = request_context->trace_id();
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, query_key_count, keys.size());
@@ -1152,8 +1152,9 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
     std::vector<IndexBatch> batches = MakeBatches(keys);
     KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, query_batch_num, batches.size());
 
-    const bool verify_admission =
-        delete_check == LocationDeleteCheck::kAdmission && !backend_manager_->IsMemoryPrimary();
+    const bool verify_admission = delete_check == LocationDeleteCheck::kAdmission &&
+                                  !backend_manager_->IsMemoryPrimary() &&
+                                  !backend_manager_->HasCachedAsyncRedisPrimary();
     const bool compare_targets = verify_admission && backend_manager_->HasCacheBackend();
     const bool verify_trim = delete_check == LocationDeleteCheck::kTrim && backend_manager_->HasCacheBackend() &&
                              !backend_manager_->IsMemoryPrimary();
