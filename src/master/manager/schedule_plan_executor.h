@@ -186,6 +186,7 @@ public:
                                   unsigned int migration_worker_budget = std::numeric_limits<unsigned int>::max(),
                                   DeleteLimits delete_limits = {});
     ~SchedulePlanExecutor();
+    void Stop();
     DeleteAdmission &Deletes() const { return *delete_admission_; }
     // 删除准入的活跃复制围栏。副本复制就地改写源 location 的分片地址，因此源行内容在任务
     // 活跃期间可变；按热视图快照授权的删除会把陈旧地址写回并覆盖已采纳的源。围栏在准入的
@@ -255,7 +256,6 @@ private:
 
     void WorkerRoutine();
 
-    void Stop();
     bool SubmitRaw(std::function<void()> task,
                    std::chrono::microseconds delay,
                    std::function<void()> cancel_task = {},

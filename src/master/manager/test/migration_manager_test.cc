@@ -150,6 +150,34 @@ void Install(Stub &stub, bool accept = true) {
 }
 } // namespace cleanup_submission_stub
 
+namespace replica_resolution_stub {
+using SubmitTaskMethod = bool (SchedulePlanExecutor::*)(ScheduleTaskClass,
+                                                        std::function<void()>,
+                                                        std::chrono::microseconds,
+                                                        std::function<void()>);
+std::function<void()> queued_pass;
+std::function<void()> before_sync;
+
+bool CapturePass(void *,
+                 ScheduleTaskClass task_class,
+                 std::function<void()> pass,
+                 std::chrono::microseconds,
+                 std::function<void()>) {
+    EXPECT_EQ(ScheduleTaskClass::kSystem, task_class);
+    queued_pass = std::move(pass);
+    return true;
+}
+
+bool Sync(void *, const KeyVector &) noexcept {
+    if (before_sync) {
+        auto pause = std::move(before_sync);
+        before_sync = {};
+        pause();
+    }
+    return true;
+}
+} // namespace replica_resolution_stub
+
 namespace destination_specs_capture_stub {
 std::vector<std::vector<uint32_t>> g_name_ids;
 
@@ -1040,7 +1068,7 @@ public:
                     };
                     // Exercise Reclaimer's real fresh-read/config/remaining-slot
                     // entry, not only BatchSubmit with hand-assembled requests.
-                    mgr.RunAsyncMigrationPrepare(std::move(job), mgr.async_prepare_generation_.load());
+                    mgr.RunAsyncMigrationPrepare(std::move(job), mgr.copy_submission_generation_.load());
                     EXPECT_TRUE(dispatched);
                 } else {
                     MigrationManager::DispatchBatchParams params;
@@ -1138,7 +1166,7 @@ public:
                 result = value;
                 dispatched = true;
             };
-            mgr.RunAsyncMigrationPrepare(std::move(job), mgr.async_prepare_generation_.load());
+            mgr.RunAsyncMigrationPrepare(std::move(job), mgr.copy_submission_generation_.load());
             EXPECT_TRUE(dispatched);
             return result;
         };
@@ -2467,6 +2495,83 @@ TEST_F(MigrationManagerTest, TestReplicaAdoptAmbiguousWriteRetiresOnlyAfterDurab
 // 采纳写被丢弃且持续失败：交换在两个视图都不落地，收敛写入也失败。此时必须保留活跃围栏
 // 与粘性去重标记——移除围栏会让 reclaim 按 orphan-WRITING 资格物理释放目标持有的新地址。
 // 取消也不得把围栏当成在途拷贝：MarkCancelling 返回 busy，条目留在表内。
+TEST_F(MigrationManagerTest, QueuedReplicaResolutionCannotEnterTheNextLeaderTerm) {
+    auto manager = std::make_shared<MigrationManager>(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    Stub stub;
+    stub.set(static_cast<replica_resolution_stub::SubmitTaskMethod>(&SchedulePlanExecutor::SubmitTask),
+             replica_resolution_stub::CapturePass);
+    manager->Start();
+    manager->ScheduleUnresolvedReplicaResolution(manager->copy_submission_generation_.load());
+    auto old_pass = std::move(replica_resolution_stub::queued_pass);
+    ASSERT_TRUE(old_pass);
+    manager->Stop();
+    manager->Start();
+
+    MigrationManager::CopyTaskContext ctx;
+    ctx.instance_id = kInstance;
+    ctx.block_key = 914;
+    ctx.replica_swap_unresolved = true;
+    ctx.state = MigrationManager::CopyTaskState::kUnresolvedReplica;
+    {
+        std::lock_guard lock(manager->task_mutex_);
+        ASSERT_TRUE(manager->InsertActiveTaskLocked(ctx));
+    }
+
+    old_pass();
+    EXPECT_TRUE(manager->HasMigrationTask(kInstance, ctx.block_key));
+    manager->ScheduleUnresolvedReplicaResolution(manager->copy_submission_generation_.load());
+    auto current_pass = std::move(replica_resolution_stub::queued_pass);
+    ASSERT_TRUE(current_pass);
+    current_pass();
+    EXPECT_FALSE(manager->HasMigrationTask(kInstance, ctx.block_key));
+}
+
+TEST_F(MigrationManagerTest, StopWaitsForAdmittedReplicaResolution) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    auto manager = std::make_shared<MigrationManager>(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    manager->Start();
+
+    MigrationManager::CopyTaskContext ctx;
+    ctx.instance_id = kInstance;
+    ctx.block_key = 914;
+    ctx.src_location_id = "source";
+    ctx.dst_location_id = "target";
+    ctx.replica_swap_unresolved = true;
+    ctx.state = MigrationManager::CopyTaskState::kUnresolvedReplica;
+    ctx.moved_specs = {{"TP0", "dummy://storage/old?size=4"}};
+    ctx.replica_evidence.adopted_specs = {{"TP0", "dummy://storage/new?size=4"}};
+    {
+        std::lock_guard lock(manager->task_mutex_);
+        ASSERT_TRUE(manager->InsertActiveTaskLocked(ctx));
+    }
+
+    std::promise<void> entered_sync;
+    auto entered = entered_sync.get_future();
+    std::promise<void> resume_sync;
+    auto resume = resume_sync.get_future();
+    replica_resolution_stub::before_sync = [&]() {
+        entered_sync.set_value();
+        resume.wait();
+    };
+    Stub stub;
+    stub.set(ADDR(MetaIndexer, Sync), replica_resolution_stub::Sync);
+    auto resolve = std::async(std::launch::async, [&]() {
+        manager->ProcessUnresolvedReplicaSwaps(manager->copy_submission_generation_.load());
+    });
+    const bool entered_before_stop = entered.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    auto stop = std::async(std::launch::async, [&]() { manager->Stop(); });
+    const bool stop_started = WaitFor([&]() { return !manager->accepting_copy_submissions_.load(); });
+    EXPECT_TRUE(entered_before_stop);
+    EXPECT_TRUE(stop_started);
+    EXPECT_EQ(std::future_status::timeout, stop.wait_for(std::chrono::milliseconds(50)));
+    EXPECT_TRUE(manager->HasMigrationTask(kInstance, ctx.block_key));
+    resume_sync.set_value();
+    resolve.get();
+    stop.get();
+    replica_resolution_stub::before_sync = {};
+    EXPECT_FALSE(manager->HasMigrationTask(kInstance, ctx.block_key));
+}
+
 TEST_F(MigrationManagerTest, TestUnresolvedReplicaSwapRetainsFenceAndMark) {
     ASSERT_TRUE(CreateMetaIndexer(kInstance));
     auto faulty = ReplaceWithFaultyUpsertBackend();
@@ -2482,7 +2587,9 @@ TEST_F(MigrationManagerTest, TestUnresolvedReplicaSwapRetainsFenceAndMark) {
     const uint64_t usage_before = indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY);
 
     std::atomic<size_t> release_calls{0};
-    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
+    auto manager = std::make_shared<MigrationManager>(
+        schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
+    auto &mgr = *manager;
     mgr.DebugEnableCopySubmissionsForTest();
     mgr.SetReplicaMarkReleaseCallback(
         [&release_calls](const std::string &, int64_t, const std::string &, uint64_t) { ++release_calls; });

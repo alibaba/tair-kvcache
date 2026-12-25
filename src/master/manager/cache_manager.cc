@@ -818,9 +818,14 @@ CacheManager::~CacheManager() {
         replication_trigger_.reset();
     }
     reclaimer_task_supervisor_.reset();
-    // Background plans capture this CacheManager.  Stop and join their worker
-    // threads before member destruction begins.
-    schedule_plan_executor_.reset();
+    if (migration_manager_) {
+        migration_manager_->Stop();
+    }
+    // Reset alone cannot join workers while other managers retain the executor.
+    if (schedule_plan_executor_) {
+        schedule_plan_executor_->Stop();
+        schedule_plan_executor_.reset();
+    }
 }
 
 bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,

@@ -440,7 +440,7 @@ void MigrationManager::Start() {
     if (!running_.compare_exchange_strong(expected, true)) {
         return; // already running
     }
-    async_prepare_generation_.fetch_add(1, std::memory_order_acq_rel);
+    copy_submission_generation_.fetch_add(1, std::memory_order_acq_rel);
     accepting_copy_submissions_.store(false, std::memory_order_release);
     monitor_thread_ = std::thread([this]() { MonitorLoop(); });
     accepting_copy_submissions_.store(true, std::memory_order_release);
@@ -448,11 +448,9 @@ void MigrationManager::Start() {
 }
 
 void MigrationManager::Stop() {
-    // 先关全局 gate，后来的 Submit 可在获取 lifecycle shared lock 前快速失败；随后用 unique lock
-    // 等待已经持有 shared lock 的提交函数完整返回。该 barrier 只等待 prepare/enqueue，不等待
-    // executor 中已异步运行的数据 Copy。
+    // Drain admitted preparation and reconciliation without waiting for data-copy futures.
     accepting_copy_submissions_.store(false, std::memory_order_release);
-    async_prepare_generation_.fetch_add(1, std::memory_order_acq_rel);
+    copy_submission_generation_.fetch_add(1, std::memory_order_acq_rel);
     {
         std::lock_guard<std::mutex> lock(async_prepare_mutex_);
         pending_async_prepare_jobs_.clear();
@@ -1956,17 +1954,34 @@ void MigrationManager::RetainUnresolvedReplicaLocked(const CopyTaskContext &ctx)
     InsertActiveTaskLocked(std::move(retained));
 }
 
-void MigrationManager::ScheduleUnresolvedReplicaResolution() {
-    if (schedule_plan_executor_ == nullptr) {
+void MigrationManager::ScheduleUnresolvedReplicaResolution(std::uint64_t generation) {
+    if (!schedule_plan_executor_ || !accepting_copy_submissions_.load(std::memory_order_acquire) ||
+        copy_submission_generation_.load(std::memory_order_acquire) != generation) {
         return;
     }
-    // 收敛涉及 Sync 与持久读回，放在 monitor 线程会头阻塞复制完成回调；投递到 executor
-    // 的 system 类 worker，与目标清理走同一机制。
     schedule_plan_executor_->SubmitTask(
-        ScheduleTaskClass::kSystem, [this]() { ProcessUnresolvedReplicaSwaps(); }, std::chrono::milliseconds(200));
+        ScheduleTaskClass::kSystem,
+        [owner = weak_from_this(), generation]() {
+            if (auto self = owner.lock()) {
+                self->ProcessUnresolvedReplicaSwaps(generation);
+            }
+        },
+        std::chrono::milliseconds(200));
 }
 
-void MigrationManager::ProcessUnresolvedReplicaSwaps() {
+void MigrationManager::ProcessUnresolvedReplicaSwaps(std::uint64_t generation) {
+    const auto is_current = [&]() {
+        return accepting_copy_submissions_.load(std::memory_order_acquire) &&
+               copy_submission_generation_.load(std::memory_order_acquire) == generation;
+    };
+    if (!is_current()) {
+        return;
+    }
+    // Stop takes the exclusive lock before it detaches the leader's state.
+    std::shared_lock lifecycle_lock(copy_submission_lifecycle_mutex_);
+    if (!is_current()) {
+        return;
+    }
     std::vector<CopyTaskContext> due;
     {
         std::lock_guard<std::mutex> lock(task_mutex_);
@@ -1992,6 +2007,9 @@ void MigrationManager::ProcessUnresolvedReplicaSwaps() {
     bool any_left = false;
     std::vector<CopyTaskContext> resolved_tasks;
     for (const auto &ctx : due) {
+        if (!is_current()) {
+            return;
+        }
         auto indexer = GetIndexer(ctx.instance_id);
         if (!indexer) {
             // instance 已消失：围栏无对象可保护，直接收回。
@@ -2050,7 +2068,7 @@ void MigrationManager::ProcessUnresolvedReplicaSwaps() {
         }
     }
     if (any_left) {
-        ScheduleUnresolvedReplicaResolution();
+        ScheduleUnresolvedReplicaResolution(generation);
     }
 }
 
@@ -2227,7 +2245,7 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
         }
     }
     if (replica_fence_retained) {
-        ScheduleUnresolvedReplicaResolution();
+        ScheduleUnresolvedReplicaResolution(copy_submission_generation_.load(std::memory_order_acquire));
     }
     stat_copy_completed_.fetch_add(1, std::memory_order_relaxed);
     const int64_t duration_ms =
@@ -3333,13 +3351,13 @@ bool MigrationManager::SubmitAsyncMigrationPrepare(AsyncMigrationPrepareJob job)
         return false;
     }
 
-    const auto generation = async_prepare_generation_.load(std::memory_order_acquire);
+    const auto generation = copy_submission_generation_.load(std::memory_order_acquire);
     AsyncMigrationPrepareKey key{
         generation, job.instance_group_name, job.instance_id, job.source_storage_name, job.target_storage_name};
     {
         std::lock_guard<std::mutex> lock(async_prepare_mutex_);
         if (!accepting_copy_submissions_.load(std::memory_order_acquire) ||
-            async_prepare_generation_.load(std::memory_order_acquire) != generation ||
+            copy_submission_generation_.load(std::memory_order_acquire) != generation ||
             pending_async_prepare_jobs_.size() >= kMaxPendingAsyncMigrationPrepareJobs ||
             !pending_async_prepare_jobs_.insert(key).second) {
             return false;
@@ -3383,7 +3401,7 @@ bool MigrationManager::SubmitAsyncMigrationPrepare(AsyncMigrationPrepareJob job)
 void MigrationManager::RunAsyncMigrationPrepare(AsyncMigrationPrepareJob job, std::uint64_t generation) {
     const auto prepare_and_dispatch = [&]() -> DispatchBatchResult {
         if (!accepting_copy_submissions_.load(std::memory_order_acquire) ||
-            async_prepare_generation_.load(std::memory_order_acquire) != generation || !registry_manager_ ||
+            copy_submission_generation_.load(std::memory_order_acquire) != generation || !registry_manager_ ||
             !meta_indexer_manager_ || !data_storage_manager_) {
             return {};
         }
@@ -3393,7 +3411,7 @@ void MigrationManager::RunAsyncMigrationPrepare(AsyncMigrationPrepareJob job, st
         // 随后取得 shared lock 时会因 generation/gate 变化直接退出，不再访问已清理资源。
         std::shared_lock<std::shared_mutex> lifecycle_lock(copy_submission_lifecycle_mutex_);
         if (!accepting_copy_submissions_.load(std::memory_order_acquire) ||
-            async_prepare_generation_.load(std::memory_order_acquire) != generation) {
+            copy_submission_generation_.load(std::memory_order_acquire) != generation) {
             return {};
         }
 

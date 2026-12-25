@@ -592,8 +592,8 @@ private:
                             const CopyTaskContext &ctx,
                             const MetaSearcher::AdoptReplicaResult &evidence);
     void RetainUnresolvedReplicaLocked(const CopyTaskContext &ctx);
-    void ScheduleUnresolvedReplicaResolution();
-    void ProcessUnresolvedReplicaSwaps();
+    void ScheduleUnresolvedReplicaResolution(std::uint64_t generation);
+    void ProcessUnresolvedReplicaSwaps(std::uint64_t generation);
 
     struct AsyncMigrationPrepareKey {
         std::uint64_t generation = 0;
@@ -661,9 +661,7 @@ private:
     std::thread monitor_thread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> accepting_copy_submissions_{false};
-    // Submit/BatchSubmit 全程持 shared lock，彼此可并行；Stop 持 unique lock，精确等待
-    // 已准入的提交函数完成后再停止 monitor/清 active table。锁序固定为：
-    // copy_submission_lifecycle_mutex_ -> copy_submission_mutex_ -> task_mutex_。
+    // Lock order: lifecycle, copy submission, active tasks.
     std::shared_mutex copy_submission_lifecycle_mutex_;
     // 短准入锁：仅保护 accepting/draining 检查与 preparing reservation，不覆盖 backend/meta I/O。
     std::mutex copy_submission_mutex_;
@@ -675,7 +673,7 @@ private:
     static constexpr std::size_t kMaxPendingAsyncMigrationPrepareJobs = 1024;
     mutable std::mutex async_prepare_mutex_;
     std::unordered_set<AsyncMigrationPrepareKey, AsyncMigrationPrepareKeyHash> pending_async_prepare_jobs_;
-    std::atomic<std::uint64_t> async_prepare_generation_{0};
+    std::atomic<std::uint64_t> copy_submission_generation_{0};
 
     // 统计计数（原子，GetStats 汇总）。
     std::atomic<uint64_t> stat_copy_submitted_{0};
