@@ -54,10 +54,12 @@ SDK 等待已运行分组完成，按 GET 的 `decision_ms` 规则合并结果�
 | LocalFile / NFS | 逐 block | 组级 + 逐 block | hard | abort 路径 sync GPU stream（GpuStreamDrainGuard），排空已启动的 copy |
 | HF3FS | hf3fs_wait_for_ios(abs_timeout) | 逐 block | hard | 数据先落自有 shm iov；超时不执行 CopyIovs；泄漏 iov/IOR 而不 free（free = UAF） |
 | Mooncake | 逐 key 前置检查 | 逐 key | soft | 上游无取消语义；超时路径输出可归因日志（key/buffer/elapsed） |
-| TairMempool (PACE) | 原有等待上限与调用方期限取较早者 | PACE 自管理 | 未确认完成时不保证安全 | 既有等待/重试消费期限，不强制取消在飞 DMA |
+| TairMempool (PACE) 普通路径 | 原有等待上限与调用方期限取较早者 | PACE 自管理 | 未确认完成时不保证安全 | 既有等待和重试消耗预算 |
+| TairMempool (PACE) 同步 Host PUT | SDK 最多等到 `B` | PACE 在 `D` 停止新提交与重试 | `BUFFER_SAFE` 只覆盖源缓冲区 | PACE 排空在途 I/O，必要时清退相关 QP 或关闭 TCP 连接 |
 
-注：PACE 预算透传需配套提供 `PACE_HAS_TRANSFER_DEADLINE` 的新 client 库。
-阻塞 UDS/CUDA 和安全排空仍可能超过期限，超时不能代替 Buffer 安全确认。
+PACE 普通路径透传期限需支持 `PACE_HAS_TRANSFER_DEADLINE`。同步 Host PUT 需配套支持
+`PACE_HAS_SYNC_HOST_WRITE` 的 PACE Client 与 Sidecar，适用于关闭分层的非 PUSH 纯 CPU 批次。
+SDK 返回后 PACE 仍可能在收尾，超时不能代替缓冲区安全确认。
 
 ## 4. Known Limitations
 
@@ -66,12 +68,9 @@ SDK 等待已运行分组完成，按 GET 的 `decision_ms` 规则合并结果�
    但不能强制中断已经启动的系统调用、GPU copy 或 DMA。
 2. **ManagerClient / RTPLLMClient 层**：走 TransferClient 的既有路径，自动获得
    wrapper 预算，无额外配置。
-3. **超时路径不等在飞任务；普通错误路径有界等待**：RunWithTimeoutParallel 在
-   预算到期时立即返回；在飞任务的 I/O 不被取消（hard 后端的逐块准入会尽快
-   停下；soft 后端见 §3）。普通错误路径则不同：错误往往发生在预算之前，SDK 仍在
-   契约允许的窗口内写 caller buffer，因此错误路径会先置 stop 拦截仍在排队的
-   group（不再发起新 I/O），再有界等待在飞 peer 至多到预算才返回 —— 否则
-   caller 拿到错误后立即复用/释放 buffer，与在飞 DMA 构成数据竞争。
+3. **普通并行路径的等待上限**。`RunWithTimeoutParallel` 到达预算时返回，在途 I/O 可能仍在访问
+   调用方缓冲区。若提前出错，SDK 先阻止排队分组发起 I/O，再等待已运行的分组完成或到达预算。
+   同步 Host GET 和 PUT 的等待规则见 §2。
 4. **HF3FS 超时泄漏 iov/IOR**：当 DeadlineExpired 导致 WaitIos 超时时，不释放已
    提交的 I/O 的 iov 缓冲区和 IOR（释放会导致 UAF）。泄漏规模 = 一次超时的读写
    调用涉及的 iov 大小。线上应在 WARN 日志中观测泄漏频率，若高频则需引入 3FS
