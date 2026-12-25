@@ -481,7 +481,8 @@ public:
 
     ~DeltaMutationGuard() {
         if (lease_) {
-            backend_->EndDeltaMutation(reporter_key_, lease_->lifecycle_generation, lease_->snapshot_version);
+            backend_->EndDeltaMutation(
+                reporter_key_, lease_->lifecycle_generation, lease_->snapshot_version, location_delta);
         }
     }
 
@@ -510,6 +511,9 @@ public:
         out_lease = &*lease_;
         return EC_OK;
     }
+
+    // Both metadata batches update this request-local count before the lease is released.
+    int64_t location_delta = 0;
 
     void AdoptLifecycleGeneration(uint64_t lifecycle_generation) {
         if (lease_) {
@@ -4199,6 +4203,7 @@ private:
             response_status_.set_message("instance info not found for instance: " + instance_id_);
             return EC_INSTANCE_NOT_EXIST;
         }
+        index_write_stopped_ = RegistryManager::IndexWriteStopped(*instance_info_);
         spec_name_ids_.reserve(std::min(kMaxCachedSpecNames, instance_info_->location_spec_infos().size()));
         for (const LocationSpecInfo &spec_info : instance_info_->location_spec_infos()) {
             uint32_t name_id = 0;
@@ -4669,6 +4674,10 @@ private:
         const size_t location_mutation_index = indices.first;
         const size_t event_mutation_index = indices.second;
         DeltaLocationMutation &location_mutation = delta_locations_[location_mutation_index];
+        if (index_write_stopped_) {
+            per_item_ec_[i] = EC_OUT_OF_LIMIT;
+            return;
+        }
         const ErrorCode ensure_node_ec = EnsureNodeMedium(params.medium(), medium_state);
         if (ensure_node_ec != EC_OK) {
             per_item_ec_[i] = ensure_node_ec;
@@ -4892,7 +4901,12 @@ private:
 
         uint64_t retry_after_ms = 0;
         const ErrorCode begin_ec = event_backend_->BeginSnapshot(
-            reporter_key_, request_snapshot_version_, retry_after_ms, &mutation_lifecycle_generation_);
+            reporter_key_,
+            request_snapshot_version_,
+            retry_after_ms,
+            &mutation_lifecycle_generation_,
+            snapshot_blocks_.size(),
+            index_write_stopped_);
         if (begin_ec != EC_OK) {
             per_item_ec_[i] = begin_ec;
             if (begin_ec == EC_SNAPSHOT_RATE_LIMITED) {
@@ -5182,9 +5196,13 @@ private:
         if (!add_keys_aggr_.empty()) {
             std::vector<ErrorCode> per_key_ec;
             const ErrorCode batch_ec = meta_searcher_->BatchMergeLocationSpecsFlat(
-                &request_context_, add_keys_aggr_, merge_task_offsets_, merge_tasks_, per_key_ec, [this] {
-                    return AcquireWriteLease();
-                });
+                &request_context_,
+                add_keys_aggr_,
+                merge_task_offsets_,
+                merge_tasks_,
+                per_key_ec,
+                [this] { return AcquireWriteLease(); },
+                &delta_mutations_->location_delta);
             if (batch_ec != EC_OK) {
                 KVCM_LOG_DEBUG("ReportEvent ADD batch returned ec [%d]; preserving per-key errors", batch_ec);
             }
@@ -5215,7 +5233,8 @@ private:
                 per_location_ec,
                 &missing_delete_targets,
                 [this] { return AcquireWriteLease(); },
-                &create_age_stats);
+                &create_age_stats,
+                &delta_mutations_->location_delta);
             if (batch_ec != EC_OK && batch_ec != EC_NOENT) {
                 KVCM_LOG_DEBUG("ReportEvent DELETE batch returned ec [%d]; preserving per-location errors", batch_ec);
             }
@@ -5552,6 +5571,8 @@ private:
             return proto::meta::SNAPSHOT_RATE_LIMITED;
         case EC_SNAPSHOT_REQUIRED:
             return proto::meta::SNAPSHOT_REQUIRED;
+        case EC_OUT_OF_LIMIT:
+            return proto::meta::REACH_MAX_ENTITY_CAPACITY;
         default:
             return proto::meta::INTERNAL_ERROR;
         }
@@ -5636,6 +5657,7 @@ private:
     ReporterSnapshotKey reporter_key_;
     bool request_created_generation_ = false;
     bool event_report_gc_cleanup_ = false;
+    bool index_write_stopped_ = false;
     std::shared_ptr<MetaSearcher> meta_searcher_;
     std::shared_ptr<const InstanceInfo> instance_info_;
     std::unordered_map<std::string_view, uint32_t> spec_name_ids_;

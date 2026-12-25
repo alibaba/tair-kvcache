@@ -245,6 +245,16 @@ Generation 在获得 delta lease 时建立。参数校验、tombstone 等准入�
 必须保留，只覆盖本次明确上报的 spec name。否则一次局部 ADD 会误删同 block 的其他 cache
 信息。
 
+### 5.1 索引停写时的上报规则
+
+Group 达到索引停写水位后，Master 对 ADD 返回 `REACH_MAX_ENTITY_CAPACITY`，仍处理独立的
+DELETE、心跳和节点下线。空快照可以清空节点记录。非空快照只有在条数严格少于该 reporter 当前
+估算值时才能通过水位检查。若该 reporter 还有增量正在执行，返回 `SNAPSHOT_IN_PROGRESS`，调用方可稍后重试。
+
+同一 reporter 的每个 `(block_key, medium)` 计一条。快照提交成功后重置条数，后续只按成功新增或
+完整删除的 location 调整。重启或节点注销后计数归零，无法确认缩小的非空快照要等停写解除后再上报。
+条数只用于估算。单条索引的大小会变化，旧版本的清理也可能滞后，写入仍受 LRU 容量限制。
+
 ## 6. Snapshot 处理
 
 1. 在关闭写门前完成全部校验；

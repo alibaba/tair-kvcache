@@ -4168,19 +4168,22 @@ ErrorCode MetaSearcher::BatchMergeLocationSpecsFlat(RequestContext *request_cont
                                                     const std::vector<size_t> &task_offsets,
                                                     std::vector<MergeLocationSpecsTask> &flat_tasks,
                                                     std::vector<ErrorCode> &out_per_key_ec,
-                                                    AcquireMetadataWriteLeaseFunc acquire_write_lease) {
+                                                    AcquireMetadataWriteLeaseFunc acquire_write_lease,
+                                                    int64_t *location_delta) {
     return BatchMergeLocationSpecsImpl(request_context,
                                        keys,
                                        LocationSpecsTaskView<MergeLocationSpecsTask>(task_offsets, flat_tasks),
                                        out_per_key_ec,
-                                       std::move(acquire_write_lease));
+                                       std::move(acquire_write_lease),
+                                       location_delta);
 }
 
 ErrorCode MetaSearcher::BatchMergeLocationSpecsImpl(RequestContext *request_context,
                                                     const KeyVector &keys,
                                                     LocationSpecsTaskView<MergeLocationSpecsTask> tasks,
                                                     std::vector<ErrorCode> &out_per_key_ec,
-                                                    AcquireMetadataWriteLeaseFunc acquire_write_lease) {
+                                                    AcquireMetadataWriteLeaseFunc acquire_write_lease,
+                                                    int64_t *location_delta) {
     if (!tasks.Valid(keys.size())) {
         return EC_BADARGS;
     }
@@ -4497,6 +4500,9 @@ ErrorCode MetaSearcher::BatchMergeLocationSpecsImpl(RequestContext *request_cont
                     ApplyStorageUsageChange(meta_indexer_.get(), task.type, usage.old_size, usage.new_size);
                 } else {
                     meta_indexer_->AddStorageUsageByType(task.type, usage.new_size);
+                    if (location_delta) {
+                        ++*location_delta;
+                    }
                 }
             }
         }
@@ -4541,6 +4547,9 @@ ErrorCode MetaSearcher::BatchMergeLocationSpecsImpl(RequestContext *request_cont
                     ApplyStorageUsageChange(meta_indexer_.get(), task.type, usage.old_size, usage.new_size);
                 } else {
                     meta_indexer_->AddStorageUsageByType(task.type, usage.new_size);
+                    if (location_delta) {
+                        ++*location_delta;
+                    }
                 }
             }
         }
@@ -4567,7 +4576,8 @@ ErrorCode MetaSearcher::BatchDeleteLocationSpecs(RequestContext *request_context
                                                  std::vector<std::vector<ErrorCode>> &out_batch_results,
                                                  std::vector<std::vector<bool>> *out_missing_targets,
                                                  AcquireMetadataWriteLeaseFunc acquire_write_lease,
-                                                 DeletedLocationAgeStats *out_create_age_stats) {
+                                                 DeletedLocationAgeStats *out_create_age_stats,
+                                                 int64_t *location_delta) {
     if (out_create_age_stats) {
         *out_create_age_stats = {};
     }
@@ -4614,14 +4624,19 @@ ErrorCode MetaSearcher::BatchDeleteLocationSpecs(RequestContext *request_context
     KeyVector flat_keys;
     LocationIdsPerKey flat_location_ids;
     std::vector<std::pair<size_t, size_t>> flat_to_original_task_indices;
-    std::vector<std::pair<DataStorageType, std::uint64_t>> flat_deleted_specs_size;
+    struct DeletedSpecs {
+        DataStorageType type = DataStorageType::DATA_STORAGE_TYPE_UNKNOWN;
+        bool whole_location = false;
+        std::uint64_t bytes = 0;
+    };
+    std::vector<DeletedSpecs> deletions;
     std::vector<std::uint8_t> flat_missing_targets;
     for (size_t i = 0; i < keys.size(); ++i) {
         for (size_t task_index = 0; task_index < tasks_per_key[i].size(); ++task_index) {
             flat_keys.push_back(keys[i]);
             flat_location_ids.push_back({tasks_per_key[i][task_index].ResolvedLocationId()});
             flat_to_original_task_indices.push_back({i, task_index});
-            flat_deleted_specs_size.emplace_back(DataStorageType::DATA_STORAGE_TYPE_UNKNOWN, 0);
+            deletions.emplace_back();
             flat_missing_targets.push_back(0);
         }
     }
@@ -4641,7 +4656,7 @@ ErrorCode MetaSearcher::BatchDeleteLocationSpecs(RequestContext *request_context
     auto modifier = [&keys,
                      &tasks_per_key,
                      &flat_to_original_task_indices,
-                     &flat_deleted_specs_size,
+                     &deletions,
                      &flat_missing_targets,
                      &deleted_location_ages,
                      &acquire_write_lease,
@@ -4722,7 +4737,7 @@ ErrorCode MetaSearcher::BatchDeleteLocationSpecs(RequestContext *request_context
             return {ModifierAction::MA_SKIP, std::move(modifier_ecs)};
         }
 
-        flat_deleted_specs_size[key_index] = std::make_pair(locs[0]->type(), deleted_specs_size);
+        deletions[key_index] = {locs[0]->type(), kept_specs.empty(), deleted_specs_size};
         if (kept_specs.empty()) {
             if (!deleted_location_ages.empty() && locs[0]->create_time() > 0) {
                 const int64_t now_us = TimestampUtil::GetCurrentTimeUs();
@@ -4778,8 +4793,11 @@ ErrorCode MetaSearcher::BatchDeleteLocationSpecs(RequestContext *request_context
     for (size_t i = 0; i < flat_to_original_task_indices.size(); ++i) {
         const auto [original_key_index, original_task_index] = flat_to_original_task_indices[i];
         if (out_batch_results[original_key_index][original_task_index] == ErrorCode::EC_OK &&
-            flat_deleted_specs_size[i].first != DataStorageType::DATA_STORAGE_TYPE_UNKNOWN) {
-            meta_indexer_->SubStorageUsageByType(flat_deleted_specs_size[i].first, flat_deleted_specs_size[i].second);
+            deletions[i].type != DataStorageType::DATA_STORAGE_TYPE_UNKNOWN) {
+            meta_indexer_->SubStorageUsageByType(deletions[i].type, deletions[i].bytes);
+            if (location_delta && deletions[i].whole_location) {
+                --*location_delta;
+            }
             if (out_create_age_stats && deleted_location_ages[i] >= 0) {
                 const int64_t age_us = deleted_location_ages[i];
                 auto &stats = *out_create_age_stats;

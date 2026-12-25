@@ -16283,10 +16283,92 @@ protected:
         ASSERT_EQ(EC_OK, event_backend_->RegisterNode("test_instance", host_, {"mem", "disk", "ssd"}));
     }
 
+    void StopIndexWrites() {
+        cache_manager_->PauseReclaimer();
+        UpdateIndexBackend("local",
+                           "local://?capacity=1&reclaim_ratio=0.00001&resume_write_ratio=0.00002"
+                           "&stop_write_ratio=0.00003");
+        const auto group = registry_manager_->GetInstanceGroupConfig("default");
+        ASSERT_TRUE(group && group->cache_budget() && group->cache_budget()->WriteStopped());
+    }
+
     const std::string host_ = "192.168.15.1:8080";
     std::shared_ptr<MetaIndexer> indexer_;
     std::shared_ptr<EventReportBackend> event_backend_;
 };
+
+TEST_F(SnapshotBatchTest, IndexWatermarkAllowsOnlySmallerSnapshotsFromTheSameReporter) {
+    auto initial = MakeSnapshotRequest(host_, {{101, "one"}, {102, "two"}, {101, "disk"}});
+    auto *disk = initial.mutable_events(0)->mutable_block_snapshot()->mutable_blocks(2);
+    disk->set_medium("disk");
+    disk->mutable_specs(0)->set_uri("event_report://" + host_ + "/disk?source=disk");
+    const auto [ec, baseline] = CallReportEvent(initial, "watermark_baseline");
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_NO_FATAL_FAILURE(StopIndexWrites());
+
+    const ReporterSnapshotKey reporter{"test_instance", host_};
+    const auto epoch = event_backend_->GetSnapshotAttemptEpoch(reporter);
+    const auto larger = MakeSnapshotRequest(host_, {{101, "new"}, {102, "two"}, {103, "three"}, {104, "four"}});
+    for (const auto &request : {initial, larger}) {
+        const auto [result, rejected] = CallReportEvent(request, "watermark_rejected");
+        EXPECT_EQ(EC_PARTIAL_OK, result);
+        EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, rejected.header().status().code());
+        ASSERT_EQ(1, rejected.item_results_size());
+        EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, rejected.item_results(0));
+        EXPECT_EQ(baseline.committed_snapshot_version(), rejected.committed_snapshot_version());
+        EXPECT_EQ(epoch, event_backend_->GetSnapshotAttemptEpoch(reporter));
+    }
+    EXPECT_TRUE(QueryRawEventReportUris(103).empty());
+    const std::string other = "192.0.2.2:8080";
+    ASSERT_EQ(EC_OK, event_backend_->RegisterNode("test_instance", other, {"mem"}));
+    const auto [other_ec, denied] = CallReportEvent(MakeSnapshotRequest(other, {{105, "other"}}), "other_reporter");
+    EXPECT_EQ(EC_PARTIAL_OK, other_ec);
+    EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, denied.header().status().code());
+
+    // Dropping one medium reduces the location count even though both keys remain.
+    const auto smaller = MakeSnapshotRequest(host_, {{101, "one"}, {102, "two"}});
+    ASSERT_EQ(EC_OK, CallReportEvent(smaller, "watermark_shrink").first);
+    EXPECT_EQ(2u, QueryEventReportUris({101, 102}).size());
+    ASSERT_EQ(EC_OK, CallReportEvent(MakeSnapshotRequest(host_, {}), "watermark_clear").first);
+    EXPECT_TRUE(QueryEventReportUris({101, 102}).empty());
+}
+
+TEST_F(SnapshotBatchTest, IndexWatermarkTracksDeltaLocationsAndPreservesIndependentDeletesAndHeartbeats) {
+    const auto baseline = MakeSnapshotRequest(host_, {{101, "one"}, {102, "two"}});
+    ASSERT_EQ(EC_OK, CallReportEvent(baseline, "delta_baseline").first);
+    ASSERT_EQ(EC_OK, CallReportEvent(MakeAddRequest(host_, 103, "new"), "delta_add").first);
+    ASSERT_EQ(EC_OK, CallReportEvent(MakeAddRequest(host_, 103, "refresh"), "delta_refresh").first);
+    ASSERT_NO_FATAL_FAILURE(StopIndexWrites());
+
+    // Refreshing the same location leaves exactly three locations, so only two can be admitted.
+    const auto equal = MakeSnapshotRequest(host_, {{101, "one"}, {102, "two"}, {103, "three"}});
+    EXPECT_EQ(EC_PARTIAL_OK, CallReportEvent(equal, "delta_equal").first);
+    ASSERT_EQ(EC_OK, CallReportEvent(baseline, "delta_shrink").first);
+
+    auto mixed = MakeAddRequest(host_, 104, "blocked");
+    auto *remove = mixed.add_events();
+    remove->set_event_type(proto::meta::EVENT_BLOCK_DELETE);
+    remove->mutable_block_delete()->set_block_key("102");
+    remove->mutable_block_delete()->set_medium("mem");
+    remove->mutable_block_delete()->add_spec_names("tp0");
+    auto *heartbeat = mixed.add_events();
+    heartbeat->set_event_type(proto::meta::EVENT_HEARTBEAT);
+    heartbeat->mutable_heartbeat();
+    const auto [ec, response] = CallReportEvent(mixed, "watermark_mixed");
+    EXPECT_EQ(EC_PARTIAL_OK, ec);
+    ASSERT_EQ(3, response.item_results_size());
+    EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, response.item_results(0));
+    EXPECT_EQ(proto::meta::OK, response.item_results(1));
+    EXPECT_EQ(proto::meta::OK, response.item_results(2));
+    EXPECT_TRUE(QueryRawEventReportUris(104).empty());
+    EXPECT_TRUE(QueryRawEventReportUris(102).empty());
+    const auto one = MakeSnapshotRequest(host_, {{101, "one"}});
+    EXPECT_EQ(EC_PARTIAL_OK, CallReportEvent(one, "after_delete_equal").first);
+
+    UpdateIndexBackend("local", "local://?capacity=16");
+    EXPECT_EQ(EC_OK, CallReportEvent(MakeAddRequest(host_, 104, "resumed"), "watermark_resumed").first);
+    EXPECT_EQ(1u, QueryEventReportUris({104}).size());
+}
 
 TEST_F(SnapshotBatchTest, RejectsInvalidTailBeforeWritingAnyBatch) {
     const std::pair<ErrorCode, proto::meta::ReportEventResponse> baseline =

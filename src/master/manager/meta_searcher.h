@@ -434,12 +434,14 @@ public:
     // CacheManager-prevalidated tasks can be consumed during the synchronous
     // call; their spec names remain available for per-item failure mapping.
     // Non-prevalidated flat tasks retain the generic copy semantics.
+    // location_delta accumulates only successful whole-location insertions and removals.
     ErrorCode BatchMergeLocationSpecsFlat(RequestContext *request_context,
                                           const KeyVector &keys,
                                           const std::vector<size_t> &task_offsets,
                                           std::vector<MergeLocationSpecsTask> &flat_tasks,
                                           std::vector<ErrorCode> &out_per_key_ec,
-                                          AcquireMetadataWriteLeaseFunc acquire_write_lease = nullptr);
+                                          AcquireMetadataWriteLeaseFunc acquire_write_lease = nullptr,
+                                          int64_t *location_delta = nullptr);
     // Per-call statistics of successfully removed whole locations. count is
     // used for the batch average/empty check; it is not a cumulative metric.
     struct DeletedLocationAgeStats {
@@ -481,7 +483,8 @@ public:
                                        std::vector<std::vector<ErrorCode>> &out_batch_results,
                                        std::vector<std::vector<bool>> *out_missing_targets = nullptr,
                                        AcquireMetadataWriteLeaseFunc acquire_write_lease = nullptr,
-                                       DeletedLocationAgeStats *out_create_age_stats = nullptr);
+                                       DeletedLocationAgeStats *out_create_age_stats = nullptr,
+                                       int64_t *location_delta = nullptr);
     struct LocationUpdateTask {
         std::string location_id;
         CacheLocationStatus new_status;
@@ -582,7 +585,8 @@ private:
                                           const KeyVector &keys,
                                           LocationSpecsTaskView<MergeLocationSpecsTask> tasks,
                                           std::vector<ErrorCode> &out_per_key_ec,
-                                          AcquireMetadataWriteLeaseFunc acquire_write_lease);
+                                          AcquireMetadataWriteLeaseFunc acquire_write_lease,
+                                          int64_t *location_delta = nullptr);
 
     struct StorageTypeWeights {
         static constexpr size_t NFS = 5;          // NFS存储权重较高
