@@ -2629,6 +2629,22 @@ bool MetaIndexer::SyncDeletedLocations(RequestContext *request_context,
     return backend_manager_->SyncDeletedLocations(request_context, keys, location_ids);
 }
 
+ErrorCode MetaIndexer::RetireLocationTombstone(RequestContext *request_context,
+                                               KeyType key,
+                                               const CacheLocation &expected,
+                                               uint64_t bytes) noexcept {
+    std::lock_guard lock(*mutex_shards_[GetMutexShardIndex(key)]);
+    if (IsRecovering()) {
+        return EC_ERROR;
+    }
+    const auto [ec, removed] = backend_manager_->RetireLocationTombstone(request_context, key, expected);
+    if (removed) {
+        AdjustLocationCountMeta(-1);
+        SubStorageUsageByType(expected.type(), bytes);
+    }
+    return ec;
+}
+
 bool MetaIndexer::ConfirmLocationsAbsent(RequestContext *request_context,
                                          KeyType key,
                                          const LocationIdVector &ids) noexcept {

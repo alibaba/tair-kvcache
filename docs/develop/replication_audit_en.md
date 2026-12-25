@@ -140,16 +140,17 @@ both rows, so separate reads can observe a torn pair.
 reads the persistent backend. Under `memory_primary` it reads the cache, because in that mode
 the cache is the authority and the persistent backup is documented lossy best-effort.
 
-Retirement compares the complete hot tombstone against its snapshot under the metadata
-shard lock. It deletes only the target field. A tombstone that is the last hot row need
-not be the last persistent row, so retirement must not delete the key.
+Retirement checks the complete tombstone against its snapshot under the metadata shard
+lock. It deletes only the target field. A tombstone that is the last hot row need not be
+the last persistent row, so retirement must not delete the key.
 
-If the persistent delete commits but loses its reply, the hot row remains. A retry can
-remove it even when the persistent backend reports `EC_NOENT`. Only an accepted
-per-location deletion subtracts bytes. If the row is absent in both views, there is
-nothing to delete. If a delete finds the row missing, retirement verifies both views
-again before releasing the mark. Absence alone does not justify a compensating deduction.
-If only the hot view lacks the row, retirement remains unconfirmed.
+With a persistent primary, retirement confirms that the field is absent before removing
+its matching hot row. A queue barrier cannot prove absence: an earlier delete batch may
+have failed. If a delete commits but loses its reply, a readback can still confirm it.
+Removal of the matching hot row settles the count and byte charge once. Without a hot
+mirror, retirement does not guess a deduction after a lost reply. Under `memory_primary`,
+local removal settles the charge and the persistent delete remains best effort. If only
+the hot view lacks the row, retirement remains unconfirmed.
 
 This path never submits the abandoned addresses for physical deletion. The storage
 backend may have reused them for another block.
@@ -260,12 +261,12 @@ recollect the same targets, and the garbage collector rescans every round. Prune
 and release run only in the generation that accepted the request. Demotion rejects stale
 queued work and drains admitted work before detaching indexers.
 
-Residuals: a stranded DELETING tombstone can retain its byte charge. There is no general
-sweep. Hot convergence without confirmed publication or retirement can drop the fence while
-keeping the dedup mark. A later `RemoveCache` or trim can then submit the abandoned addresses
-for physical deletion. Retirement itself never does so. If an unacknowledged deletion
-leaves no matching hot row to remove, the charge can remain unsettled. The completion path
-reports unconfirmed retirement as `replica_target_retire_pending`.
+Residuals: a crash can strand a DELETING tombstone and its byte charge. There is no general
+sweep. Hot convergence without confirmed publication can drop the fence while keeping the
+dedup mark. A later `RemoveCache` or trim can then submit the abandoned addresses for physical
+deletion. Retirement itself never does so. If an unacknowledged deletion leaves no matching
+hot row to remove, the charge can remain unsettled. The completion path reports unconfirmed
+retirement as `replica_target_retire_pending`.
 
 ## Admission retries and window
 

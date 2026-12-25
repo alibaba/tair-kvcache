@@ -957,6 +957,73 @@ ErrorCode MetaStorageBackendManager::TrimPersistentOrphans(RequestContext *reque
     return ec;
 }
 
+std::pair<ErrorCode, bool> MetaStorageBackendManager::RetireLocationTombstone(RequestContext *request_context,
+                                                                              KeyType key,
+                                                                              const CacheLocation &expected) noexcept {
+    const KeyVector keys{key};
+    const LocationIdsPerKey ids{{expected.id()}};
+    const auto read_expected = [&](MetaStorageBackend &backend) {
+        LocationsPerKey locations;
+        const auto results = backend.GetLocationsForMaintenance(request_context, keys, ids, locations);
+        if (results.size() != 1 || results[0].size() != 1 || locations.size() != 1 || locations[0].size() != 1) {
+            return EC_ERROR;
+        }
+        const auto ec = results[0][0];
+        const auto &row = locations[0][0];
+        if ((ec == EC_OK && (!row || !row->Equals(expected))) || (ec == EC_NOENT && row)) {
+            return EC_MISMATCH;
+        }
+        return ec;
+    };
+    const auto remove_field = [&](MetaStorageBackend &backend) {
+        auto results = backend.DeleteLocationsForMaintenance(request_context, keys, ids);
+        return results.size() == 1 ? results[0] : EC_ERROR;
+    };
+    const auto hot_ec = cache_backend_ ? read_expected(*cache_backend_) : EC_OK;
+    if (hot_ec != EC_OK && hot_ec != EC_NOENT) {
+        return {hot_ec, false};
+    }
+    if (memory_primary_) {
+        if (hot_ec == EC_NOENT) {
+            return {EC_OK, false};
+        }
+        const auto removed = remove_field(*cache_backend_);
+        if (removed == EC_OK) {
+            persistent_backend_->DeleteLocationsForMaintenance(request_context, keys, ids, {removed});
+        }
+        return {removed, removed == EC_OK};
+    }
+    if (!Sync(keys)) {
+        return {EC_TIMEOUT, false};
+    }
+    const auto primary_ec = read_expected(*persistent_backend_);
+    if (primary_ec != EC_OK && primary_ec != EC_NOENT) {
+        return {primary_ec, false};
+    }
+    ErrorCode removed = EC_NOENT;
+    if (primary_ec == EC_OK) {
+        if (hot_ec == EC_NOENT) {
+            return {EC_MISMATCH, false};
+        }
+        removed = remove_field(*persistent_backend_);
+        if (!Sync(keys)) {
+            return {EC_TIMEOUT, false};
+        }
+    }
+    // A later queue barrier can succeed even if an earlier HDEL failed.
+    LocationIdsPerKey remaining;
+    const auto readback = persistent_backend_->GetLocationIdsForMaintenance(request_context, keys, remaining);
+    if (readback.size() != 1 || remaining.size() != 1 || (readback[0] != EC_OK && readback[0] != EC_NOENT) ||
+        std::find(remaining[0].begin(), remaining[0].end(), expected.id()) != remaining[0].end()) {
+        return {removed == EC_OK || removed == EC_NOENT ? EC_ERROR : removed, false};
+    }
+    if (cache_backend_ && hot_ec == EC_OK) {
+        const auto settled = remove_field(*cache_backend_);
+        return {settled, settled == EC_OK};
+    }
+    return {EC_OK, !cache_backend_ && removed == EC_OK};
+}
+
 std::vector<ErrorCode> MetaStorageBackendManager::DeleteLocationsForMaintenance(RequestContext *request_context,
                                                                                 const KeyVector &keys,
                                                                                 const LocationIdsPerKey &location_ids,

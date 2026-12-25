@@ -69,6 +69,10 @@ class RetirementReplyBackend : public MetaLocalBackend {
 public:
     std::vector<ErrorCode>
     DeleteLocations(RequestContext *context, const KeyTypeVec &keys, const LocationIdsPerKey &ids) noexcept override {
+        if (drop_delete) {
+            replies.insert(replies.end(), keys.size(), EC_OK);
+            return std::vector<ErrorCode>(keys.size(), EC_OK);
+        }
         LocationsPerKey locations;
         const auto before = GetLocationsForMaintenance(context, keys, ids, locations);
         auto results = MetaLocalBackend::DeleteLocationsForMaintenance(context, keys, ids);
@@ -93,6 +97,7 @@ public:
     }
 
     bool lose_next_reply = false;
+    bool drop_delete = false;
     std::vector<ErrorCode> replies;
 };
 
@@ -2367,7 +2372,8 @@ protected:
 
     bool Resolve() {
         MetaSearcher searcher(indexer_);
-        return manager_->ResolveReplicaSwap(searcher, indexer_, &context_, copy_, evidence_);
+        return manager_->ResolveReplicaSwap(searcher, indexer_, &context_, copy_, evidence_) ==
+               MigrationManager::ReplicaSwapResolution::kResolved;
     }
 
     void ExpectRetired(uint64_t expected_usage = 4) {
@@ -2404,7 +2410,43 @@ TEST_F(CachedReplicaRetirementTest, ClearsHotTombstoneAfterLostPrimaryDeleteRepl
     primary_->lose_next_reply = true;
     ASSERT_TRUE(Resolve());
     ExpectRetired();
-    EXPECT_EQ((std::vector<ErrorCode>{EC_TIMEOUT, EC_NOENT}), primary_->replies);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_TIMEOUT}), primary_->replies);
+}
+
+TEST_F(CachedReplicaRetirementTest, KeepsFenceAndUsageUntilAsyncDeleteIsConfirmed) {
+    manager_->DebugEnableCopySubmissionsForTest();
+    const auto generation = manager_->copy_submission_generation_.load();
+    size_t mark_releases = 0;
+    manager_->SetReplicaMarkReleaseCallback(
+        [&](const std::string &, int64_t, const std::string &, uint64_t) { ++mark_releases; });
+    copy_.is_replica_request = true;
+    copy_.copy_task_id = 1;
+    {
+        std::lock_guard lock(manager_->task_mutex_);
+        ASSERT_TRUE(manager_->InsertActiveTaskLocked(copy_));
+    }
+    primary_->drop_delete = true;
+    manager_->OnTaskSuccess(kInstance, copy_.block_key);
+    ASSERT_TRUE(manager_->HasMigrationTask(kInstance, copy_.block_key));
+    EXPECT_EQ(CLS_DELETING, GetLocationStatus(copy_.block_key, copy_.dst_location_id));
+    EXPECT_EQ(8u, indexer_->GetStorageUsageByType(kType));
+    EXPECT_EQ(2u, indexer_->GetLocationCount());
+    EXPECT_EQ(0u, mark_releases);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK}), primary_->replies);
+
+    primary_->drop_delete = false;
+    primary_->lose_next_reply = true;
+    {
+        std::lock_guard lock(manager_->task_mutex_);
+        manager_->active_tasks_by_instance_.at(kInstance).at(copy_.block_key).next_resolve_attempt = {};
+    }
+    manager_->ProcessUnresolvedReplicaSwaps(generation);
+    EXPECT_FALSE(manager_->HasMigrationTask(kInstance, copy_.block_key));
+    EXPECT_EQ(1u, mark_releases);
+    ExpectRetired();
+    ASSERT_TRUE(Resolve());
+    ExpectRetired();
+    EXPECT_EQ(1u, indexer_->GetLocationCount());
 }
 
 TEST_F(CachedReplicaRetirementTest, ResolvesHotTombstoneWhenPrimaryAlreadyDeletedIt) {
@@ -2415,7 +2457,7 @@ TEST_F(CachedReplicaRetirementTest, ResolvesHotTombstoneWhenPrimaryAlreadyDelete
 
     ASSERT_TRUE(Resolve());
     ExpectRetired();
-    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT}), primary_->replies);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), primary_->replies);
 }
 
 TEST_F(CachedReplicaRetirementTest, ReleasesUnresolvedSlotOnlyAfterBothOriginalRowsAreGone) {
@@ -2480,8 +2522,7 @@ TEST_F(CachedReplicaRetirementTest, RetiresOnlyTargetFieldWhenHotSourceDisappear
               indexer_->backend_manager_->cache_backend_->DeleteLocationsForMaintenance(
                   &context_, {copy_.block_key}, {{copy_.src_location_id}}));
 
-    MetaSearcher searcher(indexer_);
-    ASSERT_TRUE(manager_->RetireReplicaTombstone(searcher, indexer_, &context_, copy_, tombstone, evidence_));
+    ASSERT_TRUE(manager_->RetireReplicaTombstone(indexer_, &context_, copy_, tombstone, evidence_));
     CacheLocationMapVector authority;
     ASSERT_EQ(EC_OK, indexer_->GetLocationsFromPrimary(&context_, {copy_.block_key}, authority).ec);
     ASSERT_EQ(1u, authority.size());

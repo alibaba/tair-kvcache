@@ -86,6 +86,8 @@ public:
                                                          int32_t &out_reclaimed_count,
                                                          bool local_primary,
                                                          bool allow_whole_key_delete = true) noexcept;
+    std::pair<ErrorCode, bool>
+    RetireLocationTombstone(RequestContext *request_context, KeyType key, const CacheLocation &expected) noexcept;
     ErrorCode
     TrimPersistentOrphans(RequestContext *request_context, const KeyVector &keys, KeyVector &out_trimmed_keys) noexcept;
 

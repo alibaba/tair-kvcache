@@ -1725,45 +1725,19 @@ void MigrationManager::FinishCopyTaskAsFailed(const CopyTaskContext &ctx,
                   fail_reason.c_str());
 }
 
-bool MigrationManager::RetireReplicaTombstone(MetaSearcher &meta_searcher,
-                                              const std::shared_ptr<MetaIndexer> &indexer,
+bool MigrationManager::RetireReplicaTombstone(const std::shared_ptr<MetaIndexer> &indexer,
                                               RequestContext *request_context,
                                               const CopyTaskContext &ctx,
                                               const CacheLocationConstPtr &tombstone,
                                               const MetaSearcher::AdoptReplicaResult &evidence) {
-    const KeyVector keys{ctx.block_key};
-    const LocationIdsPerKey ids{{ctx.dst_location_id}};
-    const std::vector<std::vector<CacheLocationConstPtr>> expected_locations{{tombstone}};
     constexpr int kMaxAttempts = 3;
     ErrorCode last_ec = EC_UNKNOWN;
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
-        std::vector<std::vector<ErrorCode>> results;
-        // A retry can remove the hot row even if the persistent delete committed without a reply.
-        const auto ec = meta_searcher.BatchDeleteLocations(request_context,
-                                                           keys,
-                                                           ids,
-                                                           results,
-                                                           {},
-                                                           /*adjust_storage_usage=*/true,
-                                                           /*adjust_reclaimed_key_count=*/false,
-                                                           /*maintenance_no_touch=*/true,
-                                                           /*force_delete_on_noent=*/false,
-                                                           &expected_locations,
-                                                           /*allow_whole_key_delete=*/false);
-        const auto slot = (results.size() == 1 && results[0].size() == 1) ? results[0][0] : EC_MISMATCH;
-        if (ec == EC_OK && slot == EC_OK) {
+        last_ec =
+            indexer->RetireLocationTombstone(request_context, ctx.block_key, *tombstone, evidence.tombstone_bytes);
+        if (last_ec == EC_OK) {
             return true;
         }
-        if (slot == EC_NOENT) {
-            bool primary_has_tombstone = false;
-            CacheLocationConstPtr hot_tombstone;
-            if (ReplicaSwapProven(indexer, request_context, ctx, evidence, primary_has_tombstone) &&
-                !primary_has_tombstone &&
-                HotReplicaSwapConverged(indexer, request_context, ctx, evidence, &hot_tombstone) && !hot_tombstone) {
-                return true;
-            }
-        }
-        last_ec = slot == EC_OK ? ec : slot;
         if (last_ec != EC_TIMEOUT && last_ec != EC_ERROR && last_ec != EC_IO_ERROR) {
             break;
         }
@@ -1904,13 +1878,14 @@ bool MigrationManager::HotReplicaSwapConverged(const std::shared_ptr<MetaIndexer
     return true;
 }
 
-bool MigrationManager::ResolveReplicaSwap(MetaSearcher &meta_searcher,
-                                          const std::shared_ptr<MetaIndexer> &indexer,
-                                          RequestContext *request_context,
-                                          const CopyTaskContext &ctx,
-                                          const MetaSearcher::AdoptReplicaResult &evidence) {
+MigrationManager::ReplicaSwapResolution
+MigrationManager::ResolveReplicaSwap(MetaSearcher &meta_searcher,
+                                     const std::shared_ptr<MetaIndexer> &indexer,
+                                     RequestContext *request_context,
+                                     const CopyTaskContext &ctx,
+                                     const MetaSearcher::AdoptReplicaResult &evidence) {
     if (evidence.adopted_specs.empty() || evidence.adopted_specs.size() != ctx.moved_specs.size()) {
-        return false;
+        return ReplicaSwapResolution::kUnresolved;
     }
     constexpr int kMaxConvergeAttempts = 3;
     for (int attempt = 0; attempt <= kMaxConvergeAttempts; ++attempt) {
@@ -1919,11 +1894,11 @@ bool MigrationManager::ResolveReplicaSwap(MetaSearcher &meta_searcher,
         CacheLocationConstPtr hot_tombstone;
         const bool hot_converged = HotReplicaSwapConverged(indexer, request_context, ctx, evidence, &hot_tombstone);
         if (proven && hot_converged) {
-            if (hot_tombstone) {
-                return RetireReplicaTombstone(meta_searcher, indexer, request_context, ctx, hot_tombstone, evidence);
-            }
             // An absent hot row cannot authorize deletion of a row that remains in the primary.
-            return !tombstone_present;
+            const bool retired = hot_tombstone
+                                     ? RetireReplicaTombstone(indexer, request_context, ctx, hot_tombstone, evidence)
+                                     : !tombstone_present;
+            return retired ? ReplicaSwapResolution::kResolved : ReplicaSwapResolution::kRetirementPending;
         }
         if (attempt == kMaxConvergeAttempts) {
             break;
@@ -1941,7 +1916,7 @@ bool MigrationManager::ResolveReplicaSwap(MetaSearcher &meta_searcher,
         meta_searcher.BatchAdoptReplicaSpecs(request_context, {ctx.block_key}, {force}, results);
         // 写结果不确定时不中断：下一轮重新读回判别，可能已落地。
     }
-    return false;
+    return ReplicaSwapResolution::kUnresolved;
 }
 
 void MigrationManager::RetainUnresolvedReplicaLocked(const CopyTaskContext &ctx) {
@@ -1953,6 +1928,7 @@ void MigrationManager::RetainUnresolvedReplicaLocked(const CopyTaskContext &ctx)
             task_it->second.state = CopyTaskState::kUnresolvedReplica;
             task_it->second.replica_swap_unresolved = true;
             task_it->second.replica_evidence = ctx.replica_evidence;
+            task_it->second.replica_retirement_pending = ctx.replica_retirement_pending;
             task_it->second.next_resolve_attempt = deadline;
             // 重新标记未解决即开启一轮新的收敛生命周期。
             task_it->second.replica_resolve_in_flight = false;
@@ -2062,8 +2038,11 @@ void MigrationManager::ProcessUnresolvedReplicaSwaps(std::uint64_t generation) {
         }
         MetaSearcher meta_searcher(indexer);
         auto rc = std::make_shared<RequestContext>("replica_swap_resolve");
-        const bool resolved = ResolveReplicaSwap(meta_searcher, indexer, rc.get(), ctx, ctx.replica_evidence);
-        const bool hot_converged = HotReplicaSwapConverged(indexer, rc.get(), ctx, ctx.replica_evidence);
+        const auto resolution = ResolveReplicaSwap(meta_searcher, indexer, rc.get(), ctx, ctx.replica_evidence);
+        const bool resolved = resolution == ReplicaSwapResolution::kResolved;
+        const bool retirement_pending =
+            ctx.replica_retirement_pending || resolution == ReplicaSwapResolution::kRetirementPending;
+        const bool hot_converged = !resolved && HotReplicaSwapConverged(indexer, rc.get(), ctx, ctx.replica_evidence);
         const bool rows_absent =
             !resolved && !hot_converged &&
             indexer->ConfirmLocationsAbsent(rc.get(), ctx.block_key, {ctx.src_location_id, ctx.dst_location_id});
@@ -2082,13 +2061,14 @@ void MigrationManager::ProcessUnresolvedReplicaSwaps(std::uint64_t generation) {
             task_it->second.dst_location_id != ctx.dst_location_id) {
             continue;
         }
-        if (resolved || hot_converged || rows_absent) {
+        if (resolved || (hot_converged && !retirement_pending) || rows_absent) {
             // A removed pair releases its slot, not its dedup mark.
             RemoveActiveTaskLocked(ctx.instance_id, ctx.block_key);
             if (resolved) {
                 resolved_tasks.push_back(ctx);
             }
         } else {
+            task_it->second.replica_retirement_pending = retirement_pending;
             task_it->second.replica_resolve_in_flight = false;
         }
     }
@@ -2148,6 +2128,7 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
     bool replica_adopted = false;
     bool replica_retired = false;
     bool replica_resolved = false;
+    bool replica_retirement_pending = false;
     bool replica_hot_converged = false;
     bool replica_fence_retained = false;
     MetaSearcher::AdoptReplicaResult replica_evidence;
@@ -2174,7 +2155,9 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
                     replica_adopted = true;
                     // 退休前必须取得权威读回证明，且热视图已收敛。两者缺一即保留 tombstone、
                     // 保留活跃围栏与粘性去重标记，交由后台收敛工作继续推进。
-                    replica_resolved = ResolveReplicaSwap(meta_searcher, indexer, rc.get(), ctx, adopt);
+                    const auto resolution = ResolveReplicaSwap(meta_searcher, indexer, rc.get(), ctx, adopt);
+                    replica_resolved = resolution == ReplicaSwapResolution::kResolved;
+                    replica_retirement_pending = resolution == ReplicaSwapResolution::kRetirementPending;
                     replica_hot_converged = HotReplicaSwapConverged(indexer, rc.get(), ctx, adopt);
                     replica_retired = replica_resolved;
                     publication_unconfirmed = !replica_resolved;
@@ -2273,13 +2256,12 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
 
     ReleaseAsyncCopyCredit(ctx);
 
-    // 最后移除活跃任务。热视图未收敛时不移除：该 entry 是 tombstone 的活跃围栏，
-    // 移除会让 reclaim 与 GC 按 orphan-WRITING 资格物理释放持久源仍引用的旧地址。
     {
         std::lock_guard<std::mutex> lock(task_mutex_);
-        if (replica_adopted && !replica_hot_converged) {
+        if (replica_adopted && (!replica_hot_converged || replica_retirement_pending)) {
             CopyTaskContext retained = ctx;
             retained.replica_evidence = replica_evidence;
+            retained.replica_retirement_pending = replica_retirement_pending;
             RetainUnresolvedReplicaLocked(retained);
             replica_fence_retained = true;
         } else {

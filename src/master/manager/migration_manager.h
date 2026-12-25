@@ -437,6 +437,7 @@ private:
         // 粘性标记：本条目是否处于「交换未解决」状态。收敛/放弃都按此标记选取，
         // 而非仅按 state 枚举，以免任何状态迁移静默丢掉围栏。
         bool replica_swap_unresolved = false;
+        bool replica_retirement_pending = false;
         uint32_t replica_resolve_attempts = 0;
         // 单飞标记：同一 (instance, block) 的收敛在同一时刻只允许一个后台 pass 推进。
         // 两个 pass 并发退休同一个 tombstone 会重复扣减其字节。
@@ -583,8 +584,7 @@ private:
     void NotifyReplicaMarkRelease(const CopyTaskContext &ctx);
 
     // Retire metadata only: the storage backend may have reused the abandoned addresses.
-    bool RetireReplicaTombstone(MetaSearcher &meta_searcher,
-                                const std::shared_ptr<MetaIndexer> &indexer,
+    bool RetireReplicaTombstone(const std::shared_ptr<MetaIndexer> &indexer,
                                 RequestContext *request_context,
                                 const CopyTaskContext &ctx,
                                 const CacheLocationConstPtr &tombstone,
@@ -605,13 +605,16 @@ private:
                                  const CopyTaskContext &ctx,
                                  const MetaSearcher::AdoptReplicaResult &evidence,
                                  CacheLocationConstPtr *out_tombstone = nullptr);
-    // 收敛两个视图 + 取得权威证明 + 退休 tombstone + 释放去重键。返回是否完全解决。
-    // 未完全解决时调用方须保留围栏与粘性标记，交由后台收敛工作继续推进。
-    bool ResolveReplicaSwap(MetaSearcher &meta_searcher,
-                            const std::shared_ptr<MetaIndexer> &indexer,
-                            RequestContext *request_context,
-                            const CopyTaskContext &ctx,
-                            const MetaSearcher::AdoptReplicaResult &evidence);
+    enum class ReplicaSwapResolution {
+        kUnresolved,
+        kRetirementPending,
+        kResolved
+    };
+    ReplicaSwapResolution ResolveReplicaSwap(MetaSearcher &meta_searcher,
+                                             const std::shared_ptr<MetaIndexer> &indexer,
+                                             RequestContext *request_context,
+                                             const CopyTaskContext &ctx,
+                                             const MetaSearcher::AdoptReplicaResult &evidence);
     void RetainUnresolvedReplicaLocked(const CopyTaskContext &ctx);
     void ScheduleUnresolvedReplicaResolution(std::uint64_t generation);
     void ProcessUnresolvedReplicaSwaps(std::uint64_t generation);

@@ -234,6 +234,10 @@ public:
     bool SyncDeletedLocations(RequestContext *request_context,
                               const KeyVector &keys,
                               const LocationIdsPerKey &location_ids) noexcept;
+    ErrorCode RetireLocationTombstone(RequestContext *request_context,
+                                      KeyType key,
+                                      const CacheLocation &expected,
+                                      uint64_t bytes) noexcept;
     bool ConfirmLocationsAbsent(RequestContext *request_context, KeyType key, const LocationIdVector &ids) noexcept;
     bool SyncAll() noexcept;
 
