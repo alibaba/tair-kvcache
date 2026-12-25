@@ -855,12 +855,18 @@ public:
                                              std::vector<DataStorageUri> &output, int64_t deadline_ms) override {
         ctrl_->observed_put_deadline_ms.store(deadline_ms);
         ++ctrl_->put_call_count;
+        if (reply_.valid()) {
+            const auto end = std::chrono::steady_clock::time_point(
+                std::chrono::milliseconds(deadline_ms + ReadDrainGraceMs()));
+            if (reply_.wait_until(end) == std::future_status::timeout) return {ER_SDK_TIMEOUT, deadline_ms};
+        }
         if (gate_.valid()) gate_.wait_for(std::chrono::seconds(10));
         output = uris;
         return result_;
     }
 
     SynchronousReadResult result_{ER_OK};
+    std::shared_future<void> reply_;
     std::shared_future<void> gate_;
 };
 
@@ -900,6 +906,43 @@ TEST_F(SdkWrapperTest, SaveKvCachesBoundsDrainAndDoesNotPublishLatePut) {
     EXPECT_EQ(ER_SDK_TIMEOUT, response.first);
     EXPECT_TRUE(response.second.empty());
     wrapper.wait_task_thread_pool_->waitFinish();
+}
+
+TEST_F(SdkWrapperTest, SynchronousPutTimeoutLeavesSingleWorkerAvailableForPutAndGet) {
+    SdkWrapper wrapper;
+    client_config_->sdk_wrapper_config()->set_thread_num(1);
+    ASSERT_EQ(ER_OK, wrapper.Init(client_config_, init_params_));
+
+    auto silent = std::make_shared<FakeSdkControl>();
+    silent->drain_grace_ms = 300;
+    auto backend = std::make_shared<SynchronousWriteFake>(silent);
+    // Keep the peer silent for the whole test. The backend must exit on its own D + G.
+    std::promise<void> unanswered;
+    backend->reply_ = unanswered.get_future().share();
+    wrapper.sdk_map_["silent"] = backend;
+    auto healthy = std::make_shared<FakeSdkControl>();
+    wrapper.sdk_map_["put"] = std::make_shared<SynchronousWriteFake>(healthy);
+    wrapper.sdk_map_["get"] = std::make_shared<SynchronousFakeSdk>(healthy, 0);
+
+    auto actual = std::make_shared<std::vector<DataStorageUri>>();
+    const auto deadline = SteadyClockMs() + 900;
+    const DataStorageUri blocked("file://silent/test?blkid=0&size=1024");
+    EXPECT_EQ(ER_SDK_TIMEOUT, wrapper.Put({blocked}, BlockBuffers(1), actual, deadline));
+    EXPECT_TRUE(actual->empty());
+    EXPECT_EQ(1, silent->put_call_count.load());
+    EXPECT_EQ(deadline - silent->drain_grace_ms, silent->observed_put_deadline_ms.load());
+
+    // Submit immediately, with independent budgets and no waitFinish or manual unblock.
+    const DataStorageUri put("file://put/test?blkid=1&size=1024");
+    const DataStorageUri get("file://get/test?blkid=2&size=1024");
+    EXPECT_EQ(ER_OK, wrapper.Put({put}, BlockBuffers(1), actual));
+    EXPECT_EQ(ER_OK, wrapper.Get({get}, BlockBuffers(1)));
+    EXPECT_EQ(1, healthy->put_call_count.load());
+    EXPECT_EQ(1, healthy->get_call_count.load());
+    EXPECT_GT(healthy->observed_put_deadline_ms.load(), deadline);
+    EXPECT_GT(healthy->observed_get_deadline_ms.load(), deadline);
+    ASSERT_EQ(1u, actual->size());
+    EXPECT_EQ(put.ToUriString(), actual->front().ToUriString());
 }
 
 TEST_F(SdkWrapperTest, SynchronousPutDrainsLateSuccessButKeepsTimeout) {
