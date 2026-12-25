@@ -2878,6 +2878,16 @@ bool MetaIndexer::GetRocksStorageStats(MetaRocksBackend::StorageStats &out) cons
     return backend_manager_->GetRocksStorageStats(out);
 }
 
+bool MetaIndexer::RecoveredReporter(DataStorageType type, const std::string &host) const {
+    return backend_manager_ && backend_manager_->RecoveredReporter(type, host);
+}
+
+bool MetaIndexer::EstimateRecoveryGrowth(KeyType key,
+                                         const CacheLocationMap &locations,
+                                         size_t &growth) const noexcept {
+    return backend_manager_ && backend_manager_->EstimateRecoveryGrowth(key, locations, growth);
+}
+
 bool MetaIndexer::Sync(const KeyVector &keys) noexcept { return backend_manager_->Sync(keys); }
 
 bool MetaIndexer::SyncDeletedLocations(RequestContext *request_context,

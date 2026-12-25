@@ -120,12 +120,16 @@ public:
                           uint64_t lifecycle_generation = 0,
                           const std::string &expected_snapshot_version = {},
                           int64_t location_delta = 0);
+    // Zero means this reporter cannot request a recovery exception. Admission
+    // rechecks the generation after the caller's lock-free capacity preflight.
+    uint64_t SnapshotRecoveryGeneration(const ReporterSnapshotKey &reporter_key) const;
     ErrorCode BeginSnapshot(const ReporterSnapshotKey &reporter_key,
                             std::string &out_candidate_version,
                             uint64_t &out_retry_after_ms,
                             uint64_t *out_lifecycle_generation = nullptr,
                             size_t location_count = 0,
-                            bool require_shrink = false);
+                            bool require_shrink = false,
+                            uint64_t recovery_generation = 0);
     using LifecycleMutationLease = std::shared_ptr<std::shared_lock<std::shared_mutex>>;
     using MaintenanceBackendLease = std::shared_ptr<std::shared_lock<std::shared_mutex>>;
     enum class CleanupLeaseAcquireResult {
@@ -271,6 +275,8 @@ private:
         std::condition_variable snapshot_state_cv;
         uint64_t generation = 0;
         bool registered = false;
+        // Survives re-registration and snapshot abort. Only a fresh backend can grant another attempt.
+        bool recovery_allowed = true;
         SnapshotVersionState snapshot_state;
     };
     std::shared_ptr<LifecycleFence> GetOrCreateLifecycleFence(const ReporterSnapshotKey &reporter_key);

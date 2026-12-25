@@ -568,10 +568,15 @@ REGISTER 成功后重试该 ADD。
 | `INVALID_ARGUMENT` | 请求形状或某事件参数非法 | 不盲重试；修正失败项 |
 | `INSTANCE_NOT_EXIST` | instance、MetaSearcher 或指定 storage type backend 不存在 | 检查 Instance/InstanceGroup/storage 配置 |
 | `NODE_NOT_REGISTERED` | 同一进程内 reporter 已被 HOST_DOWN/grace cleanup tombstone | 确认节点确实重新上线后先单独 REGISTER，成功后再按原顺序重试失败的 mutation |
-| `SNAPSHOT_IN_PROGRESS` | 同 reporter 已有 snapshot、snapshot 未能及时排空已准入 delta，或 delta 未能及时等到 snapshot 完成 | 按失败事件类型退避重试：SNAPSHOT 重发完整全量，ADD/DELETE 幂等重试失败项 |
+| `REACH_MAX_ENTITY_CAPACITY` | 组索引停写，新增或快照未通过容量检查 | 按实际移除情况上报 DELETE，或等索引用量降到恢复水位后再重试。快照重试必须包含完整现状 |
+| `SNAPSHOT_IN_PROGRESS` | 同组正在处理另一个恢复快照、同 reporter 已有 snapshot、snapshot 未能及时排空已准入 delta，或 delta 未能及时等到 snapshot 完成 | 按失败事件类型退避重试：SNAPSHOT 重发完整全量，ADD/DELETE 幂等重试失败项 |
 | `SNAPSHOT_RATE_LIMITED` | 距上次成功 snapshot 太近 | 按 `retry_after_ms` 重试完整 snapshot |
 | `SNAPSHOT_REQUIRED` | 等待期间 reporter 被注销/关闭等状态变化 | 重新 REGISTER；realtime-only 可直接重试增量 |
 | `INTERNAL_ERROR` | metadata replace、commit 等内部失败 | 保留实时链路；完整重试 snapshot 或幂等重试增量 |
+
+停写期间，`header.status.message` 提示快照未缩量、没有可核实的回填记录或预计新增索引超过恢复预算。
+错误码及 `item_results` 仍用于程序判断。不要通过截断全量快照或发送虚假删除来绕过停写。
+已回填历史索引的 reporter 在重启后可申请一次受预算保护的全量校准，详见[索引停写时的上报规则](../design/report_event_snapshot_uri_version.md#51-索引停写时的上报规则)。
 
 ## 11. 查询行为
 

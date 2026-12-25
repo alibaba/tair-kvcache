@@ -130,6 +130,16 @@ void GroupCacheBudget::Update(const MetaCacheSizing &sizing) {
     RefreshLocked();
 }
 
+size_t GroupCacheBudget::SnapshotGrowthLimit() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const size_t capacity = sizing_.EffectiveCapacityBytes();
+    const size_t used = MeasureUsageLocked(/*sample=*/false);
+    // Keep half of the configured headroom for transient allocations and concurrent index activity.
+    const size_t stop = kv_cache_manager::CapacityBytes(capacity, sizing_.stop_write_ratio);
+    const size_t limit = capacity - (capacity - stop) / 2;
+    return used < limit ? limit - used : 0;
+}
+
 void GroupCacheBudget::Refresh() {
     std::lock_guard<std::mutex> lock(mutex_);
     RefreshLocked();

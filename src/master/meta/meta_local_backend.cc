@@ -476,10 +476,18 @@ size_t LocalPropertyStore::EstimateUsage(const LocalItemExtra *extra) const {
 
 size_t MetaMemCacheItem::EstimateLocationGrowth(const LocationId &id,
                                                 const CacheLocationConstPtr &location,
-                                                bool include_inline_conversion) const {
+                                                bool include_inline_conversion,
+                                                bool preserve_key_meta) const {
     const CacheLocationConstPtr *previous = FindLocation(id);
     if (previous) {
         const size_t before = (*previous)->EstimateMemUsage();
+        // Snapshot replacement preserves the old key metadata even when the reporter omits it.
+        if (preserve_key_meta && (*previous)->cache_key_meta() != location->cache_key_meta()) {
+            CacheLocation replacement(*location);
+            replacement.set_cache_key_meta((*previous)->cache_key_meta());
+            const size_t after = replacement.EstimateMemUsage();
+            return after > before ? after - before : 0;
+        }
         const size_t after = location->EstimateMemUsage();
         return after > before ? after - before : 0;
     }
@@ -497,13 +505,15 @@ size_t MetaMemCacheItem::EstimateLocationGrowth(const LocationId &id,
     return growth;
 }
 
-size_t MetaMemCacheItem::EstimateMergeGrowth(const CacheLocationMap &locations, const PropertyMap &properties) const {
+size_t MetaMemCacheItem::EstimateMergeGrowth(const CacheLocationMap &locations,
+                                             const PropertyMap &properties,
+                                             bool preserve_key_meta) const {
     // Sum positive field growth conservatively; do not offset additions with unrelated shrinkage.
     size_t growth = 0;
     const bool single_location = LocationCount() == 1;
     bool include_inline_conversion = true;
     for (const CacheLocationMap::value_type &entry : locations) {
-        growth += EstimateLocationGrowth(entry.first, entry.second, include_inline_conversion);
+        growth += EstimateLocationGrowth(entry.first, entry.second, include_inline_conversion, preserve_key_meta);
         if (single_location && include_inline_conversion && !FindLocation(entry.first)) {
             include_inline_conversion = false;
         }
@@ -671,6 +681,25 @@ ErrorCode MetaLocalBackend::CheckWriteCapacity(KeyType key,
                                                const CacheLocationMap &locations,
                                                const PropertyMap &properties,
                                                bool replace) noexcept {
+    const size_t growth = EstimateWriteGrowth(key, locations, properties, replace, /*preserve_key_meta=*/false);
+    return growth <= cache_->GetAvailableCapacity(KeyToView(key)) ? EC_OK : EC_NOSPC;
+}
+
+bool MetaLocalBackend::EstimateRecoveryGrowth(KeyType key,
+                                              const CacheLocationMap &locations,
+                                              size_t &growth) const noexcept {
+    if (!cache_) {
+        return false;
+    }
+    growth = EstimateWriteGrowth(key, locations, {}, false, /*preserve_key_meta=*/true);
+    return true;
+}
+
+size_t MetaLocalBackend::EstimateWriteGrowth(KeyType key,
+                                             const CacheLocationMap &locations,
+                                             const PropertyMap &properties,
+                                             bool replace,
+                                             bool preserve_key_meta) const noexcept {
     const size_t replacement_size =
         replace ? sizeof(MetaMemCacheItem) + MetaMemCacheItem().EstimateMergeGrowth(locations, properties) : 0;
     size_t growth = 0;
@@ -682,7 +711,7 @@ ErrorCode MetaLocalBackend::CheckWriteCapacity(KeyType key,
             const size_t after = replacement_size;
             growth = after > before ? after - before : 0;
         } else {
-            growth = item.EstimateMergeGrowth(locations, properties);
+            growth = item.EstimateMergeGrowth(locations, properties, preserve_key_meta);
         }
         return 0;
     };
@@ -692,7 +721,7 @@ ErrorCode MetaLocalBackend::CheckWriteCapacity(KeyType key,
                          : sizeof(MetaMemCacheItem) + MetaMemCacheItem().EstimateMergeGrowth(locations, properties);
         growth += sizeof(LRUHandle) - 1 + sizeof(KeyType);
     }
-    return growth <= cache_->GetAvailableCapacity(KeyToView(key)) ? EC_OK : EC_NOSPC;
+    return growth;
 }
 
 size_t MetaLocalBackend::GetMaxEntrySize() const noexcept {
