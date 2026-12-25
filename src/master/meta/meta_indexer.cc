@@ -2645,24 +2645,54 @@ ErrorCode MetaIndexer::RetireLocationTombstone(RequestContext *request_context,
     return ec;
 }
 
-bool MetaIndexer::ConfirmLocationsAbsent(RequestContext *request_context,
-                                         KeyType key,
-                                         const LocationIdVector &ids) noexcept {
+bool MetaIndexer::ConfirmLocations(RequestContext *request_context,
+                                   KeyType key,
+                                   const LocationIdVector &ids,
+                                   const std::function<bool(const CacheLocationVector &)> &matches) noexcept {
     std::lock_guard lock(*mutex_shards_[GetMutexShardIndex(key)]);
     if (IsRecovering()) {
         return false;
     }
     const KeyVector keys{key};
     const LocationIdsPerKey requested{ids};
+    const auto matches_read = [&](const std::vector<std::vector<ErrorCode>> &results, const LocationsPerKey &rows) {
+        if (results.size() != 1 || results[0].size() != ids.size() || rows.size() != 1 ||
+            rows[0].size() != ids.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const auto ec = results[0][i];
+            const auto &row = rows[0][i];
+            if (row ? ec != EC_OK || row->id() != ids[i] : ec != EC_NOENT) {
+                return false;
+            }
+        }
+        return matches(rows[0]);
+    };
     if (backend_manager_->HasCacheBackend()) {
         LocationsPerKey hot;
         const auto results = backend_manager_->GetLocationsForMaintenance(request_context, keys, requested, hot);
-        if (!std::all_of(results.front().begin(), results.front().end(), [](auto ec) { return ec == EC_NOENT; })) {
+        if (!matches_read(results, hot)) {
             return false;
         }
     }
-    return backend_manager_->IsMemoryPrimary() ||
-           backend_manager_->SyncDeletedLocations(request_context, keys, requested);
+    if (backend_manager_->IsMemoryPrimary()) {
+        return true;
+    }
+    if (!backend_manager_->Sync(keys)) {
+        return false;
+    }
+    LocationsPerKey primary;
+    const auto results = backend_manager_->GetLocationsFromPrimary(request_context, keys, requested, primary);
+    return matches_read(results, primary);
+}
+
+bool MetaIndexer::ConfirmLocationsAbsent(RequestContext *request_context,
+                                         KeyType key,
+                                         const LocationIdVector &ids) noexcept {
+    return ConfirmLocations(request_context, key, ids, [](const CacheLocationVector &locations) {
+        return std::none_of(locations.begin(), locations.end(), [](const auto &row) { return row != nullptr; });
+    });
 }
 
 bool MetaIndexer::SyncAll() noexcept { return backend_manager_->SyncAll(); }

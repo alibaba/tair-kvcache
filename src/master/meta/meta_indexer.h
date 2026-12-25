@@ -238,6 +238,10 @@ public:
                                       KeyType key,
                                       const CacheLocation &expected,
                                       uint64_t bytes) noexcept;
+    bool ConfirmLocations(RequestContext *request_context,
+                          KeyType key,
+                          const LocationIdVector &ids,
+                          const std::function<bool(const CacheLocationVector &)> &matches) noexcept;
     bool ConfirmLocationsAbsent(RequestContext *request_context, KeyType key, const LocationIdVector &ids) noexcept;
     bool SyncAll() noexcept;
 

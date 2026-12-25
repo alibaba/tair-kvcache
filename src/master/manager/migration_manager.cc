@@ -1761,11 +1761,10 @@ bool MigrationManager::RetireReplicaTombstone(const std::shared_ptr<MetaIndexer>
 }
 
 namespace {
-// 源是否已持有全部新地址、且不再持有任何被放弃的旧地址。按 (name_id, uri) 精确比对。
-bool SourceHoldsAdoptedSpecs(const CacheLocation &source,
-                             const std::vector<LocationSpec> &adopted,
-                             const std::vector<LocationSpec> &abandoned) {
-    for (const auto &spec : adopted) {
+bool SourceMatchesReplicaSpecs(const CacheLocation &source,
+                               const std::vector<LocationSpec> &present,
+                               const std::vector<LocationSpec> &absent) {
+    for (const auto &spec : present) {
         bool found = false;
         for (size_t i = 0; i < source.SpecCount(); ++i) {
             if (source.SpecNameId(i) == spec.name_id() && source.SpecUriString(i) == spec.uri()) {
@@ -1777,9 +1776,9 @@ bool SourceHoldsAdoptedSpecs(const CacheLocation &source,
             return false;
         }
     }
-    for (const auto &old : abandoned) {
+    for (const auto &other : absent) {
         for (size_t i = 0; i < source.SpecCount(); ++i) {
-            if (source.SpecNameId(i) == old.name_id() && source.SpecUriString(i) == old.uri()) {
+            if (source.SpecNameId(i) == other.name_id() && source.SpecUriString(i) == other.uri()) {
                 return false;
             }
         }
@@ -1834,7 +1833,7 @@ bool MigrationManager::ReplicaSwapProven(const std::shared_ptr<MetaIndexer> &ind
         src_it->second->create_time() != ctx.src_create_time) {
         return false;
     }
-    if (!SourceHoldsAdoptedSpecs(*src_it->second, evidence.adopted_specs, ctx.moved_specs)) {
+    if (!SourceMatchesReplicaSpecs(*src_it->second, evidence.adopted_specs, ctx.moved_specs)) {
         return false;
     }
     const auto dst_it = map.find(ctx.dst_location_id);
@@ -1864,7 +1863,7 @@ bool MigrationManager::HotReplicaSwapConverged(const std::shared_ptr<MetaIndexer
         src_it->second->create_time() != ctx.src_create_time) {
         return false;
     }
-    if (!SourceHoldsAdoptedSpecs(*src_it->second, evidence.adopted_specs, ctx.moved_specs)) {
+    if (!SourceMatchesReplicaSpecs(*src_it->second, evidence.adopted_specs, ctx.moved_specs)) {
         return false;
     }
     const auto dst_it = map.find(ctx.dst_location_id);
@@ -2015,7 +2014,7 @@ void MigrationManager::ProcessUnresolvedReplicaSwaps(std::uint64_t generation) {
         }
     }
     bool any_left = false;
-    std::vector<CopyTaskContext> resolved_tasks;
+    std::vector<CopyTaskContext> release_mark_tasks;
     for (const auto &ctx : due) {
         if (!is_current()) {
             return;
@@ -2043,9 +2042,18 @@ void MigrationManager::ProcessUnresolvedReplicaSwaps(std::uint64_t generation) {
         const bool retirement_pending =
             ctx.replica_retirement_pending || resolution == ReplicaSwapResolution::kRetirementPending;
         const bool hot_converged = !resolved && HotReplicaSwapConverged(indexer, rc.get(), ctx, ctx.replica_evidence);
+        const LocationIdVector original_ids{ctx.src_location_id, ctx.dst_location_id};
         const bool rows_absent =
-            !resolved && !hot_converged &&
-            indexer->ConfirmLocationsAbsent(rc.get(), ctx.block_key, {ctx.src_location_id, ctx.dst_location_id});
+            !resolved && !hot_converged && indexer->ConfirmLocationsAbsent(rc.get(), ctx.block_key, original_ids);
+        const bool swap_aborted =
+            !resolved && !hot_converged && !retirement_pending && !rows_absent && !ctx.moved_specs.empty() &&
+            ctx.moved_specs.size() == ctx.replica_evidence.adopted_specs.size() &&
+            indexer->ConfirmLocations(rc.get(), ctx.block_key, original_ids, [&](const auto &rows) {
+                const auto &source = rows[0];
+                return !rows[1] && source && source->status() == CLS_SERVING &&
+                       source->create_time() == ctx.src_create_time &&
+                       SourceMatchesReplicaSpecs(*source, ctx.moved_specs, ctx.replica_evidence.adopted_specs);
+            });
         std::lock_guard<std::mutex> lock(task_mutex_);
         auto inst_it = active_tasks_by_instance_.find(ctx.instance_id);
         if (inst_it == active_tasks_by_instance_.end()) {
@@ -2061,18 +2069,18 @@ void MigrationManager::ProcessUnresolvedReplicaSwaps(std::uint64_t generation) {
             task_it->second.dst_location_id != ctx.dst_location_id) {
             continue;
         }
-        if (resolved || (hot_converged && !retirement_pending) || rows_absent) {
+        if (resolved || (hot_converged && !retirement_pending) || rows_absent || swap_aborted) {
             // A removed pair releases its slot, not its dedup mark.
             RemoveActiveTaskLocked(ctx.instance_id, ctx.block_key);
-            if (resolved) {
-                resolved_tasks.push_back(ctx);
+            if (resolved || swap_aborted) {
+                release_mark_tasks.push_back(ctx);
             }
         } else {
             task_it->second.replica_retirement_pending = retirement_pending;
             task_it->second.replica_resolve_in_flight = false;
         }
     }
-    for (const auto &ctx : resolved_tasks) {
+    for (const auto &ctx : release_mark_tasks) {
         NotifyReplicaMarkRelease(ctx);
     }
     {

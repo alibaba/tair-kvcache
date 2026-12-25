@@ -175,12 +175,14 @@ collector from treating the destination as an orphan WRITING row and physically 
 addresses the durable adopted source names. Removing the entry while the hot destination is
 still WRITING would do exactly that. A background pass on the system worker class re-runs
 proof and forced write, with a 200 ms interval for the first five attempts and 5 s thereafter.
-Resolution runs at most once at a time per `(instance, block)`. The entry is dropped once
-the swap is fully resolved or the hot view has converged. The dedup mark is released only
-on full resolution. If trim removes both original rows, absence in the hot and authoritative
-views under the shard lock releases the task slot without marking the swap as resolved.
-Cancellation refuses a fenced entry (`kBusyCompleting`) rather than marking it for physical cleanup, and a
-repeated completion callback is refused for the same reason.
+Resolution runs at most once at a time per `(instance, block)`. Full resolution releases
+both the entry and the dedup mark. Hot convergence alone can release the entry without
+releasing the mark, except when verified adoption is waiting for retirement. If trim
+removes both original rows, confirmed absence releases only the entry. If trim removes
+only the destination and both views still show the original serving source with the old
+addresses, resolution treats the swap as aborted and releases both the entry and mark.
+These trim outcomes are checked under the shard lock and are not successful adoptions.
+Cancellation and a repeated completion callback refuse a fenced entry (`kBusyCompleting`).
 
 Each leadership term uses one scheduled resolution loop, even when several swaps need
 attention. The loop stops when no unresolved swap remains. A stale pass exits before

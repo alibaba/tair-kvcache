@@ -2500,6 +2500,62 @@ TEST_F(CachedReplicaRetirementTest, ReleasesUnresolvedSlotOnlyAfterBothOriginalR
     EXPECT_NE(nullptr, GetLocation(copy_.block_key, fresh->id()));
 }
 
+TEST_F(CachedReplicaRetirementTest, ReleasesAbortedSwapOnlyAfterTargetIsAbsentAndSourceIsUnchanged) {
+    manager_->DebugEnableCopySubmissionsForTest();
+    const auto generation = manager_->copy_submission_generation_.load();
+    size_t mark_releases = 0;
+    manager_->SetReplicaMarkReleaseCallback(
+        [&](const std::string &, int64_t, const std::string &, uint64_t) { ++mark_releases; });
+    const KeyVector keys{copy_.block_key};
+    const LocationIdsPerKey target_ids{{copy_.dst_location_id}};
+    auto source = std::make_shared<CacheLocation>(copy_.src_location_id, CLS_SERVING, kType, 1, copy_.moved_specs);
+    source->set_create_time(copy_.src_create_time);
+    auto target =
+        std::make_shared<CacheLocation>(copy_.dst_location_id, CLS_WRITING, kType, 1, evidence_.adopted_specs);
+    CacheLocationMapVector before{{{source->id(), source}, {target->id(), target}}};
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, indexer_->Put(&context_, keys, before, properties).ec);
+    copy_.copy_task_id = 1;
+    copy_.state = MigrationManager::CopyTaskState::kUnresolvedReplica;
+    copy_.replica_swap_unresolved = true;
+    copy_.replica_evidence = evidence_;
+    {
+        std::lock_guard lock(manager_->task_mutex_);
+        ASSERT_TRUE(manager_->InsertActiveTaskLocked(copy_));
+    }
+    const auto resolve_due = [&]() {
+        {
+            std::lock_guard lock(manager_->task_mutex_);
+            manager_->active_tasks_by_instance_.at(kInstance).at(copy_.block_key).next_resolve_attempt = {};
+        }
+        manager_->ProcessUnresolvedReplicaSwaps(generation);
+    };
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              indexer_->backend_manager_->cache_backend_->DeleteLocationsForMaintenance(&context_, keys, target_ids));
+    resolve_due();
+    ASSERT_TRUE(manager_->HasMigrationTask(kInstance, copy_.block_key));
+    EXPECT_EQ(0u, mark_releases);
+
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, primary_->DeleteLocations(&context_, keys, target_ids));
+    auto replacement = std::make_shared<CacheLocation>(*source);
+    replacement->set_create_time(copy_.src_create_time + 1);
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, primary_->Upsert(&context_, keys, {{{source->id(), replacement}}}, {{}}));
+    resolve_due();
+    ASSERT_TRUE(manager_->HasMigrationTask(kInstance, copy_.block_key));
+    EXPECT_EQ(0u, mark_releases);
+
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, primary_->Upsert(&context_, keys, {{{source->id(), source}}}, {{}}));
+    resolve_due();
+    EXPECT_FALSE(manager_->HasMigrationTask(kInstance, copy_.block_key));
+    EXPECT_EQ(1u, mark_releases);
+    EXPECT_EQ(nullptr, GetLocation(copy_.block_key, copy_.dst_location_id));
+    const auto remaining = GetLocation(copy_.block_key, copy_.src_location_id);
+    ASSERT_NE(nullptr, remaining);
+    EXPECT_TRUE(remaining->Equals(*source));
+    EXPECT_EQ(8u, indexer_->GetStorageUsageByType(kType));
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), primary_->replies);
+}
+
 TEST_F(CachedReplicaRetirementTest, MissingHotTombstoneDoesNotConfirmRetirement) {
     ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
               indexer_->backend_manager_->cache_backend_->DeleteLocationsForMaintenance(
