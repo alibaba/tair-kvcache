@@ -173,7 +173,7 @@ export KVCM_INSTANCE_GROUP='{"name":"group_test","meta_storage_backend_config":"
 
 ## 3. 普通启动：只初始化缺失的 Group
 
-KVCM 的 Admin 服务健康后，启动脚本会自动运行 `python3 -m kvcm_ops bootstrap`。它按以下顺序处理：
+KVCM 的 Admin 服务健康后，启动脚本优先运行发行包内 `kvcm_ops` wheel 提供的 bootstrap，避免预装的旧版工具覆盖默认配置。未附带 wheel 的镜像沿用预装工具。使用这类镜像或手工执行 `python3 -m kvcm_ops bootstrap` 时，请确认工具与 Master 版本配套。
 
 启动脚本会从实际使用的服务配置文件、`-e` 启动参数和进程环境变量中确定 Admin HTTP 端口，并让健康检查与 bootstrap 使用同一端口。
 
