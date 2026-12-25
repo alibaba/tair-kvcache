@@ -19,11 +19,11 @@
 | `replica_submit_rejected` | 其他副本提交错误；按 instance 与 block 同 candidate 记录关联。 |
 | `copy_mapping` | 已分配的源到目标地址对（`address_pairs`）以及两端的 location ID。`spec_index` 是本次复制集合内的位置，不是源 location 的 spec 下标；`spec` 给出名称。该记录**不**表明复制已被受理或已完成。 |
 | `copy_submitted` | 复制已被 executor 受理；目标尚未被证明可用。 |
-| `copy_completed` | 复制成功，且终态元数据写已被受理。普通迁移是目标转为 SERVING；副本复制是新地址采纳进源、目标 tombstone 被退休，而非提升。本记录可能在发布未确认时发出，须按同一 block 与 `replica_publication_unconfirmed` 关联判断。 |
-| `replica_specs_adopted` | 被搬迁 spec 的新地址已在一次 targeted 读改写中换入源。包含 `adopted_specs`（名称与新地址）、`abandoned_specs`（名称与旧地址）、`rewritten_spec_count`、`source_spec_count`、`already_adopted`、`tombstone_bytes` 与 `retired`。 |
-| `replica_target_retire_pending` | 退休未完成。包含 `src_location_id`、`tombstone_location_id`、`tombstone_bytes`，以及 `reason` 与 `error_code` 中恰好一个。共三种可区分取值：`reason=replica_swap_unresolved`（交换尚未在权威视图取得证明，或热视图尚未收敛；同时携带 `hot_converged`）；`error_code`（退休 CAD 重试耗尽，行仍在）；`reason=retire_ambiguous_source_absent`（歧义 CAD 之后行已消失但源无法确认，因此仅字节计费未结算）。残留物为一行引用被放弃地址的 CLS_DELETING 记录，绝不涉及活分配。 |
+| `copy_completed` | 数据复制成功。普通迁移还确认目标已提升。副本复制须按同一 block 与 `replica_publication_unconfirmed` 关联，再判断采纳与退休是否已确认。 |
+| `replica_specs_adopted` | 记录交换证据：`adopted_specs`（名称与新地址）、`abandoned_specs`（名称与旧地址）、`rewritten_spec_count`、`source_spec_count`、`already_adopted`、`tombstone_bytes` 与 `retired`。修改器可在写入确认之前形成证据。 |
+| `replica_target_retire_pending` | 退休尚未确认。包含 `src_location_id`、`tombstone_location_id`、`tombstone_bytes`，以及条件删除的 `error_code`，或 `reason=replica_swap_unresolved` 与 `hot_converged`。错误码并不证明该行仍然存在。 |
 | `replica_swap_abandoned` | 因整个 instance 即将被移除而放弃未解决交换的围栏。包含 `src_location_id`、`tombstone_location_id` 与 `tombstone_bytes`。不改动任何元数据，也不释放去重标记：该 instance 及其 indexer 随后即被释放。 |
-| `replica_publication_unconfirmed` | 采纳已落地，但发布或退休未确认。tombstone 可能已退休也可能未退休，由 `tombstone_retired` 字段指明。按成功计数，不按失败计数。 |
+| `replica_publication_unconfirmed` | 采纳或退休尚未确认。`tombstone_retired` 指明退休是否已确认。数据复制仍按成功计数。 |
 | `copy_failed` / `copy_rejected` | 终态失败或受理前拒绝，附带原因与 location ID。失败原因可能描述的是结果不确定的情形，并非物理数据缺失的证明。 |
 | `lookup_result` | 来自 `GetCacheLocationsByBackend` 的诊断结果，取自异步清理之前：最终选中的 location、原始候选，以及 MightExist 返回 false 的确切 URI。 |
 
@@ -68,7 +68,11 @@ tombstone 在同一次写入中被置为 CLS_DELETING。该状态有两项作用
 
 `GetLocationsFromPrimary` 在两种配置下都是权威视图。默认路由读取持久后端。在 `memory_primary` 下它读取缓存，因为该模式下缓存本身即权威，持久备份是已文档化的有损尽力而为。
 
-随后以状态 fences 的比较并删除仅删元数据地退休 tombstone，并扣减其字节一次。本路径绝不提交其地址的物理删除：这些地址已被放弃，且节点可能已将其复用给其他 block。
+退休在元数据分片锁内，将热视图中的完整 tombstone 与快照比对，并且只删除目标元数据字段。tombstone 即使是热视图中的最后一行，持久视图中仍可能有其他行，因此退休不得删除整键。
+
+若持久删除已经提交但未收到响应，热视图仍保留该行。即使持久后端在重试时返回 `EC_NOENT`，仍可移除热视图中的对应行。仅当对应 location 的删除被受理时才扣减字节。若两个视图均无该行，则无须删除；若删除发现该行已缺失，则重新核对两个视图后再释放去重标记。仅凭缺失不执行补偿扣减。若仅热视图缺少该行，则仍未确认退休。
+
+退休路径不会提交已放弃地址的物理删除。存储后端可能已将这些地址分配给其他 block。
 
 ## 收敛与活跃围栏
 
@@ -76,15 +80,15 @@ tombstone 在同一次写入中被置为 CLS_DELETING。该状态有两项作用
 
 因此收敛按首次采纳的证据无条件写出交换后的一对行（`force_swap` 与 `replacement_specs`）。该写入对已交换的视图幂等，对未交换的视图完成交换。完成路径在证明与强制写入之间交替，最多三轮。
 
-未完全解决的交换保留活跃任务条目，状态为 `kUnresolvedReplica`，并保留去重标记。该条目即围栏：它阻止 reclaim 与垃圾回收把目标当作 orphan WRITING 行处理，从而物理释放持久采纳源所引用的地址。若在热目标仍为 WRITING 时移除该条目，即会发生上述释放。system worker 类别上的后台工作重新执行证明与强制写入，前五次间隔 200 毫秒，其后为 5 秒。收敛按 `(instance, block)` 单飞：两个并发 pass 退休同一个 tombstone 会重复扣减其字节。交换完全解决或热视图已收敛之后，该条目即被移除；去重标记只在完全解决时释放。取消对围栏内的条目返回 `kBusyCompleting`，而不是把它标记为可物理清理；重复的完成回调同样被拒绝。
+未完全解决的交换保留活跃任务条目，状态为 `kUnresolvedReplica`，并保留去重标记。该条目即围栏：它阻止 reclaim 与垃圾回收把目标当作 orphan WRITING 行处理，从而物理释放持久采纳源所引用的地址。若在热目标仍为 WRITING 时移除该条目，即会发生上述释放。system worker 类别上的后台工作重新执行证明与强制写入，前五次间隔 200 毫秒，其后为 5 秒。同一 `(instance, block)` 同时只执行一次收敛。交换完全解决或热视图已收敛之后，该条目即被移除；去重标记只在完全解决时释放。取消对围栏内的条目返回 `kBusyCompleting`，而不是把它标记为可物理清理；重复的完成回调同样被拒绝。
 
 `RemoveInstance` 只在该 instance 的 indexer 摘除之后才放弃未解决的围栏。在此之前 reclaim 仍能取到该 indexer，而 reclaim 的 orphan-WRITING 判定没有宽限期，因此提前放弃围栏即开出一个活地址被物理释放的窗口；若随后的 registry 移除失败，该窗口即长期存在。有界 drain 等待忽略围栏内的条目：取消对它们返回 busy，等待其收敛会使移除超时。放弃发生在 detached trim 之前，因为 trim 走同一个受围栏约束的准入，围栏仍在会使这些行被跳过而泄漏。
 
-采纳写结果不确定时，绝不按「未生效」处理。即使写报告 `EC_ERROR`、`EC_TIMEOUT` 或 `EC_IO_ERROR`，原语仍保留 `modifier_applied` 与已采纳/被放弃分片的证据，因为丢回包可能意味着交换已提交。写被受理与写结果不确定两种情形都走收敛路径，都不授权物理清理目标。清理只在 modifier 从未被接受时到达，该情形意味着没有任何写入发生。
+按定义，`modifier_applied` 仅表示修改器已构造交换载荷，不表示存储已受理写入。此后若返回非 `EC_OK`，不论错误码为何，均进入收敛流程。部分错误发生在写入之前，另一些错误可能发生在某一视图已受理写入之后。不得仅凭错误码授权物理清理目标或释放去重标记。如果写入在派发前被拒绝，则重试交换，而不回滚已完成的数据复制。
 
-目标清理读取的是热视图，而非权威视图。它只在 modifier 从未被接受时到达，因此热视图与持久视图一致，按热视图读取不会释放活分配。若在此处改用权威读取，反而会在默认异步配置下让清理变成静默 no-op：持久视图可能尚未显示本进程刚创建的行，从而泄漏该分配。
+若采纳在修改器构造载荷之前被拒绝，目标清理读取热视图。若改读权威视图，异步写入尚在队列中时可能查不到刚创建的目标行，导致其分配未清理。
 
-如果两次写入之间发生崩溃，遗留的是一个仅引用被放弃地址的 DELETING tombstone。没有任何自动路径会选中 DELETING 行，因此不会释放活分配；残留物为一行元数据及其字节计费，由 `replica_target_retire_pending` 记录。退休在完成调用内重试；删除结果不确定时，通过读回两行加以判别：若 tombstone 已消失而采纳后的源仍在，则补偿扣减字节恰好一次。
+若采纳已持久化、退休尚未执行时发生崩溃，则会遗留一个仅引用已放弃地址的 DELETING tombstone。退休在完成调用内重试临时错误。每次重试使用同一行快照；已被改写的行不是重试对象。
 
 被放弃的旧地址不执行删除，由排空节点的退出予以回收。因此在节点退出之前，storage usage 会少计被搬迁的字节数；一旦排空被取消，这些地址即不再被任何 location 引用。
 
@@ -104,7 +108,7 @@ tombstone 在同一次写入中被置为 CLS_DELETING。该状态有两项作用
 
 prune 准入在有界的后台路径上执行，不在请求线程上执行。否则预读及其 `Sync` 会阻塞一次仅发现数据缺失的读或写，即使没有任何节点正在排空。`ReclaimerTaskSupervisor::SubmitDeferred` 把请求交给 system 类别的 worker，按 `(instance, block, location)` 对已在途的目标去重，并在在途 location 数超过 65536 时整批丢弃。丢弃是安全的：后续读写会重新收集同一批目标，垃圾回收每轮也会重扫。
 
-残留事项：滞留的 DELETING tombstone 是一行元数据及其字节计费，目前尚无自动清扫。在热视图收敛但未取得持久证明时移除围栏，会遗留该 tombstone 与一个粘性去重标记；此后对该 key 的 `RemoveCache` 或 trim 即可能把 tombstone 引用的被放弃地址提交物理删除，而退休 CAD 绝不这样做。退休结果不确定时的补偿扣减，以权威读取显示「tombstone 已消失而采纳后的源仍在」为门槛；若 operator 的 trim 分批只删掉了 tombstone，或并发 reclaim 删掉了源，该笔计费仍可能结算错误。上述情形均由 `replica_target_retire_pending` 显式暴露，而非静默吸收。
+残留事项：滞留的 DELETING tombstone 可能继续计费，目前没有通用清理流程。若热视图已收敛，但发布或退休尚未确认，围栏可能移除，去重标记仍保留。后续的 `RemoveCache` 或 trim 可能提交已放弃地址的物理删除；退休路径本身不会提交此类删除。若一次未收到响应的删除未留下相匹配的热行可供移除，则其字节计费可能仍未结算。完成路径通过 `replica_target_retire_pending` 记录未确认的退休。
 
 ## 受理重试与窗口
 

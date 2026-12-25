@@ -627,7 +627,8 @@ std::pair<int32_t, int32_t> MetaIndexer::ExecuteRmwDelete(const std::string &tra
                                                           RmwStats &stats,
                                                           Result &result,
                                                           bool maintenance_no_touch,
-                                                          bool maintenance_write_local_primary) noexcept {
+                                                          bool maintenance_write_local_primary,
+                                                          bool allow_whole_key_delete) noexcept {
     if (delete_batch.batch_keys.empty()) {
         return {0, 0};
     }
@@ -647,7 +648,8 @@ std::pair<int32_t, int32_t> MetaIndexer::ExecuteRmwDelete(const std::string &tra
                                                                      delete_batch.batch_keys,
                                                                      delete_batch.batch_location_ids,
                                                                      reclaimed_count,
-                                                                     maintenance_write_local_primary);
+                                                                     maintenance_write_local_primary,
+                                                                     allow_whole_key_delete);
     } else {
         delete_ecs = backend_manager_->Delete(
             request_context, delete_batch.batch_keys, delete_batch.batch_location_ids, reclaimed_count);
@@ -935,14 +937,21 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocation(RequestContext 
         request_context, keys, location_ids, modifier, adjust_reclaimed_key_count, false, fill_missing_cache, false);
 }
 
-MetaIndexer::LocationResult
-MetaIndexer::ReadModifyWriteLocationsForMaintenance(RequestContext *request_context,
-                                                    const KeyVector &keys,
-                                                    const LocationIdsPerKey &location_ids,
-                                                    const LocationModifierFunc &modifier,
-                                                    bool adjust_reclaimed_key_count) noexcept {
-    return ReadModifyWriteLocationImpl(
-        request_context, keys, location_ids, modifier, adjust_reclaimed_key_count, false, false, true);
+MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationsForMaintenance(RequestContext *request_context,
+                                                                                const KeyVector &keys,
+                                                                                const LocationIdsPerKey &location_ids,
+                                                                                const LocationModifierFunc &modifier,
+                                                                                bool adjust_reclaimed_key_count,
+                                                                                bool allow_whole_key_delete) noexcept {
+    return ReadModifyWriteLocationImpl(request_context,
+                                       keys,
+                                       location_ids,
+                                       modifier,
+                                       adjust_reclaimed_key_count,
+                                       false,
+                                       false,
+                                       true,
+                                       allow_whole_key_delete);
 }
 
 MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteTargetLocations(RequestContext *request_context,
@@ -959,7 +968,8 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                                                                      bool adjust_reclaimed_key_count,
                                                                      bool track_created_key_count,
                                                                      bool fill_missing_cache,
-                                                                     bool maintenance_no_touch) noexcept {
+                                                                     bool maintenance_no_touch,
+                                                                     bool allow_whole_key_delete) noexcept {
     if (!modifier) {
         return LocationResult(EC_BADARGS);
     }
@@ -1251,7 +1261,8 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                                                                      stats,
                                                                      rmw_result,
                                                                      maintenance_no_touch,
-                                                                     maintenance_write_local_primary);
+                                                                     maintenance_write_local_primary,
+                                                                     allow_whole_key_delete);
         const int32_t delete_success_count = deleted.second;
         const bool maintenance_delete_synced = !maintenance_no_touch || delete_batch.batch_keys.empty() ||
                                                !backend_manager_->RequiresMaintenancePostDeleteSync() ||

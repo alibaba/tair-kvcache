@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -37,35 +38,62 @@
 using namespace kv_cache_manager;
 
 namespace {
-// 下一次 Upsert 先真正提交、再报 EC_ERROR，随后自动恢复。用于构造「写已落地但回包丢失」
-// 的歧义采纳：热/持久视图都已交换，而调用方拿到的是错误码。
-class FailNextUpsertBackend : public MetaLocalBackend {
+class FaultyUpsertBackend : public MetaLocalBackend {
 public:
-    void ArmFailNextUpsert() { fail_next_ = true; }
-    // 丢弃写入并持续报错：交换永远不落地，用于构造无法收敛的未解决状态。
-    void ArmDropAllUpserts() { drop_all_ = true; }
-    void DisarmDropAllUpserts() { drop_all_ = false; }
+    void FailNextUpsertAfterCommit(ErrorCode ec) { reply_error_ = ec; }
+    void ArmDropAllUpserts(ErrorCode ec = EC_ERROR) { drop_error_.store(ec, std::memory_order_relaxed); }
+    void DisarmDropAllUpserts() { drop_error_.store(EC_OK, std::memory_order_relaxed); }
 
     std::vector<ErrorCode> Upsert(RequestContext *request_context,
                                   const KeyTypeVec &keys,
                                   const CacheLocationMapVector &locations,
                                   const PropertyMapVector &properties) noexcept override {
-        if (drop_all_) {
-            return std::vector<ErrorCode>(keys.size(), EC_ERROR);
+        const auto drop_error = drop_error_.load(std::memory_order_relaxed);
+        if (drop_error != EC_OK) {
+            return std::vector<ErrorCode>(keys.size(), drop_error);
         }
         auto results = MetaLocalBackend::Upsert(request_context, keys, locations, properties);
-        if (fail_next_) {
-            fail_next_ = false;
-            for (auto &result : results) {
-                result = EC_ERROR;
-            }
+        if (reply_error_ != EC_OK) {
+            std::fill(results.begin(), results.end(), reply_error_);
+            reply_error_ = EC_OK;
         }
         return results;
     }
 
 private:
-    bool fail_next_ = false;
-    bool drop_all_ = false;
+    ErrorCode reply_error_ = EC_OK;
+    std::atomic<ErrorCode> drop_error_{EC_OK};
+};
+
+class RetirementReplyBackend : public MetaLocalBackend {
+public:
+    std::vector<ErrorCode>
+    DeleteLocations(RequestContext *context, const KeyTypeVec &keys, const LocationIdsPerKey &ids) noexcept override {
+        LocationsPerKey locations;
+        const auto before = GetLocationsForMaintenance(context, keys, ids, locations);
+        auto results = MetaLocalBackend::DeleteLocationsForMaintenance(context, keys, ids);
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (results[i] == EC_OK &&
+                std::all_of(before[i].begin(), before[i].end(), [](ErrorCode ec) { return ec == EC_NOENT; })) {
+                results[i] = EC_NOENT;
+            }
+        }
+        if (lose_next_reply) {
+            lose_next_reply = false;
+            std::fill(results.begin(), results.end(), EC_TIMEOUT);
+        }
+        replies.insert(replies.end(), results.begin(), results.end());
+        return results;
+    }
+
+    std::vector<ErrorCode> DeleteLocationsForMaintenance(RequestContext *context,
+                                                         const KeyTypeVec &keys,
+                                                         const LocationIdsPerKey &ids) noexcept override {
+        return DeleteLocations(context, keys, ids);
+    }
+
+    bool lose_next_reply = false;
+    std::vector<ErrorCode> replies;
 };
 
 std::vector<LocationSpec> CopySourceSpecs(const CacheLocation &location) {
@@ -598,9 +626,9 @@ public:
     }
 
     // 必须在写入任何数据之前替换后端，否则已写入的 location 会随旧后端一起丢失。
-    FailNextUpsertBackend *ReplaceWithFailNextUpsertBackend() {
+    FaultyUpsertBackend *ReplaceWithFaultyUpsertBackend() {
         auto backend_config = ConstructMetaStorageBackendConfig();
-        auto backend = std::make_unique<FailNextUpsertBackend>();
+        auto backend = std::make_unique<FaultyUpsertBackend>();
         EXPECT_EQ(EC_OK, backend->Init(kInstance, backend_config));
         EXPECT_EQ(EC_OK, backend->Open());
         auto backend_raw = backend.get();
@@ -2249,12 +2277,145 @@ TEST_F(MigrationManagerTest, TestReplicaCompletionReplayDoesNotRewriteSource) {
     EXPECT_EQ(usage_after, indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY));
 }
 
-// 采纳写已提交但报 EC_ERROR（回包丢失）。退休必须先取得权威读回证明：Sync 之后读回
-// {源, tombstone} 两行，确认源持新地址、tombstone 为持旧地址的 DELETING，才允许退休。
-// 证明成立即收敛完成：tombstone 退休、用量只扣减一次、去重键释放一次。
+class CachedReplicaRetirementTest : public MigrationManagerTest {
+protected:
+    void SetUp() override {
+        MigrationManagerTest::SetUp();
+        ASSERT_TRUE(CreateMetaIndexer(kInstance));
+        const auto config = ConstructMetaStorageBackendConfig();
+        auto primary = std::make_unique<RetirementReplyBackend>();
+        ASSERT_EQ(EC_OK, primary->Init(kInstance, config));
+        ASSERT_EQ(EC_OK, primary->Open());
+        auto mirror = std::make_unique<MetaLocalBackend>();
+        ASSERT_EQ(EC_OK, mirror->Init(kInstance + "_mirror", config));
+        ASSERT_EQ(EC_OK, mirror->Open());
+
+        indexer_ = meta_manager_->GetMetaIndexer(kInstance);
+        auto &backends = *indexer_->backend_manager_;
+        backends.persistent_backend_->Close();
+        primary_ = primary.get();
+        backends.persistent_backend_ = std::move(primary);
+        backends.cache_backend_ = std::move(mirror);
+        backends.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning, std::memory_order_release);
+        manager_ = std::make_unique<MigrationManager>(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+
+        copy_.instance_id = kInstance;
+        copy_.block_key = 1;
+        copy_.src_location_id = "source";
+        copy_.dst_location_id = "target";
+        copy_.src_create_time = 100;
+        copy_.moved_specs = {{"TP0", "dummy://storage/old?size=4"}};
+        evidence_.adopted_specs = {{"TP0", "dummy://storage/new?size=4"}};
+        evidence_.tombstone_bytes = 4;
+        auto source =
+            std::make_shared<CacheLocation>(copy_.src_location_id, CLS_SERVING, kType, 1, evidence_.adopted_specs);
+        source->set_create_time(copy_.src_create_time);
+        auto tombstone =
+            std::make_shared<CacheLocation>(copy_.dst_location_id, CLS_DELETING, kType, 1, copy_.moved_specs);
+        CacheLocationMapVector locations{{{source->id(), source}, {tombstone->id(), tombstone}}};
+        PropertyMapVector properties(1);
+        ASSERT_EQ(EC_OK, indexer_->Put(&context_, {copy_.block_key}, locations, properties).ec);
+        indexer_->AddStorageUsageByType(kType, 8);
+    }
+
+    bool Resolve() {
+        MetaSearcher searcher(indexer_);
+        return manager_->ResolveReplicaSwap(searcher, indexer_, &context_, copy_, evidence_);
+    }
+
+    void ExpectRetired(uint64_t expected_usage = 4) {
+        CacheLocationMapVector authority;
+        ASSERT_EQ(EC_OK, indexer_->GetLocationsFromPrimary(&context_, {copy_.block_key}, authority).ec);
+        ASSERT_EQ(1u, authority.size());
+        ASSERT_EQ(1u, authority[0].count(copy_.src_location_id));
+        EXPECT_EQ(0u, authority[0].count(copy_.dst_location_id));
+        EXPECT_EQ(nullptr, GetLocation(copy_.block_key, copy_.dst_location_id));
+        const auto source = GetLocation(copy_.block_key, copy_.src_location_id);
+        ASSERT_NE(nullptr, source);
+        EXPECT_EQ(evidence_.adopted_specs[0].uri(), source->SpecUriString(0));
+        EXPECT_EQ(expected_usage, indexer_->GetStorageUsageByType(kType));
+    }
+
+    static constexpr auto kType = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    RequestContext context_{"retire_replica"};
+    std::shared_ptr<MetaIndexer> indexer_;
+    RetirementReplyBackend *primary_ = nullptr;
+    std::unique_ptr<MigrationManager> manager_;
+    MigrationManager::CopyTaskContext copy_;
+    MetaSearcher::AdoptReplicaResult evidence_;
+};
+
+TEST_F(CachedReplicaRetirementTest, RetiresOnceAndDoesNotChargeReplay) {
+    ASSERT_TRUE(Resolve());
+    ExpectRetired();
+    ASSERT_TRUE(Resolve());
+    ExpectRetired();
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), primary_->replies);
+}
+
+TEST_F(CachedReplicaRetirementTest, ClearsHotTombstoneAfterLostPrimaryDeleteReply) {
+    primary_->lose_next_reply = true;
+    ASSERT_TRUE(Resolve());
+    ExpectRetired();
+    EXPECT_EQ((std::vector<ErrorCode>{EC_TIMEOUT, EC_NOENT}), primary_->replies);
+}
+
+TEST_F(CachedReplicaRetirementTest, ResolvesHotTombstoneWhenPrimaryAlreadyDeletedIt) {
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
+              primary_->DeleteLocations(&context_, {copy_.block_key}, {{copy_.dst_location_id}}));
+    ASSERT_EQ(CLS_DELETING, GetLocationStatus(copy_.block_key, copy_.dst_location_id));
+    ASSERT_EQ(8u, indexer_->GetStorageUsageByType(kType));
+
+    ASSERT_TRUE(Resolve());
+    ExpectRetired();
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOENT}), primary_->replies);
+}
+
+TEST_F(CachedReplicaRetirementTest, MissingHotTombstoneDoesNotConfirmRetirement) {
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
+              indexer_->backend_manager_->cache_backend_->DeleteLocationsForMaintenance(
+                  &context_, {copy_.block_key}, {{copy_.dst_location_id}}));
+    ASSERT_EQ(nullptr, GetLocation(copy_.block_key, copy_.dst_location_id));
+
+    EXPECT_FALSE(Resolve());
+    EXPECT_TRUE(primary_->replies.empty());
+    EXPECT_EQ(8u, indexer_->GetStorageUsageByType(kType));
+}
+
+TEST_F(CachedReplicaRetirementTest, RetiresOnlyTargetFieldWhenHotSourceDisappears) {
+    const auto tombstone = GetLocation(copy_.block_key, copy_.dst_location_id);
+    ASSERT_NE(nullptr, tombstone);
+    primary_->lose_next_reply = true;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_TIMEOUT}),
+              primary_->DeleteLocations(&context_, {copy_.block_key}, {{copy_.dst_location_id}}));
+    // The last hot row need not be the last persistent row.
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}),
+              indexer_->backend_manager_->cache_backend_->DeleteLocationsForMaintenance(
+                  &context_, {copy_.block_key}, {{copy_.src_location_id}}));
+
+    MetaSearcher searcher(indexer_);
+    ASSERT_TRUE(manager_->RetireReplicaTombstone(searcher, indexer_, &context_, copy_, tombstone, evidence_));
+    CacheLocationMapVector authority;
+    ASSERT_EQ(EC_OK, indexer_->GetLocationsFromPrimary(&context_, {copy_.block_key}, authority).ec);
+    ASSERT_EQ(1u, authority.size());
+    EXPECT_EQ(1u, authority[0].count(copy_.src_location_id));
+    EXPECT_EQ(nullptr, GetLocation(copy_.block_key, copy_.dst_location_id));
+    EXPECT_EQ(4u, indexer_->GetStorageUsageByType(kType));
+}
+
+TEST_F(CachedReplicaRetirementTest, ConfirmsAbsenceWithoutGuessingDebitAfterUnmirroredLostReply) {
+    indexer_->backend_manager_->cache_backend_.reset();
+    primary_->lose_next_reply = true;
+
+    ASSERT_TRUE(Resolve());
+    ExpectRetired(8);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_TIMEOUT}), primary_->replies);
+}
+
+// An error outside the former allowlist can follow a committed swap.
 TEST_F(MigrationManagerTest, TestReplicaAdoptAmbiguousWriteRetiresOnlyAfterDurableProof) {
     ASSERT_TRUE(CreateMetaIndexer(kInstance));
-    auto faulty = ReplaceWithFailNextUpsertBackend();
+    auto faulty = ReplaceWithFaultyUpsertBackend();
     ASSERT_NE(nullptr, faulty);
     ASSERT_TRUE(CreateDummyStorage("pace_01", GetPrivateTestRuntimeDataPath() + "replication_noop/"));
 
@@ -2292,7 +2453,7 @@ TEST_F(MigrationManagerTest, TestReplicaAdoptAmbiguousWriteRetiresOnlyAfterDurab
     const uint64_t usage_inflight = indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY);
     ASSERT_EQ(usage_before + 4, usage_inflight);
 
-    faulty->ArmFailNextUpsert();
+    faulty->FailNextUpsertAfterCommit(EC_CORRUPTION);
     mgr.OnTaskSuccess(kInstance, block_key);
 
     // 交换已落地并被权威读回证明：源持新地址，tombstone 已退休，用量回到搬迁前。
@@ -2308,7 +2469,7 @@ TEST_F(MigrationManagerTest, TestReplicaAdoptAmbiguousWriteRetiresOnlyAfterDurab
 // 取消也不得把围栏当成在途拷贝：MarkCancelling 返回 busy，条目留在表内。
 TEST_F(MigrationManagerTest, TestUnresolvedReplicaSwapRetainsFenceAndMark) {
     ASSERT_TRUE(CreateMetaIndexer(kInstance));
-    auto faulty = ReplaceWithFailNextUpsertBackend();
+    auto faulty = ReplaceWithFaultyUpsertBackend();
     ASSERT_NE(nullptr, faulty);
     ASSERT_TRUE(CreateDummyStorage("pace_01", GetPrivateTestRuntimeDataPath() + "replication_unresolved/"));
 
@@ -2320,9 +2481,9 @@ TEST_F(MigrationManagerTest, TestUnresolvedReplicaSwapRetainsFenceAndMark) {
     const auto indexer = meta_manager_->GetMetaIndexer(kInstance);
     const uint64_t usage_before = indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY);
 
+    std::atomic<size_t> release_calls{0};
     MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
     mgr.DebugEnableCopySubmissionsForTest();
-    size_t release_calls = 0;
     mgr.SetReplicaMarkReleaseCallback(
         [&release_calls](const std::string &, int64_t, const std::string &, uint64_t) { ++release_calls; });
 
@@ -2348,15 +2509,15 @@ TEST_F(MigrationManagerTest, TestUnresolvedReplicaSwapRetainsFenceAndMark) {
     EXPECT_FALSE(mgr.HasActiveCopySourceLocation(kInstance, block_key, ""));
     EXPECT_FALSE(mgr.HasActiveCopySourceLocation(kInstance, block_key + 1, src_loc));
 
-    faulty->ArmDropAllUpserts();
+    faulty->ArmDropAllUpserts(EC_NOSPC);
     mgr.OnTaskSuccess(kInstance, block_key);
 
-    // 未解决：源仍持旧地址，目标仍是 WRITING，围栏与标记都保留。
+    // A pre-write capacity rejection can carry a payload but cannot authorize cleanup by error code alone.
     EXPECT_EQ(2u, LocationCount(block_key));
     EXPECT_EQ(src_location->SpecUriString(1), GetLocation(block_key, src_loc)->SpecUriString(1));
     EXPECT_EQ(CLS_WRITING, GetLocationStatus(block_key, dst_loc));
     EXPECT_EQ(usage_inflight, indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY));
-    EXPECT_EQ(0u, release_calls);
+    EXPECT_EQ(0u, release_calls.load());
     ASSERT_TRUE(mgr.HasMigrationTask(kInstance, block_key));
     // 活跃围栏仍保护源与目标，取消不得把围栏标成可物理清理的 cancelling。
     EXPECT_TRUE(mgr.HasActiveCopySourceLocation(kInstance, block_key, src_loc));
@@ -2369,21 +2530,21 @@ TEST_F(MigrationManagerTest, TestUnresolvedReplicaSwapRetainsFenceAndMark) {
     // 恢复写入后由后台收敛推进：交换落地、tombstone 退休、标记释放、围栏移除。
     faulty->DisarmDropAllUpserts();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (mgr.HasMigrationTask(kInstance, block_key) && std::chrono::steady_clock::now() < deadline) {
+    while (release_calls.load() == 0 && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     EXPECT_FALSE(mgr.HasMigrationTask(kInstance, block_key));
     EXPECT_FALSE(mgr.HasActiveCopySourceLocation(kInstance, block_key, src_loc));
     EXPECT_EQ(1u, LocationCount(block_key));
     EXPECT_EQ(usage_before, indexer->GetStorageUsageByType(DataStorageType::DATA_STORAGE_TYPE_DUMMY));
-    EXPECT_EQ(1u, release_calls);
+    EXPECT_EQ(1u, release_calls.load());
 }
 
 // 放弃未解决的交换：instance 即将整体消失，收敛已无意义。放弃必须在 BatchCancel 之前，
 // 否则围栏会被标成 cancelling 并由取消收尾物理删除 tombstone。
 TEST_F(MigrationManagerTest, TestAbandonUnresolvedReplicaSwapsClearsFenceWithoutDelete) {
     ASSERT_TRUE(CreateMetaIndexer(kInstance));
-    auto faulty = ReplaceWithFailNextUpsertBackend();
+    auto faulty = ReplaceWithFaultyUpsertBackend();
     ASSERT_NE(nullptr, faulty);
     ASSERT_TRUE(CreateDummyStorage("pace_01", GetPrivateTestRuntimeDataPath() + "replication_abandon/"));
 

@@ -84,7 +84,8 @@ public:
                                                          const KeyVector &keys,
                                                          const LocationIdsPerKey &location_ids,
                                                          int32_t &out_reclaimed_count,
-                                                         bool local_primary) noexcept;
+                                                         bool local_primary,
+                                                         bool allow_whole_key_delete = true) noexcept;
     ErrorCode
     TrimPersistentOrphans(RequestContext *request_context, const KeyVector &keys, KeyVector &out_trimmed_keys) noexcept;
 

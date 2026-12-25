@@ -3421,7 +3421,6 @@ ErrorCode MetaSearcher::BatchAdoptReplicaSpecs(RequestContext *request_context,
             out_results[key_index].rewritten_spec_count = forced_adopted.size();
             out_results[key_index].adopted_specs = std::move(forced_adopted);
             out_results[key_index].modifier_applied = true;
-            out_results[key_index].tombstone_type = target.type();
             out_results[key_index].tombstone_bytes = GetLocationSpecsSize(target);
             return {MA_OK, {ErrorCode::EC_OK, ErrorCode::EC_OK}};
         }
@@ -3505,7 +3504,6 @@ ErrorCode MetaSearcher::BatchAdoptReplicaSpecs(RequestContext *request_context,
         }
         if (all_done) {
             out_results[key_index].already_adopted = true;
-            out_results[key_index].tombstone_type = target.type();
             out_results[key_index].tombstone_bytes = GetLocationSpecsSize(target);
             std::vector<LocationSpec> done_evidence;
             done_evidence.reserve(moved_count);
@@ -3519,7 +3517,6 @@ ErrorCode MetaSearcher::BatchAdoptReplicaSpecs(RequestContext *request_context,
             return fail(ErrorCode::EC_MISMATCH);
         }
 
-        out_results[key_index].tombstone_type = target.type();
         out_results[key_index].tombstone_bytes = GetLocationSpecsSize(target);
 
         // 源：按源自身的分片顺序重建，只把被搬名字换成目标的新 spec（携带新 URI 与 checksum）。
@@ -3608,7 +3605,7 @@ ErrorCode MetaSearcher::BatchAdoptReplicaSpecs(RequestContext *request_context,
             out_results[i].already_adopted = false;
         }
     }
-    // 本函数不做任何 Add/Sub：交换用量中性，扣减由退休 tombstone 的 CAD 完成一次。
+    // The swap is usage-neutral; only metadata retirement deducts the tombstone's bytes.
     if (result.ec != ErrorCode::EC_OK) {
         KVCM_LOG_WARN("meta_indexer_->ReadModifyWriteTargetLocations failed, ec: %d", result.ec);
     }
@@ -4948,17 +4945,17 @@ ErrorCode MetaSearcher::BatchCADLocationStatus(RequestContext *request_context,
     return result.ec;
 }
 
-ErrorCode
-MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
-                                   const KeyVector &keys,
-                                   const LocationIdsPerKey &location_ids_per_key,
-                                   std::vector<std::vector<ErrorCode>> &out_per_location_ec,
-                                   const std::vector<std::vector<std::string>> &expected_location_values,
-                                   bool adjust_storage_usage,
-                                   bool adjust_reclaimed_key_count,
-                                   bool maintenance_no_touch,
-                                   bool force_delete_on_noent,
-                                   const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations) {
+ErrorCode MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
+                                             const KeyVector &keys,
+                                             const LocationIdsPerKey &location_ids_per_key,
+                                             std::vector<std::vector<ErrorCode>> &out_per_location_ec,
+                                             const std::vector<std::vector<std::string>> &expected_location_values,
+                                             bool adjust_storage_usage,
+                                             bool adjust_reclaimed_key_count,
+                                             bool maintenance_no_touch,
+                                             bool force_delete_on_noent,
+                                             const std::vector<std::vector<CacheLocationConstPtr>> *expected_locations,
+                                             bool allow_whole_key_delete) {
     const bool check_expected_values = !expected_location_values.empty();
     const bool check_expected_locations = expected_locations != nullptr && !expected_locations->empty();
     if (check_expected_values && check_expected_locations) {
@@ -5040,7 +5037,8 @@ MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
                                                   adjust_reclaimed_key_count,
                                                   maintenance_no_touch,
                                                   force_delete_on_noent,
-                                                  check_expected_locations ? &unique_locations : nullptr);
+                                                  check_expected_locations ? &unique_locations : nullptr,
+                                                  allow_whole_key_delete);
         RestoreLocationDeleteResults(batch, location_ids_per_key, results, out_per_location_ec);
         return ec;
     }
@@ -5108,8 +5106,12 @@ MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
     MetaIndexer::LocationResult result =
         maintenance_no_touch
-            ? meta_indexer_->ReadModifyWriteLocationsForMaintenance(
-                  request_context, keys, location_ids_per_key, modifier, adjust_reclaimed_key_count)
+            ? meta_indexer_->ReadModifyWriteLocationsForMaintenance(request_context,
+                                                                    keys,
+                                                                    location_ids_per_key,
+                                                                    modifier,
+                                                                    adjust_reclaimed_key_count,
+                                                                    allow_whole_key_delete)
             : meta_indexer_->ReadModifyWriteLocation(
                   request_context, keys, location_ids_per_key, modifier, adjust_reclaimed_key_count, false);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);

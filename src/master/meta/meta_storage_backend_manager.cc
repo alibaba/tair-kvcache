@@ -961,7 +961,8 @@ std::vector<ErrorCode> MetaStorageBackendManager::DeleteLocationsForMaintenance(
                                                                                 const KeyVector &keys,
                                                                                 const LocationIdsPerKey &location_ids,
                                                                                 int32_t &out_reclaimed_count,
-                                                                                bool local_primary) noexcept {
+                                                                                bool local_primary,
+                                                                                bool allow_whole_key_delete) noexcept {
     out_reclaimed_count = 0;
     if (keys.empty()) {
         return {};
@@ -1024,11 +1025,14 @@ std::vector<ErrorCode> MetaStorageBackendManager::DeleteLocationsForMaintenance(
             results[i] = EC_NOENT;
             continue;
         }
-        const bool only_targets = std::all_of(
-            existing_location_ids[i].begin(), existing_location_ids[i].end(), [&](const LocationId &existing_id) {
-                return std::find(location_ids[i].begin(), location_ids[i].end(), existing_id) != location_ids[i].end();
-            });
-        if (only_targets) {
+        const bool delete_whole_key =
+            allow_whole_key_delete &&
+            std::all_of(
+                existing_location_ids[i].begin(), existing_location_ids[i].end(), [&](const LocationId &existing_id) {
+                    return std::find(location_ids[i].begin(), location_ids[i].end(), existing_id) !=
+                           location_ids[i].end();
+                });
+        if (delete_whole_key) {
             whole_key_indexes.push_back(i);
         } else {
             target_only_indexes.push_back(i);

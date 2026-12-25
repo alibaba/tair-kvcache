@@ -123,7 +123,8 @@ public:
                                                           const KeyVector &keys,
                                                           const LocationIdsPerKey &location_ids,
                                                           const LocationModifierFunc &modifier,
-                                                          bool adjust_reclaimed_key_count) noexcept;
+                                                          bool adjust_reclaimed_key_count,
+                                                          bool allow_whole_key_delete = true) noexcept;
     // Targeted upsert RMW that also distinguishes a brand-new key from an
     // existing key missing the requested location. This lets ReportEvent
     // create or merge locations in one shard-lock/read/write pass while
@@ -259,7 +260,8 @@ private:
                                                bool adjust_reclaimed_key_count,
                                                bool track_created_key_count,
                                                bool fill_missing_cache,
-                                               bool maintenance_no_touch) noexcept;
+                                               bool maintenance_no_touch,
+                                               bool allow_whole_key_delete = true) noexcept;
 
 private:
     int32_t GetMutexShardIndex(KeyType key) const noexcept;
@@ -324,7 +326,8 @@ private:
                                                  RmwStats &stats,
                                                  Result &result,
                                                  bool maintenance_no_touch,
-                                                 bool maintenance_write_local_primary) noexcept;
+                                                 bool maintenance_write_local_primary,
+                                                 bool allow_whole_key_delete = true) noexcept;
     void
     EmitRmwMetrics(MetricsCollector *metrics_collector, const RmwStats &stats, size_t total_key_count) const noexcept;
 

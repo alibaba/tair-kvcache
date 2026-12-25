@@ -1718,68 +1718,51 @@ bool MigrationManager::RetireReplicaTombstone(MetaSearcher &meta_searcher,
                                               const std::shared_ptr<MetaIndexer> &indexer,
                                               RequestContext *request_context,
                                               const CopyTaskContext &ctx,
-                                              const MetaSearcher::AdoptReplicaResult &adopt) {
-    // tombstone 只持有被放弃的旧地址，没有任何其他行引用它们，因此这里只做元数据删除。
-    // 走 executor 的物理删除流水线是错的：它会 Free 这些地址，而 provider 可能已把它们
-    // 复用给别的 block；且 executor 对已 DELETING 的行直接跳过，请求会变成静默 no-op。
+                                              const CacheLocationConstPtr &tombstone,
+                                              const MetaSearcher::AdoptReplicaResult &evidence) {
+    const KeyVector keys{ctx.block_key};
+    const LocationIdsPerKey ids{{ctx.dst_location_id}};
+    const std::vector<std::vector<CacheLocationConstPtr>> expected_locations{{tombstone}};
     constexpr int kMaxAttempts = 3;
     ErrorCode last_ec = EC_UNKNOWN;
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
-        std::vector<std::vector<ErrorCode>> cad_results;
-        const auto batch_ec =
-            meta_searcher.BatchCADLocationStatus(request_context,
-                                                 {ctx.block_key},
-                                                 {{MetaSearcher::LocationCADTask{ctx.dst_location_id, CLS_DELETING}}},
-                                                 cad_results);
-        const ErrorCode slot = (cad_results.size() == 1 && cad_results[0].size() == 1) ? cad_results[0][0] : batch_ec;
-        last_ec = slot;
-        // EC_NOENT：行已不在，字节已在先前那次 CAD 扣减过，不可再扣。
-        if (slot == EC_OK || slot == EC_NOENT) {
+        std::vector<std::vector<ErrorCode>> results;
+        // A retry can remove the hot row even if the persistent delete committed without a reply.
+        const auto ec = meta_searcher.BatchDeleteLocations(request_context,
+                                                           keys,
+                                                           ids,
+                                                           results,
+                                                           {},
+                                                           /*adjust_storage_usage=*/true,
+                                                           /*adjust_reclaimed_key_count=*/false,
+                                                           /*maintenance_no_touch=*/true,
+                                                           /*force_delete_on_noent=*/false,
+                                                           &expected_locations,
+                                                           /*allow_whole_key_delete=*/false);
+        const auto slot = (results.size() == 1 && results[0].size() == 1) ? results[0][0] : EC_MISMATCH;
+        if (ec == EC_OK && slot == EC_OK) {
             return true;
         }
-        if (slot != EC_TIMEOUT && slot != EC_ERROR && slot != EC_IO_ERROR) {
-            break; // 明确未删除（如状态被他人改掉），不可补偿扣减
+        if (slot == EC_NOENT) {
+            bool primary_has_tombstone = false;
+            CacheLocationConstPtr hot_tombstone;
+            if (ReplicaSwapProven(indexer, request_context, ctx, evidence, primary_has_tombstone) &&
+                !primary_has_tombstone &&
+                HotReplicaSwapConverged(indexer, request_context, ctx, evidence, &hot_tombstone) && !hot_tombstone) {
+                return true;
+            }
         }
-        // 结果不确定：HDEL 可能已生效但回包丢失，此时 CAD 跳过了扣减。按权威（持久）视图
-        // 读回两行判别——热视图在写失败时可能落后于持久视图，据它判别会误补偿。
-        // 任务活跃期间 GC 与 reclaim 都不会碰目标行；operator 的整 key 删除会连源一起删，
-        // 故「源仍在且已采纳」排除了整 key 删除。残留的窄竞态（trim 分批只删掉目标、
-        // 或 reclaim 并发删掉源）无法在此完全判别，见下方审计与文档说明。
-        CacheLocationMapVector maps;
-        const auto read = indexer->GetLocationsFromPrimary(request_context, {ctx.block_key}, maps);
-        if (read.ec != EC_OK || maps.empty()) {
-            continue; // 读不回来，重试 CAD
+        last_ec = slot == EC_OK ? ec : slot;
+        if (last_ec != EC_TIMEOUT && last_ec != EC_ERROR && last_ec != EC_IO_ERROR) {
+            break;
         }
-        const auto &map = maps[0];
-        if (map.count(ctx.dst_location_id) > 0) {
-            continue; // 行还在，重试 CAD，由它扣减一次
-        }
-        const auto src_it = map.find(ctx.src_location_id);
-        const bool source_adopted = src_it != map.end() && src_it->second && src_it->second->status() == CLS_SERVING &&
-                                    src_it->second->create_time() == ctx.src_create_time;
-        if (source_adopted && adopt.tombstone_type != DataStorageType::DATA_STORAGE_TYPE_UNKNOWN) {
-            indexer->SubStorageUsageByType(adopt.tombstone_type, adopt.tombstone_bytes);
-            return true;
-        }
-        // 源不在或状态不符：无法确认是谁删掉了目标行，不补偿，留待核对。
-        LogReplicationAudit(
-            "replica_target_retire_pending", ctx.instance_id, ctx.block_key, "", [&](ReplicationAuditWriter &writer) {
-                AuditString(writer, "src_location_id", ctx.src_location_id);
-                AuditString(writer, "tombstone_location_id", ctx.dst_location_id);
-                writer.Key("tombstone_bytes");
-                writer.Uint64(adopt.tombstone_bytes);
-                AuditString(writer, "reason", "retire_ambiguous_source_absent");
-            });
-        return true;
     }
-    // 退休未落地：tombstone 滞留为 DELETING 行。它引用的旧地址无人共享，故不会伤及活数据；
-    // 代价是一行元数据与 B_mv 的用量滞留。记审计与告警，供现场核对与后续清理。
     LogReplicationAudit(
         "replica_target_retire_pending", ctx.instance_id, ctx.block_key, "", [&](ReplicationAuditWriter &writer) {
             AuditString(writer, "src_location_id", ctx.src_location_id);
             AuditString(writer, "tombstone_location_id", ctx.dst_location_id);
             writer.Key("tombstone_bytes");
-            writer.Uint64(adopt.tombstone_bytes);
+            writer.Uint64(evidence.tombstone_bytes);
             writer.Key("error_code");
             writer.Int(static_cast<int>(last_ec));
         });
@@ -1788,7 +1771,7 @@ bool MigrationManager::RetireReplicaTombstone(MetaSearcher &meta_searcher,
                   static_cast<long long>(ctx.block_key),
                   ctx.dst_location_id.c_str(),
                   static_cast<int>(last_ec),
-                  static_cast<unsigned long long>(adopt.tombstone_bytes));
+                  static_cast<unsigned long long>(evidence.tombstone_bytes));
     return false;
 }
 
@@ -1880,12 +1863,13 @@ bool MigrationManager::ReplicaSwapProven(const std::shared_ptr<MetaIndexer> &ind
 bool MigrationManager::HotReplicaSwapConverged(const std::shared_ptr<MetaIndexer> &indexer,
                                                RequestContext *request_context,
                                                const CopyTaskContext &ctx,
-                                               const MetaSearcher::AdoptReplicaResult &evidence) {
+                                               const MetaSearcher::AdoptReplicaResult &evidence,
+                                               CacheLocationConstPtr *out_tombstone) {
     if (evidence.adopted_specs.empty() || evidence.adopted_specs.size() != ctx.moved_specs.size()) {
         return false;
     }
     CacheLocationMapVector maps;
-    const auto read = indexer->GetLocations(request_context, {ctx.block_key}, maps);
+    const auto read = indexer->GetLocationMapsForMaintenance(request_context, {ctx.block_key}, maps);
     if (read.ec != EC_OK || maps.empty()) {
         return false;
     }
@@ -1899,9 +1883,14 @@ bool MigrationManager::HotReplicaSwapConverged(const std::shared_ptr<MetaIndexer
         return false;
     }
     const auto dst_it = map.find(ctx.dst_location_id);
-    // 目标已退休（不在）或为 DELETING 都算收敛。仍为 WRITING 则具备 orphan 资格，
-    // 此时移除活跃围栏会让 reclaim 物理释放持久源正在引用的地址。
-    return dst_it == map.end() || !dst_it->second || dst_it->second->status() == CLS_DELETING;
+    const auto tombstone = dst_it == map.end() ? nullptr : dst_it->second;
+    if (tombstone && !TombstoneHoldsAbandonedSpecs(*tombstone, ctx.moved_specs)) {
+        return false;
+    }
+    if (out_tombstone != nullptr) {
+        *out_tombstone = tombstone;
+    }
+    return true;
 }
 
 bool MigrationManager::ResolveReplicaSwap(MetaSearcher &meta_searcher,
@@ -1916,12 +1905,14 @@ bool MigrationManager::ResolveReplicaSwap(MetaSearcher &meta_searcher,
     for (int attempt = 0; attempt <= kMaxConvergeAttempts; ++attempt) {
         bool tombstone_present = false;
         const bool proven = ReplicaSwapProven(indexer, request_context, ctx, evidence, tombstone_present);
-        const bool hot_converged = HotReplicaSwapConverged(indexer, request_context, ctx, evidence);
+        CacheLocationConstPtr hot_tombstone;
+        const bool hot_converged = HotReplicaSwapConverged(indexer, request_context, ctx, evidence, &hot_tombstone);
         if (proven && hot_converged) {
-            if (!tombstone_present) {
-                return true; // 已退休，无需再删
+            if (hot_tombstone) {
+                return RetireReplicaTombstone(meta_searcher, indexer, request_context, ctx, hot_tombstone, evidence);
             }
-            return RetireReplicaTombstone(meta_searcher, indexer, request_context, ctx, evidence);
+            // An absent hot row cannot authorize deletion of a row that remains in the primary.
+            return !tombstone_present;
         }
         if (attempt == kMaxConvergeAttempts) {
             break;
@@ -2118,14 +2109,8 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
             if (results.size() == 1) {
                 const auto adopt = results[0];
                 replica_evidence = adopt;
-                // 写被受理（EC_OK），或写过而结果不确定：两种情形都不授权物理清理目标。
-                // 默认路由下主写异步返回 EC_OK 即入队、热镜像立即生效、flush 可能稍后失败，
-                // 因此分歧方向是「热超前、持久落后」。仅凭持久视图判「未落地」就清理，会
-                // 释放热源已放弃、而持久源仍引用的旧地址。不确定的情形一律走收敛写入。
-                const bool write_uncertain =
-                    adopt.modifier_applied &&
-                    (adopt.ec == EC_TIMEOUT || adopt.ec == EC_ERROR || adopt.ec == EC_IO_ERROR);
-                if (adopt.ec == EC_OK || write_uncertain) {
+                // Once the modifier builds a payload, an error code alone cannot authorize physical cleanup.
+                if (adopt.ec == EC_OK || adopt.modifier_applied) {
                     replica_adopted = true;
                     // 退休前必须取得权威读回证明，且热视图已收敛。两者缺一即保留 tombstone、
                     // 保留活跃围栏与粘性去重标记，交由后台收敛工作继续推进。
@@ -2182,8 +2167,7 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
             promoted = ec == EC_OK && results.size() == 1 && results[0].size() == 1 && results[0][0] == EC_OK;
         }
     }
-    // 交换或提升已落地，即元数据已生效；后续 Sync 只影响持久备份的确认。
-    const bool effective = promoted || replica_adopted;
+    const bool continue_completion = promoted || replica_adopted;
     if (replica_adopted && replica_resolved) {
         // 源已换入新地址、不再引用排空节点，且权威视图已证明、tombstone 已退休：释放去重键，
         // 让同一窗口内第二批排空能产生任务。门控在「完全解决」上而非仅「写被受理」：Sync 成功
@@ -2191,7 +2175,7 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
         NotifyReplicaMarkRelease(ctx);
     }
     // 副本路径已在退休前 Sync 过，这里只补普通迁移路径的发布确认。
-    if (!replica_adopted && (effective || publication_unconfirmed) && !indexer->Sync({ctx.block_key})) {
+    if (!replica_adopted && (continue_completion || publication_unconfirmed) && !indexer->Sync({ctx.block_key})) {
         publication_unconfirmed = true;
     }
     if (publication_unconfirmed && !replica_adopted) {
@@ -2203,8 +2187,7 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
                                       /*notify_replica_failure=*/false);
     }
     if (publication_unconfirmed) {
-        // 交换已落地（tombstone 可能尚未退休）：这不是失败。只记发布未确认，
-        // 仍走成功尾部结算指标与事件，避免把已生效的复制记成 copy_failed。
+        // Record the successful data copy separately from its unconfirmed publication.
         LogReplicationAudit(
             "replica_publication_unconfirmed", ctx.instance_id, ctx.block_key, "", [&](ReplicationAuditWriter &writer) {
                 AuditString(writer, "src_location_id", ctx.src_location_id);
@@ -2214,9 +2197,7 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
             });
     }
 
-    if (!effective) {
-        // 未生效：清理目标半成品。目标行此时引用的要么是尚未被采纳的新 GA（回滚应释放），
-        // 要么是已被放弃的旧 GA，两种情形物理删除都正确；源端保持不动。
+    if (!continue_completion) {
         KVCM_LOG_WARN("migration promote dst location failed, block_key %ld dst_loc %s, treat as failed",
                       ctx.block_key,
                       ctx.dst_location_id.c_str());

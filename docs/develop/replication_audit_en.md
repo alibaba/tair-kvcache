@@ -38,11 +38,11 @@ an address can be reused, so do not correlate on address alone.
 | `replica_submit_rejected` | Other replica submission errors; join with the candidate by instance and block. |
 | `copy_mapping` | Allocated source-to-destination address pairs (`address_pairs`) and both location IDs. `spec_index` is a position within the copied set, not a source location spec index; `spec` carries the name. This does **not** establish copy acceptance or completion. |
 | `copy_submitted` | Copy accepted by the executor; destination is not yet proven usable. |
-| `copy_completed` | Copy succeeded and the terminal metadata write was admitted. For an ordinary migration the destination became SERVING; for a replica task the new addresses were adopted into the source and the destination tombstone was retired, not promoted. The record may be emitted with publication unconfirmed — join `replica_publication_unconfirmed` on the same block. |
-| `replica_specs_adopted` | The moved specs' new addresses were swapped into the source in one targeted read-modify-write. Carries `adopted_specs` (name and new address), `abandoned_specs` (name and old address), `rewritten_spec_count`, `source_spec_count`, `already_adopted`, `tombstone_bytes` and `retired`. |
-| `replica_target_retire_pending` | Retirement did not complete. Carries `src_location_id`, `tombstone_location_id`, `tombstone_bytes`, and exactly one of `reason` or `error_code`. Three distinguishable values: `reason=replica_swap_unresolved` (the swap is not yet proven in the authoritative view, or the hot view has not converged; also carries `hot_converged`); `error_code` (the retirement CAD exhausted its retries, row still present); `reason=retire_ambiguous_source_absent` (an ambiguous CAD left the row gone but the source could not be confirmed, so only the byte charge is unsettled). The residue is a CLS_DELETING row naming abandoned addresses, never a live allocation. |
+| `copy_completed` | Data copy succeeded. An ordinary migration also confirmed promotion. For a replica, join `replica_publication_unconfirmed` on the same block before treating this record as proof of adoption and retirement. |
+| `replica_specs_adopted` | Carries the swap evidence: `adopted_specs` (name and new address), `abandoned_specs` (name and old address), `rewritten_spec_count`, `source_spec_count`, `already_adopted`, `tombstone_bytes` and `retired`. The modifier can produce evidence before the write is confirmed. |
+| `replica_target_retire_pending` | Retirement is unconfirmed. Carries `src_location_id`, `tombstone_location_id`, `tombstone_bytes`, and either the conditional delete's `error_code` or `reason=replica_swap_unresolved` with `hot_converged`. An error does not prove that the row is still present. |
 | `replica_swap_abandoned` | An unresolved swap fence was dropped because the whole instance is being removed. Carries `src_location_id`, `tombstone_location_id` and `tombstone_bytes`. No metadata is touched and no dedup mark is released: the instance and its indexer are about to disappear. |
-| `replica_publication_unconfirmed` | Adoption landed, but publication or retirement is unconfirmed. The tombstone may or may not be retired; the `tombstone_retired` field reports which. Counted as a success, not a failure. |
+| `replica_publication_unconfirmed` | Adoption or retirement is unconfirmed. `tombstone_retired` reports whether retirement was confirmed. The data copy still counts as a success. |
 | `copy_failed` / `copy_rejected` | Terminal failure or pre-acceptance rejection, with reason and location IDs. A failure reason may describe an uncertain outcome; it is not proof that physical data is absent. |
 | `lookup_result` | Diagnostic result from `GetCacheLocationsByBackend`, before asynchronous pruning: final selected locations, original candidates and exact URIs for which MightExist returned false. |
 
@@ -140,9 +140,19 @@ both rows, so separate reads can observe a torn pair.
 reads the persistent backend. Under `memory_primary` it reads the cache, because in that mode
 the cache is the authority and the persistent backup is documented lossy best-effort.
 
-The tombstone is retired metadata-only by a status-fenced compare-and-delete, which
-subtracts its bytes once. Its addresses are never submitted for physical deletion by this
-path: they are abandoned, and the node may have reused them for another block.
+Retirement compares the complete hot tombstone against its snapshot under the metadata
+shard lock. It deletes only the target field. A tombstone that is the last hot row need
+not be the last persistent row, so retirement must not delete the key.
+
+If the persistent delete commits but loses its reply, the hot row remains. A retry can
+remove it even when the persistent backend reports `EC_NOENT`. Only an accepted
+per-location deletion subtracts bytes. If the row is absent in both views, there is
+nothing to delete. If a delete finds the row missing, retirement verifies both views
+again before releasing the mark. Absence alone does not justify a compensating deduction.
+If only the hot view lacks the row, retirement remains unconfirmed.
+
+This path never submits the abandoned addresses for physical deletion. The storage
+backend may have reused them for another block.
 
 ## Convergence and the active fence
 
@@ -164,9 +174,9 @@ collector from treating the destination as an orphan WRITING row and physically 
 addresses the durable adopted source names. Removing the entry while the hot destination is
 still WRITING would do exactly that. A background pass on the system worker class re-runs
 proof and forced write, with a 200 ms interval for the first five attempts and 5 s thereafter.
-Resolution is single-flight per `(instance, block)`: two concurrent passes retiring the same
-tombstone would subtract its bytes twice. The entry is dropped once the swap is fully resolved
-or the hot view has converged; the dedup mark is released only on full resolution. Cancellation
+Resolution runs at most once at a time per `(instance, block)`. The entry is dropped once
+the swap is fully resolved or the hot view has converged. The dedup mark is released only
+on full resolution. Cancellation
 refuses a fenced entry (`kBusyCompleting`) rather than marking it for physical cleanup, and a
 repeated completion callback is refused for the same reason.
 
@@ -179,25 +189,20 @@ for them, so waiting for their convergence would time the removal out. Abandonme
 before the detached trim, because trim goes through the same fenced admission and would
 otherwise skip those rows and leak them.
 
-An ambiguous adoption result is never treated as "not applied". The primitive keeps
-`modifier_applied` and the adopted/abandoned spec evidence even when the write reports
-`EC_ERROR`, `EC_TIMEOUT` or `EC_IO_ERROR`, because a lost reply can mean the swap committed.
-Both an accepted write and an ambiguous one take the convergence path; neither authorizes
-physical cleanup of the destination. Cleanup is reached only when the modifier was never
-accepted, which means nothing was written.
+`modifier_applied` records that the modifier built a swap payload. It does not prove that
+storage admitted the write. A non-OK result after that point always takes the same
+convergence path, regardless of the error code. Some failures precede the write; others
+can occur after one view accepted it. The error code alone cannot authorize physical
+cleanup or release of the dedup mark. If a write was rejected before dispatch, convergence
+retries the swap instead of rolling back the copy.
 
-Target cleanup reads the hot view, not the authoritative one. It is reached only when the
-modifier was never accepted, so hot and persistent agree and a hot read cannot free a live
-allocation. An authoritative read there would instead make cleanup a silent no-op under the
-default async configuration, where the persistent view may not yet show a row this process
-just created, leaking the allocation.
+When adoption is rejected before the modifier builds a payload, target cleanup reads the
+hot view. An authoritative read could miss a just-created target while the async write is
+still queued, leaving its allocation behind.
 
-A crash between the two writes leaves a DELETING tombstone naming only abandoned
-addresses. No automatic path selects a DELETING row, so nothing frees a live allocation;
-the residue is one metadata row and its byte charge, reported by
-`replica_target_retire_pending`. Retirement is retried within the completion call, and an
-ambiguous delete result is discriminated by re-reading both rows: if the tombstone is gone
-while the adopted source survives, the byte charge is compensated exactly once.
+A crash after adoption persists and before retirement leaves a DELETING tombstone naming
+only abandoned addresses. Retirement retries transient errors within the completion call.
+It uses the same expected row on every attempt; a changed row is not a retry target.
 
 The abandoned old addresses are not deleted; the draining node's exit reclaims them.
 Storage usage therefore under-reports by the moved bytes until the node exits, and a
@@ -248,14 +253,12 @@ worker, deduplicates targets already in flight by `(instance, block, location)`,
 whole request above 65536 in-flight locations. Shedding is safe: later reads and writes
 recollect the same targets, and the garbage collector rescans every round.
 
-Residuals: a stranded DELETING tombstone is one metadata row plus its byte charge, with no
-automatic sweep yet. A fence dropped on hot convergence without a durable proof leaves that
-tombstone and a sticky dedup mark behind; a later `RemoveCache` or trim on that key can then
-submit the tombstone's abandoned addresses for physical deletion, which the retiring CAD never
-does. The compensating deduction after an ambiguous retirement is gated on an authoritative read
-showing the tombstone gone while the adopted source survives; a partial operator trim batch that
-removes only the tombstone, or a concurrent reclaim that removes the source, can still mis-settle
-that charge. All are surfaced by `replica_target_retire_pending` rather than silently absorbed.
+Residuals: a stranded DELETING tombstone can retain its byte charge. There is no general
+sweep. Hot convergence without confirmed publication or retirement can drop the fence while
+keeping the dedup mark. A later `RemoveCache` or trim can then submit the abandoned addresses
+for physical deletion. Retirement itself never does so. If an unacknowledged deletion
+leaves no matching hot row to remove, the charge can remain unsettled. The completion path
+reports unconfirmed retirement as `replica_target_retire_pending`.
 
 ## Admission retries and window
 

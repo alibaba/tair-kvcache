@@ -561,31 +561,29 @@ private:
     // 避免回调反向拿锁造成死锁。携带原始准入代次。触发情形见 SetReplicaMarkReleaseCallback。
     void NotifyReplicaMarkRelease(const CopyTaskContext &ctx);
 
-    // 仅删元数据地退休 replica tombstone（CLS_DELETING，持有被放弃的旧地址）。
-    // 绝不物理删除：那些地址可能已被 provider 复用给别的 block。CAD 结果不确定时读回
-    // 两行判别，行已删而源仍持有采纳地址则补偿扣减一次用量。返回是否已退休。
+    // Retire metadata only: the storage backend may have reused the abandoned addresses.
     bool RetireReplicaTombstone(MetaSearcher &meta_searcher,
                                 const std::shared_ptr<MetaIndexer> &indexer,
                                 RequestContext *request_context,
                                 const CopyTaskContext &ctx,
-                                const MetaSearcher::AdoptReplicaResult &adopt);
+                                const CacheLocationConstPtr &tombstone,
+                                const MetaSearcher::AdoptReplicaResult &evidence);
 
     // 权威视图证明：Sync 后读回 {src,dst} 两行，要求源持新地址、tombstone 为 DELETING
     // 且持被放弃的旧地址。GetLocationsFromPrimary 即权威视图——默认路由读持久后端，
     // memory_primary 路由读缓存（该模式下缓存本就是权威，备份是文档化的有损尽力而为）。
     // 两行必须一次读回：持久写入单元是覆盖这两个 field 的一次 HSET，分两次读可能看到撕裂对。
-    // tombstone_present 回报 tombstone 是否仍在，供调用方区分「待退休」与「已退休」。
+    // tombstone_present reports presence in the authoritative view only.
     bool ReplicaSwapProven(const std::shared_ptr<MetaIndexer> &indexer,
                            RequestContext *request_context,
                            const CopyTaskContext &ctx,
                            const MetaSearcher::AdoptReplicaResult &evidence,
                            bool &tombstone_present);
-    // 热视图收敛：源持新地址且目标为 DELETING 或已不在。收敛后目标不再具备 orphan WRITING
-    // 资格（reclaim 与 GC 都读热视图），方可移除活跃任务围栏。
     bool HotReplicaSwapConverged(const std::shared_ptr<MetaIndexer> &indexer,
                                  RequestContext *request_context,
                                  const CopyTaskContext &ctx,
-                                 const MetaSearcher::AdoptReplicaResult &evidence);
+                                 const MetaSearcher::AdoptReplicaResult &evidence,
+                                 CacheLocationConstPtr *out_tombstone = nullptr);
     // 收敛两个视图 + 取得权威证明 + 退休 tombstone + 释放去重键。返回是否完全解决。
     // 未完全解决时调用方须保留围栏与粘性标记，交由后台收敛工作继续推进。
     bool ResolveReplicaSwap(MetaSearcher &meta_searcher,
