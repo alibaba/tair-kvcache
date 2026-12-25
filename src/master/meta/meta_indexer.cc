@@ -756,9 +756,10 @@ MetaIndexer::Result MetaIndexer::UpdateCacheKeyMeta(RequestContext *request_cont
     if (cache_key_meta.size() > CacheLocation::kMaxCacheKeyMetaBytes) {
         return Result(EC_BADARGS);
     }
-    return ReadModifyWriteAllLocations(
+    return ReadModifyWriteBlockImpl(
         request_context,
         keys,
+        {},
         [cache_key_meta](
             const CacheLocationMap &existing, ErrorCode ec, size_t, PropertyMap &, CacheLocationMap &replacements)
             -> ModifierResult {
@@ -781,16 +782,20 @@ MetaIndexer::Result MetaIndexer::UpdateCacheKeyMeta(RequestContext *request_cont
                 replacements.emplace(id, std::move(replacement));
             }
             return {replacements.empty() ? MA_SKIP : MA_OK, EC_OK};
-        });
+        },
+        /*require_primary_agreement=*/true);
 }
 
 MetaIndexer::Result MetaIndexer::ReadModifyWriteBlockImpl(RequestContext *request_context,
                                                           const KeyVector &keys,
                                                           const BlockIdsOnlyModifierFunc &ids_modifier,
-                                                          const AllLocationsModifierFunc &all_modifier) noexcept {
+                                                          const AllLocationsModifierFunc &all_modifier,
+                                                          bool require_primary_agreement) noexcept {
     if (keys.empty()) {
         return Result(EC_OK);
     }
+    const bool verify_primary =
+        require_primary_agreement && backend_manager_->HasCacheBackend() && !backend_manager_->IsMemoryPrimary();
     const auto &trace_id = request_context->trace_id();
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, meta_indexer, query_key_count, keys.size());
@@ -810,7 +815,8 @@ MetaIndexer::Result MetaIndexer::ReadModifyWriteBlockImpl(RequestContext *reques
 
         // Complete-map consumers must observe accepted writes even when the
         // only persistent backend applies them asynchronously.
-        if (all_modifier && !backend_manager_->SyncBeforeMaintenanceRead(batch_keys)) {
+        if (all_modifier && !(verify_primary ? backend_manager_->Sync(batch_keys)
+                                             : backend_manager_->SyncBeforeMaintenanceRead(batch_keys))) {
             for (const auto index : batch.global_indices) {
                 result.error_codes[index] = EC_TIMEOUT;
             }
@@ -821,10 +827,15 @@ MetaIndexer::Result MetaIndexer::ReadModifyWriteBlockImpl(RequestContext *reques
         LocationIdsPerKey batch_location_ids;
         CacheLocationMapVector batch_locations;
         const int64_t begin_get = TimestampUtil::GetCurrentTimeUs();
-        std::vector<ErrorCode> get_ecs =
-            all_modifier
-                ? backend_manager_->GetLocations(&ephemeral_request_context, batch_keys, batch_locations)
-                : backend_manager_->GetLocationIds(&ephemeral_request_context, batch_keys, batch_location_ids);
+        std::vector<ErrorCode> get_ecs;
+        if (verify_primary) {
+            get_ecs = backend_manager_->GetLocationMapsForMaintenance(
+                &ephemeral_request_context, batch_keys, batch_locations, /*allow_recover_fallback=*/false);
+        } else if (all_modifier) {
+            get_ecs = backend_manager_->GetLocations(&ephemeral_request_context, batch_keys, batch_locations);
+        } else {
+            get_ecs = backend_manager_->GetLocationIds(&ephemeral_request_context, batch_keys, batch_location_ids);
+        }
         stats.get_io_time_us += TimestampUtil::GetCurrentTimeUs() - begin_get;
         if (get_ecs.size() != batch_keys.size() ||
             (all_modifier ? batch_locations.size() : batch_location_ids.size()) != batch_keys.size()) {
@@ -839,6 +850,31 @@ MetaIndexer::Result MetaIndexer::ReadModifyWriteBlockImpl(RequestContext *reques
             error_count += static_cast<int32_t>(batch.global_indices.size());
             result.ec = EC_MISMATCH;
             continue;
+        }
+
+        if (verify_primary) {
+            CacheLocationMapVector primary_locations;
+            const auto primary_ecs =
+                backend_manager_->GetLocationsFromPrimary(&ephemeral_request_context, batch_keys, primary_locations);
+            for (size_t i = 0; i < batch_keys.size(); ++i) {
+                if (get_ecs[i] != EC_OK && get_ecs[i] != EC_NOENT) {
+                    continue;
+                }
+                if (primary_ecs[i] != EC_OK && primary_ecs[i] != EC_NOENT) {
+                    get_ecs[i] = primary_ecs[i];
+                    continue;
+                }
+                const auto &hot = batch_locations[i];
+                const auto &primary = primary_locations[i];
+                if (get_ecs[i] != primary_ecs[i] || hot.size() != primary.size() ||
+                    !std::all_of(hot.begin(), hot.end(), [&](const auto &entry) {
+                        const auto row = primary.find(entry.first);
+                        return entry.second && row != primary.end() && row->second &&
+                               entry.second->Equals(*row->second);
+                    })) {
+                    get_ecs[i] = EC_MISMATCH;
+                }
+            }
         }
 
         // 2. Modify -> bucket each key into upsert_batch / delete_batch.

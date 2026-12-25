@@ -399,6 +399,72 @@ TEST_F(MetaIndexerTest, UpdateCacheKeyMetaDrainsAcceptedAsyncWritesBeforeReadAnd
     EXPECT_EQ(CLS_WRITING, persisted[0].at("live")->status());
 }
 
+TEST_F(MetaIndexerTest, UpdateCacheKeyMetaSkipsDivergentReplicaSwapAndWaitsForAcceptedWrites) {
+    ASSERT_EQ(EC_OK, InitIndexer(R"({
+        "max_key_count":100, "mutex_shard_num":8,
+        "meta_storage_backend_config":{"storage_type":"local"},
+        "meta_cache_policy_config":{"capacity":0}
+    })"));
+    const auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
+    auto persistent = std::make_unique<DeferredRecoveryRmwBackend>();
+    auto *queued = persistent.get();
+    auto hot = std::make_unique<MetaLocalBackend>();
+    ASSERT_EQ(EC_OK, persistent->Init("persistent", config));
+    ASSERT_EQ(EC_OK, persistent->Open());
+    ASSERT_EQ(EC_OK, hot->Init("hot", config));
+    ASSERT_EQ(EC_OK, hot->Open());
+
+    const auto location = [&](const std::string &id, const std::string &uri, CacheLocationStatus status) {
+        auto row = std::make_shared<CacheLocation>(*MakeLocation(id, uri));
+        row->set_create_time(42);
+        row->set_status(status);
+        row->set_cache_key_meta("old");
+        return row;
+    };
+    const auto live = location("live", "uri-c", CLS_SERVING);
+    const KeyVector keys{41, 42};
+    const CacheLocationMapVector cold_maps{
+        {{"source", location("source", "uri-a", CLS_SERVING)}, {"target", location("target", "uri-b", CLS_WRITING)}},
+        {{"live", live}}};
+    const CacheLocationMapVector hot_maps{
+        {{"source", location("source", "uri-b", CLS_SERVING)}, {"target", location("target", "uri-a", CLS_DELETING)}},
+        {{"live", live}}};
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), queued->Put(nullptr, keys, cold_maps, PropertyMapVector(2)));
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), hot->Put(nullptr, keys, hot_maps, PropertyMapVector(2)));
+    auto &manager = *meta_indexer_->backend_manager_;
+    manager.persistent_backend_->Close();
+    manager.persistent_backend_ = std::move(persistent);
+    manager.cache_backend_ = std::move(hot);
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+
+    const auto update = meta_indexer_->UpdateCacheKeyMeta(request_context_.get(), keys, "new");
+    EXPECT_EQ(EC_PARTIAL_OK, update.ec);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_MISMATCH, EC_OK}), update.error_codes);
+    queued->Drain();
+    CacheLocationMapVector stored;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), queued->GetLocations(nullptr, keys, stored));
+    EXPECT_TRUE(stored[0].at("source")->Equals(*cold_maps[0].at("source")));
+    EXPECT_TRUE(stored[0].at("target")->Equals(*cold_maps[0].at("target")));
+    EXPECT_EQ("new", stored[1].at("live")->cache_key_meta());
+    CacheLocationMapVector current;
+    ASSERT_EQ(EC_OK, meta_indexer_->GetLocations(request_context_.get(), keys, current).ec);
+    EXPECT_TRUE(current[0].at("source")->Equals(*hot_maps[0].at("source")));
+    EXPECT_TRUE(current[0].at("target")->Equals(*hot_maps[0].at("target")));
+    EXPECT_EQ("new", current[1].at("live")->cache_key_meta());
+
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), queued->Upsert(nullptr, {41}, {hot_maps[0]}, PropertyMapVector(1)));
+    const auto blocked = meta_indexer_->UpdateCacheKeyMeta(request_context_.get(), {41}, "refreshed");
+    EXPECT_EQ((std::vector<ErrorCode>{EC_TIMEOUT}), blocked.error_codes);
+    ASSERT_EQ(1u, queued->pending.size());
+    queued->on_sync = [queued] { queued->Drain(); };
+    ASSERT_EQ(EC_OK, meta_indexer_->UpdateCacheKeyMeta(request_context_.get(), {41}, "refreshed").ec);
+    queued->Drain();
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), queued->GetLocations(nullptr, {41}, stored));
+    EXPECT_EQ("refreshed", stored[0].at("source")->cache_key_meta());
+    EXPECT_EQ("uri-b", stored[0].at("source")->SpecUriString(0));
+    EXPECT_TRUE(stored[0].at("target")->Equals(*hot_maps[0].at("target")));
+}
+
 TEST_F(MetaIndexerTest, TestProcessErrorCodesRejectsAbnormalResultCount) {
     const KeyVector keys = {11, 22, 33};
 

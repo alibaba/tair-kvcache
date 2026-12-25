@@ -1945,13 +1945,15 @@ std::vector<ErrorCode> ReadForMaintenance(const KeyVector &keys,
 
 } // namespace
 
-std::vector<ErrorCode> MetaStorageBackendManager::GetLocationMapsForMaintenance(
-    RequestContext *request_context, const KeyVector &keys, CacheLocationMapVector &out_locations) noexcept {
+std::vector<ErrorCode> MetaStorageBackendManager::GetLocationMapsForMaintenance(RequestContext *request_context,
+                                                                                const KeyVector &keys,
+                                                                                CacheLocationMapVector &out_locations,
+                                                                                bool allow_recover_fallback) noexcept {
     return ReadForMaintenance(
         keys,
         cache_backend_.get(),
         persistent_backend_.get(),
-        recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning,
+        !allow_recover_fallback || recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning,
         out_locations,
         [&](const auto &backend, const auto &batch, auto &out) {
             return backend->GetLocationMapsForMaintenance(request_context, batch, out);

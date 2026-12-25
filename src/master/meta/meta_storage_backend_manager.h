@@ -92,7 +92,8 @@ public:
     // ----- Read APIs -----
     std::vector<ErrorCode> GetLocationMapsForMaintenance(RequestContext *request_context,
                                                          const KeyVector &keys,
-                                                         CacheLocationMapVector &out_locations) noexcept;
+                                                         CacheLocationMapVector &out_locations,
+                                                         bool allow_recover_fallback = true) noexcept;
     std::vector<ErrorCode> Get(RequestContext *request_context,
                                const KeyVector &keys,
                                CacheLocationMapVector &out_locations,

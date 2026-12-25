@@ -251,7 +251,8 @@ private:
     Result ReadModifyWriteBlockImpl(RequestContext *request_context,
                                     const KeyVector &keys,
                                     const BlockIdsOnlyModifierFunc &ids_modifier,
-                                    const AllLocationsModifierFunc &all_modifier) noexcept;
+                                    const AllLocationsModifierFunc &all_modifier,
+                                    bool require_primary_agreement = false) noexcept;
 
     LocationResult ReadModifyWriteLocationImpl(RequestContext *request_context,
                                                const KeyVector &keys,

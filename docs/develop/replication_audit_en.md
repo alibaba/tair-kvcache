@@ -214,6 +214,11 @@ cancelled drain leaves those addresses unreferenced.
 
 ## Delete admission and the source fence
 
+Refreshing a key label writes complete location rows. On a cached persistent primary, the
+refresh waits for queued writes and compares the complete hot and persistent location maps
+under the shard lock. A divergent key is skipped so the refresh cannot publish just one row
+of a replica swap.
+
 Adoption rewrites a source row's addresses in place. Before this feature a location's spec
 content was immutable for a given location ID, so a delete expectation captured from the hot
 view could not authorize overwriting different content. That no longer holds: a stale hot row
