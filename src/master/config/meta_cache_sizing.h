@@ -41,10 +41,10 @@ struct MetaCacheSizing {
 // sampling take mutex_. Writers read one flag per batch, never count keys here.
 class GroupCacheBudget {
 public:
-    // Backfill can populate the local cache before the persisted key count is available.
-    using UsageFlag = std::shared_ptr<std::atomic<bool>>;
+    // One byte count per live cache, shared by the watermarks, reclaimer and metrics.
+    using UsageSample = std::shared_ptr<const std::atomic<size_t>>;
     explicit GroupCacheBudget(const MetaCacheSizing &sizing);
-    UsageFlag Bind(const std::shared_ptr<Cache> &cache);
+    UsageSample Bind(const std::shared_ptr<Cache> &cache);
     void Update(const MetaCacheSizing &sizing);
     MetaCacheSizing Sizing() const;
     MetaCacheSizing LiveSizing(const ShardedCacheBase &cache) const;
@@ -61,14 +61,14 @@ public:
     void OnReclaimSubmitted() { reclaim_requested_.store(false, std::memory_order_relaxed); }
 
 private:
-    size_t MeasureUsageLocked() const;
+    size_t MeasureUsageLocked(bool sample) const;
     void RefreshLocked();
 
     mutable std::mutex mutex_;
     MetaCacheSizing sizing_;
     struct Member {
         std::weak_ptr<Cache> cache;
-        UsageFlag has_usage;
+        std::shared_ptr<std::atomic<size_t>> usage_bytes;
     };
     std::vector<Member> caches_;
     std::atomic<size_t> usage_{0};
@@ -81,9 +81,8 @@ class MetaCacheBudget {
 public:
     explicit MetaCacheBudget(std::shared_ptr<GroupCacheBudget> group) : group_(std::move(group)) { assert(group_); }
     bool WriteStopped() const { return group_->WriteStopped(); }
-    bool ShouldReclaim() const { return group_->ShouldReclaim(); }
     MetaCacheSizing sizing() const { return group_->Sizing(); }
-    void Bind(const std::shared_ptr<Cache> &cache);
+    GroupCacheBudget::UsageSample Bind(const std::shared_ptr<Cache> &cache);
     bool HasIndexUsage() const;
     std::optional<MetaCacheSizing> LiveSizing() const;
 
@@ -91,7 +90,7 @@ private:
     const std::shared_ptr<GroupCacheBudget> group_;
     mutable std::mutex mutex_;
     std::weak_ptr<Cache> cache_;
-    GroupCacheBudget::UsageFlag has_usage_;
+    GroupCacheBudget::UsageSample usage_bytes_;
 };
 
 bool ParseCapacityRatio(const std::string &value, double &ratio);
@@ -104,7 +103,10 @@ std::optional<MetaCacheSizing> ParseSizingPolicy(const StandardUri &uri, std::st
 std::optional<MetaCacheSizing> ParseStoredSizingPolicy(const StandardUri &uri, std::string &error);
 uint64_t ReadHostMemoryBytes();
 // Use the tighter available bound. A finite cgroup limit of zero is binding.
-std::optional<uint64_t> CacheMemoryLimitBytes(std::optional<uint64_t> cgroup_bytes, uint64_t total_memory_bytes);
+std::optional<uint64_t> CacheMemoryLimitBytes(const MetaCacheSizing &policy,
+                                              std::optional<uint64_t> cgroup_bytes,
+                                              uint64_t total_memory_bytes,
+                                              std::string &error);
 std::optional<MetaCacheSizing> CalculateSizing(MetaCacheSizing sizing, uint64_t memory_bytes, std::string &error);
 
 using MemoryLimitProbe = std::optional<uint64_t> (*)();

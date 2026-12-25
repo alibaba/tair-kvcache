@@ -202,16 +202,16 @@ public:
     ErrorCode SampleReclaimCandidates(RequestContext *request_context,
                                       int64_t count,
                                       ReclaimCandidateVector &out_candidates,
-                                      bool require_read_success = false) noexcept;
+                                      bool require_read_success = false,
+                                      bool index_only = false) noexcept;
     ErrorCode SamplePersistentReclaimCandidates(RequestContext *request_context,
                                                 int64_t count,
                                                 ReclaimCandidateVector &out_candidates,
                                                 bool require_read_success = false) noexcept;
-    // Follow the same source selection as SampleReclaimCandidates: cached
-    // metadata is complete only after recovery, not merely when configured.
-    bool PreferSingleTaskReclaimSampling() const noexcept;
-    // Apply the maintenance yield only to a complete Local reclaim source.
-    size_t TouchKeysForMaintenance(const KeyTypeVec &keys) noexcept;
+    // During recovery only index reclamation samples the incomplete local cache.
+    bool PreferSingleTaskReclaimSampling(bool index_only = false) const noexcept;
+    // Apply the maintenance yield only to the local sampling source.
+    size_t TouchKeysForMaintenance(const KeyTypeVec &keys, bool index_only = false) noexcept;
 
     ErrorCode PutMetaData(const FieldMap &field_maps) noexcept;
     ErrorCode GetMetaData(FieldMap &field_maps) noexcept;

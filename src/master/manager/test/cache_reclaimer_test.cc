@@ -423,7 +423,8 @@ ErrorCode MetaIndexer_SampleReclaimCandidates_stub(void *obj,
                                                    RequestContext *rc,
                                                    const std::int64_t c,
                                                    ReclaimCandidateVector &out_candidates,
-                                                   bool /*require_read_success*/) noexcept {
+                                                   bool /*require_read_success*/,
+                                                   bool /*index_only*/) noexcept {
     ++sample_reclaim_call_counter;
     ErrorCode result = sample_reclaim_result;
     std::chrono::milliseconds delay = mi_sample_reclaim_delay;
@@ -527,6 +528,7 @@ struct GroupLruTestBackend {
     std::map<std::int64_t, CacheLocationMap> locations;
     std::size_t cursor{0};
     std::size_t sampling_calls{0};
+    bool last_index_only{false};
     std::size_t fail_sampling_call{0};
     ErrorCode property_error{ErrorCode::EC_OK};
     ErrorCode location_error{ErrorCode::EC_OK};
@@ -552,9 +554,10 @@ ErrorCode GroupLruSample_stub(void *obj,
                               RequestContext *request_context,
                               std::int64_t count,
                               ReclaimCandidateVector &candidates,
-                              bool require_read_success) noexcept {
+                              bool require_read_success,
+                              bool index_only) noexcept {
     if (!require_read_success) {
-        return MetaIndexer_SampleReclaimCandidates_stub(obj, request_context, count, candidates, false);
+        return MetaIndexer_SampleReclaimCandidates_stub(obj, request_context, count, candidates, false, index_only);
     }
     std::chrono::milliseconds delay{0};
     std::function<void()> sampling_hook;
@@ -566,6 +569,7 @@ ErrorCode GroupLruSample_stub(void *obj,
         delay = backend.sampling_delay;
         sampling_hook = backend.sampling_hook;
         ++backend.sampling_calls;
+        backend.last_index_only = index_only;
         if (backend.sampling_calls == backend.fail_sampling_call) {
             ec = ErrorCode::EC_ERROR;
         }
@@ -1133,14 +1137,10 @@ public:
 
     std::shared_ptr<Cache> BindIndexLru(std::size_t i, const std::shared_ptr<GroupCacheBudget> &group) {
         auto info = std::make_shared<InstanceInfo>(*instance_infos.at(i));
-        auto config = std::make_shared<MetaIndexerConfig>();
-        auto backend = std::make_shared<MetaStorageBackendConfig>();
         auto budget = std::make_shared<MetaCacheBudget>(group);
         auto cache = NewLRUCache(group->CapacityBytes(), 0);
         budget->Bind(cache);
-        backend->SetCacheBudget(budget);
-        config->SetMetaStorageBackendConfig(backend);
-        info->set_runtime_index_config(config);
+        info->set_cache_budget(budget);
         instance_infos[i] = info;
         return cache;
     }
@@ -5721,9 +5721,10 @@ TEST_F(CacheReclaimerTest, IndexWatermarkKeepsIndexerSamplingWeightsAndBatchBudg
     const auto a = BindIndexLru(0, budget);
     const auto b = BindIndexLru(1, budget);
     for (int i = 0; i < 10; ++i) {
-        ASSERT_EQ(EC_OK, (i ? b : a)->Insert(std::to_string(i), nullptr, &kNoopCacheItemHelper, 95 * kCacheMiB / 1000));
+        ASSERT_EQ(EC_OK, (i ? b : a)->Insert(std::to_string(i), nullptr, &kNoopCacheItemHelper, 75 * kCacheMiB / 1000));
     }
     budget->Refresh();
+    ASSERT_FALSE(budget->WriteStopped());
     const auto scope = cache_reclaimer_->GetWaterLevelExceed(request_context_.get(),
                                                              group->name(),
                                                              group->quota(),
@@ -5750,7 +5751,7 @@ TEST_F(CacheReclaimerTest, IndexWatermarkKeepsIndexerSamplingWeightsAndBatchBudg
     EXPECT_EQ(10u, fair.items[1].weight);
     EXPECT_EQ(20u, fair.group_batch_size);
 
-    // If a storage quota also fires, keep the original byte-based plan.
+    // Below the stop-write watermark, a storage quota still takes priority.
     group->quota_.set_capacity(100);
     AddMetaIndexerForInstance("a", 90, 90);
     const auto storage = cache_reclaimer_->GetWaterLevelExceed(request_context_.get(),
@@ -5762,6 +5763,71 @@ TEST_F(CacheReclaimerTest, IndexWatermarkKeepsIndexerSamplingWeightsAndBatchBudg
     ASSERT_NE(nullptr, storage);
     EXPECT_TRUE(storage->GetGroupBytesWaterLevelExceed());
     EXPECT_FALSE(storage->index_water_level_exceed);
+}
+
+TEST_F(CacheReclaimerTest, IndexWatermarkPreemptsSsdQuotaOnlyWhileWritesAreStopped) {
+    const auto group = SetUpGroupLruScenario({"a"});
+    const auto dram = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
+    const auto ssd = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD;
+    group->quota_.set_capacity(-1);
+    group->quota_.set_quota_config({QuotaConfig(100, ssd)});
+    group->cache_config_->reclaim_strategy_->trigger_strategy_.set_used_percentage(0.8);
+    const auto indexer = AddMetaIndexerForInstance("a", 0, 1);
+    indexer->SetStorageUsageByType(ssd, 95);
+    indexer->SetStorageUsageByType(dram, 1);
+    // The SSD quota is exceeded, but only a DRAM location is available locally.
+    auto &data = group_lru_test_backends.at("a");
+    data.keys = {1};
+    data.locations[1] = {{"loc", MakeCacheLocation("loc", CLS_SERVING, dram, "pace://dram/1?size=1")}};
+
+    const auto budget = std::make_shared<GroupCacheBudget>(MetaCacheSizing{1, 0});
+    group->set_cache_budget(budget);
+    const auto cache = BindIndexLru(0, budget);
+    const auto expect_scope = [&](bool index_first) {
+        const auto scope = cache_reclaimer_->GetWaterLevelExceed(request_context_.get(),
+                                                                 group->name(),
+                                                                 group->quota(),
+                                                                 group->cache_config()->reclaim_strategy(),
+                                                                 instance_infos,
+                                                                 budget);
+        ASSERT_NE(nullptr, scope);
+        EXPECT_EQ(index_first, scope->index_water_level_exceed);
+        EXPECT_EQ(!index_first, scope->GetWaterLevelExceedByType(ssd));
+    };
+    ASSERT_EQ(EC_OK, cache->Insert("base", nullptr, &kNoopCacheItemHelper, 3 * kCacheMiB / 4));
+    budget->Refresh();
+    ASSERT_TRUE(budget->ShouldReclaim());
+    ASSERT_FALSE(budget->WriteStopped());
+    expect_scope(false);
+
+    ASSERT_EQ(EC_OK, cache->Insert("one", nullptr, &kNoopCacheItemHelper, kCacheMiB / 10));
+    ASSERT_EQ(EC_OK, cache->Insert("two", nullptr, &kNoopCacheItemHelper, kCacheMiB / 10));
+    budget->Refresh();
+    ASSERT_TRUE(budget->WriteStopped());
+    expect_scope(true);
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"a", 1}}), GroupLruSubmittedBlocks());
+    EXPECT_TRUE(data.last_index_only);
+    // Do not issue another index batch before the next usage sample.
+    ASSERT_FALSE(budget->ShouldReclaim());
+    expect_scope(false);
+
+    cache->Erase("two");
+    budget->Refresh();
+    ASSERT_TRUE(budget->WriteStopped()); // 85% is still above the resume watermark.
+    expect_scope(true);
+    cache->Erase("one");
+    budget->Refresh();
+    ASSERT_FALSE(budget->WriteStopped());
+    ASSERT_TRUE(budget->ShouldReclaim());
+    expect_scope(false);
+
+    // Once writes resume, the storage round can sample SSD keys from the persistent index again.
+    data.keys = {2};
+    data.locations[2] = {{"loc", MakeCacheLocation("loc", CLS_SERVING, ssd, "pace://ssd/2?size=1")}};
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_FALSE(data.last_index_only);
+    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"a", 1}, {"a", 2}}), GroupLruSubmittedBlocks());
 }
 
 TEST_F(CacheReclaimerTest, IndexWatermarkRecheckedBeforeSubmittingGroupLruBatch) {

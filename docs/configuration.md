@@ -552,7 +552,9 @@ Redis 主备沿用原有注册表目录格式。注册表快照不完整时，�
 
 **容量计算**
 
-Master 总预算和自动组容量使用相同的内存基数，取 Linux cgroup v1/v2 的最小有限内存上限与 `/proc/meminfo` 中 `MemTotal` 的较小值。cgroup v1 同时检查 `memory.stat` 中的 `hierarchical_memory_limit`。只读到一项时使用该值，两项都不可用时无法核准本地索引预算。各比例均为大于 0 且不超过 1 的十进制数，最多六位小数，须满足 `reclaim_ratio <= resume_write_ratio < stop_write_ratio`。容量和分片位数可独立省略，省略即自动计算。
+Master 总预算和自动组容量使用相同的内存基数，取 Linux cgroup v1/v2 的最小有限内存上限与 `/proc/meminfo` 中 `MemTotal` 的较小值。cgroup v1 同时检查 `memory.stat` 中的 `hierarchical_memory_limit`。两项都不可用时无法核准本地索引预算。各比例均为大于 0 且不超过 1 的十进制数，最多六位小数，须满足 `reclaim_ratio <= resume_write_ratio < stop_write_ratio`。容量和分片位数可独立省略，省略即自动计算。
+
+Master 通过非空的 `KUBERNETES_SERVICE_HOST` 识别 Kubernetes 环境。若未读到有限的 cgroup 内存上限，在该环境下使用 `capacity=auto` 或省略 `capacity` 会导致建组、更新或恢复校验失败。请为容器设置内存上限或显式指定组容量（MiB）。未检测到 Kubernetes 或使用固定容量时，仍可用 `MemTotal` 核算总预算。容器可能看不到更严格的父级限制，部署时应确保可见上限不超过实际可用预算。
 
 例如内存基数为 100 GiB，总预算默认为 80 GiB。A 组使用 `local://?capacity_ratio=0.70`，建组时占用 70 GiB 预算。再创建 20 GiB 的 B 组会返回 `INVALID_ARGUMENT`。若 A 组两个实例合计只用了 20 GiB，可先把 A 组调到 `capacity_ratio=0.60`，再创建 B 组。此时 A 组按默认水位在 36 GiB 开始回收，54 GiB 停写，降至 48 GiB 恢复写入。
 
@@ -566,7 +568,9 @@ Master 总预算和自动组容量使用相同的内存基数，取 Linux cgroup
 
 **回收和停写**
 
-Master 约每 100 ms 汇总各实例 LRU 计入的字节数。达到回收水位时，即使存储容量充足，Reclaimer 也会按已有策略选择冷数据并请求删除对应的后端数据。每轮沿用已有的采样和批量回收配置，轻微超限也可能一次回收多个 Key。成功提交后，索引水位等待下次采样再触发。请配置可用的 `reclaim_strategy`。回收暂停或无可删候选时，停写可能持续。
+Master 约每 100 ms 汇总各实例 LRU 计入的字节数。达到回收水位时，即使存储容量充足，Reclaimer 也会按已有策略选择冷数据并请求删除对应的后端数据。每轮沿用已有的采样和批量回收配置，轻微超限也可能一次回收多个 Key。成功提交后，索引水位等待下次采样再触发。请配置可用的 `reclaim_strategy`。回收暂停或无可删候选时，停写可能持续。Reclaimer 会跳过上报端自主管理的位置。如果这些位置的索引持续占用预算，需要通过删除上报、缩小全量快照或生命周期清理来释放空间。详见 [ReportEvent 快照](design/report_event_snapshot_uri_version.md)。
+
+未停写时，存储或 Key 数量超额优先触发回收。组进入停写后，若索引需要回收，Reclaimer 优先从 Master 本地索引选择候选，不限定为超额的存储类型。解除停写后恢复原优先级。若此时索引尚未恢复完整，存储回收仍从持久层采样。
 
 停写期间，需分配新位置的 `StartWriteCache` 返回 `REACH_MAX_ENTITY_CAPACITY`，KVMeta 的 `PutStart` 返回 `RESOURCE_EXHAUSTED`。纯命中、读取和已有写会话的完成不受此检查限制。`cached` 的后台恢复在批次间暂停回填，恢复写入后继续。
 

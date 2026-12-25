@@ -4,6 +4,7 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <string_view>
 
@@ -75,21 +76,21 @@ MetaCacheSizing GroupCacheBudget::LiveSizing(const ShardedCacheBase &cache) cons
     return live;
 }
 
-GroupCacheBudget::UsageFlag GroupCacheBudget::Bind(const std::shared_ptr<Cache> &cache) {
+GroupCacheBudget::UsageSample GroupCacheBudget::Bind(const std::shared_ptr<Cache> &cache) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto expired = [](const auto &c) { return c.cache.expired(); };
     caches_.erase(std::remove_if(caches_.begin(), caches_.end(), expired), caches_.end());
     for (const auto &live : caches_) {
         if (live.cache.lock() == cache) {
-            return live.has_usage;
+            return live.usage_bytes;
         }
     }
     // The group may have been resized while this instance was being constructed.
     if (cache->GetCapacity() != sizing_.EffectiveCapacityBytes()) {
         cache->SetCapacityWithoutEviction(sizing_.EffectiveCapacityBytes());
     }
-    caches_.push_back({cache, std::make_shared<std::atomic<bool>>(false)});
-    return caches_.back().has_usage;
+    caches_.push_back({cache, std::make_shared<std::atomic<size_t>>(0)});
+    return caches_.back().usage_bytes;
 }
 
 bool GroupCacheBudget::HasLiveCaches() const {
@@ -97,12 +98,14 @@ bool GroupCacheBudget::HasLiveCaches() const {
     return std::any_of(caches_.begin(), caches_.end(), [](const auto &c) { return !c.cache.expired(); });
 }
 
-size_t GroupCacheBudget::MeasureUsageLocked() const {
+size_t GroupCacheBudget::MeasureUsageLocked(bool sample) const {
     size_t total = 0;
     for (const auto &member : caches_) {
         if (auto cache = member.cache.lock()) {
-            const auto usage = cache->GetUsage();
-            member.has_usage->store(usage != 0, std::memory_order_relaxed);
+            const auto usage = sample ? cache->SampleUsage() : cache->GetUsage();
+            if (sample) {
+                member.usage_bytes->store(usage, std::memory_order_relaxed);
+            }
             total += std::min(usage, std::numeric_limits<size_t>::max() - total);
         }
     }
@@ -111,7 +114,7 @@ size_t GroupCacheBudget::MeasureUsageLocked() const {
 
 size_t GroupCacheBudget::MeasureUsage() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return MeasureUsageLocked();
+    return MeasureUsageLocked(/*sample=*/false);
 }
 
 void GroupCacheBudget::Update(const MetaCacheSizing &sizing) {
@@ -133,7 +136,7 @@ void GroupCacheBudget::Refresh() {
 }
 
 void GroupCacheBudget::RefreshLocked() {
-    const auto used = MeasureUsageLocked();
+    const auto used = MeasureUsageLocked(/*sample=*/true);
     const auto capacity = sizing_.EffectiveCapacityBytes();
     const bool stopped = WriteStopped();
     const bool stop = stopped ? used > kv_cache_manager::CapacityBytes(capacity, sizing_.resume_write_ratio)
@@ -146,15 +149,17 @@ void GroupCacheBudget::RefreshLocked() {
     reclaim_requested_.store(used >= threshold, std::memory_order_release);
 }
 
-void MetaCacheBudget::Bind(const std::shared_ptr<Cache> &cache) {
+GroupCacheBudget::UsageSample MetaCacheBudget::Bind(const std::shared_ptr<Cache> &cache) {
     std::lock_guard<std::mutex> lock(mutex_);
     cache_ = cache;
-    has_usage_ = cache ? group_->Bind(cache) : nullptr;
+    usage_bytes_ = cache ? group_->Bind(cache) : nullptr;
+    return usage_bytes_;
 }
 
 bool MetaCacheBudget::HasIndexUsage() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return !cache_.expired() && has_usage_ && has_usage_->load(std::memory_order_relaxed);
+    // Backfill can populate the LRU before the persisted key count is available.
+    return !cache_.expired() && usage_bytes_ && usage_bytes_->load(std::memory_order_relaxed) != 0;
 }
 
 std::optional<MetaCacheSizing> MetaCacheBudget::LiveSizing() const {
@@ -295,11 +300,25 @@ uint64_t ReadHostMemoryBytes() {
     return bytes;
 }
 
-std::optional<uint64_t> CacheMemoryLimitBytes(std::optional<uint64_t> cgroup_bytes, uint64_t total_memory_bytes) {
-    if (total_memory_bytes && (!cgroup_bytes || total_memory_bytes < *cgroup_bytes)) {
-        return total_memory_bytes;
+std::optional<uint64_t> CacheMemoryLimitBytes(const MetaCacheSizing &policy,
+                                              std::optional<uint64_t> cgroup_bytes,
+                                              uint64_t total_memory_bytes,
+                                              std::string &error) {
+    if (cgroup_bytes) {
+        return total_memory_bytes ? std::min(*cgroup_bytes, total_memory_bytes) : *cgroup_bytes;
     }
-    return cgroup_bytes;
+    // A container's cgroup mount can hide the pod limit. MemTotal may describe the entire node.
+    const auto *kubernetes_host = std::getenv("KUBERNETES_SERVICE_HOST");
+    if (policy.capacity_auto && kubernetes_host && *kubernetes_host) {
+        error = "capacity=auto in Kubernetes requires a finite cgroup memory limit. "
+                "Set a container memory limit or specify capacity in MiB.";
+        return std::nullopt;
+    }
+    if (!total_memory_bytes) {
+        error = "cannot determine local index budget from cgroup or MemTotal";
+        return std::nullopt;
+    }
+    return total_memory_bytes;
 }
 
 std::optional<MetaCacheSizing> CalculateSizing(MetaCacheSizing sizing, uint64_t memory_bytes, std::string &error) {
@@ -330,9 +349,10 @@ std::optional<MetaCacheSizing> ResolveMetaCacheSizing(const StandardUri &uri,
         KVCM_LOG_ERROR("%s", error.c_str());
         return std::nullopt;
     }
-    const auto memory = CacheMemoryLimitBytes(probe ? probe() : DetectCgroupMemoryLimit(), total_memory_bytes);
+    const auto limit = probe ? probe() : DetectCgroupMemoryLimit();
+    const auto memory = CacheMemoryLimitBytes(*policy, limit, total_memory_bytes, error);
     if (!memory) {
-        KVCM_LOG_ERROR("cannot determine local index budget from cgroup or MemTotal");
+        KVCM_LOG_ERROR("%s", error.c_str());
         return std::nullopt;
     }
     const auto sizing = CalculateSizing(*policy, *memory, error);

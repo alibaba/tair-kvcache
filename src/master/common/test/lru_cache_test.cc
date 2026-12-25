@@ -240,6 +240,65 @@ TEST_F(LRUCacheTest, BatchLookupAndReleasePreserveReferencesAndLruOrder) {
     ValidateLRUList({"b", "a", "c"}, 0, 3);
 }
 
+TEST_F(LRUCacheTest, CanSampleUsageWhileReplacingAnEntryUnderTheShardLock) {
+    NewCache(100);
+    Insert("a", Cache::Priority::LOW, 20);
+    // Tail changes run under mutex_. Only check the final charge after the replacement completes.
+    size_t samples = 0;
+    cache_->SetTailChangeCallback(0, [&](uint32_t, Cache::ObjectPtr) {
+        EXPECT_LE(cache_->SampleUsage(), 20u + 30u);
+        ++samples;
+    });
+    samples = 0; // Ignore the initial notification.
+    Insert("a", Cache::Priority::LOW, 30);
+    cache_->SetTailChangeCallback(0, nullptr);
+    EXPECT_GT(samples, 0u);
+    EXPECT_EQ(30u, cache_->SampleUsage());
+    Erase("a");
+    EXPECT_EQ(0u, cache_->SampleUsage());
+}
+
+TEST_F(LRUCacheTest, SampledUsageIncludesEvictionsEvenWhenAdmissionFails) {
+    NewCache(10);
+    cache_->SetStrictCapacityLimit(true);
+    Insert("a", Cache::Priority::LOW, 5);
+    LRUHandle *handle = nullptr;
+    EXPECT_EQ(EC_NOSPC,
+              cache_->Insert("b", 0, nullptr, &kNoopCacheItemHelper, 11, &handle, Cache::Priority::LOW));
+    EXPECT_EQ(0u, cache_->SampleUsage());
+
+    ASSERT_EQ(EC_OK,
+              cache_->InsertIfAbsent("a", 0, nullptr, &kNoopCacheItemHelper, 5, nullptr, Cache::Priority::LOW));
+    EXPECT_EQ(5u, cache_->SampleUsage());
+    EXPECT_EQ(nullptr, cache_->CreateStandalone("b", 0, nullptr, &kNoopCacheItemHelper, 11, false));
+    EXPECT_EQ(0u, cache_->SampleUsage());
+}
+
+TEST_F(LRUCacheTest, SampledUsageTracksPinnedAndEvictableCharges) {
+    NewCache(100);
+    auto *standalone = cache_->CreateStandalone("standalone", 0, nullptr, &kNoopCacheItemHelper, 10, false);
+    ASSERT_NE(nullptr, standalone);
+    EXPECT_EQ(10u, cache_->SampleUsage());
+    EXPECT_TRUE(cache_->Release(standalone, true, false));
+    EXPECT_EQ(0u, cache_->SampleUsage());
+
+    LRUHandle *handle = nullptr;
+    ASSERT_EQ(EC_OK, cache_->Insert("pinned", 0, nullptr, &kNoopCacheItemHelper, 10, &handle, Cache::Priority::LOW));
+    ASSERT_NE(nullptr, handle);
+    cache_->AdjustCharge(handle, 5);
+    EXPECT_EQ(15u, cache_->SampleUsage());
+    cache_->AdjustCharge(handle, -3);
+    EXPECT_EQ(12u, cache_->SampleUsage());
+    Insert("a", Cache::Priority::LOW, 30);
+    Insert("b", Cache::Priority::LOW, 20);
+    cache_->SetCapacity(40);
+    EXPECT_EQ(32u, cache_->SampleUsage());
+    cache_->EraseUnRefEntries();
+    EXPECT_EQ(12u, cache_->SampleUsage());
+    EXPECT_TRUE(cache_->Release(handle, true, true));
+    EXPECT_EQ(0u, cache_->SampleUsage());
+}
+
 TEST_F(LRUCacheTest, BatchReleaseFreesEntryErasedWhilePinned) {
     NewCache(5);
     Insert("a");
@@ -253,7 +312,9 @@ TEST_F(LRUCacheTest, BatchReleaseFreesEntryErasedWhilePinned) {
     ASSERT_NE(nullptr, handles[0]);
     ASSERT_NE(nullptr, handles[1]);
     cache_->Erase("a", 0);
+    EXPECT_EQ(2u, cache_->SampleUsage());
     cache_->ReleaseBatch(handles, indices, 2);
+    EXPECT_EQ(1u, cache_->SampleUsage());
 
     EXPECT_FALSE(Lookup("a"));
     EXPECT_TRUE(Lookup("b"));
@@ -270,12 +331,14 @@ TEST_F(LRUCacheTest, ApplyToEntryNoTouchKeepsUnpinnedPoolChargeConsistent) {
     ASSERT_TRUE(cache_->ApplyToEntryNoTouch(
         "a", 0, [](Cache::ObjectPtr, size_t, const Cache::CacheItemHelper *) { return -10; }));
     EXPECT_EQ(10u, cache_->GetUsage());
+    EXPECT_EQ(10u, cache_->SampleUsage());
     EXPECT_EQ(0u, cache_->GetPinnedUsage());
     ValidateLRUList({"a"}, 1, 0, 0);
 
     ASSERT_TRUE(cache_->ApplyToEntryNoTouch(
         "a", 0, [](Cache::ObjectPtr, size_t, const Cache::CacheItemHelper *) { return 20; }));
     EXPECT_EQ(30u, cache_->GetUsage());
+    EXPECT_EQ(30u, cache_->SampleUsage());
     EXPECT_EQ(0u, cache_->GetPinnedUsage());
     ValidateLRUList({"a"}, 1, 0, 0);
 
@@ -322,6 +385,7 @@ TEST(LRUCacheResizeTest, SharesFreeBytesAcrossLoadedAndEmptyShards) {
     EXPECT_TRUE(cache.Exists(hot));
     EXPECT_TRUE(cache.Exists(cold));
     EXPECT_EQ(90u, cache.GetUsage());
+    EXPECT_EQ(90u, cache.SampleUsage());
 
     // With no spare bytes an empty shard receives zero until the next resize.
     ASSERT_TRUE(cache.Erase(cold));

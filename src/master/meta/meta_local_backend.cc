@@ -640,9 +640,7 @@ ErrorCode MetaLocalBackend::Init(const std::string &instance_id,
                   num_shard_bits,
                   num_item_mutex_shard_bits,
                   sample_times_);
-    if (budget) {
-        budget->Bind(cache_);
-    }
+    sampled_usage_bytes_ = budget ? budget->Bind(cache_) : nullptr;
     return EC_OK;
 }
 
@@ -659,6 +657,7 @@ ErrorCode MetaLocalBackend::Close() noexcept {
     if (cache_) {
         cache_->SetTailChangeCallback(nullptr);
     }
+    sampled_usage_bytes_.reset();
     cache_.reset();
     KVCM_LOG_INFO("local backend close ok");
     return EC_OK;
@@ -2050,7 +2049,13 @@ ErrorCode MetaLocalBackend::GetMetaData(FieldMap & /*field_maps*/) noexcept { re
 
 ErrorCode MetaLocalBackend::DeleteMetaData() noexcept { return EC_OK; }
 
-size_t MetaLocalBackend::GetMemUsage() const noexcept { return cache_ ? cache_->GetUsage() : 0; }
+size_t MetaLocalBackend::GetMemUsage() const noexcept {
+    // Both instance and aggregate metrics use the same sample. Zero is a valid reading.
+    if (const auto usage = sampled_usage_bytes_.lock()) {
+        return usage->load(std::memory_order_relaxed);
+    }
+    return cache_ ? cache_->GetUsage() : 0;
+}
 
 bool MetaLocalBackend::GetCacheHashSeed(uint32_t &out_hash_seed) const noexcept {
     if (!cache_) {

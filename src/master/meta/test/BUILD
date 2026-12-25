@@ -343,6 +343,7 @@ cc_test(
         "//src/master/common:request_context",
         "//src/master/common:unittest",
         "//src/master/config",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/meta:common",
         "//src/master/meta:meta_indexer",
         "//src/master/meta:meta_local_backend",
@@ -356,6 +357,7 @@ cc_test(
     deps = [
         "//src/master/common/cache",
         "//src/master/common:cgroup_memory",
+        "//src/master/common:env_util",
         "//src/master/common:standard_uri",
         "//src/master/common:unittest",
         "//src/master/config",

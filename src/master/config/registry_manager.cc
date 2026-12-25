@@ -243,15 +243,6 @@ std::optional<MetaCacheSizing> GroupPolicy(const MetaIndexerConfig &config, std:
     return stored ? ParseStoredSizingPolicy(uri, error) : ParseSizingPolicy(uri, error);
 }
 
-const MetaCacheBudget *InstanceBudget(const InstanceInfo &instance) {
-    const auto &index = instance.runtime_index_config();
-    if (!index) {
-        return nullptr;
-    }
-    const auto &backend = index->GetMetaStorageBackendConfig();
-    return backend ? backend->GetCacheBudget().get() : nullptr;
-}
-
 // Called only after the registry write succeeds. Keep the budget identity across updates
 // so already running indexes observe new watermarks and capacity without a rebuild.
 void BindGroupBudget(InstanceGroup &group, const std::optional<MetaCacheSizing> &sizing, const InstanceGroup *current) {
@@ -274,17 +265,17 @@ std::optional<MetaCacheSizing> RegistryManager::GetGroupCacheSizing(const Instan
 }
 
 std::optional<MetaCacheSizing> RegistryManager::GetInstanceCacheSizing(const InstanceInfo &instance) const {
-    const auto *budget = InstanceBudget(instance);
+    const auto &budget = instance.cache_budget();
     return budget ? budget->LiveSizing() : std::nullopt;
 }
 
 bool RegistryManager::IndexWriteStopped(const InstanceInfo &instance) {
-    const auto *budget = InstanceBudget(instance);
+    const auto &budget = instance.cache_budget();
     return budget && budget->WriteStopped();
 }
 
 bool RegistryManager::HasIndexUsage(const InstanceInfo &instance) {
-    const auto *budget = InstanceBudget(instance);
+    const auto &budget = instance.cache_budget();
     return budget && budget->HasIndexUsage();
 }
 
@@ -293,8 +284,8 @@ bool RegistryManager::HasBoundMembersUnsafe(const InstanceGroup &group) const {
         return true;
     }
     return std::any_of(instance_infos_.begin(), instance_infos_.end(), [&](const auto &entry) {
-        // ReleaseFailedIndex clears the snapshot. The next retry will pick up the new backend.
-        return entry.second->instance_group_name() == group.name() && entry.second->runtime_index_config();
+        // ReleaseFailedIndex clears the binding. The next retry will pick up the new backend.
+        return entry.second->instance_group_name() == group.name() && entry.second->has_index_binding();
     });
 }
 
@@ -336,9 +327,8 @@ bool RegistryManager::ValidateCacheSizingUnsafe(const InstanceGroup &group,
     }
     const auto limit = memory_limit_probe_ ? memory_limit_probe_() : DetectCgroupMemoryLimit();
     const auto host_bytes = system_memory_probe_ ? system_memory_probe_() : ReadHostMemoryBytes();
-    const auto memory = CacheMemoryLimitBytes(limit, host_bytes);
+    const auto memory = CacheMemoryLimitBytes(*policy, limit, host_bytes, error);
     if (!memory) {
-        error = "cannot determine local index budget from cgroup or MemTotal";
         return false;
     }
     sizing = CalculateSizing(*policy, *memory, error);
@@ -379,24 +369,21 @@ bool RegistryManager::ValidateCacheSizingUnsafe(const InstanceGroup &group,
     return true;
 }
 
-bool RegistryManager::PrepareIndexConfigUnsafe(const InstanceGroup &group,
-                                               InstanceInfo &instance,
-                                               std::string &error) const {
-    const auto config = LocalIndexConfig(group);
-    if (!config) {
+bool RegistryManager::PrepareInstanceBudgetUnsafe(const InstanceGroup &group,
+                                                  InstanceInfo &instance,
+                                                  std::string &error) const {
+    if (!LocalIndexConfig(group)) {
         const auto cache = group.cache_config();
-        instance.set_runtime_index_config(cache ? cache->meta_indexer_config() : nullptr);
+        if (cache && cache->meta_indexer_config()) {
+            instance.BindNonLocalIndex();
+        }
         return true;
     }
     if (!group.cache_budget()) {
         error = "LRU capacity budget exceeded or unavailable during group recovery";
         return false;
     }
-    auto prepared = std::make_shared<MetaIndexerConfig>(*config);
-    auto backend = std::make_shared<MetaStorageBackendConfig>(*config->GetMetaStorageBackendConfig());
-    backend->SetCacheBudget(std::make_shared<MetaCacheBudget>(group.cache_budget()));
-    prepared->SetMetaStorageBackendConfig(backend);
-    instance.set_runtime_index_config(std::move(prepared));
+    instance.set_cache_budget(std::make_shared<MetaCacheBudget>(group.cache_budget()));
     return true;
 }
 
@@ -734,7 +721,7 @@ ErrorCode RegistryManager::RegisterInstance(RequestContext *request_context,
         }
     }
     std::string sizing_error;
-    if (!PrepareIndexConfigUnsafe(*instance_group_iter->second, *instance_info, sizing_error)) {
+    if (!PrepareInstanceBudgetUnsafe(*instance_group_iter->second, *instance_info, sizing_error)) {
         PREFIX_LOG_I(ERROR, "registration rejected: %s", sizing_error.c_str());
         request_context->error_tracer()->AddErrorMsg(sizing_error);
         return EC_BADARGS;
@@ -887,7 +874,7 @@ bool RegistryManager::RemovalBlocksGroupChangeUnsafe(const InstanceGroup &curren
         }
         // A recovered deletion may need a smaller capacity before it can open its index for cleanup.
         // Once any removal has a binding, preserve it through retirement and registry cleanup.
-        if (!updated || entry.retired || entry.info->runtime_index_config()) {
+        if (!updated || entry.retired || entry.info->has_index_binding()) {
             return true;
         }
         pending = true;
@@ -928,17 +915,17 @@ ErrorCode RegistryManager::PrepareIndexCreation(RequestContext *request_context,
         return EC_ERROR;
     }
     group = it->second;
-    if (!current->runtime_index_config()) {
+    if (!group->cache_config()->meta_indexer_config()) {
+        request_context->error_tracer()->AddErrorMsg("missing index config");
+        return EC_ERROR;
+    }
+    if (!current->has_index_binding()) {
         // Retry against the current group, under the same budget lock as a new registration.
         auto retry = std::make_shared<InstanceInfo>(*current);
         std::string error;
-        if (!PrepareIndexConfigUnsafe(*group, *retry, error)) {
+        if (!PrepareInstanceBudgetUnsafe(*group, *retry, error)) {
             request_context->error_tracer()->AddErrorMsg(error);
             return EC_BADARGS;
-        }
-        if (!retry->runtime_index_config()) {
-            request_context->error_tracer()->AddErrorMsg("missing index config");
-            return EC_ERROR;
         }
         current = std::move(retry);
     }
@@ -960,7 +947,7 @@ void RegistryManager::ReleaseFailedIndex(const InstanceInfoConstPtr &instance) {
     }
     // Readers may still hold the old snapshot. Never mutate it in place.
     auto failed = std::make_shared<InstanceInfo>(*current);
-    failed->set_runtime_index_config(nullptr);
+    failed->set_cache_budget(nullptr);
     current = std::move(failed);
 }
 
@@ -1146,7 +1133,7 @@ ErrorCode RegistryManager::Restore(const RegistryStorageBackend::Snapshot &snaps
             removing[id].info = std::move(info);
         } else {
             std::string error;
-            if (!PrepareIndexConfigUnsafe(*group_configs.at(info->instance_group_name()), *info, error)) {
+            if (!PrepareInstanceBudgetUnsafe(*group_configs.at(info->instance_group_name()), *info, error)) {
                 KVCM_LOG_ERROR("Invalid index for instance=[%s] error=[%s]", id.c_str(), error.c_str());
                 return EC_CONFIG_ERROR;
             }

@@ -19,6 +19,7 @@
 #include "src/master/common/env_util.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/unittest.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/meta_indexer_config.h"
 #include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/meta/common.h"
@@ -171,6 +172,29 @@ TEST_F(MetaIndexerRocksRecoveryTest, MemoryPrimaryOverflowKeepsTheLocalViewAndRe
     ASSERT_NO_FATAL_FAILURE(ExpectLocations(locations, {expected[0], {}}));
     EXPECT_EQ("persisted", properties[0].at("BP#value"));
     EXPECT_TRUE(recovered.SyncAll());
+}
+
+TEST_F(MetaIndexerRocksRecoveryTest, MemoryUsageAddsLiveRocksBytesToSampledLocalBytes) {
+    RequestContext context("rocks-memory-usage");
+    const auto config = PersistentPrimarySyncConfig(root, 4);
+    auto group = std::make_shared<GroupCacheBudget>(MetaCacheSizing{128, 2});
+    config->GetMetaStorageBackendConfig()->SetCacheBudget(std::make_shared<MetaCacheBudget>(group));
+    MetaIndexer indexer;
+    ASSERT_EQ(EC_OK, indexer.Init("instance", config));
+    ASSERT_TRUE(Ready(indexer));
+    auto *rocks = dynamic_cast<MetaRocksBackend *>(indexer.backend_manager_->persistent_backend_.get());
+    ASSERT_NE(nullptr, rocks);
+    CacheLocationMapVector locations{{{"stored", Location("stored", "committed")}}};
+    PropertyMapVector properties{{{"BP#value", "committed"}}};
+    ASSERT_NO_FATAL_FAILURE(ExpectResult(indexer.Put(&context, {1}, locations, properties), {EC_OK}));
+
+    ASSERT_GT(rocks->GetMemUsage(), 0u);
+    EXPECT_EQ(rocks->GetMemUsage(), indexer.GetMemUsage());
+    group->Refresh();
+    const auto local = group->UsageBytes();
+    ASSERT_GT(local, 0u);
+    EXPECT_EQ(local, indexer.backend_manager_->cache_backend_->GetMemUsage());
+    EXPECT_EQ(local + rocks->GetMemUsage(), indexer.GetMemUsage());
 }
 
 TEST_F(MetaIndexerRocksRecoveryTest, SynchronousPersistentPrimaryReturnsAfterWalAndUpdatesTheServingViewOnce) {

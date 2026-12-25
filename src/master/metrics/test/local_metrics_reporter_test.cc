@@ -10,6 +10,7 @@
 #include "src/master/common/request_context.h"
 #include "src/master/common/unittest.h"
 #include "src/master/config/instance_group.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/meta_indexer_config.h"
 #include "src/master/config/registry_local_backend.h"
 #include "src/master/config/registry_manager.h"
@@ -1000,18 +1001,34 @@ TEST_F(LocalMetricsReporterTest, InstanceLocalMetadataMetricsTrackEntriesAndLife
     for (const auto *group_name : {"group_a", "group_b"}) {
         InstanceGroup group;
         group.name_ = group_name;
-        group.set_cache_config(std::make_shared<CacheConfig>());
+        auto cache_config = std::make_shared<CacheConfig>();
+        if (group.name_ == "group_a") {
+            auto config = std::make_shared<MetaIndexerConfig>();
+            config->GetMetaStorageBackendConfig()->SetStorageUri("local://?capacity=16&num_shard_bits=2");
+            cache_config->set_meta_indexer_config(config);
+        }
+        group.set_cache_config(cache_config);
         ASSERT_EQ(EC_OK, registry_manager_->CreateInstanceGroup(&context, group));
     }
+    const auto group_a = registry_manager_->GetInstanceGroupConfig("group_a");
+    ASSERT_TRUE(group_a);
+    const auto budget = group_a->cache_budget();
+    ASSERT_TRUE(budget);
     const std::map<std::string, std::string> instance_groups{
         {"small", "group_a"}, {"large", "group_b"}, {"empty", "group_a"}};
     for (const auto &[instance_id, group] : instance_groups) {
         ASSERT_EQ(EC_OK,
                   registry_manager_->RegisterInstance(
                       &context, group, instance_id, 8, {LocationSpecInfo("tp0", 1024)}, {}, {}, 0));
-        ASSERT_EQ(EC_OK,
-                  cache_manager_->meta_indexer_manager_->CreateMetaIndexer(
-                      instance_id, std::make_shared<MetaIndexerConfig>(), {}, nullptr));
+        const auto info = registry_manager_->GetInstanceInfo(&context, instance_id);
+        ASSERT_TRUE(info);
+        // Keep group_b unbound to exercise live accounting alongside a sampled group.
+        const bool sampled = group == "group_a";
+        const auto config =
+            sampled ? group_a->cache_config()->meta_indexer_config() : std::make_shared<MetaIndexerConfig>();
+        ASSERT_TRUE(config);
+        ASSERT_EQ(EC_OK, cache_manager_->meta_indexer_manager_->CreateMetaIndexer(
+                             instance_id, config, {}, sampled ? info : nullptr));
     }
     std::shared_ptr<MetaIndexer> small = cache_manager_->meta_indexer_manager_->GetMetaIndexer("small");
     std::shared_ptr<MetaIndexer> large = cache_manager_->meta_indexer_manager_->GetMetaIndexer("large");
@@ -1031,9 +1048,12 @@ TEST_F(LocalMetricsReporterTest, InstanceLocalMetadataMetricsTrackEntriesAndLife
     locations[0].emplace("location_a", first_location);
     locations[0].emplace("location_b", second_location);
     ASSERT_EQ(EC_OK, large->Put(&context, {7}, locations, large_properties).ec);
+    EXPECT_EQ(0u, small->GetMemUsage());
+    budget->Refresh();
     const auto small_usage = small->GetMemUsage();
     const auto large_usage = large->GetMemUsage();
     ASSERT_GT(small_usage, 0u);
+    EXPECT_EQ(small_usage + empty_usage, budget->UsageBytes());
     ASSERT_GT(large_usage, small_usage);
 
     const auto sample = [&] {
@@ -1092,7 +1112,20 @@ TEST_F(LocalMetricsReporterTest, InstanceLocalMetadataMetricsTrackEntriesAndLife
             .Get());
 
     ASSERT_EQ(EC_OK, small->Delete(&context, {7}).ec);
+    // Neither reporter should rescan the shards between group refreshes.
     ASSERT_TRUE(sample());
+    expect_usage("small", small_usage);
+    const MetricsTags group_tags{{"instance_group", "group_a"}};
+    EXPECT_DOUBLE_EQ(small_usage + empty_usage,
+                     metrics_registry_->GetGauge("cache_manager_group.index_usage_bytes", group_tags).Get());
+    EXPECT_DOUBLE_EQ(small_usage + large_usage + empty_usage,
+                     metrics_registry_->GetGauge("meta_indexer.total_cache_usage").Get());
+    budget->Refresh();
+    ASSERT_TRUE(sample());
+    EXPECT_DOUBLE_EQ(small_bucket_usage + empty_usage,
+                     metrics_registry_->GetGauge("cache_manager_group.index_usage_bytes", group_tags).Get());
+    EXPECT_DOUBLE_EQ(small_bucket_usage + large_usage + empty_usage,
+                     metrics_registry_->GetGauge("meta_indexer.total_cache_usage").Get());
     EXPECT_DOUBLE_EQ(2, metrics_registry_->GetGauge("meta_indexer.total_location_count").Get());
     EXPECT_DOUBLE_EQ(0,
                      metrics_registry_

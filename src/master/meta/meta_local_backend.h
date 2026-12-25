@@ -396,7 +396,7 @@ public:
     ErrorCode GetMetaData(FieldMap &field_maps) noexcept override;
     ErrorCode DeleteMetaData() noexcept override;
 
-    // LRU capacity charge, not process RSS or allocator allocated bytes.
+    // Last group sample of the LRU charge in bytes, or live usage for an unbound cache.
     size_t GetMemUsage() const noexcept override;
     ErrorCode CheckWriteCapacity(KeyType key,
                                  const CacheLocationMap &locations,
@@ -478,6 +478,8 @@ private:
     }
 
     std::shared_ptr<Cache> cache_;
+    // Follow this cache's sample even if the instance later binds a replacement cache.
+    std::weak_ptr<const std::atomic<size_t>> sampled_usage_bytes_;
     std::unique_ptr<std::shared_mutex[]> item_mutexes_;
     uint32_t item_mutex_shard_mask_ = 0;
     std::unique_ptr<std::atomic<int64_t>[]> shard_oldest_access_time_;

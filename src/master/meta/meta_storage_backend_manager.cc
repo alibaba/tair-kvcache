@@ -2338,11 +2338,10 @@ ErrorCode MetaStorageBackendManager::SampleReclaimKeys(RequestContext *request_c
     return persistent_backend_->SampleReclaimKeys(request_context, count, out_keys);
 }
 
-bool MetaStorageBackendManager::PreferSingleTaskReclaimSampling() const noexcept {
+bool MetaStorageBackendManager::PreferSingleTaskReclaimSampling(bool index_only) const noexcept {
     auto *source = persistent_backend_.get();
     if (cache_backend_) {
-        if (recover_state_.load(std::memory_order_acquire) != RecoverState::kRunning &&
-            !(cache_budget_ && cache_budget_->ShouldReclaim())) {
+        if (!index_only && recover_state_.load(std::memory_order_acquire) != RecoverState::kRunning) {
             return false;
         }
         source = cache_backend_.get();
@@ -2350,8 +2349,8 @@ bool MetaStorageBackendManager::PreferSingleTaskReclaimSampling() const noexcept
     return source && source->GetStorageType() == META_LOCAL_BACKEND_TYPE_STR;
 }
 
-size_t MetaStorageBackendManager::TouchKeysForMaintenance(const KeyTypeVec &keys) noexcept {
-    if (keys.empty() || !PreferSingleTaskReclaimSampling()) {
+size_t MetaStorageBackendManager::TouchKeysForMaintenance(const KeyTypeVec &keys, bool index_only) noexcept {
+    if (keys.empty() || !PreferSingleTaskReclaimSampling(index_only)) {
         return 0;
     }
     auto *source = cache_backend_ ? cache_backend_.get() : persistent_backend_.get();
@@ -2361,15 +2360,15 @@ size_t MetaStorageBackendManager::TouchKeysForMaintenance(const KeyTypeVec &keys
 ErrorCode MetaStorageBackendManager::SampleReclaimCandidates(RequestContext *request_context,
                                                              const int64_t count,
                                                              ReclaimCandidateVector &out_candidates,
-                                                             bool require_read_success) noexcept {
+                                                             bool require_read_success,
+                                                             bool index_only) noexcept {
     out_candidates.clear();
     if (count <= 0) {
         return EC_OK;
     }
-    // While index pressure is pausing recovery, a Redis-only key would cost
-    // storage I/O without freeing any of the local memory needed to resume.
-    if (recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning ||
-        (cache_budget_ && cache_budget_->ShouldReclaim())) {
+    // The selected round determines the source. A storage quota may target
+    // keys that have not been restored yet, even above the index watermark.
+    if (index_only || recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning) {
         if (cache_backend_) {
             return cache_backend_->SampleReclaimCandidates(
                 request_context, count, out_candidates, require_read_success);

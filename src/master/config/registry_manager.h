@@ -143,7 +143,7 @@ private:
                                    std::string &error,
                                    const InstanceGroup *current = nullptr,
                                    std::optional<uint64_t> restored_bytes = std::nullopt) const;
-    bool PrepareIndexConfigUnsafe(const InstanceGroup &group, InstanceInfo &instance, std::string &error) const;
+    bool PrepareInstanceBudgetUnsafe(const InstanceGroup &group, InstanceInfo &instance, std::string &error) const;
     bool RemovalBlocksGroupChangeUnsafe(const InstanceGroup &current, const InstanceGroup *updated = nullptr) const;
     ErrorCode BeginRemoveInstanceUnsafe(const std::string &instance_id, const std::string &idle_removal_id);
 

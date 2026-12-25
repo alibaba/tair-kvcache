@@ -23,6 +23,7 @@
 #include "src/master/common/timestamp_util.h"
 #include "src/master/config/instance_info.h"
 #include "src/master/config/meta_indexer_config.h"
+#include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/data_storage/storage_config.h"
 #include "src/master/meta/meta_local_backend.h"
 #include "src/master/meta/utils.h"
@@ -318,7 +319,12 @@ ErrorCode MetaIndexer::Init(const std::string &instance_id, const std::shared_pt
     }
 
     instance_id_ = instance_id;
-    const std::shared_ptr<MetaStorageBackendConfig> &storage_backend_config = config->GetMetaStorageBackendConfig();
+    auto storage_backend_config = config->GetMetaStorageBackendConfig();
+    if (instance_info_ && instance_info_->cache_budget()) {
+        // Bind the instance budget without mutating the group's shared backend configuration.
+        storage_backend_config = std::make_shared<MetaStorageBackendConfig>(*storage_backend_config);
+        storage_backend_config->SetCacheBudget(instance_info_->cache_budget());
+    }
     storage_backend_config_ = {storage_backend_config->GetStorageType(), storage_backend_config->GetStorageUri()};
 
     backend_manager_ = std::make_unique<MetaStorageBackendManager>();
@@ -2659,24 +2665,25 @@ ErrorCode MetaIndexer::SampleReclaimKeys(RequestContext *request_context,
     return ec;
 }
 
-bool MetaIndexer::PreferSingleTaskReclaimSampling() const noexcept {
-    return backend_manager_ && backend_manager_->PreferSingleTaskReclaimSampling();
+bool MetaIndexer::PreferSingleTaskReclaimSampling(bool index_only) const noexcept {
+    return backend_manager_ && backend_manager_->PreferSingleTaskReclaimSampling(index_only);
 }
 
-size_t MetaIndexer::TouchKeysForMaintenance(const KeyVector &keys) const noexcept {
-    return backend_manager_ ? backend_manager_->TouchKeysForMaintenance(keys) : 0;
+size_t MetaIndexer::TouchKeysForMaintenance(const KeyVector &keys, bool index_only) const noexcept {
+    return backend_manager_ ? backend_manager_->TouchKeysForMaintenance(keys, index_only) : 0;
 }
 
 ErrorCode MetaIndexer::SampleReclaimCandidates(RequestContext *request_context,
                                                const int64_t count,
                                                ReclaimCandidateVector &out_candidates,
-                                               bool require_read_success) const noexcept {
+                                               bool require_read_success,
+                                               bool index_only) const noexcept {
     out_candidates.clear();
     if (count > 0) {
         out_candidates.reserve(static_cast<size_t>(count));
     }
-    const ErrorCode ec =
-        backend_manager_->SampleReclaimCandidates(request_context, count, out_candidates, require_read_success);
+    const ErrorCode ec = backend_manager_->SampleReclaimCandidates(
+        request_context, count, out_candidates, require_read_success, index_only);
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("instance[%s] meta indexer sample reclaim candidates failed, count[%lu] candidate size[%lu]",
                        instance_id_.c_str(),

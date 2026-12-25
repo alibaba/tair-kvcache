@@ -98,6 +98,7 @@ TEST_F(RegistryManagerLocalBackendTest, BootstrapOnlyOnceAcrossEmptyColdRestart)
     RequestContext ctx("seed");
     {
         RegistryManager manager(uri, std::make_shared<MetricsRegistry>());
+        manager.memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
         ASSERT_TRUE(manager.Init());
         ASSERT_EQ(EC_OK, manager.DoRecover({}, ""));
         ASSERT_EQ(EC_OK, manager.RemoveInstanceGroup(&ctx, "default"));
@@ -574,8 +575,7 @@ TEST_F(RegistryManagerLocalBackendTest, RetiredRemovalKeepsGroupBudgetUntilLastC
     ASSERT_EQ(EC_OK, registry_manager_->BeginRemoveInstance(request_context_.get(), "a"));
     const auto pending = registry_manager_->GetRemovingInstanceInfo("a");
     ASSERT_TRUE(pending);
-    ASSERT_TRUE(pending->runtime_index_config());
-    const auto &budget = pending->runtime_index_config()->GetMetaStorageBackendConfig()->GetCacheBudget();
+    const auto &budget = pending->cache_budget();
     ASSERT_TRUE(budget);
     auto cache = NewLRUCache(750 * kCacheMiB, 1);
     ASSERT_TRUE(cache);
@@ -614,8 +614,7 @@ TEST_F(RegistryManagerLocalBackendTest, GroupShrinkUsesCombinedLiveUsageAndNever
     for (const auto &[id, charge_mib] : {std::pair{"a", 330}, std::pair{"b", 280}}) {
         ASSERT_EQ(EC_OK, TryRegister("one", id));
         const auto info = registry_manager_->GetInstanceInfo(request_context_.get(), id);
-        ASSERT_TRUE(info->runtime_index_config());
-        const auto &budget = info->runtime_index_config()->GetMetaStorageBackendConfig()->GetCacheBudget();
+        const auto &budget = info->cache_budget();
         ASSERT_TRUE(budget);
         EXPECT_EQ(700u, budget->sizing().capacity_mib);
         auto cache = NewLRUCache(700 * kCacheMiB,
@@ -697,8 +696,7 @@ TEST_F(RegistryManagerLocalBackendTest, HostMemoryBoundsAutomaticCapacityAndTota
     ASSERT_EQ(EC_OK, TryRegister("default", "a"));
     const auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), "a");
     ASSERT_TRUE(instance);
-    ASSERT_TRUE(instance->runtime_index_config());
-    const auto &budget = instance->runtime_index_config()->GetMetaStorageBackendConfig()->GetCacheBudget();
+    const auto &budget = instance->cache_budget();
     ASSERT_TRUE(budget);
     EXPECT_EQ(15 * kGiB, budget->sizing().EffectiveCapacityBytes());
     EXPECT_EQ(12, budget->sizing().shard_bits);
@@ -716,6 +714,7 @@ TEST_F(RegistryManagerLocalBackendTest, HostMemoryBoundsAutomaticCapacityAndTota
 }
 
 TEST_F(RegistryManagerLocalBackendTest, MissingMemoryLimitsBlockGroupCreationUntilHostMemoryIsKnown) {
+    ScopedEnv bare_metal("KUBERNETES_SERVICE_HOST", nullptr);
     ASSERT_TRUE(InitRegistryManager("local://?cluster_name=missing_limits"));
     registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return std::nullopt; };
     registry_manager_->system_memory_probe_ = []() -> uint64_t { return 0; };
@@ -729,14 +728,39 @@ TEST_F(RegistryManagerLocalBackendTest, MissingMemoryLimitsBlockGroupCreationUnt
     ASSERT_EQ(EC_OK, TryRegister("auto", "b"));
     const auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), "b");
     ASSERT_TRUE(instance);
-    ASSERT_TRUE(instance->runtime_index_config());
-    const auto &budget = instance->runtime_index_config()->GetMetaStorageBackendConfig()->GetCacheBudget();
+    const auto &budget = instance->cache_budget();
     ASSERT_TRUE(budget);
     EXPECT_TRUE(budget->sizing().capacity_auto);
     EXPECT_EQ(750u, budget->sizing().capacity_mib);
     EXPECT_FALSE(budget->sizing().num_shard_bits_auto);
     EXPECT_EQ(3, budget->sizing().shard_bits);
     EXPECT_EQ(EC_OK, TryRegister("fixed", "c"));
+}
+
+TEST_F(RegistryManagerLocalBackendTest, KubernetesRechecksAutomaticCapacityOnCreateUpdateAndRecovery) {
+    ScopedEnv kubernetes("KUBERNETES_SERVICE_HOST", "kubernetes.default.svc");
+    ASSERT_TRUE(InitRegistryManager("local://?cluster_name=automatic_limit"));
+    const auto missing = []() -> std::optional<uint64_t> { return std::nullopt; };
+    const auto limit = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
+    registry_manager_->memory_limit_probe_ = missing;
+    EXPECT_EQ(EC_BADARGS, TryCreateGroup("g", "local://?num_shard_bits=3"));
+    ASSERT_EQ(EC_OK, TryCreateGroup("g", "local://?capacity=64&num_shard_bits=auto"));
+    EXPECT_EQ(EC_BADARGS, TryUpdateSizing("g", "capacity=auto"));
+    const auto fixed = registry_manager_->GetInstanceGroupConfig("g");
+    ASSERT_TRUE(fixed && fixed->cache_budget());
+    EXPECT_EQ(64 * kCacheMiB, fixed->cache_budget()->CapacityBytes());
+
+    registry_manager_->memory_limit_probe_ = limit;
+    ASSERT_EQ(EC_OK, TryUpdateSizing("g", "capacity=auto"));
+    ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
+    registry_manager_->memory_limit_probe_ = missing;
+    EXPECT_EQ(EC_CONFIG_ERROR, registry_manager_->DoRecover());
+    EXPECT_FALSE(registry_manager_->IsRecoverComplete());
+    registry_manager_->memory_limit_probe_ = limit;
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+    const auto restored = registry_manager_->GetInstanceGroupConfig("g");
+    ASSERT_TRUE(restored && restored->cache_budget());
+    EXPECT_EQ(750 * kCacheMiB, restored->cache_budget()->CapacityBytes());
 }
 
 TEST_F(RegistryManagerLocalBackendTest, FixedCapacitiesRespectGroupBudgetOnCreationAndRecovery) {
@@ -797,8 +821,7 @@ TEST_F(RegistryManagerLocalBackendTest, MixedReservationsRecoverInEitherOrderWit
         ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
         const auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), "fixed");
         ASSERT_TRUE(instance);
-        ASSERT_TRUE(instance->runtime_index_config());
-        const auto &budget = instance->runtime_index_config()->GetMetaStorageBackendConfig()->GetCacheBudget();
+        const auto &budget = instance->cache_budget();
         ASSERT_TRUE(budget);
         EXPECT_EQ(18 * kGiB, budget->sizing().EffectiveCapacityBytes());
         EXPECT_TRUE(budget->sizing().num_shard_bits_auto);
@@ -840,8 +863,7 @@ TEST_F(RegistryManagerLocalBackendTest, ConcurrentGroupsReserveOnceAndMembersSha
     ASSERT_EQ(EC_OK, ec);
     ASSERT_EQ(4u, instances.size());
     for (const auto &instance : instances) {
-        ASSERT_TRUE(instance->runtime_index_config());
-        const auto &budget = instance->runtime_index_config()->GetMetaStorageBackendConfig()->GetCacheBudget();
+        const auto &budget = instance->cache_budget();
         ASSERT_TRUE(budget);
         EXPECT_EQ(400u, budget->sizing().capacity_mib);
     }
@@ -937,8 +959,7 @@ TEST_F(RegistryManagerLocalBackendTest, GroupResizeReallocatesBudgetAfterSuccess
     EXPECT_EQ(EC_BADARGS, TryUpdateSizing("g", "capacity=601"));
     ASSERT_EQ(EC_OK, TryRegister("g", "c"));
     const auto current = registry_manager_->GetInstanceInfo(request_context_.get(), "c");
-    ASSERT_TRUE(current->runtime_index_config());
-    const auto &budget = current->runtime_index_config()->GetMetaStorageBackendConfig()->GetCacheBudget();
+    const auto &budget = current->cache_budget();
     ASSERT_TRUE(budget);
     EXPECT_EQ(600u, budget->sizing().capacity_mib);
     EXPECT_FALSE(budget->sizing().capacity_auto);
@@ -1041,6 +1062,7 @@ TEST_F(RegistryManagerLocalBackendTest, DeletionWaitsForOriginalGroupBeforeAllow
     for (const std::string uri : {"", "local://?num_shard_bits=2147483648"}) {
         SCOPED_TRACE(uri);
         ASSERT_TRUE(InitRegistryManager("local://?cluster_name=missing_cleanup_group"));
+        registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
         CreateInstanceGroup("g");
         RegisterInstance("g", "a");
         ASSERT_EQ(EC_OK, registry_manager_->BeginRemoveInstance(request_context_.get(), "a"));
@@ -1073,8 +1095,7 @@ TEST_F(RegistryManagerLocalBackendTest, DeletionWaitsForOriginalGroupBeforeAllow
         ASSERT_EQ(EC_OK,
                   registry_manager_->PrepareIndexCreation(request_context_.get(), "a", instance, restored, true));
         ASSERT_TRUE(instance);
-        ASSERT_TRUE(instance->runtime_index_config());
-        const auto budget = instance->runtime_index_config()->GetMetaStorageBackendConfig()->GetCacheBudget();
+        const auto budget = instance->cache_budget();
         ASSERT_TRUE(budget);
         EXPECT_EQ(10u, budget->sizing().capacity_mib);
         EXPECT_EQ(uri.empty(), budget->sizing().num_shard_bits_auto);
@@ -1117,11 +1138,16 @@ TEST_F(RegistryManagerLocalBackendTest, PendingCleanupAcceptsOnlyCapacityRepairB
     InstanceInfoConstPtr instance;
     std::shared_ptr<const InstanceGroup> group;
     ASSERT_EQ(EC_OK, registry_manager_->PrepareIndexCreation(request_context_.get(), "a", instance, group, true));
-    const auto config = instance->runtime_index_config();
+    ASSERT_TRUE(instance);
+    ASSERT_TRUE(instance->cache_budget());
+    ASSERT_TRUE(group);
+    const auto config = group->cache_config()->meta_indexer_config();
     ASSERT_TRUE(config);
     EXPECT_EQ(repair, config->GetMetaStorageBackendConfig()->GetStorageUri());
     EXPECT_EQ(EC_ERROR, update("redis://host:6379?db=1&capacity=400&num_shard_bits=auto"));
-    EXPECT_EQ(config, registry_manager_->GetRemovingInstanceInfo("a")->runtime_index_config());
+    const auto removing = registry_manager_->GetRemovingInstanceInfo("a");
+    ASSERT_TRUE(removing);
+    EXPECT_EQ(instance->cache_budget(), removing->cache_budget());
 }
 
 TEST_F(RegistryManagerLocalBackendTest, RecoveryPreservesLegacySizingWithoutRewritingGroup) {
@@ -1146,8 +1172,7 @@ TEST_F(RegistryManagerLocalBackendTest, RecoveryPreservesLegacySizingWithoutRewr
 
         const auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), "a");
         ASSERT_TRUE(instance);
-        ASSERT_TRUE(instance->runtime_index_config());
-        const auto &budget = instance->runtime_index_config()->GetMetaStorageBackendConfig()->GetCacheBudget();
+        const auto &budget = instance->cache_budget();
         ASSERT_TRUE(budget);
         const auto &sizing = budget->sizing();
         EXPECT_EQ(automatic, sizing.capacity_auto);
@@ -1189,20 +1214,19 @@ TEST_F(RegistryManagerLocalBackendTest, RecoverUsesCurrentLimitAndDoesNotDoubleR
     RegisterInstance("g", "b");
     const auto original = registry_manager_->GetInstanceInfo(request_context_.get(), "a");
     ASSERT_TRUE(original);
-    ASSERT_TRUE(original->runtime_index_config());
-    const auto &initial = original->runtime_index_config()->GetMetaStorageBackendConfig()->GetCacheBudget();
+    const auto &initial = original->cache_budget();
     ASSERT_TRUE(initial);
     EXPECT_EQ(400u, initial->sizing().capacity_mib);
     std::map<std::string, std::string> fields;
     ASSERT_EQ(EC_OK, registry_manager_->storage_->Load("a", fields));
     const auto &json = fields.at("a");
     EXPECT_EQ(original->ToJsonString(), json);
-    EXPECT_EQ(std::string::npos, json.find("runtime_index_config"));
+    EXPECT_EQ(std::string::npos, json.find("cache_budget"));
     EXPECT_EQ(std::string::npos, json.find("capacity_ratio"));
     InstanceInfo reloaded(*original);
-    ASSERT_TRUE(reloaded.runtime_index_config());
+    ASSERT_TRUE(reloaded.cache_budget());
     ASSERT_TRUE(reloaded.FromJsonString(json));
-    EXPECT_FALSE(reloaded.runtime_index_config());
+    EXPECT_FALSE(reloaded.cache_budget());
 
     ASSERT_TRUE(InitRegistryManager(uri));
     registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 500 * kCacheMiB; };
@@ -1212,8 +1236,7 @@ TEST_F(RegistryManagerLocalBackendTest, RecoverUsesCurrentLimitAndDoesNotDoubleR
     ASSERT_EQ(EC_OK, ec);
     ASSERT_EQ(2u, instances.size());
     for (const auto &instance : instances) {
-        ASSERT_TRUE(instance->runtime_index_config());
-        const auto &budget = instance->runtime_index_config()->GetMetaStorageBackendConfig()->GetCacheBudget();
+        const auto &budget = instance->cache_budget();
         ASSERT_TRUE(budget);
         EXPECT_EQ(200u, budget->sizing().capacity_mib);
     }
@@ -1224,13 +1247,13 @@ TEST_F(RegistryManagerLocalBackendTest, RecoverUsesCurrentLimitAndDoesNotDoubleR
     ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
     const auto pending = registry_manager_->GetRemovingInstanceInfo("b");
     ASSERT_TRUE(pending);
-    EXPECT_FALSE(pending->runtime_index_config());
+    EXPECT_FALSE(pending->cache_budget());
     // Cleanup shares the recovered group budget even if another group has claimed the remainder.
     CreateInstanceGroup("other", "local://?capacity=200");
     InstanceInfoConstPtr cleanup;
     std::shared_ptr<const InstanceGroup> group;
     ASSERT_EQ(EC_OK, registry_manager_->PrepareIndexCreation(request_context_.get(), "b", cleanup, group, true));
-    ASSERT_TRUE(cleanup->runtime_index_config());
+    ASSERT_TRUE(cleanup->cache_budget());
     EXPECT_EQ(EC_OK, TryRegister("g", "d"));
     ASSERT_EQ(EC_OK, registry_manager_->CompleteRemoveInstance("b"));
     EXPECT_EQ(EC_BADARGS, TryCreateGroup("extra", "local://?capacity=1"));
@@ -1297,7 +1320,9 @@ TEST_F(RegistryManagerLocalBackendTest, CannotDropLocalBudgetWhileGroupHasMember
     ASSERT_EQ(EC_OK, registry_manager_->BeginRemoveInstance(request_context_.get(), "first"));
     const auto deleting = registry_manager_->GetRemovingInstanceInfo("first");
     ASSERT_TRUE(deleting);
-    EXPECT_EQ(first->runtime_index_config(), deleting->runtime_index_config());
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(first->cache_budget());
+    EXPECT_EQ(first->cache_budget(), deleting->cache_budget());
     EXPECT_EQ(EC_ERROR, registry_manager_->UpdateInstanceGroup(request_context_.get(), remote, 0));
     ASSERT_EQ(EC_OK, registry_manager_->CompleteRemoveInstance("first"));
     EXPECT_EQ(EC_BADARGS, TryCreateGroup("other", "local://?capacity=1"));

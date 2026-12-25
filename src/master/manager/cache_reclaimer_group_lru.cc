@@ -176,7 +176,9 @@ bool CacheReclaimer::BuildGroupLruPlan(const RequestContext *request_context,
             }
         }
         if (usage > 0) {
-            any_recovering = any_recovering || (indexer->IsRecovering() && !indexer->PreferSingleTaskReclaimSampling());
+            any_recovering =
+                any_recovering ||
+                (indexer->IsRecovering() && !indexer->PreferSingleTaskReclaimSampling(scope.index_water_level_exceed));
             eligible.emplace(info->instance_id(), EligibleInstance{info, key_count});
         }
     }
@@ -504,7 +506,8 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
             const auto effective_per_task = (indexer->IsRecovering() && per_task > 0 && recover_per_task > 0)
                                                 ? std::min(per_task, recover_per_task)
                                                 : per_task;
-            const auto count = indexer->PreferSingleTaskReclaimSampling() || effective_per_task == 0
+            const bool index_only = scope.index_water_level_exceed;
+            const auto count = indexer->PreferSingleTaskReclaimSampling(index_only) || effective_per_task == 0
                                    ? state.remaining
                                    : std::min(effective_per_task, state.remaining);
             state.remaining -= count;
@@ -518,7 +521,7 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
             auto ready_flag = std::make_shared<std::atomic<bool>>(false);
             tasks.push_back({index,
                              SubmitSamplingTask(
-                                 [this, indexer, task_context, cancelled, count, deadline]() {
+                                 [this, indexer, task_context, cancelled, count, deadline, index_only]() {
                                      SamplingResult result;
                                      const auto active = [&]() {
                                          return !cancelled->load(std::memory_order_relaxed) && IsRunning() &&
@@ -528,7 +531,7 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
                                          return result;
                                      }
                                      result.ec = indexer->SampleReclaimCandidates(
-                                         task_context.get(), count, result.candidates, true);
+                                         task_context.get(), count, result.candidates, true, index_only);
                                      if (result.ec != ErrorCode::EC_OK) {
                                          return result;
                                      }

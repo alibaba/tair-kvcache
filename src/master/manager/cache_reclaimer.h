@@ -1028,7 +1028,8 @@ private:
                                const std::shared_ptr<const InstanceInfo> &instance_info,
                                std::size_t total_sampling_size,
                                bool bounded_waves,
-                               ReclaimCandidateVector &out_candidates) noexcept;
+                               ReclaimCandidateVector &out_candidates,
+                               bool index_only = false) noexcept;
 
     bool MakeBatchByLRU(const RequestContext *request_context,
                         const std::shared_ptr<const InstanceInfo> &instance_info,
