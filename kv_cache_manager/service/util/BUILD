@@ -19,6 +19,7 @@ cc_library(
     deps = [
         ":grpc_wrapper",
         "//kv_cache_manager/common",
+        "@com_google_protobuf//:protobuf",
         "@rapidjson",
     ],
 )
