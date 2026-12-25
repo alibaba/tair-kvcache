@@ -112,6 +112,13 @@ public:
     static bool InitLoggerForClient();
     static void InitLoggerForClientOnce();
     static void DestroyLogger();
+    // Process-exit teardown. Flushes every logger and releases this class's handles, but
+    // leaves the shared alog registry alive. A third-party SDK whose background threads
+    // run for the whole process may hold raw alog::Logger pointers; deleting the registry
+    // while those threads still log is a use-after-free.
+    // Use this only on a path that exits the process; use DestroyLogger when logging may
+    // be initialized again afterwards.
+    static void FlushLoggersForExit();
     static void SetLogLevel(uint32_t level);
     static void Log(int level, const char *file, int line, const char *func, const char *format, ...)
         __attribute__((format(printf, 5, 6)));

@@ -266,6 +266,21 @@ void LoggerBroker::DestroyLogger() {
     alog::Logger::shutdown();
 }
 
+void LoggerBroker::FlushLoggersForExit() {
+    std::lock_guard<std::recursive_mutex> logger_guard(logger_mutex_);
+    // Flush first: the access and publisher appenders are asynchronous, so buffered
+    // records would be lost at exit. Deliberately no alog::Logger::shutdown() here — it
+    // deletes every logger, including ones whose raw pointers are still held by
+    // third-party background threads that outlive this call.
+    alog::Logger::flushAll();
+    logger_.reset();
+    access_logger_.reset();
+    metrics_logger_.reset();
+    publisher_logger_.reset();
+    publisher_log_settings_ = PublisherLogSettings{};
+    base_log_level_ = 0;
+}
+
 void LoggerBroker::SetLogLevel(uint32_t level) {
     if (level < Logger::LEVEL_ERROR || level > Logger::LEVEL_DEBUG) {
         std::cerr << "Invalid log level: " << level << std::endl;

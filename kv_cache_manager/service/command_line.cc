@@ -130,7 +130,7 @@ int CommandLine::Run(int argc, const char *argv[]) {
     if (!server_->Init(config)) {
         fprintf(stderr, "Server init failed.\n");
         server_.reset();
-        LoggerBroker::DestroyLogger();
+        LoggerBroker::FlushLoggersForExit();
         return -1;
     }
     if (!server_->Start()) {
@@ -138,7 +138,7 @@ int CommandLine::Run(int argc, const char *argv[]) {
         server_->Stop();
         server_->Wait();
         server_.reset();
-        LoggerBroker::DestroyLogger();
+        LoggerBroker::FlushLoggersForExit();
         return -1;
     }
     WaitForTerminationSignal();
@@ -146,7 +146,9 @@ int CommandLine::Run(int argc, const char *argv[]) {
     server_->Stop();
     server_->Wait();
     server_.reset();
-    LoggerBroker::DestroyLogger();
+    // Third-party SDK background threads may still be running here and hold raw
+    // alog::Logger pointers, so the shared registry must not be deleted before exit.
+    LoggerBroker::FlushLoggersForExit();
     return 0;
 }
 

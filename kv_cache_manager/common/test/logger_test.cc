@@ -1,6 +1,9 @@
+#include <atomic>
+#include <chrono>
 #include <future>
 #include <thread>
 
+#include "alog/Logger.h"
 #include "kv_cache_manager/common/env_util.h"
 #include "kv_cache_manager/common/logger.h"
 #include "kv_cache_manager/common/unittest.h"
@@ -246,4 +249,61 @@ TEST_F(LoggerTest, TestUpdateLogLevel) {
     KVCM_LOG_INFO("test info, logger info update");
     stop = true;
     ASSERT_EQ(Logger::LEVEL_INFO, LoggerBroker::base_log_level_);
+}
+
+TEST_F(LoggerTest, FlushLoggersForExitKeepsThirdPartyLoggersAlive) {
+    // Earlier cases may leave logging initialized; InitLogger refuses to run twice.
+    LoggerBroker::DestroyLogger();
+    ASSERT_TRUE(LoggerBroker::InitLogger(""));
+    // Obtained the way a third-party SDK obtains its logger: it stores this raw pointer
+    // and its background threads keep logging through it for the whole process, long
+    // after the server has been torn down.
+    alog::Logger *third_party = alog::Logger::getLogger("third-party-sdk", false);
+    ASSERT_NE(nullptr, third_party);
+    // A distinctive level survives only if the registry kept this exact logger. A
+    // shutdown-and-recreate resets it, even when the allocator reuses the address.
+    third_party->setLevel(alog::LOG_LEVEL_WARN);
+    third_party->log(alog::LOG_LEVEL_INFO, "before exit flush");
+
+    LoggerBroker::FlushLoggersForExit();
+
+    // The shared registry must still own that logger. ASSERT rather than EXPECT: if the
+    // registry had been deleted, the dereference below would be a use-after-free.
+    ASSERT_EQ(third_party, alog::Logger::getLogger("third-party-sdk", false));
+    EXPECT_EQ(alog::LOG_LEVEL_WARN, third_party->getLevel());
+    third_party->log(alog::LOG_LEVEL_INFO, "after exit flush");
+    third_party->flush();
+
+    LoggerBroker::DestroyLogger();
+}
+
+TEST_F(LoggerTest, FlushLoggersForExitSurvivesConcurrentThirdPartyLogging) {
+    LoggerBroker::DestroyLogger();
+    ASSERT_TRUE(LoggerBroker::InitLogger(""));
+    alog::Logger *third_party = alog::Logger::getLogger("third-party-sdk-thread", false);
+    ASSERT_NE(nullptr, third_party);
+    third_party->setLevel(alog::LOG_LEVEL_INFO);
+
+    // Stand in for an SDK background thread that logs for the whole process lifetime,
+    // including after the server has been torn down.
+    std::atomic<bool> stop{false};
+    std::atomic<int> ticks{0};
+    std::thread worker([&] {
+        while (!stop.load()) {
+            third_party->log(alog::LOG_LEVEL_INFO, "background tick %d", ticks.load());
+            ticks.fetch_add(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+
+    LoggerBroker::FlushLoggersForExit();
+    // Keep logging across the exit flush. If that call deleted the shared registry,
+    // these dereferences are a heap-use-after-free, which ASAN reports here.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    stop.store(true);
+    worker.join();
+
+    EXPECT_GT(ticks.load(), 0);
+    // The worker is joined before the registry is deleted, so teardown stays safe.
+    LoggerBroker::DestroyLogger();
 }
