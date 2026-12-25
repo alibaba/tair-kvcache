@@ -15,14 +15,15 @@ cc_library(
         "src/address_mgmt/shared_meta.cpp",
         "src/address_mgmt/util.cpp",
         "src/common/env_util.cpp",
-        "src/gpu/transfer_service.cpp",
+        "src/cuda/cuda_util.cpp",
         "src/pace_mp_api.cpp",
         "src/monitor/latency_profiler.cpp"
     ] + glob(["src/client/*.cpp"]),
     hdrs = glob([
-        "include/*.h",
-        "include/*/*.h",
-        "include/monitor/catalog/*.h",
+        "include/pace_mp.h",
+        "include/pace_mp_meta.h",
+        "include/kernel/sm_copy_kernel.h",
+        "include/monitor/latency_profiler.h"
     ]),
     copts = [
         "-std=c++20",
