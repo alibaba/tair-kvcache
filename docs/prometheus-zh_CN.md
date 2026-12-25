@@ -204,7 +204,7 @@ Prometheus 指标名将点替换为下划线，并添加配置的前缀。
 | `is_leader` | gauge | 本节点是否持有 leader 租约（1/0），导出为 `kvcm_is_leader` |
 | `role_state` | gauge | 选主生命周期阶段，导出为 `kvcm_role_state`；`state` 标签为 `follower`、`promoting`、`leader`、`demoting`，当前采样阶段为 1，其余为 0 |
 | `meta_indexer.total_key_count` | gauge | 所有索引器的 key 总数 |
-| `meta_indexer.total_cache_usage` | gauge | 所有索引器的本地元数据估算内存总量（LRU charge，字节） |
+| `meta_indexer.total_cache_usage` | gauge | 所有活跃索引器的本地元数据估算内存总量（字节） |
 | `data_storage.healthy_status` | gauge | 存储后端读取可用状态（1/0） |
 | `data_storage.writable_status` | gauge | 存储后端写入可用状态（1/0）；只读降级时为 0 |
 | `data_storage.storage_usage_ratio` | gauge | 存储使用率，1 表示已满。TairMempool 上报缓存的水位，首次采样前或样本无法计算水位时为 -1。Meta 请求失败时保留最近一次水位。未实现容量查询的后端返回负值时跳过更新。follower 在降级后的下一次上报周期移除该指标。健康状态及可写状态独立上报 |
@@ -212,13 +212,14 @@ Prometheus 指标名将点替换为下划线，并添加配置的前缀。
 | `cache_manager_group.usage_ratio` | gauge | 实例组 KVCM 配额容量使用率（不含 EventReport） |
 | `cache_manager_instance.key_count` | gauge | 单实例 key 数量 |
 | `cache_manager_instance.byte_size` | gauge | 单实例 KVCM 配额字节大小（不含 EventReport） |
-| `cache_manager_instance.meta_cache_usage` | gauge | 单实例本地元数据估算内存（LRU charge，字节），标签为 `instance_group`、`instance_id` |
+| `cache_manager_instance.meta_cache_usage` | gauge | 单实例本地元数据估算内存（字节），标签为 `instance_group`、`instance_id` |
 
-`cache_manager_instance.meta_cache_usage` 复用 `MetaIndexer::GetMemUsage()`，由现有 Recorder 约每 5 秒采集一次。
-Prometheus 名称为 `kvcm_cache_manager_instance_meta_cache_usage`。local 模式统计该实例的 LRU charge，
-cached 模式统计本地部分，纯 Redis 模式为 0。该口径与 `meta_indexer.total_cache_usage` 一致，
-但两者采样时刻不同，并发写入时不保证瞬时加总相等。charge 不代表 RSS 或容器实际内存，
-不包含完整的固定锁数组、分配器等开销；`byte_size` 则是 KVCache 数据的配额用量。
+`cache_manager_instance.meta_cache_usage` 约每 5 秒采集一次，Prometheus 名称为
+`kvcm_cache_manager_instance_meta_cache_usage`。该指标与 `meta_indexer.total_cache_usage` 都读取
+Group 最近一次巡检记录的实例 LRU 用量。首次巡检前该值为 0，未绑定 Group 预算的缓存按实时用量统计。
+启用 RocksDB 时，两项指标还会加上单独采集的 RocksDB 内存用量，这部分不计入 Group 水位。纯 Redis 模式为 0。
+两项指标的上报时间不同，实例之和与总量可能暂时有差异。估算值不包含全部锁和分配器开销，不能用于推算进程 RSS。
+`byte_size` 表示 KVCache 数据的配额用量。
 
 `is_leader` 是无存储标签的节点级指标，表示是否持有 leader 租约（1/0），包含晋升恢复阶段，
 不代表业务 API 已就绪。采集只观察角色状态，不改变请求准入；未安装 leader 状态回调的离线工具不导出该指标。

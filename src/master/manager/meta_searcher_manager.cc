@@ -57,6 +57,7 @@ ErrorCode MetaSearcherManager::CreateRegisteredIndexer(RequestContext *request_c
     if (ec != EC_OK) {
         return ec;
     }
+    const auto &config = group->cache_config()->meta_indexer_config();
     const auto &boundaries = group->revisit_interval_buckets();
     // A published indexer stays bound to its group even if searcher construction fails later.
     const auto release_if_unpublished = [&] {
@@ -65,7 +66,7 @@ ErrorCode MetaSearcherManager::CreateRegisteredIndexer(RequestContext *request_c
         }
     };
     try {
-        ec = meta_indexer_manager_->CreateMetaIndexer(instance_id, instance->runtime_index_config(), boundaries, instance);
+        ec = meta_indexer_manager_->CreateMetaIndexer(instance_id, config, boundaries, instance);
     } catch (...) {
         release_if_unpublished();
         throw;
@@ -76,8 +77,7 @@ ErrorCode MetaSearcherManager::CreateRegisteredIndexer(RequestContext *request_c
     if (ec == EC_EXIST && !removing) {
         // Only reuse an initialized indexer belonging to this registration with unchanged configuration.
         std::shared_ptr<MetaIndexer> indexer;
-        return meta_indexer_manager_->GetMetaIndexerForReuse(
-            instance_id, group->cache_config()->meta_indexer_config(), boundaries, instance, indexer);
+        return meta_indexer_manager_->GetMetaIndexerForReuse(instance_id, config, boundaries, instance, indexer);
     }
     return ec;
 }

@@ -737,10 +737,18 @@ private:
             }
             auto indexer = owner_->cache_manager_->meta_indexer_manager()->GetMetaIndexer(instance->instance_id());
             if (!indexer) {
-                return;
+                // Registration can outlive a failed index initialization. Other members can still reclaim.
+                KVCM_INTERVAL_LOG_WARN(100,
+                                       "KVMeta reclaim skipping missing indexer, group[%s] instance[%s]",
+                                       group->name().c_str(),
+                                       instance->instance_id().c_str());
+                continue;
             }
             group_usage = SaturatingAdd(group_usage, indexer->GetStorageUsage());
             indexed_instances.emplace_back(instance, std::move(indexer));
+        }
+        if (indexed_instances.empty()) {
+            return;
         }
 
         std::int64_t capacity = 0;
@@ -784,7 +792,8 @@ private:
             group_usage > pending_credit_bytes ? group_usage - pending_credit_bytes : 0;
         const auto &budget = group->cache_budget();
         const auto storage_excess = projected_usage > target ? projected_usage - target : 0;
-        const bool index_only = storage_excess == 0 && budget && budget->ShouldReclaim();
+        // Once writes stop, a small storage excess must not truncate the index reclaim batch.
+        const bool index_only = budget && budget->ShouldReclaim() && (storage_excess == 0 || budget->WriteStopped());
         if (storage_excess == 0 && !index_only) {
             owner_->ObserveReclaimStage(group->name(), "round", "skipped");
             return;
@@ -805,10 +814,10 @@ private:
         const std::int64_t round_us = TimestampUtil::GetCurrentTimeUs();
         std::vector<Candidate> candidates;
         bool round_error = false;
+        const auto count = static_cast<std::int64_t>(sampling_size);
         for (const auto &[instance, indexer] : indexed_instances) {
             ReclaimCandidateVector sampled;
-            const auto sample_ec =
-                indexer->SampleReclaimCandidates(&context, static_cast<std::int64_t>(sampling_size), sampled, true);
+            const auto sample_ec = indexer->SampleReclaimCandidates(&context, count, sampled, true, index_only);
             owner_->ObserveReclaimStage(group->name(), "sample", sample_ec == EC_OK ? "success" : "error");
             if (sample_ec != EC_OK) {
                 round_error = true;
@@ -954,7 +963,7 @@ private:
         for (const auto &[instance_id, keys] : rejected_keys) {
             if (auto indexer = owner_->cache_manager_->meta_indexer_manager()->GetMetaIndexer(instance_id)) {
                 owner_->AddReclaimCounter(
-                    group->name(), "maintenance_touch_keys_total", indexer->TouchKeysForMaintenance(keys));
+                    group->name(), "maintenance_touch_keys_total", indexer->TouchKeysForMaintenance(keys, index_only));
             }
         }
         for (std::size_t i = 0; i < reasons.size(); ++i) {

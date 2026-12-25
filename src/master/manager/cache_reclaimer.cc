@@ -882,6 +882,13 @@ CacheReclaimer::GetWaterLevelExceed(const RequestContext *request_context,
 
     const auto water_level_exceed = std::make_shared<WaterLevelExceed>();
 
+    // Backfill is paused during a write stop. A storage-type filter can
+    // exclude every resident key and prevent the index from making progress.
+    if (index_budget && index_budget->WriteStopped() && index_budget->ShouldReclaim()) {
+        water_level_exceed->index_water_level_exceed = true;
+        return water_level_exceed;
+    }
+
     // 1. calculate the key count and used byte size of this group
     const auto data = GetGroupUsageData(request_context, instance_infos);
     if (data == nullptr) {
@@ -990,7 +997,7 @@ CacheReclaimer::GetWaterLevelExceed(const RequestContext *request_context,
         }
     }
 
-    // Preserve the original scope whenever storage or key quotas already trigger reclaim.
+    // Outside a write stop, storage and key quotas keep their original priority.
     if (index_budget && !water_level_exceed->CheckGroupWaterLevelExceed()) {
         water_level_exceed->index_water_level_exceed = index_budget->ShouldReclaim();
     }
@@ -1046,9 +1053,12 @@ bool CacheReclaimer::ReclaimByLRUImpl(const std::shared_ptr<RequestContext> &req
     // 1. get the sampled block keys and the LRU timestamp info from
     // the meta indexer
     const std::int64_t begin_tp_sample = TimestampUtil::GetSteadyTimeUs();
-    const bool sampled = use_fair_budget
-                             ? DoKeySamplingWithSize(request_context, instance_info, sampling_size, true, candidates)
-                             : DoKeySampling(request_context, instance_info, candidates);
+    const bool sampled = DoKeySamplingWithSize(request_context,
+                                               instance_info,
+                                               sampling_size,
+                                               use_fair_budget,
+                                               candidates,
+                                               water_level_exceed.index_water_level_exceed);
     if (!sampled) {
         LOG_WITH_ID(DEBUG, "key sampling failed");
         return false;
@@ -1096,7 +1106,8 @@ bool CacheReclaimer::ReclaimByLRUImpl(const std::shared_ptr<RequestContext> &req
     CountsByStorageType location_counts_by_type{};
     std::uint64_t predicted_deleted_keys = 0;
     const auto indexer = meta_indexer_manager_->GetMetaIndexer(ins_id);
-    const bool maintenance_read = indexer && indexer->PreferSingleTaskReclaimSampling();
+    const bool maintenance_read =
+        indexer && indexer->PreferSingleTaskReclaimSampling(water_level_exceed.index_water_level_exceed);
     if (!FilterLocIDImpl(request_context.get(),
                          instance_info,
                          request.block_keys,
@@ -1241,7 +1252,8 @@ bool CacheReclaimer::DoKeySamplingWithSize(const std::shared_ptr<RequestContext>
                                            const std::shared_ptr<const InstanceInfo> &instance_info,
                                            const std::size_t total_sampling_size,
                                            const bool bounded_waves,
-                                           ReclaimCandidateVector &out_candidates) noexcept {
+                                           ReclaimCandidateVector &out_candidates,
+                                           const bool index_only) noexcept {
     const std::string &ins_id = instance_info->instance_id();
     const std::string &ins_gr = instance_info->instance_group_name();
 
@@ -1261,20 +1273,20 @@ bool CacheReclaimer::DoKeySamplingWithSize(const std::shared_ptr<RequestContext>
     if (meta_indexer->IsRecovering() && sampling_sz_per_task > 0 && recover_per_task > 0) {
         sampling_sz_per_task = std::min(sampling_sz_per_task, recover_per_task);
     }
-    if (meta_indexer->PreferSingleTaskReclaimSampling() || sampling_sz_per_task == 0 ||
+    if (meta_indexer->PreferSingleTaskReclaimSampling(index_only) || sampling_sz_per_task == 0 ||
         sampling_sz_per_task > total_sampling_sz) {
         sampling_sz_per_task = total_sampling_sz;
     }
 
     auto cancelled = std::make_shared<std::atomic<bool>>(false);
-    auto sample = [this, request_context, ins_id, ins_gr, meta_indexer, cancelled, bounded_waves](
+    auto sample = [this, request_context, ins_id, ins_gr, meta_indexer, cancelled, bounded_waves, index_only](
                       const std::size_t sampling_sz, ReclaimCandidateVector &candidates) -> ErrorCode {
         if (cancelled->load(std::memory_order_relaxed) || (bounded_waves && (!IsRunning() || IsPaused()))) {
             return ErrorCode::EC_ERROR;
         }
-        if (const auto ec =
-                meta_indexer->SampleReclaimCandidates(request_context.get(), sampling_sz, candidates, false);
-            ec != ErrorCode::EC_OK) {
+        const auto ec =
+            meta_indexer->SampleReclaimCandidates(request_context.get(), sampling_sz, candidates, false, index_only);
+        if (ec != ErrorCode::EC_OK) {
             LOG_WITH_ID(WARN, "reclaim candidate sampling failed, error code: [%d]", static_cast<std::int32_t>(ec));
             return ec;
         }
@@ -1928,7 +1940,8 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
     }
     if (!keys_to_touch.empty()) {
         if (const std::shared_ptr<MetaIndexer> indexer = meta_indexer_manager_->GetMetaIndexer(ins_id); indexer) {
-            METRICS_(cache_reclaimer, maintenance_touch_key_count) += indexer->TouchKeysForMaintenance(keys_to_touch);
+            METRICS_(cache_reclaimer, maintenance_touch_key_count) +=
+                indexer->TouchKeysForMaintenance(keys_to_touch, water_level_exceed.index_water_level_exceed);
         }
     }
     if (out_loc_maps != nullptr && prefetched_loc_maps == nullptr) {

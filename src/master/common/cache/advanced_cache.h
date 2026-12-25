@@ -421,6 +421,9 @@ public: // functions
     // Returns the memory size for the entries residing in the cache.
     virtual size_t GetUsage() const = 0;
 
+    // Periodic monitoring may observe intermediate charges during a shard update.
+    virtual size_t SampleUsage() const { return GetUsage(); }
+
     // Returns the number of entries currently tracked in the table. SIZE_MAX
     // means "not supported." This is used for inspecting the load factor, along
     // with GetTableAddressCount().
@@ -790,6 +793,7 @@ public:
     size_t GetCapacity() const override { return target_->GetCapacity(); }
 
     size_t GetUsage() const override { return target_->GetUsage(); }
+    size_t SampleUsage() const override { return target_->SampleUsage(); }
 
     size_t GetUsage(Handle *handle) const override { return target_->GetUsage(handle); }
 

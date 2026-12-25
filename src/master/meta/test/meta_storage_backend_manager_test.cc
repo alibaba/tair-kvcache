@@ -1423,7 +1423,7 @@ TEST_F(MetaStorageBackendManagerTest, TestSingleTaskReclaimSamplingTracksActualS
     EXPECT_TRUE(mgr.PreferSingleTaskReclaimSampling());
 }
 
-TEST_F(MetaStorageBackendManagerTest, IndexPressurePrefersResidentCandidatesDuringBackfill) {
+TEST_F(MetaStorageBackendManagerTest, ReclaimScopeDeterminesSamplingSourceDuringBackfill) {
     MetaStorageBackendManager mgr;
     mgr.persistent_backend_ = std::make_unique<RecordingReclaimBackend>(11);
     mgr.cache_backend_ = std::make_unique<RecordingReclaimBackend>(22);
@@ -1435,8 +1435,14 @@ TEST_F(MetaStorageBackendManagerTest, IndexPressurePrefersResidentCandidatesDuri
     mgr.cache_budget_->Bind(cache);
     group->Refresh();
     ASSERT_TRUE(group->ShouldReclaim());
+    ASSERT_FALSE(group->WriteStopped());
+    EXPECT_FALSE(mgr.PreferSingleTaskReclaimSampling());
+    EXPECT_TRUE(mgr.PreferSingleTaskReclaimSampling(/*index_only=*/true));
     ReclaimCandidateVector candidates;
     ASSERT_EQ(EC_OK, mgr.SampleReclaimCandidates(nullptr, 1, candidates));
+    ASSERT_EQ(1u, candidates.size());
+    EXPECT_EQ(11, candidates.front().key);
+    ASSERT_EQ(EC_OK, mgr.SampleReclaimCandidates(nullptr, 1, candidates, true, /*index_only=*/true));
     ASSERT_EQ(1u, candidates.size());
     EXPECT_EQ(22, candidates.front().key);
     cache->Erase("held");

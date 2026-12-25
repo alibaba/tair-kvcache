@@ -3,6 +3,7 @@
 
 #include "src/master/common/cache/advanced_cache.h"
 #include "src/master/common/cgroup_memory.h"
+#include "src/master/common/env_util.h"
 #include "src/master/common/standard_uri.h"
 #include "src/master/common/unittest.h"
 #include "src/master/config/meta_cache_sizing.h"
@@ -236,11 +237,30 @@ TEST_F(MetaCacheSizingTest, AutoCapacityUsesSmallerLimitBeforeApplyingRatio) {
         EXPECT_EQ(48 * kGiB, container_limited->EffectiveCapacityBytes());
     }
     const auto unlimited = []() -> std::optional<uint64_t> { return std::nullopt; };
+    ScopedEnv bare_metal("KUBERNETES_SERVICE_HOST", nullptr);
     const auto host_only = ResolveMetaCacheSizing(uri, unlimited, 20 * kGiB);
     ASSERT_TRUE(host_only);
     EXPECT_EQ(15 * kGiB, host_only->EffectiveCapacityBytes());
     EXPECT_FALSE(ResolveMetaCacheSizing(uri, []() -> std::optional<uint64_t> { return 0; }, 20 * kGiB));
     EXPECT_FALSE(ResolveMetaCacheSizing(uri, probe, kMiB));
+}
+
+TEST_F(MetaCacheSizingTest, KubernetesRequiresVisibleLimitOnlyForAutomaticCapacity) {
+    ScopedEnv kubernetes("KUBERNETES_SERVICE_HOST", "kubernetes.default.svc");
+    const auto missing = []() -> std::optional<uint64_t> { return std::nullopt; };
+    const auto limit = []() -> std::optional<uint64_t> { return 400 * kMiB; };
+    for (const auto *query : {"capacity=auto", "num_shard_bits=3"}) {
+        const StandardUri uri(std::string("local://?") + query);
+        EXPECT_FALSE(ResolveMetaCacheSizing(uri, missing, 1000 * kMiB));
+        const auto sized = ResolveMetaCacheSizing(uri, limit, 1000 * kMiB);
+        ASSERT_TRUE(sized);
+        EXPECT_EQ(300u, sized->capacity_mib);
+    }
+    const auto fixed =
+        ResolveMetaCacheSizing(StandardUri("local://?capacity=800&num_shard_bits=auto"), missing, 1000 * kMiB);
+    ASSERT_TRUE(fixed);
+    EXPECT_EQ(8, fixed->shard_bits);
+    EXPECT_FALSE(ResolveMetaCacheSizing(StandardUri("local://?capacity=801"), missing, 1000 * kMiB));
 }
 
 TEST_F(MetaCacheSizingTest, StandaloneIndexesRejectRatherThanClampOverBudget) {
@@ -290,6 +310,10 @@ TEST_F(MetaCacheSizingTest, GroupUsageIsSampledOnceAcrossLiveIndexes) {
         TestCache() : CacheWrapper(NewLRUCache(10 * kMiB, 0)) {}
         const char *Name() const override { return "TestCache"; }
         size_t GetUsage() const override {
+            ++locked_reads;
+            return used;
+        }
+        size_t SampleUsage() const override {
             ++samples;
             return used;
         }
@@ -299,6 +323,7 @@ TEST_F(MetaCacheSizingTest, GroupUsageIsSampledOnceAcrossLiveIndexes) {
         }
         size_t used = 0;
         mutable size_t samples = 0;
+        mutable size_t locked_reads = 0;
     };
     MetaCacheSizing sizing{10, 0};
     auto group = std::make_shared<GroupCacheBudget>(sizing);
@@ -306,9 +331,11 @@ TEST_F(MetaCacheSizingTest, GroupUsageIsSampledOnceAcrossLiveIndexes) {
     auto second = std::make_shared<TestCache>();
     MetaCacheBudget a(group);
     MetaCacheBudget b(group);
-    a.Bind(first);
-    a.Bind(first);
-    b.Bind(second);
+    const auto first_usage = a.Bind(first);
+    ASSERT_TRUE(first_usage);
+    EXPECT_EQ(first_usage, a.Bind(first));
+    const auto second_usage = b.Bind(second);
+    ASSERT_TRUE(second_usage);
     first->used = 4 * kMiB;
     group->Refresh();
     EXPECT_FALSE(group->ShouldReclaim());
@@ -322,6 +349,8 @@ TEST_F(MetaCacheSizingTest, GroupUsageIsSampledOnceAcrossLiveIndexes) {
     EXPECT_EQ(2u, first->samples);
     EXPECT_EQ(2u, second->samples);
     EXPECT_TRUE(b.HasIndexUsage());
+    EXPECT_EQ(4 * kMiB, first_usage->load(std::memory_order_relaxed));
+    EXPECT_EQ(2 * kMiB, second_usage->load(std::memory_order_relaxed));
     EXPECT_EQ(6 * kMiB, group->UsageBytes());
     EXPECT_TRUE(group->ShouldReclaim());
     EXPECT_FALSE(a.WriteStopped());
@@ -360,14 +389,42 @@ TEST_F(MetaCacheSizingTest, GroupUsageIsSampledOnceAcrossLiveIndexes) {
     group->Bind(late);
     EXPECT_EQ(20 * kMiB, late->GetCapacity());
     second.reset();
+    EXPECT_FALSE(b.HasIndexUsage());
     const auto samples = first->samples;
+    EXPECT_EQ(0u, first->locked_reads);
+    // Shrink validation must still wait for ongoing shard updates.
     EXPECT_EQ(4 * kMiB, group->MeasureUsage());
-    EXPECT_EQ(samples + 1, first->samples);
+    EXPECT_EQ(1u, first->locked_reads);
+    EXPECT_EQ(samples, first->samples);
     first.reset();
     late.reset();
     group->Refresh();
     EXPECT_EQ(0u, group->UsageBytes());
     EXPECT_FALSE(group->HasLiveCaches());
+}
+
+TEST_F(MetaCacheSizingTest, UsageSampleFollowsTheLocalCacheAcrossInstanceRebind) {
+    auto group = std::make_shared<GroupCacheBudget>(MetaCacheSizing{16, 2});
+    auto config = std::make_shared<MetaStorageBackendConfig>();
+    config->SetCacheBudget(std::make_shared<MetaCacheBudget>(group));
+    MetaLocalBackend first;
+    ASSERT_EQ(EC_OK, first.Init("instance", config));
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, first.Put(nullptr, {1}, CacheLocationMapVector(1), PropertyMapVector(1)));
+    EXPECT_GT(group->MeasureUsage(), 0u);
+    EXPECT_EQ(0u, first.GetMemUsage());
+    group->Refresh();
+    const auto used = first.GetMemUsage();
+    ASSERT_GT(used, 0u);
+
+    MetaLocalBackend replacement;
+    ASSERT_EQ(EC_OK, replacement.Init("instance", config));
+    group->Refresh();
+    EXPECT_EQ(used, first.GetMemUsage());
+    EXPECT_EQ(0u, replacement.GetMemUsage());
+    ASSERT_EQ(EC_OK, first.Close());
+    EXPECT_EQ(0u, first.GetMemUsage());
+    group->Refresh();
+    EXPECT_EQ(0u, group->UsageBytes());
 }
 
 TEST_F(MetaCacheSizingTest, LocalBackendUsesCurrentGroupPolicyAtInitialization) {
