@@ -39,10 +39,12 @@ public:
                         int64_t host_entry_deadline_ms = 0);
     bool QueryReadBufferSafety(const std::string &read_execution_id, int64_t deadline_ms);
     void DiscardReadRecovery(const std::string &read_execution_id);
+    int64_t PutDeadline(int64_t parent_deadline_ms) const;
     ClientErrorCode Put(const std::vector<DataStorageUri> &remote_uris,
                         const BlockBuffers &local_buffers,
                         std::shared_ptr<std::vector<DataStorageUri>> actual_remote_uris,
-                        int64_t parent_deadline_ms = 0);
+                        int64_t parent_deadline_ms = 0,
+                        int64_t host_entry_deadline_ms = 0);
 
 private:
     using GroupFutures = std::vector<std::shared_future<ClientErrorCode>>;
@@ -68,10 +70,11 @@ private:
                                const BlockBuffers &local_buffers,
                                std::vector<SdkGroup> &groups);
 
-    ClientErrorCode RunSynchronousHostGet(std::vector<SdkGroup> groups, int64_t io_deadline_ms,
+    ClientErrorCode RunSynchronousHostIO(std::vector<SdkGroup> groups, int64_t io_deadline_ms,
                                           int64_t return_deadline_ms,
                                           const std::shared_ptr<const std::atomic<bool>> &cancelled,
-                                          ReadRecovery *recovery) const;
+                                          ReadRecovery *recovery,
+                                          std::vector<DataStorageUri> *write_results = nullptr) const;
     std::string getOpTypeString(OpType op_type) const;
     ClientErrorCode RunWithTimeoutParallel(OpType op_type,
                                            std::vector<std::function<ClientErrorCode()>> &&tasks,

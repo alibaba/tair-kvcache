@@ -105,6 +105,14 @@ public:
                                                       int64_t) {
         return {ER_SDK_ERROR_BUFFER_SAFE};
     }
+
+    // Host PUT uses the same decision time and deadline as GET. The backend
+    // owns the drain. BUFFER_SAFE refers only to the caller's source buffer.
+    virtual bool UsesSynchronousHostWrite(const BlockBuffers &) const { return false; }
+    virtual SynchronousReadResult PutSynchronousHost(const std::vector<DataStorageUri> &, const BlockBuffers &,
+                                                     std::vector<DataStorageUri> &, int64_t) {
+        return {ER_SDK_ERROR_BUFFER_SAFE};
+    }
 };
 
 } // namespace kv_cache_manager
