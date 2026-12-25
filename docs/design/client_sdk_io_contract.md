@@ -45,7 +45,14 @@ SDK 与调用方需使用配套头文件、动态库重编译。
 任一分组失败后，SDK 取消未运行的分组。已运行的分组可继续提交到 `D`，由 PACE 负责停写、排空和任务回收。
 SDK 等待已运行分组完成，按 GET 的 `decision_ms` 规则合并结果。到 `B` 仍有分组未完成则返回
 `ER_SDK_TIMEOUT`，后台继续收尾。只在整批成功时发布 URI。`BUFFER_SAFE` 仅说明本地源 buffer 可复用，
-提前回收并复用远端目标仍有脏写风险。预算不足或仅部分分组支持时整批拒绝提交，全部不支持的批次与 KVMeta 沿用既有行为。
+提前回收并复用远端目标仍有脏写风险。预算不足或仅部分分组支持时整批拒绝提交。
+
+**透明分层 PUSH PUT** 沿用普通并行等待上限。仅当普通 TransferClient 在提交前确认所有分组均为
+TairMempool、纯 CPU 且分层模式为 `TRANSPARENT` 时，整批 `ER_SDK_TIMEOUT` 和 `ER_SDKWRITE_ERROR`
+分别返回 `ER_SDK_TIMEOUT_BUFFER_SAFE` 和 `ER_SDK_ERROR_BUFFER_SAFE`。写入仍然失败，调用方必须丢弃此次写入。
+调用方须保证源来自固定 MR 池，迟到的 CPU 拷贝、RDMA READ 或 TCP 发送结束前一直保留映射和注册，不能提前销毁持有注册的 SDK。
+`BUFFER_SAFE` 仅允许复用池内空间，迟到的读取可能看到复用后的数据，不证明已排空。KVMeta 和 Range 接口不适用。
+需要配套的 `PACE_HAS_TRANSPARENT_TIERING_QUERY`。部署须排除纯内存 push-only 及 SSD 初始化失败的降级场景，Consumer 的模式值无法识别这两种情况。
 
 ## 3. 后端履约矩阵
 
@@ -55,6 +62,7 @@ SDK 等待已运行分组完成，按 GET 的 `decision_ms` 规则合并结果�
 | HF3FS | hf3fs_wait_for_ios(abs_timeout) | 逐 block | hard | 数据先落自有 shm iov；超时不执行 CopyIovs；泄漏 iov/IOR 而不 free（free = UAF） |
 | Mooncake | 逐 key 前置检查 | 逐 key | soft | 上游无取消语义；超时路径输出可归因日志（key/buffer/elapsed） |
 | TairMempool (PACE) 普通路径 | 原有等待上限与调用方期限取较早者 | PACE 自管理 | 未确认完成时不保证安全 | 既有等待和重试消耗预算 |
+| TairMempool (PACE) 透明分层 CPU PUSH PUT | 普通并行等待上限 | 提交前整批检查 | 仅允许复用固定 MR 池内的源槽位 | 超时与写错误返回对应的 `BUFFER_SAFE` 失败码 |
 | TairMempool (PACE) 同步 Host PUT | SDK 最多等到 `B` | PACE 在 `D` 停止新提交与重试 | `BUFFER_SAFE` 只覆盖源缓冲区 | PACE 排空在途 I/O，必要时清退相关 QP 或关闭 TCP 连接 |
 
 PACE 普通路径透传期限需支持 `PACE_HAS_TRANSFER_DEADLINE`。同步 Host PUT 需配套支持

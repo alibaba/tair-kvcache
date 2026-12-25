@@ -569,6 +569,10 @@ ClientErrorCode SdkWrapper::Put(const std::vector<DataStorageUri> &remote_uris,
             return ER_OK;
         }
     }
+    const bool transparent_host_put =
+        std::all_of(groups.begin(), groups.end(), [](const SdkGroup &group) {
+            return group.sdk->Type() == SdkType::TAIR_MEMPOOL && group.sdk->IsTransparentHostWrite(group.buffers);
+        });
     const int64_t deadline_ms = parent_deadline_ms > 0 ? PutDeadline(parent_deadline_ms) : 0;
     actual_remote_uris->resize(remote_uris.size());
 
@@ -593,6 +597,12 @@ ClientErrorCode SdkWrapper::Put(const std::vector<DataStorageUri> &remote_uris,
     ec = RunWithTimeoutParallel(OpType::PUT, std::move(tasks), timeout_ms, deadline_ms);
     if (ec != ER_OK) {
         KVCM_LOG_WARN("put failed, sdk error: %d", static_cast<int>(ec));
+        // The failed write is discarded. Late reads may outlive reuse of a
+        // source slot, so the caller must keep the fixed MR pool registered.
+        if (transparent_host_put) {
+            if (ec == ER_SDK_TIMEOUT) return ER_SDK_TIMEOUT_BUFFER_SAFE;
+            if (ec == ER_SDKWRITE_ERROR) return ER_SDK_ERROR_BUFFER_SAFE;
+        }
         return ec;
     }
 
