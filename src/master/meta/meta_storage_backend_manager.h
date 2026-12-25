@@ -253,8 +253,9 @@ public:
 
     size_t GetMemUsage() const noexcept;
     bool RecoveredReporter(DataStorageType type, const std::string &host) const;
-    bool EstimateRecoveryGrowth(KeyType key,
-                                const CacheLocationMap &locations,
+    bool EstimateRecoveryGrowth(RequestContext *request_context,
+                                const KeyVector &keys,
+                                const CacheLocationMapVector &locations,
                                 size_t &growth) const noexcept;
     // Current local view, including partial recovery; never queries persistent key counts.
     int64_t GetOldestAccessTime() const noexcept;

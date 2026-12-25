@@ -4,6 +4,7 @@
 #include <cassert>
 #include <climits>
 #include <exception>
+#include <limits>
 #include <string_view>
 #include <typeinfo>
 #include <unordered_set>
@@ -2526,11 +2527,61 @@ bool MetaStorageBackendManager::RecoveredReporter(DataStorageType type, const st
     return recovered_reporters_.count({type, host}) != 0;
 }
 
-bool MetaStorageBackendManager::EstimateRecoveryGrowth(KeyType key,
-                                                       const CacheLocationMap &locations,
+bool MetaStorageBackendManager::EstimateRecoveryGrowth(RequestContext *request_context,
+                                                       const KeyVector &keys,
+                                                       const CacheLocationMapVector &locations,
                                                        size_t &growth) const noexcept {
     const auto *local = dynamic_cast<const MetaLocalBackend *>(cache_backend_.get());
-    return local && local->EstimateRecoveryGrowth(key, locations, growth);
+    if (!local || locations.size() != keys.size()) {
+        return false;
+    }
+    const bool recovering = GetRecoverState() == RecoverState::kRecover;
+    KeyTypeVec missing_keys;
+    std::vector<size_t> missing_indices;
+    std::vector<size_t> estimates(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        bool resident = false;
+        if (!local->EstimateRecoveryGrowth(keys[i], locations[i], estimates[i], resident)) {
+            return false;
+        }
+        if (recovering && !resident) {
+            missing_keys.push_back(keys[i]);
+            missing_indices.push_back(i);
+        }
+    }
+    // Mirror EnsureKeyInCache without populating the LRU during admission. Deleted keys
+    // and genuine misses keep the new-entry estimate even if a queued delete is pending.
+    FilterRecoverFallbackKeys(missing_keys, missing_indices);
+    if (!missing_keys.empty()) {
+        if (!persistent_backend_) {
+            return false;
+        }
+        CacheLocationMapVector stored;
+        PropertyMapVector properties;
+        const auto results = persistent_backend_->Get(request_context, missing_keys, stored, properties);
+        if (results.size() != missing_keys.size() || stored.size() != missing_keys.size() ||
+            properties.size() != missing_keys.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < missing_keys.size(); ++i) {
+            if (results[i] == EC_NOENT) {
+                continue;
+            }
+            if (results[i] != EC_OK) {
+                return false;
+            }
+            const size_t index = missing_indices[i];
+            estimates[index] = MetaLocalBackend::EstimateColdRecoveryGrowth(stored[i], properties[i], locations[index]);
+        }
+    }
+    growth = 0;
+    for (const size_t bytes : estimates) {
+        if (bytes > std::numeric_limits<size_t>::max() - growth) {
+            return false;
+        }
+        growth += bytes;
+    }
+    return true;
 }
 
 size_t MetaStorageBackendManager::GetMemUsage() const noexcept {

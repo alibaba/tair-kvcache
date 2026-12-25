@@ -24,6 +24,7 @@ namespace {
 // keep a raw helper pointer, so its lifetime must also cover that final release.
 const Cache::CacheItemHelper kItemHelper(CacheEntryRole::kMisc, MetaMemCacheItem::Deleter);
 
+constexpr size_t kEntryOverhead = sizeof(LRUHandle) - 1 + sizeof(KeyType);
 constexpr size_t kMaxRetainedCompactReadKeys = 16384;
 
 ssize_t UsageDelta(const size_t before, const size_t after) {
@@ -687,19 +688,31 @@ ErrorCode MetaLocalBackend::CheckWriteCapacity(KeyType key,
 
 bool MetaLocalBackend::EstimateRecoveryGrowth(KeyType key,
                                               const CacheLocationMap &locations,
-                                              size_t &growth) const noexcept {
+                                              size_t &growth,
+                                              bool &resident) const noexcept {
     if (!cache_) {
         return false;
     }
-    growth = EstimateWriteGrowth(key, locations, {}, false, /*preserve_key_meta=*/true);
+    growth = EstimateWriteGrowth(key, locations, {}, false, /*preserve_key_meta=*/true, &resident);
     return true;
+}
+
+size_t MetaLocalBackend::EstimateColdRecoveryGrowth(const CacheLocationMap &stored,
+                                                    const PropertyMap &properties,
+                                                    const CacheLocationMap &incoming) noexcept {
+    // EnsureKeyInCache installs the full old record before Upsert can shrink any of its fields.
+    MetaMemCacheItem item;
+    item.MergeLocations(stored);
+    item.MergeProperties(properties);
+    return kEntryOverhead + item.Size() + item.EstimateMergeGrowth(incoming, {}, /*preserve_key_meta=*/true);
 }
 
 size_t MetaLocalBackend::EstimateWriteGrowth(KeyType key,
                                              const CacheLocationMap &locations,
                                              const PropertyMap &properties,
                                              bool replace,
-                                             bool preserve_key_meta) const noexcept {
+                                             bool preserve_key_meta,
+                                             bool *resident) const noexcept {
     const size_t replacement_size =
         replace ? sizeof(MetaMemCacheItem) + MetaMemCacheItem().EstimateMergeGrowth(locations, properties) : 0;
     size_t growth = 0;
@@ -716,10 +729,13 @@ size_t MetaLocalBackend::EstimateWriteGrowth(KeyType key,
         return 0;
     };
     const bool found = cache_->ApplyToEntryNoTouch(KeyToView(key), std::ref(estimate));
+    if (resident) {
+        *resident = found;
+    }
     if (!found) {
         growth = replace ? replacement_size
                          : sizeof(MetaMemCacheItem) + MetaMemCacheItem().EstimateMergeGrowth(locations, properties);
-        growth += sizeof(LRUHandle) - 1 + sizeof(KeyType);
+        growth += kEntryOverhead;
     }
     return growth;
 }
@@ -734,8 +750,8 @@ size_t MetaLocalBackend::GetMaxEntrySize() const noexcept {
 bool MetaLocalBackend::EstimateEntrySize(const CacheLocationMap &locations,
                                          const PropertyMap &properties,
                                          size_t &out_entry_bytes) const noexcept {
-    out_entry_bytes = sizeof(LRUHandle) - 1 + sizeof(KeyType) + sizeof(MetaMemCacheItem) +
-                      MetaMemCacheItem().EstimateMergeGrowth(locations, properties);
+    out_entry_bytes =
+        kEntryOverhead + sizeof(MetaMemCacheItem) + MetaMemCacheItem().EstimateMergeGrowth(locations, properties);
     return true;
 }
 

@@ -583,6 +583,7 @@ REGISTER 成功后重试该 ADD。
 | `INTERNAL_ERROR` | metadata replace、commit 等内部失败 | 保留实时链路；完整重试 snapshot 或幂等重试增量 |
 
 停写期间，`header.status.message` 提示快照未缩量、没有可核实的回填记录或预计新增索引超过恢复预算。
+恢复期间若无法读取待回填记录以核实预算，返回 `INTERNAL_ERROR`，可稍后重试完整快照。
 错误码及 `item_results` 仍用于程序判断。不要通过截断全量快照或发送虚假删除来绕过停写。
 已回填历史索引的 reporter 在重启后可申请一次受预算保护的全量校准，详见[索引停写时的上报规则](../design/report_event_snapshot_uri_version.md#51-索引停写时的上报规则)。
 

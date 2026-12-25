@@ -37,6 +37,7 @@
 #include "src/master/config/instance_info.h"
 #include "src/master/config/kv_meta_instance.h"
 #include "src/master/config/meta_cache_sizing.h"
+#include "src/master/config/meta_indexer_config.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/data_storage/data_storage_uri.h"
 #include "src/master/data_storage/event_report_backend.h"
@@ -4829,14 +4830,16 @@ private:
             snapshot_hint_ = "Another reporter is recovering this group. Retry the complete snapshot later.";
             return EC_SNAPSHOT_IN_PROGRESS;
         }
-        // Estimate one key at a time without materializing a second snapshot. The real token is
+        // Bound the cold-record reads without materializing a second snapshot. The real token is
         // allocated only after admission, so rejected requests cannot invalidate pending cleanup.
         const std::string version(SnapshotUriUtils::kSnapshotVersionHexLength, '0');
         const size_t available = group.SnapshotGrowthLimit();
         size_t growth = 0;
-        CacheLocationMap locations;
+        KeyVector keys;
+        CacheLocationMapVector locations;
         for (size_t i = 0; i < snapshot_keys_.size(); ++i) {
-            locations.clear();
+            keys.push_back(snapshot_keys_[i]);
+            locations.emplace_back();
             for (size_t j = snapshot_block_offsets_[i]; j < snapshot_block_offsets_[i + 1]; ++j) {
                 MetaSearcher::ReplaceLocationSpecsTask task;
                 if (!BuildSnapshotTask(snapshot_blocks_[j], version, task)) {
@@ -4846,11 +4849,16 @@ private:
                 location->set_id(*task.ResolvedInternedLocationId(), task.location_id_retained);
                 location->set_type(task.type);
                 location->set_location_specs(std::move(task.specs));
-                locations.emplace(task.ResolvedLocationId(), std::move(location));
+                locations.back().emplace(task.ResolvedLocationId(), std::move(location));
+            }
+            if (keys.size() < MetaIndexerConfig::kDefaultBatchKeySize && i + 1 < snapshot_keys_.size()) {
+                continue;
             }
             size_t bytes = 0;
-            if (!indexer->EstimateRecoveryGrowth(snapshot_keys_[i], locations, bytes)) {
-                return EC_OUT_OF_LIMIT;
+            if (!indexer->EstimateRecoveryGrowth(&request_context_, keys, locations, bytes)) {
+                snapshot_hint_ = "Group index writes paused. Cannot verify recovery growth. "
+                                 "Retry the complete snapshot later.";
+                return EC_ERROR;
             }
             if (bytes > available - growth) {
                 snapshot_hint_ = "Group index writes paused. Estimated snapshot growth exceeds the recovery budget. "
@@ -4858,6 +4866,8 @@ private:
                 return EC_OUT_OF_LIMIT;
             }
             growth += bytes;
+            keys.clear();
+            locations.clear();
         }
         return EC_OK;
     }

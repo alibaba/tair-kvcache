@@ -2715,10 +2715,11 @@ bool MetaIndexer::RecoveredReporter(DataStorageType type, const std::string &hos
     return backend_manager_ && backend_manager_->RecoveredReporter(type, host);
 }
 
-bool MetaIndexer::EstimateRecoveryGrowth(KeyType key,
-                                         const CacheLocationMap &locations,
+bool MetaIndexer::EstimateRecoveryGrowth(RequestContext *request_context,
+                                         const KeyVector &keys,
+                                         const CacheLocationMapVector &locations,
                                          size_t &growth) const noexcept {
-    return backend_manager_ && backend_manager_->EstimateRecoveryGrowth(key, locations, growth);
+    return backend_manager_ && backend_manager_->EstimateRecoveryGrowth(request_context, keys, locations, growth);
 }
 
 bool MetaIndexer::Sync(const KeyVector &keys) noexcept { return backend_manager_->Sync(keys); }

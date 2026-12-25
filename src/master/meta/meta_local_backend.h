@@ -403,7 +403,11 @@ public:
     size_t GetMemUsage() const noexcept override;
     bool EstimateRecoveryGrowth(KeyType key,
                                 const CacheLocationMap &locations,
-                                size_t &growth) const noexcept;
+                                size_t &growth,
+                                bool &resident) const noexcept;
+    static size_t EstimateColdRecoveryGrowth(const CacheLocationMap &stored,
+                                             const PropertyMap &properties,
+                                             const CacheLocationMap &incoming) noexcept;
     ErrorCode CheckWriteCapacity(KeyType key,
                                  const CacheLocationMap &locations,
                                  const PropertyMap &properties,
@@ -429,7 +433,8 @@ private:
                                const CacheLocationMap &locations,
                                const PropertyMap &properties,
                                bool replace,
-                               bool preserve_key_meta) const noexcept;
+                               bool preserve_key_meta,
+                               bool *resident = nullptr) const noexcept;
     size_t CollectOldestKeysFromShard(uint32_t shard_id, size_t count, std::vector<KeyType> &out_keys);
     ErrorCode CollectOldestCandidatesFromShard(uint32_t shard_id,
                                                size_t count,
