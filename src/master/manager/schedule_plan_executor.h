@@ -209,7 +209,7 @@ public:
                              ReclaimScale scale = {},
                              bool adaptive = true);
 
-    std::future<PlanExecuteResult> Submit(const CacheMetaDelRequest &task);
+    std::future<PlanExecuteResult> Submit(const CacheMetaDelRequest &task, ErrorCode *admission_ec = nullptr);
     // RemoveInstance supplies the indexer after extracting it from MetaIndexerManager.
     std::future<PlanExecuteResult> Submit(const CacheMetaDelRequest &task, std::shared_ptr<MetaIndexer> indexer);
     std::future<PlanExecuteResult> Submit(const CacheLocationDelRequest &task);
@@ -315,7 +315,9 @@ private:
                                                   ScheduleTaskClass admission_class = ScheduleTaskClass::kReclaim);
     std::future<PlanExecuteResult> SubmitMetaDelete(const CacheMetaDelRequest &task,
                                                     ScheduleTaskClass task_class,
-                                                    std::shared_ptr<MetaIndexer> indexer);
+                                                    std::shared_ptr<MetaIndexer> indexer,
+                                                    bool reject_fenced,
+                                                    ErrorCode *admission_ec = nullptr);
     std::future<PlanExecuteResult> SubmitLocationDelete(const CacheLocationDelRequest &task,
                                                         ScheduleTaskClass task_class,
                                                         const TrimBatch *trim_batch = nullptr);

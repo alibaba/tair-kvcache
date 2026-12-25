@@ -18,7 +18,8 @@ using namespace kv_cache_manager;
 
 namespace {
 
-using spe_submit_blk = std::future<PlanExecuteResult> (SchedulePlanExecutor::*)(const CacheMetaDelRequest &);
+using spe_submit_blk = std::future<PlanExecuteResult> (SchedulePlanExecutor::*)(const CacheMetaDelRequest &,
+                                                                                ErrorCode *);
 using spe_submit_loc = std::future<PlanExecuteResult> (SchedulePlanExecutor::*)(const CacheLocationDelRequest &);
 
 PlanExecuteResult blk_del_result;
@@ -26,7 +27,11 @@ std::mutex blk_del_reqs_mut;
 std::condition_variable blk_del_reqs_cv; // condition being not empty of submitted_blk_del_reqs
 std::vector<CacheMetaDelRequest> submitted_blk_del_reqs;
 
-std::future<PlanExecuteResult> SchedulePlanExecutor_Submit_blk_stub(void *obj, const CacheMetaDelRequest &req) {
+std::future<PlanExecuteResult>
+SchedulePlanExecutor_Submit_blk_stub(void *obj, const CacheMetaDelRequest &req, ErrorCode *admission_ec) {
+    if (admission_ec) {
+        *admission_ec = blk_del_result.status;
+    }
     const auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
     {
         std::lock_guard<std::mutex> lock{blk_del_reqs_mut};
@@ -161,6 +166,12 @@ TEST_F(ReclaimerTaskSupervisorTest, TestCacheMetaDelRequest) {
         blk_del_reqs_cv.wait_for(lock, std::chrono::milliseconds(8000));
         ASSERT_FALSE(submitted_blk_del_reqs.empty());
     }
+}
+
+TEST_F(ReclaimerTaskSupervisorTest, TestMetaDeleteReturnsAdmissionFailure) {
+    blk_del_result = {EC_EXIST, "active copy"};
+    CacheMetaDelRequest req;
+    EXPECT_EQ(EC_EXIST, task_supervisor_->Submit("foo", std::move(req)));
 }
 
 TEST_F(ReclaimerTaskSupervisorTest, TestCacheLocDelRequest) {

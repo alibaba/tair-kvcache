@@ -245,7 +245,8 @@ Online trim uses its own cancellation generation. With a cached persistent prima
 compares each selected hot row with the durable row under the shard lock. It rejects a row
 if a durable sibling still names any of its addresses. After the status write, it reads
 back the matching durable `DELETING` row before admitting physical release.
-`SubmitMetaDelete`, which also serves `RemoveCache`, still skips fenced rows.
+An explicit `RemoveCache` request that encounters a fence returns a retryable busy error
+before changing any row in the batch. It reports admission, not physical completion.
 
 Read-path prune carries the probed location snapshot as the delete expectation, and reads the
 authoritative view for its preflight. Serialization happens only for locations confirmed

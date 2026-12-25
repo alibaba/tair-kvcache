@@ -2525,8 +2525,7 @@ ErrorCode CacheManager::RemoveCache(RequestContext *request_context,
         auto gen_keys = GenKeyVector(tokens, block_size);
         request.block_keys = std::move(gen_keys);
     }
-    reclaimer_task_supervisor_->Submit(trace_id, std::move(request));
-    return EC_OK;
+    return reclaimer_task_supervisor_->Submit(trace_id, std::move(request));
 }
 
 ErrorCode CacheManager::TrimCache(RequestContext *request_context,

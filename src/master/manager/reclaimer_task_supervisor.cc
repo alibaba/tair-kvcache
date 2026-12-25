@@ -30,18 +30,20 @@ void ReclaimerTaskSupervisor::Stop() {
     }
 }
 
-void ReclaimerTaskSupervisor::Submit(const std::string &trace_id, CacheMetaDelRequest &&request) {
+ErrorCode ReclaimerTaskSupervisor::Submit(const std::string &trace_id, CacheMetaDelRequest &&request) {
     auto cell = std::make_shared<ReclaimerTaskSupervisorCell>();
     cell->trace_id = trace_id;
     cell->instance_id = request.instance_id;
-    cell->result = schedule_plan_executor_->Submit(request);
-    if (cell->result.valid()) {
-        cell_queue_.Push(cell);
-    } else {
+    ErrorCode admission_ec = EC_OK;
+    cell->result = schedule_plan_executor_->Submit(request, &admission_ec);
+    if (!cell->result.valid()) {
         KVCM_LOG_ERROR("Submit CacheMetaDelRequest instance_id[%s] trace_id[%s] failed",
                        request.instance_id.c_str(),
                        trace_id.c_str());
+        return EC_ERROR;
     }
+    cell_queue_.Push(cell);
+    return admission_ec;
 }
 
 void ReclaimerTaskSupervisor::Submit(const std::string &trace_id, CacheLocationDelRequest &&request) {

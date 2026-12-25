@@ -824,34 +824,46 @@ bool SchedulePlanExecutor::SubmitRaw(std::function<void()> task,
     return true;
 }
 
-std::future<PlanExecuteResult> SchedulePlanExecutor::Submit(const CacheMetaDelRequest &task) {
-    return SubmitMetaDelete(task, ScheduleTaskClass::kSystem, meta_manager_->GetMetaIndexer(task.instance_id));
+std::future<PlanExecuteResult> SchedulePlanExecutor::Submit(const CacheMetaDelRequest &task, ErrorCode *admission_ec) {
+    return SubmitMetaDelete(task,
+                            ScheduleTaskClass::kSystem,
+                            meta_manager_->GetMetaIndexer(task.instance_id),
+                            /*reject_fenced=*/true,
+                            admission_ec);
 }
 
 std::future<PlanExecuteResult> SchedulePlanExecutor::Submit(const CacheMetaDelRequest &task,
                                                             std::shared_ptr<MetaIndexer> indexer) {
-    return SubmitMetaDelete(task, ScheduleTaskClass::kSystem, std::move(indexer));
+    return SubmitMetaDelete(task, ScheduleTaskClass::kSystem, std::move(indexer), /*reject_fenced=*/false);
 }
 
 std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const CacheMetaDelRequest &task,
                                                                       ScheduleTaskClass task_class,
-                                                                      std::shared_ptr<MetaIndexer> indexer) {
+                                                                      std::shared_ptr<MetaIndexer> indexer,
+                                                                      bool reject_fenced,
+                                                                      ErrorCode *admission_ec) {
     KVCM_LOG_DEBUG("Submitting meta delete task for instance_id: %s, block_keys count: %zu",
                    task.instance_id.c_str(),
                    task.block_keys.size());
 
     auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
     std::future<PlanExecuteResult> future = promise->get_future();
+    if (admission_ec) {
+        *admission_ec = EC_OK;
+    }
+    const auto fail_admission = [&](ErrorCode ec, const char *format, auto &&...args) {
+        if (admission_ec) {
+            *admission_ec = ec;
+        }
+        HandleErrorPromise(promise, ec, format, std::forward<decltype(args)>(args)...);
+        return std::move(future);
+    };
 
     if (stop_) {
-        HandleErrorPromise(promise, ErrorCode::EC_ERROR, "SchedulePlanExecutor stopped.");
-        return future;
+        return fail_admission(EC_ERROR, "SchedulePlanExecutor stopped.");
     }
-
-    // 1. sync set block status to deleting
-    if (indexer == nullptr) {
-        HandleErrorPromise(promise, ErrorCode::EC_NOENT, "MetaIndexer %s not found", task.instance_id.c_str());
-        return future;
+    if (!indexer) {
+        return fail_admission(EC_NOENT, "MetaIndexer %s not found", task.instance_id.c_str());
     }
 
     KeyVector block_keys;
@@ -865,14 +877,18 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
     }
     MetaSearcher meta_searcher(indexer);
 
-    std::vector<CacheLocationMap> location_maps;
-    BlockMask empty_mask;
+    CacheLocationMapVector location_maps;
     auto request_context = std::make_shared<RequestContext>("schedule_plan_executor_call");
-    ErrorCode get_locations_ec =
-        meta_searcher.BatchGetLocation(request_context.get(), block_keys, empty_mask, location_maps);
-    if (get_locations_ec != ErrorCode::EC_OK) {
-        HandleErrorPromise(promise, ErrorCode::EC_ERROR, "Failed to get block locations");
-        return future;
+    if (reject_fenced) {
+        const auto read = indexer->GetLocations(request_context.get(), block_keys, location_maps);
+        if (read.error_codes.size() != block_keys.size() || location_maps.size() != block_keys.size() ||
+            std::any_of(read.error_codes.begin(), read.error_codes.end(), [](ErrorCode ec) {
+                return ec != EC_OK && ec != EC_NOENT;
+            })) {
+            return fail_admission(EC_ERROR, "Failed to get block locations");
+        }
+    } else if (meta_searcher.BatchGetLocation(request_context.get(), block_keys, {}, location_maps) != EC_OK) {
+        return fail_admission(EC_ERROR, "Failed to get block locations");
     }
 
     std::vector<int64_t> batch_cas_block_keys;
@@ -886,14 +902,16 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
                 continue;
             }
             if (ShouldDeferDelete(*loc_kv.second, deferred_by_storage, /*trim=*/true)) {
-                HandleErrorPromise(promise, EC_ERROR, "Storage still opening during instance cleanup");
-                return future;
+                return fail_admission(EC_ERROR, "Storage still opening during cache deletion");
             }
-            // 本入口同时服务客户端 RemoveCache 与 instance 清理，不是纯拆除路径，
-            // 因此同样受活跃复制围栏约束：源的分片地址正被就地改写，目标正被写入，
-            // 两者的热视图快照都不足以授权删除。逐槽跳过，兄弟行照常准入。
             if (replica_swap_fence_ &&
                 replica_swap_fence_(task.instance_id, block_keys[block_key_idx], loc_kv.first, 0)) {
+                if (reject_fenced) {
+                    return fail_admission(EC_EXIST,
+                                          "Retry cache removal after the active copy finishes, instance[%s] key[%ld]",
+                                          task.instance_id.c_str(),
+                                          block_keys[block_key_idx]);
+                }
                 ++fenced_locations;
                 continue;
             }
@@ -927,28 +945,21 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
     std::string error_message;
     CacheLocationDelRequest actual_task{task.instance_id, {}, {}, task.delay};
     if (!FillActualTask(batch_cas_block_keys, batch_cas_tasks, cas_results, actual_task, error_message)) {
-        HandleErrorPromise(promise, ErrorCode::EC_ERROR, "FillActualTask error: %s", error_message.c_str());
-        return future;
+        return fail_admission(EC_ERROR, "FillActualTask error: %s", error_message.c_str());
     }
     if (actual_task.block_keys.empty()) {
-        if (update_ec == ErrorCode::EC_OK) {
-            promise->set_value(PlanExecuteResult{ErrorCode::EC_OK, ""});
-        } else {
-            HandleErrorPromise(promise,
-                               update_ec,
-                               "Failed to admit location delete metadata update, instance[%s]",
-                               task.instance_id.c_str());
+        if (update_ec != EC_OK) {
+            return fail_admission(
+                update_ec, "Failed to admit location delete metadata update, instance[%s]", task.instance_id.c_str());
         }
+        promise->set_value(PlanExecuteResult{EC_OK, ""});
         return future;
     }
 
     // Sync: ensure CAS(→DELETING) is persisted before scheduling Phase 2.
     if (!indexer->Sync(actual_task.block_keys)) {
-        HandleErrorPromise(promise,
-                           ErrorCode::EC_ERROR,
-                           "Sync failed or timed out for location delete, instance[%s]",
-                           task.instance_id.c_str());
-        return future;
+        return fail_admission(
+            EC_ERROR, "Sync failed or timed out for location delete, instance[%s]", task.instance_id.c_str());
     }
 
     KVCM_LOG_DEBUG("Location statuses updated, submitting task to worker pool with delay: %lld microseconds",
@@ -966,10 +977,11 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
     auto cancel_task = [promise]() {
         HandleErrorPromise(promise, ErrorCode::EC_ERROR, "SchedulePlanExecutor stopped before task execution.");
     };
-    bool submit_result = this->SubmitRaw(execute_task, task.delay, cancel_task, task_class);
-    if (!submit_result) {
-        HandleErrorPromise(promise, ErrorCode::EC_ERROR, "submit task failed");
-        return future;
+    if (!SubmitRaw(execute_task, task.delay, cancel_task, task_class)) {
+        return fail_admission(EC_ERROR, "submit task failed");
+    }
+    if (admission_ec) {
+        *admission_ec = update_ec;
     }
     return future;
 }
@@ -1819,7 +1831,7 @@ AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitDeleteTaskAsync(std::chrono:
 bool SchedulePlanExecutor::SubmitNonBlocking(const CacheMetaDelRequest &req, ScheduleTaskClass task_class) {
     return SubmitRaw(
         [this, req, task_class]() {
-            SubmitMetaDelete(req, task_class, meta_manager_->GetMetaIndexer(req.instance_id));
+            SubmitMetaDelete(req, task_class, meta_manager_->GetMetaIndexer(req.instance_id), /*reject_fenced=*/false);
         },
         std::chrono::microseconds{0},
         {},

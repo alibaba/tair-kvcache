@@ -19,7 +19,7 @@ public:
     explicit ReclaimerTaskSupervisor(std::shared_ptr<SchedulePlanExecutor> schedule_plan_executor);
     ~ReclaimerTaskSupervisor();
     void Start();
-    void Submit(const std::string &trace_id, CacheMetaDelRequest &&request);
+    ErrorCode Submit(const std::string &trace_id, CacheMetaDelRequest &&request);
     void Submit(const std::string &trace_id, CacheLocationDelRequest &&request);
     // 准入含权威预读与 Sync，放到后台 worker 执行，调用线程只付入队代价。
     // 有界：在途目标 location 数超过上限即整批丢弃。丢弃是安全的——缺失条件会被

@@ -3216,7 +3216,7 @@ TEST_F(SchedulePlanExecutorTest, ReplicaSwapFenceSkipsOnlyFencedSlot) {
 }
 
 // SubmitMetaDelete 同时服务客户端 RemoveCache，不是纯拆除路径，因此同样受围栏约束。
-TEST_F(SchedulePlanExecutorTest, ReplicaSwapFenceAlsoGuardsMetaDelete) {
+TEST_F(SchedulePlanExecutorTest, ExplicitMetaDeleteRejectsWholeBatchWhenOneLocationIsFenced) {
     CreateMetaIndexer(kTestInstanceName, "local");
     CreateDataStorage();
     SchedulePlanExecutor executor(1, meta_manager_, data_storage_manager_, metrics_registry_);
@@ -3253,18 +3253,17 @@ TEST_F(SchedulePlanExecutorTest, ReplicaSwapFenceAlsoGuardsMetaDelete) {
         .block_keys = {402},
         .delay = std::chrono::milliseconds(1000),
     };
-    auto future = executor.Submit(request);
+    ErrorCode admission_ec = EC_OK;
+    auto future = executor.Submit(request, &admission_ec);
+    EXPECT_EQ(EC_EXIST, admission_ec);
+    EXPECT_EQ(EC_EXIST, future.get().status);
 
     std::vector<CacheLocationMap> maps;
     ASSERT_EQ(ErrorCode::EC_OK, meta_searcher.BatchGetLocation(request_context.get(), {402}, empty_mask, maps));
     ASSERT_EQ(1u, maps.size());
     ASSERT_EQ(2u, maps[0].size());
     EXPECT_EQ(fenced_status_before, maps[0].at(fenced_ids[0])->status());
-    EXPECT_EQ(CacheLocationStatus::CLS_DELETING, maps[0].at(sibling_ids[0])->status());
-
-    const auto result = future.get();
-    EXPECT_TRUE(result.status == ErrorCode::EC_OK || result.status == ErrorCode::EC_PARTIAL_OK)
-        << "Error message: " << result.error_message;
+    EXPECT_TRUE(maps[0].at(sibling_ids[0])->Equals(*before[0].at(sibling_ids[0])));
 }
 
 // 测试存储删除功能
