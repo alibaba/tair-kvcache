@@ -234,10 +234,7 @@ public:
         // 待交换的 spec，身份是 (name_id, uri) 二元组：uri 必须是源当前持有的旧地址。
         // 源上同名但 URI 已变的 spec 不是本次搬走的那一份，不能换。
         std::vector<LocationSpec> moved_specs;
-        // 收敛写入：跳过 PENDING/DONE 分类，按证据直接写出交换后的一对行。
-        // 两个视图可能朝不同方向分歧：热视图已交换而权威视图未交换时，分类会判为 DONE
-        // 而空操作，永远修不好另一侧。强制写入对已交换的一侧幂等，对未交换的一侧完成收敛。
-        // replacement_specs 给出被搬名字的新 spec（name + 新 uri），由首次采纳的证据提供。
+        // Replay uses the original adoption evidence and a conditional persistent update.
         bool force_swap = false;
         std::vector<LocationSpec> replacement_specs;
     };

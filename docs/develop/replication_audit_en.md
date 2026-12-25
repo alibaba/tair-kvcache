@@ -164,10 +164,12 @@ the mirror is skipped, which leaves the hot view behind. A classification-based 
 repairs the second direction: with the hot view already swapped it classifies as DONE and
 writes nothing, so the durable side is never repaired.
 
-Convergence therefore writes the swapped pair unconditionally from the evidence of the first
-adoption (`force_swap` with `replacement_specs`). The write is idempotent for a view that is
-already swapped and completes the swap for a view that is not. The completion path alternates
-proof and forced write up to three times.
+Replay uses the evidence of the first adoption (`force_swap` with `replacement_specs`). It
+requires both rows to fit the pre-swap or post-swap shape in each view. The persistent backend
+compares both stored rows with the snapshot before writing either one. Redis performs the
+comparison and update in one command, so a delete by another leader cannot be undone by replay.
+Missing rows, an unconfirmed read, or a backend without conditional updates prevent replay.
+The completion path alternates proof and conditional replay up to three times.
 
 A swap that is not fully resolved keeps the active task entry, in state `kUnresolvedReplica`,
 and keeps the dedup mark. The entry is the fence that stops the reclaimer and the garbage

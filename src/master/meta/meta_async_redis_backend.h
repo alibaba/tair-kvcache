@@ -49,6 +49,10 @@ public:
                                   const CacheLocationMapVector &locations,
                                   const PropertyMapVector &properties,
                                   const std::vector<ErrorCode> &previous_error_codes) noexcept override;
+    ErrorCode CompareAndUpsertLocations(RequestContext *request_context,
+                                        KeyType key,
+                                        const CacheLocationMap &expected,
+                                        const CacheLocationMap &replacement) noexcept override;
     std::vector<ErrorCode> ForceUpsert(RequestContext *request_context,
                                        const KeyTypeVec &keys,
                                        const CacheLocationMapVector &locations,

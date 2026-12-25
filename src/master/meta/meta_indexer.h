@@ -134,6 +134,10 @@ public:
                                                   const KeyVector &keys,
                                                   const LocationIdsPerKey &location_ids,
                                                   const LocationModifierFunc &modifier) noexcept;
+    LocationResult RewriteExistingLocations(RequestContext *request_context,
+                                            const KeyVector &keys,
+                                            const LocationIdsPerKey &location_ids,
+                                            const LocationModifierFunc &modifier) noexcept;
     // Pure-local fast path for one target location per unique key. It keeps
     // ids and results flat, avoids per-key temporary maps/vectors, and retains
     // the same metadata shard locking and key-count semantics as the generic

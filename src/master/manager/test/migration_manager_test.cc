@@ -96,8 +96,22 @@ public:
         return DeleteLocations(context, keys, ids);
     }
 
+    ErrorCode CompareAndUpsertLocations(RequestContext *context,
+                                        KeyType key,
+                                        const CacheLocationMap &expected,
+                                        const CacheLocationMap &replacement) noexcept override {
+        ++conditional_writes;
+        if (delete_before_compare) {
+            delete_before_compare = false;
+            EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, MetaLocalBackend::Delete(context, {key}));
+        }
+        return MetaLocalBackend::CompareAndUpsertLocations(context, key, expected, replacement);
+    }
+
     bool lose_next_reply = false;
     bool drop_delete = false;
+    bool delete_before_compare = false;
+    size_t conditional_writes = 0;
     std::vector<ErrorCode> replies;
 };
 
@@ -2376,6 +2390,14 @@ protected:
                MigrationManager::ReplicaSwapResolution::kResolved;
     }
 
+    CacheLocationMap BeforeSwap() const {
+        auto source = std::make_shared<CacheLocation>(copy_.src_location_id, CLS_SERVING, kType, 1, copy_.moved_specs);
+        source->set_create_time(copy_.src_create_time);
+        auto target =
+            std::make_shared<CacheLocation>(copy_.dst_location_id, CLS_WRITING, kType, 1, evidence_.adopted_specs);
+        return {{source->id(), source}, {target->id(), target}};
+    }
+
     void ExpectRetired(uint64_t expected_usage = 4) {
         CacheLocationMapVector authority;
         ASSERT_EQ(EC_OK, indexer_->GetLocationsFromPrimary(&context_, {copy_.block_key}, authority).ec);
@@ -2397,6 +2419,56 @@ protected:
     MigrationManager::CopyTaskContext copy_;
     MetaSearcher::AdoptReplicaResult evidence_;
 };
+
+TEST_F(CachedReplicaRetirementTest, DoesNotReplayRowsDeletedFromPrimary) {
+    const KeyVector keys{copy_.block_key};
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, primary_->Delete(&context_, keys));
+    ASSERT_NE(nullptr, GetLocation(copy_.block_key, copy_.src_location_id));
+    ASSERT_NE(nullptr, GetLocation(copy_.block_key, copy_.dst_location_id));
+
+    EXPECT_FALSE(Resolve());
+    CacheLocationMapVector stored;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_NOENT}, primary_->GetLocations(&context_, keys, stored));
+    ASSERT_EQ(1u, stored.size());
+    EXPECT_TRUE(stored[0].empty());
+    EXPECT_EQ(8u, indexer_->GetStorageUsageByType(kType));
+}
+
+TEST_F(CachedReplicaRetirementTest, DoesNotRecreateRetiredTargetFromStaleHotPair) {
+    const KeyVector keys{copy_.block_key};
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, primary_->DeleteLocations(&context_, keys, {{copy_.dst_location_id}}));
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              indexer_->backend_manager_->cache_backend_->Upsert(&context_, keys, {BeforeSwap()}, {{}}));
+
+    EXPECT_FALSE(Resolve());
+    CacheLocationMapVector stored;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, primary_->GetLocations(&context_, keys, stored));
+    ASSERT_EQ(1u, stored[0].size());
+    EXPECT_EQ(evidence_.adopted_specs[0].uri(), stored[0].at(copy_.src_location_id)->SpecUriString(0));
+    EXPECT_FALSE(stored[0].count(copy_.dst_location_id));
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), primary_->replies);
+}
+
+TEST_F(CachedReplicaRetirementTest, DoesNotReplayWhenPrimaryRowsDisappearAfterValidation) {
+    const KeyVector keys{copy_.block_key};
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, primary_->Upsert(&context_, keys, {BeforeSwap()}, {{}}));
+    primary_->delete_before_compare = true;
+
+    EXPECT_FALSE(Resolve());
+    EXPECT_EQ(1u, primary_->conditional_writes);
+    CacheLocationMapVector stored;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_NOENT}, primary_->GetLocations(&context_, keys, stored));
+    EXPECT_TRUE(stored[0].empty());
+    EXPECT_EQ(8u, indexer_->GetStorageUsageByType(kType));
+}
+
+TEST_F(CachedReplicaRetirementTest, ReplaysMatchingPrimaryRowsWhenHotViewIsAhead) {
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, primary_->Upsert(&context_, {copy_.block_key}, {BeforeSwap()}, {{}}));
+
+    ASSERT_TRUE(Resolve());
+    EXPECT_EQ(1u, primary_->conditional_writes);
+    ExpectRetired();
+}
 
 TEST_F(CachedReplicaRetirementTest, RetiresOnceAndDoesNotChargeReplay) {
     ASSERT_TRUE(Resolve());

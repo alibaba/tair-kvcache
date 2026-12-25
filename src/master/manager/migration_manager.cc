@@ -1902,8 +1902,7 @@ MigrationManager::ResolveReplicaSwap(MetaSearcher &meta_searcher,
         if (attempt == kMaxConvergeAttempts) {
             break;
         }
-        // 未收敛或未证明：按证据强制写出交换后的一对行。分类式重放只修「热落后」方向；
-        // 「热超前」方向下分类会判为 DONE 而空操作，永远修不好另一侧，故必须强制写入。
+        // Replay requires both original rows to remain valid at the persistent write.
         MetaSearcher::AdoptReplicaTask force;
         force.src_location_id = ctx.src_location_id;
         force.dst_location_id = ctx.dst_location_id;

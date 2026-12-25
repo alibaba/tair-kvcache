@@ -3574,7 +3574,9 @@ ErrorCode MetaSearcher::BatchAdoptReplicaSpecs(RequestContext *request_context,
 
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
-    auto result = meta_indexer_->ReadModifyWriteTargetLocations(request_context, keys, location_ids, modifier);
+    const bool replay = std::any_of(tasks.begin(), tasks.end(), [](const auto &task) { return task.force_swap; });
+    auto result = replay ? meta_indexer_->RewriteExistingLocations(request_context, keys, location_ids, modifier)
+                         : meta_indexer_->ReadModifyWriteTargetLocations(request_context, keys, location_ids, modifier);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
 
     if (result.per_location_error_codes.size() != keys.size()) {

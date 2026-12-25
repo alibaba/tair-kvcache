@@ -764,6 +764,18 @@ std::vector<ErrorCode> MetaStorageBackendManager::Upsert(RequestContext *request
     return secondary_results;
 }
 
+ErrorCode MetaStorageBackendManager::CompareAndUpsertLocations(RequestContext *request_context,
+                                                               KeyType key,
+                                                               const CacheLocationMap &expected,
+                                                               const CacheLocationMap &replacement) noexcept {
+    const auto ec = persistent_backend_->CompareAndUpsertLocations(request_context, key, expected, replacement);
+    if (ec != EC_OK || !cache_backend_) {
+        return ec;
+    }
+    const auto mirror = cache_backend_->Upsert(request_context, {key}, {replacement}, {{}});
+    return mirror.size() == 1 ? mirror[0] : EC_ERROR;
+}
+
 std::vector<ErrorCode> MetaStorageBackendManager::UpsertSingleLocations(RequestContext *request_context,
                                                                         const KeyVector &keys,
                                                                         const LocationIdRefVector &location_ids,

@@ -945,6 +945,31 @@ std::vector<ErrorCode> MetaLocalBackend::PutIfAbsent(RequestContext * /*request_
     return results;
 }
 
+ErrorCode MetaLocalBackend::CompareAndUpsertLocations(RequestContext *request_context,
+                                                      KeyType key,
+                                                      const CacheLocationMap &expected,
+                                                      const CacheLocationMap &replacement) noexcept {
+    if (expected.empty() || expected.size() != replacement.size()) {
+        return EC_BADARGS;
+    }
+    const KeyVector keys{key};
+    LocationIdsPerKey ids(1);
+    for (const auto &[id, row] : expected) {
+        if (!row || !replacement.count(id)) {
+            return EC_BADARGS;
+        }
+        ids[0].push_back(id);
+    }
+    LocationsPerKey current;
+    const auto read = GetLocationsForMaintenance(request_context, keys, ids, current);
+    for (size_t i = 0; i < ids[0].size(); ++i) {
+        if (read[0][i] != EC_OK || !current[0][i] || !current[0][i]->Equals(*expected.at(ids[0][i]))) {
+            return EC_MISMATCH;
+        }
+    }
+    return Upsert(request_context, keys, {replacement}, {{}})[0];
+}
+
 std::vector<ErrorCode> MetaLocalBackend::Upsert(RequestContext * /*request_context*/,
                                                 const KeyTypeVec &keys,
                                                 const CacheLocationMapVector &locations,

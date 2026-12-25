@@ -1035,6 +1035,87 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteTargetLocations(RequestC
     return ReadModifyWriteLocationImpl(request_context, keys, location_ids, modifier, false, true, false, false);
 }
 
+MetaIndexer::LocationResult MetaIndexer::RewriteExistingLocations(RequestContext *request_context,
+                                                                  const KeyVector &keys,
+                                                                  const LocationIdsPerKey &location_ids,
+                                                                  const LocationModifierFunc &modifier) noexcept {
+    if (keys.size() != location_ids.size() || !modifier) {
+        return LocationResult(EC_BADARGS);
+    }
+    LocationResult result(location_ids);
+    size_t failures = 0;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto rewrite = [&]() {
+            std::lock_guard lock(*mutex_shards_[GetMutexShardIndex(keys[i])]);
+            const KeyVector key{keys[i]};
+            const auto &ids = location_ids[i];
+            const LocationIdsPerKey requested{ids};
+            if (IsRecovering() || !backend_manager_->Sync(key)) {
+                return EC_TIMEOUT;
+            }
+            const auto modify = [&](LocationsPerKey &rows,
+                                    const std::vector<std::vector<ErrorCode>> &codes,
+                                    CacheLocationMap &expected) {
+                if (rows.size() != 1 || codes.size() != 1 || rows[0].size() != ids.size() ||
+                    codes[0].size() != ids.size()) {
+                    return EC_MISMATCH;
+                }
+                for (size_t j = 0; j < ids.size(); ++j) {
+                    if (codes[0][j] != EC_OK) {
+                        return codes[0][j];
+                    }
+                    const auto &row = rows[0][j];
+                    if (!row || row->id() != ids[j] || !expected.emplace(ids[j], row).second) {
+                        return EC_MISMATCH;
+                    }
+                }
+                PropertyMap properties;
+                const auto [action, errors] = modifier(codes[0], ids, i, rows[0], properties);
+                if (errors.size() != ids.size() || !properties.empty()) {
+                    return EC_MISMATCH;
+                }
+                const auto failure = std::find_if(errors.begin(), errors.end(), [](auto ec) { return ec != EC_OK; });
+                if (failure != errors.end()) {
+                    return *failure;
+                }
+                return action == MA_OK ? EC_OK : EC_MISMATCH;
+            };
+            LocationsPerKey hot;
+            if (backend_manager_->HasCacheBackend() && !backend_manager_->IsMemoryPrimary()) {
+                const auto codes = backend_manager_->GetLocationsForMaintenance(request_context, key, requested, hot);
+                CacheLocationMap hot_before;
+                const auto ec = modify(hot, codes, hot_before);
+                if (ec != EC_OK) {
+                    return ec;
+                }
+            }
+            LocationsPerKey primary;
+            const auto codes = backend_manager_->GetLocationsFromPrimary(request_context, key, requested, primary);
+            CacheLocationMap expected;
+            const auto ec = modify(primary, codes, expected);
+            if (ec != EC_OK) {
+                return ec;
+            }
+            CacheLocationMap replacement;
+            for (size_t j = 0; j < ids.size(); ++j) {
+                const auto &row = primary[0][j];
+                if (!row || row->id() != ids[j] || (!hot.empty() && !hot[0][j]->Equals(*row))) {
+                    return EC_MISMATCH;
+                }
+                replacement.emplace(ids[j], row);
+            }
+            return backend_manager_->CompareAndUpsertLocations(request_context, keys[i], expected, replacement);
+        };
+        const auto ec = rewrite();
+        std::fill(result.per_location_error_codes[i].begin(), result.per_location_error_codes[i].end(), ec);
+        failures += ec != EC_OK;
+    }
+    if (failures != 0) {
+        result.ec = failures == keys.size() ? EC_ERROR : EC_PARTIAL_OK;
+    }
+    return result;
+}
+
 MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestContext *request_context,
                                                                      const KeyVector &keys,
                                                                      const LocationIdsPerKey &location_ids,
