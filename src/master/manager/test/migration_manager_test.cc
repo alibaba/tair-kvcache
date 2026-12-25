@@ -157,6 +157,7 @@ using SubmitTaskMethod = bool (SchedulePlanExecutor::*)(ScheduleTaskClass,
                                                         std::chrono::microseconds,
                                                         std::function<void()>);
 std::function<void()> queued_pass;
+std::size_t scheduled_passes = 0;
 std::function<void()> before_sync;
 
 bool CapturePass(void *,
@@ -165,6 +166,7 @@ bool CapturePass(void *,
                  std::chrono::microseconds,
                  std::function<void()>) {
     EXPECT_EQ(ScheduleTaskClass::kSystem, task_class);
+    ++scheduled_passes;
     queued_pass = std::move(pass);
     return true;
 }
@@ -2541,6 +2543,57 @@ TEST_F(MigrationManagerTest, QueuedReplicaResolutionCannotEnterTheNextLeaderTerm
     ASSERT_TRUE(current_pass);
     current_pass();
     EXPECT_FALSE(manager->HasMigrationTask(kInstance, ctx.block_key));
+}
+
+TEST_F(MigrationManagerTest, UnresolvedReplicaTasksShareOneScanChain) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    const auto indexer = meta_manager_->GetMetaIndexer(kInstance);
+    const KeyVector keys{914, 915};
+    auto source = std::make_shared<CacheLocation>("source",
+                                                  CLS_SERVING,
+                                                  DataStorageType::DATA_STORAGE_TYPE_DUMMY,
+                                                  1,
+                                                  std::vector<LocationSpec>{{"TP0", "dummy://storage/source?size=4"}});
+    CacheLocationMapVector maps(keys.size(), {{"source", source}});
+    PropertyMapVector props(keys.size());
+    RequestContext rc("resolver_coalescing");
+    ASSERT_EQ(EC_OK, indexer->Put(&rc, keys, maps, props).ec);
+    auto manager = std::make_shared<MigrationManager>(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    Stub stub;
+    stub.set(static_cast<replica_resolution_stub::SubmitTaskMethod>(&SchedulePlanExecutor::SubmitTask),
+             replica_resolution_stub::CapturePass);
+    replica_resolution_stub::scheduled_passes = 0;
+    replica_resolution_stub::queued_pass = {};
+    manager->Start();
+    const auto generation = manager->copy_submission_generation_.load();
+
+    for (const auto key : keys) {
+        MigrationManager::CopyTaskContext task;
+        task.instance_id = kInstance;
+        task.block_key = key;
+        task.src_location_id = "source";
+        task.dst_location_id = "target";
+        task.replica_swap_unresolved = true;
+        task.state = MigrationManager::CopyTaskState::kUnresolvedReplica;
+        {
+            std::lock_guard lock(manager->task_mutex_);
+            ASSERT_TRUE(manager->InsertActiveTaskLocked(task));
+        }
+        manager->ScheduleUnresolvedReplicaResolution(generation);
+    }
+    EXPECT_EQ(1u, replica_resolution_stub::scheduled_passes);
+    auto pass = std::move(replica_resolution_stub::queued_pass);
+    ASSERT_TRUE(pass);
+    pass();
+    EXPECT_EQ(2u, replica_resolution_stub::scheduled_passes);
+    EXPECT_EQ(2u, manager->ActiveTaskCount());
+
+    manager->AbandonUnresolvedReplicaSwaps(kInstance);
+    pass = std::move(replica_resolution_stub::queued_pass);
+    ASSERT_TRUE(pass);
+    pass();
+    EXPECT_FALSE(replica_resolution_stub::queued_pass);
+    EXPECT_EQ(2u, replica_resolution_stub::scheduled_passes);
 }
 
 TEST_F(MigrationManagerTest, StopWaitsForAdmittedReplicaResolution) {

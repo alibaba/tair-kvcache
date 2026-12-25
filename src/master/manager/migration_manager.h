@@ -659,6 +659,7 @@ private:
     // 活跃 Copy 任务表。
     mutable std::mutex task_mutex_;
     std::uint64_t next_copy_task_id_ = 0;
+    std::optional<std::uint64_t> scheduled_replica_resolution_generation_;
     std::unordered_map<std::string, std::unordered_map<int64_t, CopyTaskContext>> active_tasks_by_instance_;
 
     struct AsyncCopyGroupUsage {

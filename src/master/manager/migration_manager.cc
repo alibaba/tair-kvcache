@@ -487,6 +487,7 @@ void MigrationManager::Stop() {
             }
         }
         active_tasks_by_instance_.clear();
+        scheduled_replica_resolution_generation_.reset();
         UpdateActiveTasksGauge();
     }
     for (const auto &ctx : dropped) {
@@ -1967,18 +1968,39 @@ void MigrationManager::RetainUnresolvedReplicaLocked(const CopyTaskContext &ctx)
 }
 
 void MigrationManager::ScheduleUnresolvedReplicaResolution(std::uint64_t generation) {
-    if (!schedule_plan_executor_ || !accepting_copy_submissions_.load(std::memory_order_acquire) ||
-        copy_submission_generation_.load(std::memory_order_acquire) != generation) {
+    if (!schedule_plan_executor_) {
         return;
     }
-    schedule_plan_executor_->SubmitTask(
-        ScheduleTaskClass::kSystem,
-        [owner = weak_from_this(), generation]() {
-            if (auto self = owner.lock()) {
-                self->ProcessUnresolvedReplicaSwaps(generation);
-            }
-        },
-        std::chrono::milliseconds(200));
+    {
+        std::lock_guard lock(task_mutex_);
+        if (!accepting_copy_submissions_.load(std::memory_order_acquire) ||
+            copy_submission_generation_.load(std::memory_order_acquire) != generation ||
+            scheduled_replica_resolution_generation_ == generation) {
+            return;
+        }
+        scheduled_replica_resolution_generation_ = generation;
+    }
+    if (!schedule_plan_executor_->SubmitTask(
+            ScheduleTaskClass::kSystem,
+            [owner = weak_from_this(), generation]() {
+                if (auto self = owner.lock()) {
+                    try {
+                        self->ProcessUnresolvedReplicaSwaps(generation);
+                    } catch (...) {
+                        std::lock_guard lock(self->task_mutex_);
+                        if (self->scheduled_replica_resolution_generation_ == generation) {
+                            self->scheduled_replica_resolution_generation_.reset();
+                        }
+                        throw;
+                    }
+                }
+            },
+            std::chrono::milliseconds(200))) {
+        std::lock_guard lock(task_mutex_);
+        if (scheduled_replica_resolution_generation_ == generation) {
+            scheduled_replica_resolution_generation_.reset();
+        }
+    }
 }
 
 void MigrationManager::ProcessUnresolvedReplicaSwaps(std::uint64_t generation) {
@@ -2071,6 +2093,10 @@ void MigrationManager::ProcessUnresolvedReplicaSwaps(std::uint64_t generation) {
     }
     {
         std::lock_guard<std::mutex> lock(task_mutex_);
+        // Check pending work and release the slot together so a racing submission cannot be lost.
+        if (scheduled_replica_resolution_generation_ == generation) {
+            scheduled_replica_resolution_generation_.reset();
+        }
         for (const auto &instance_pair : active_tasks_by_instance_) {
             for (const auto &task_pair : instance_pair.second) {
                 if (task_pair.second.replica_swap_unresolved) {

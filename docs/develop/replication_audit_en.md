@@ -180,9 +180,9 @@ on full resolution. Cancellation
 refuses a fenced entry (`kBusyCompleting`) rather than marking it for physical cleanup, and a
 repeated completion callback is refused for the same reason.
 
-Each scheduled pass belongs to the leadership term that queued it. A stale pass exits
-before touching metadata; stopping migration waits for admitted passes to finish before
-leader cleanup detaches indexers.
+Each leadership term uses one scheduled resolution loop, even when several swaps need
+attention. The loop stops when no unresolved swap remains. A stale pass exits before
+touching metadata; stopping migration waits for admitted work before detaching indexers.
 
 `RemoveInstance` abandons unresolved fences only after the instance's indexer has been
 extracted. Until then the reclaimer can still obtain that indexer, and the reclaimer's
