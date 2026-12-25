@@ -530,7 +530,7 @@ ClientErrorCode SdkWrapper::Put(const std::vector<DataStorageUri> &remote_uris,
                                 int64_t parent_deadline_ms,
                                 int64_t host_entry_deadline_ms) {
     if (!wrapper_config_ || !actual_remote_uris) return ER_SDK_ERROR_BUFFER_SAFE;
-    if (!wait_for_completion_ && host_entry_deadline_ms <= 0) {
+    if (host_entry_deadline_ms <= 0) {
         host_entry_deadline_ms = PutDeadline(parent_deadline_ms);
     }
     auto ec = Valid(remote_uris, local_buffers);
@@ -543,7 +543,7 @@ ClientErrorCode SdkWrapper::Put(const std::vector<DataStorageUri> &remote_uris,
     if (ec != ER_OK) {
         return ER_SDK_ERROR_BUFFER_SAFE;
     }
-    if (!wait_for_completion_) {
+    {
         int grace_ms = 0;
         size_t host_groups = 0;
         for (const auto &group : groups) {
@@ -569,7 +569,7 @@ ClientErrorCode SdkWrapper::Put(const std::vector<DataStorageUri> &remote_uris,
             return ER_OK;
         }
     }
-    const int64_t deadline_ms = wait_for_completion_ || parent_deadline_ms > 0 ? PutDeadline(parent_deadline_ms) : 0;
+    const int64_t deadline_ms = parent_deadline_ms > 0 ? PutDeadline(parent_deadline_ms) : 0;
     actual_remote_uris->resize(remote_uris.size());
 
     // Build task vector and result containers for parallel dispatch
