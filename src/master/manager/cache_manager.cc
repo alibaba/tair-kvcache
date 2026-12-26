@@ -6154,6 +6154,11 @@ ErrorCode CacheManager::DoCleanup() {
     if (write_location_manager_) {
         write_location_manager_->DoCleanup();
     }
+    // Aborting sessions can enqueue physical deletes. Finish them before the
+    // indexers are detached and the registry closes their storage backends.
+    if (reclaimer_task_supervisor_) {
+        reclaimer_task_supervisor_->Drain();
+    }
     {
         std::unique_lock lifecycle_guard(metrics_lifecycle_->mut_);
         // New requests must bind fresh lifetime handles after recovery. Late

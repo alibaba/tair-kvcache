@@ -137,6 +137,17 @@ namespace kv_cache_manager {
 
 namespace {
 
+class WriteCallGuard {
+public:
+    explicit WriteCallGuard(std::atomic<int> &count) : count_(count) { ++count_; }
+    ~WriteCallGuard() { --count_; }
+    WriteCallGuard(const WriteCallGuard &) = delete;
+    WriteCallGuard &operator=(const WriteCallGuard &) = delete;
+
+private:
+    std::atomic<int> &count_;
+};
+
 RequestContext::JsonFragment BuildProtoMessageDebugJson(const google::protobuf::Message *message) {
     RequestContext::JsonFragment fragment;
     fragment.valid = ProtoMessageJsonUtil::ToJson(message, fragment.json);
@@ -713,6 +724,12 @@ void MetaServiceImpl::GetCacheMeta(RequestContext *request_context,
     SET_SPAN_TRACER_STR_IN_HEADER(request_context);
 }
 
+bool MetaServiceImpl::WriteSessionsDrained() const {
+    // Check in handoff order. A Start may not have published its session
+    // yet, and a Finish removes its session before committing the result.
+    return active_starts_.load() == 0 && !cache_manager_->HasPendingWriteSessions() && active_finishes_.load() == 0;
+}
+
 void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
                                       const proto::meta::StartWriteCacheRequest *request,
                                       proto::meta::StartWriteCacheResponse *response) {
@@ -720,6 +737,15 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
     API_CALL_GUARD("StartWriteCache", true);
     auto *header = response->mutable_header();
     auto *status = header->mutable_status();
+    // Count before checking the gate so shutdown cannot miss an admitted Start.
+    WriteCallGuard write_call(active_starts_);
+    if (draining_writes_.load()) {
+        status->set_code(proto::meta::SERVICE_NOT_READY);
+        status->set_message("Server draining write sessions");
+        request_context->set_status_code(status->code());
+        SET_SPAN_TRACER_STR_IN_HEADER(request_context);
+        return;
+    }
     CHECK_FAULT_INJECTION("StartWriteCache");
     std::string invalid_fields = "missing or invalid fields: ";
     if (request->instance_id().empty()) {
@@ -808,6 +834,7 @@ void MetaServiceImpl::FinishWriteCache(RequestContext *request_context,
                                        proto::meta::CommonResponse *response) {
     SPAN_TRACER(request_context);
     API_CALL_GUARD("FinishWriteCache", true);
+    WriteCallGuard write_call(active_finishes_);
     // 设置响应头
     auto *header = response->mutable_header();
     auto *status = header->mutable_status();

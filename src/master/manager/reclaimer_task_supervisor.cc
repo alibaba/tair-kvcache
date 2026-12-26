@@ -58,26 +58,47 @@ void ReclaimerTaskSupervisor::Submit(const std::string &trace_id, CacheLocationD
     }
 }
 
+bool ReclaimerTaskSupervisor::ConsumeNext(bool wait) {
+    std::shared_ptr<ReclaimerTaskSupervisorCell> cell;
+    if (cell_queue_.Empty() || !cell_queue_.Pop(&cell)) {
+        return false;
+    }
+    if (!wait && cell->result.wait_for(kDefaultFutureWaitTime) != std::future_status::ready) {
+        cell_queue_.Push(cell);
+        return true;
+    }
+    try {
+        auto del_result = cell->result.get();
+        KVCM_LOG_INFO("delete task finish : instance_id[%s] trace_id [%s] ec[%d] message[%s]",
+                      cell->instance_id.c_str(),
+                      cell->trace_id.c_str(),
+                      del_result.status,
+                      del_result.error_message.c_str());
+    } catch (const std::future_error &e) {
+        // A broken promise must not prevent the remaining deletes from draining.
+        KVCM_LOG_ERROR("delete task completion failed instance_id[%s] trace_id[%s]: %s",
+                       cell->instance_id.c_str(),
+                       cell->trace_id.c_str(),
+                       e.what());
+    }
+    return true;
+}
+
+void ReclaimerTaskSupervisor::Drain() {
+    std::lock_guard lock(consumer_mutex_);
+    while (ConsumeNext(true)) {
+    }
+}
+
 void ReclaimerTaskSupervisor::WorkLoop() {
     while (!stop_.load(std::memory_order_relaxed)) {
-        if (cell_queue_.Empty()) {
-            std::this_thread::sleep_for(kDefaultSupervisorSleepTime);
-            continue;
-        }
-        std::shared_ptr<ReclaimerTaskSupervisorCell> cell;
-        if (cell_queue_.Pop(&cell)) {
-            auto status = cell->result.wait_for(kDefaultFutureWaitTime);
-            if (status == std::future_status::ready) {
-                auto del_result = cell->result.get();
-                KVCM_LOG_INFO("delete task finish : instance_id[%s] trace_id [%s] ec[%d] message[%s]",
-                              cell->instance_id.c_str(),
-                              cell->trace_id.c_str(),
-                              del_result.status,
-                              del_result.error_message.c_str());
-            } else {
-                cell_queue_.Push(cell);
+        {
+            std::lock_guard lock(consumer_mutex_);
+            if (ConsumeNext(false)) {
+                continue;
             }
         }
+        std::this_thread::sleep_for(kDefaultSupervisorSleepTime);
     }
 }
 

@@ -249,6 +249,64 @@ TEST_F(MetaServiceImplTest, FollowerRejectsStartWriteMetadataRefresh) {
     EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, response.header().status().code());
 }
 
+TEST_F(MetaServiceImplTest, WriteDrainCoversStartSessionAndFinishWithoutReopeningOnLeaseLoss) {
+    struct WriteContext : RequestContext {
+        explicit WriteContext(MetaServiceImpl &service) : RequestContext("drain"), service(service) {}
+        MetaServiceImpl &service;
+    };
+    Stub stub;
+    StubCacheRead(stub, &CacheManager::StartWriteCache, [](CacheManager *cache, RequestContext *context, auto...) {
+        auto &service = static_cast<WriteContext *>(context)->service;
+        // Stop arrives after admission but before the session is visible.
+        service.BeginWriteDrain();
+        EXPECT_FALSE(cache->HasPendingWriteSessions());
+        EXPECT_FALSE(service.WriteSessionsDrained());
+        cache->write_location_manager_->Put("session", {1}, {"location"}, 60, [](auto) {});
+        return std::make_pair(EC_OK, StartWriteCacheInfo("session", {}, {}));
+    });
+    StubCacheRead(stub, &CacheManager::FinishWriteCache, [](CacheManager *cache, RequestContext *context, auto...) {
+        WriteLocationManager::WriteLocationInfo info;
+        EXPECT_TRUE(cache->write_location_manager_->GetAndDelete("session", info));
+        // The session has been consumed but the result has yet to be committed.
+        EXPECT_FALSE(cache->HasPendingWriteSessions());
+        EXPECT_FALSE(static_cast<WriteContext *>(context)->service.WriteSessionsDrained());
+        return EC_OK;
+    });
+
+    service_->EnableLeaderOnlyRequests();
+    WriteContext start(*service_);
+    proto::meta::StartWriteCacheRequest request;
+    request.set_instance_id("instance");
+    request.add_block_keys(1);
+    proto::meta::StartWriteCacheResponse started;
+    service_->StartWriteCache(&start, &request, &started);
+    ASSERT_EQ(proto::meta::OK, started.header().status().code());
+    EXPECT_FALSE(service_->WriteSessionsDrained());
+
+    WriteContext next(*service_);
+    proto::meta::StartWriteCacheResponse refused;
+    service_->StartWriteCache(&next, &request, &refused);
+    EXPECT_EQ(proto::meta::SERVICE_NOT_READY, refused.header().status().code());
+    EXPECT_EQ("Server draining write sessions", refused.header().status().message());
+    EXPECT_TRUE(refused.write_session_id().empty());
+
+    WriteContext finish(*service_);
+    proto::meta::FinishWriteCacheRequest complete;
+    complete.set_instance_id("instance");
+    complete.set_write_session_id(started.write_session_id());
+    complete.mutable_success_blocks();
+    proto::meta::CommonResponse finished;
+    service_->FinishWriteCache(&finish, &complete, &finished);
+    EXPECT_EQ(proto::meta::OK, finished.header().status().code());
+    EXPECT_TRUE(service_->WriteSessionsDrained());
+
+    service_->DisableLeaderOnlyRequests();
+    WriteContext follower(*service_);
+    proto::meta::StartWriteCacheResponse rejected;
+    service_->StartWriteCache(&follower, &request, &rejected);
+    EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, rejected.header().status().code());
+}
+
 TEST_F(MetaServiceImplTest, FillsMultiRecordReadResponses) {
     static const auto make_locations = [] {
         CacheLocationVector locations;

@@ -185,6 +185,9 @@ private:
     bool started_ = false;
     std::atomic_bool stop_ = false;
     alignas(64) std::atomic_int64_t next_sleep_time_us_;
+    // Expiration unlinks sessions before running callbacks outside the shard locks.
+    // Cleanup must also wait for those callbacks to finish submitting deletes.
+    std::mutex expiry_mutex_;
     std::mutex stop_mutex_;
     std::condition_variable stop_cond_;
 };

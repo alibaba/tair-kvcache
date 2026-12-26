@@ -1,14 +1,21 @@
+#include <chrono>
+#include <future>
 #include <string>
+#include <thread>
 
+#include "src/master/common/timestamp_util.h"
 #include "src/master/common/unittest.h"
 #include "src/master/config/leader_elector.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/manager/cache_manager.h"
+#include "src/master/service/admin_service_impl.h"
 #include "src/master/service/kv_meta_service_impl.h"
+#include "src/master/service/meta_service_impl.h"
 #include "src/master/service/server.h"
 #include "src/master/service/service_request_executor.h"
 
 using namespace kv_cache_manager;
+using namespace std::chrono_literals;
 
 class ServerLifecycleTest : public TESTBASE {
 protected:
@@ -32,6 +39,26 @@ protected:
         // The production Start() initializes its request executor first.
         server_.request_executor_ = std::make_shared<ServiceRequestExecutor>();
         return server_.request_executor_->Init(1, 8) && server_.StartRpcServer();
+    }
+
+    void GrantLeaseWithPendingWrite() {
+        server_.leader_elector_->role_state_.store(RoleState::LEADER);
+        server_.leader_elector_->lock_acquired_.store(true);
+        server_.leader_elector_->lease_expiration_time_us_.store(TimestampUtil::GetCurrentTimeUs() + 60000000);
+        server_.meta_impl_->EnableLeaderOnlyRequests();
+        server_.admin_impl_->EnableLeaderOnlyRequests();
+        server_.cache_manager_->write_location_manager_->Put("pending", {1}, {"location"}, 60, [](auto) {});
+    }
+
+    bool WaitForWriteDrain() const {
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (!server_.meta_impl_->draining_writes_.load()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+        return true;
     }
 
     Server server_;
@@ -65,6 +92,90 @@ TEST_F(ServerLifecycleTest, LeadershipLossImmediatelyClosesKvMetaAdmission) {
     server_.leader_elector_->leadership_lost_handler_();
 
     EXPECT_FALSE(server_.kv_meta_impl_->is_accepting_leader_only_requests_.load());
+    EXPECT_FALSE(server_.meta_impl_->draining_writes_.load());
+}
+
+TEST_F(ServerLifecycleTest, StopWithdrawsAdminReadinessWhileWaitingForPendingWrite) {
+    ASSERT_TRUE(StartRpcServer(false));
+    GrantLeaseWithPendingWrite();
+    auto stopped = std::async(std::launch::async, [this] { server_.Stop(); });
+    ASSERT_TRUE(WaitForWriteDrain());
+    EXPECT_FALSE(server_.admin_impl_->is_accepting_leader_only_requests_.load());
+    EXPECT_TRUE(server_.meta_impl_->is_accepting_leader_only_requests_.load());
+    EXPECT_EQ(std::future_status::timeout, stopped.wait_for(0ms));
+    WriteLocationManager::WriteLocationInfo info;
+    EXPECT_TRUE(server_.cache_manager_->write_location_manager_->GetAndDelete("pending", info));
+    stopped.get();
+}
+
+TEST_F(ServerLifecycleTest, StopKeepsTheClosedQueueReachableForLateRequests) {
+    ASSERT_TRUE(StartRpcServer(false));
+    GrantLeaseWithPendingWrite();
+    auto executor = server_.request_executor_;
+    auto complete = [](ServiceRequestExecutor::CompletionToken) {};
+    ASSERT_EQ(ServiceRequestExecutor::SubmitResult::kAccepted, executor->TrySubmit({complete, complete}));
+    executor->Drain();
+    auto stopped = std::async(std::launch::async, [this] { server_.Stop(); });
+    ASSERT_TRUE(WaitForWriteDrain());
+    WriteLocationManager::WriteLocationInfo info;
+    ASSERT_TRUE(server_.cache_manager_->write_location_manager_->GetAndDelete("pending", info));
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!executor->RejectIfUnavailable() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    ASSERT_GT(executor->GetSnapshot().rejected, 0u);
+    // Late calls hit the closed admission gate while gRPC can still reply.
+    EXPECT_EQ(std::future_status::timeout, stopped.wait_for(30ms));
+    EXPECT_EQ(ServiceRequestExecutor::SubmitResult::kClosed, *executor->RejectIfUnavailable());
+    EXPECT_EQ(std::future_status::ready, stopped.wait_for(2s));
+    stopped.get();
+}
+
+TEST_F(ServerLifecycleTest, StopDrainsWritesAdmittedBeforePromotionIsPublished) {
+    ASSERT_TRUE(StartRpcServer(false));
+    GrantLeaseWithPendingWrite();
+    server_.leader_elector_->role_state_.store(RoleState::PROMOTING);
+    auto drain = std::async(std::launch::async, [this] { server_.DrainWriteSessions(3s); });
+    ASSERT_TRUE(WaitForWriteDrain());
+    EXPECT_EQ(std::future_status::timeout, drain.wait_for(0ms));
+    server_.leader_elector_->role_state_.store(RoleState::LEADER);
+    WriteLocationManager::WriteLocationInfo info;
+    EXPECT_TRUE(server_.cache_manager_->write_location_manager_->GetAndDelete("pending", info));
+    EXPECT_EQ(std::future_status::ready, drain.wait_for(1s));
+    drain.get();
+    server_.leader_elector_->lock_acquired_.store(false);
+}
+
+TEST_F(ServerLifecycleTest, LostLeaseInterruptsWriteDrainWithoutWaitingForTimeout) {
+    ASSERT_TRUE(StartRpcServer(false));
+    GrantLeaseWithPendingWrite();
+    auto drain = std::async(std::launch::async, [this] { server_.DrainWriteSessions(5s); });
+    ASSERT_TRUE(WaitForWriteDrain());
+    server_.leader_elector_->lock_acquired_.store(false);
+    server_.leader_elector_->leadership_lost_handler_();
+    EXPECT_FALSE(server_.meta_impl_->is_accepting_leader_only_requests_.load());
+    EXPECT_EQ(std::future_status::ready, drain.wait_for(1s));
+    drain.get();
+    EXPECT_TRUE(server_.cache_manager_->HasPendingWriteSessions());
+}
+
+TEST_F(ServerLifecycleTest, WriteDrainRequiresValidLeaseAndIsBoundedForAbandonedSessions) {
+    ASSERT_TRUE(StartRpcServer(false));
+    GrantLeaseWithPendingWrite();
+    auto &expiration = server_.leader_elector_->lease_expiration_time_us_;
+    const auto valid_until = expiration.exchange(TimestampUtil::GetCurrentTimeUs());
+    server_.DrainWriteSessions(10ms);
+    EXPECT_FALSE(server_.meta_impl_->draining_writes_.load());
+
+    expiration.store(valid_until);
+    const auto begin = std::chrono::steady_clock::now();
+    server_.DrainWriteSessions(20ms);
+    const auto elapsed = std::chrono::steady_clock::now() - begin;
+    EXPECT_GE(elapsed, 20ms);
+    EXPECT_LT(elapsed, 1s);
+    EXPECT_TRUE(server_.meta_impl_->draining_writes_.load());
+    EXPECT_TRUE(server_.cache_manager_->HasPendingWriteSessions());
+    server_.leader_elector_->lock_acquired_.store(false);
 }
 
 TEST_F(ServerLifecycleTest, ServerInitPropagatesWriteLocationManagerShardConfig) {

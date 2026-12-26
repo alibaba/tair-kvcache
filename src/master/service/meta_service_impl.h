@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 
 #include "src/master/protocol/protobuf/meta_service.pb.h"
@@ -26,6 +27,10 @@ public:
                     std::shared_ptr<LeaderElector> leader_elector,
                     AccessLogOptions access_log_options);
     ~MetaServiceImpl() override = default;
+
+    // One-way shutdown gate. Ordinary demotion still closes all leader RPCs immediately.
+    void BeginWriteDrain() { draining_writes_.store(true); }
+    bool WriteSessionsDrained() const;
 
     // 实现所有MetaService的接口方法
     void RegisterInstance(RequestContext *request_context,
@@ -81,6 +86,9 @@ public:
                            proto::meta::GetHostCacheStateResponse *response);
 
 private:
+    std::atomic<bool> draining_writes_{false};
+    std::atomic<int> active_starts_{0};
+    std::atomic<int> active_finishes_{0};
     std::shared_ptr<CacheManager> cache_manager_;
     std::shared_ptr<MetricsReporter> metrics_reporter_;
     std::shared_ptr<LeaderElector> leader_elector_;

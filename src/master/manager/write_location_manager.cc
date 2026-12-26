@@ -277,6 +277,7 @@ void WriteLocationManager::Stop() {
 
 void WriteLocationManager::DoCleanup() {
     KVCM_LOG_DEBUG("Cleaning up all write sessions");
+    std::lock_guard lock(expiry_mutex_);
     session_id_map_.DropAll();
     next_sleep_time_us_.store(kDefaultExpireLoopSleepTimeUs, std::memory_order_relaxed);
 }
@@ -300,6 +301,7 @@ void WriteLocationManager::ExpireLoop() {
                 });
             }
 
+            std::lock_guard lock(expiry_mutex_);
             if (session_id_map_.Empty()) {
                 KVCM_INTERVAL_LOG_DEBUG(100, "expire queue empty");
                 continue;

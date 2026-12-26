@@ -637,6 +637,9 @@ bool Server::CreateLeaderElector() {
     ConfigurePromotion();
     leader_elector_->SetNoLongerLeaderHandler([this]() { OnNoLongerLeader(); });
     leader_elector_->SetLeadershipLostHandler([this]() {
+        if (Stopping()) {
+            lost_leadership_during_stop_.store(true);
+        }
         cache_manager_->RequestStopIdleInstanceReclaim();
         meta_impl_->DisableLeaderOnlyRequests();
         admin_impl_->DisableLeaderOnlyRequests();
@@ -811,6 +814,66 @@ void Server::ReportMetrics(bool final_snapshot) {
     }
 }
 
+void Server::DrainWriteSessions(std::chrono::milliseconds budget) {
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + budget;
+    const int64_t margin_us = config_.GetLeaderElectorLoopIntervalMs() * 1000;
+    const auto still_leader = [this, margin_us] {
+        // OnBecomeLeader can admit writes before the election thread
+        // publishes LEADER. A recovering node with no sessions returns at once.
+        const auto role = leader_elector_->GetRoleState();
+        return (role == RoleState::LEADER || role == RoleState::PROMOTING) && leader_elector_->IsLeader() &&
+               TimestampUtil::GetCurrentTimeUs() <= leader_elector_->GetLeaseExpirationTime() - margin_us &&
+               !lost_leadership_during_stop_.load();
+    };
+    if (!meta_impl_ || !admin_impl_ || !leader_elector_ || !still_leader()) {
+        return;
+    }
+
+    // Withdraw from discovery before refusing Starts. Keep election and
+    // Meta live for outstanding Finishes, without holding an election lock.
+    admin_impl_->DisableLeaderOnlyRequests();
+    meta_impl_->BeginWriteDrain();
+    while (still_leader()) {
+        if (meta_impl_->WriteSessionsDrained()) {
+            KVCM_LOG_INFO("server write sessions drained");
+            return;
+        }
+        const auto now = Clock::now();
+        if (now >= deadline) {
+            KVCM_LOG_WARN("server write session drain timed out");
+            return;
+        }
+        std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds(5)));
+    }
+    KVCM_LOG_INFO("server write session drain interrupted by leadership loss");
+}
+
+namespace {
+
+// After relinquishing the lease, a closed executor still answers new Meta
+// RPCs with SERVER_NOT_LEADER. Keep the listener until arrivals go quiet
+// for one discovery retry interval. A stale client cannot block shutdown.
+void WaitForLateRequests(ServiceRequestExecutor &executor) {
+    using Clock = std::chrono::steady_clock;
+    constexpr auto quiet = std::chrono::milliseconds(100);
+    const auto deadline = Clock::now() + std::chrono::milliseconds(500);
+    auto previous = executor.GetSnapshot();
+    if (previous.queue_wait.count == 0 && previous.rejected == 0) {
+        return;
+    }
+    while (Clock::now() < deadline) {
+        std::this_thread::sleep_until(std::min(deadline, Clock::now() + quiet));
+        const auto current = executor.GetSnapshot();
+        if (current.rejected == previous.rejected && current.completion_tokens == 0) {
+            break;
+        }
+        previous = current;
+    }
+}
+
+} // namespace
+
 void Server::Stop() {
     if (stop_.exchange(true)) {
         return;
@@ -822,6 +885,8 @@ void Server::Stop() {
     if (coordination_redis_health_metrics_) {
         coordination_redis_health_metrics_->RequestStop();
     }
+    const bool was_leader = leader_elector_ && leader_elector_->IsLeader();
+    DrainWriteSessions(std::chrono::milliseconds(500));
     // Revoke Leader readiness before closing the business queue. During the
     // potentially slow cleanup, requests must still reach the original
     // SERVER_NOT_LEADER gate and GetClusterInfo must remain callable.
@@ -830,6 +895,9 @@ void Server::Stop() {
         request_executor_->CloseAdmission(config_.GetServiceWorkerShutdownMode() == "drain"
                                               ? ServiceRequestExecutor::ShutdownMode::kDrain
                                               : ServiceRequestExecutor::ShutdownMode::kDiscardPending);
+        if (was_leader && meta_service_) {
+            WaitForLateRequests(*request_executor_);
+        }
     }
     if (report_event_body_budget_thread_) {
         report_event_body_budget_thread_->Stop();

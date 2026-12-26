@@ -2215,6 +2215,64 @@ TEST_F(CacheManagerTest, TestCleanup) {
     ASSERT_EQ("test_instance", meta_indexer->instance_id_);
 }
 
+TEST_F(CacheManagerTest, TestCleanupDrainsQueuedDeletesFromAbortedWriteSessions) {
+    auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("test_instance");
+    ASSERT_TRUE(searcher);
+    const KeyVector keys{1, 2};
+    auto [ec, write] = cache_manager_->StartWriteCache(request_context_.get(), "test_instance", keys, {}, {}, 1000);
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(keys.size(), write.locations().cache_locations_view().size());
+    auto storage = registry_manager_->data_storage_manager();
+    auto original = storage->GetDataStorageBackend("nfs_01");
+    ASSERT_TRUE(original);
+    auto backend = std::make_shared<DeleteRecordingBackend>(original);
+    {
+        std::unique_lock lock(storage->rw_lock_);
+        storage->storage_map_["nfs_01"] = backend;
+    }
+
+    // Hold every worker before it can acquire the storage read lock. Without
+    // draining, the registry can close the backend with the delete still queued.
+    auto executor = cache_manager_->schedule_plan_executor_;
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    for (size_t i = 0; i < executor->GetWorkerCount(); ++i) {
+        auto started = std::make_shared<std::promise<void>>();
+        EXPECT_TRUE(executor->SubmitTask([started, gate] {
+            started->set_value();
+            gate.wait();
+        }));
+        EXPECT_EQ(std::future_status::ready, started->get_future().wait_for(std::chrono::seconds(5)));
+    }
+    auto cleanup = std::async(std::launch::async, [this] { return cache_manager_->DoCleanup(); });
+    bool queued = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            std::lock_guard lock(executor->queue_mutex_);
+            queued = executor->WaitingTaskCountLocked() > 0;
+        }
+        if (queued) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(queued);
+    EXPECT_EQ(std::future_status::timeout, cleanup.wait_for(std::chrono::milliseconds(30)));
+    EXPECT_EQ(searcher, cache_manager_->meta_searcher_manager_->GetMetaSearcher("test_instance"));
+    EXPECT_EQ(0u, backend->DeletedUriCount());
+    release.set_value();
+    EXPECT_EQ(EC_OK, cleanup.get());
+    EXPECT_EQ(keys.size() * createLocationSpecInfos().size(), backend->DeletedUriCount());
+    std::vector<CacheLocationMap> locations;
+    BlockMask mask;
+    ASSERT_EQ(EC_OK, searcher->BatchGetLocation(request_context_.get(), keys, mask, locations));
+    ASSERT_EQ(keys.size(), locations.size());
+    for (const auto &location : locations) {
+        EXPECT_TRUE(location.empty());
+    }
+}
+
 TEST_F(CacheManagerTest, TestCleanupStopsActiveCacheGarbageCollector) {
     CacheGarbageCollector::Config config;
     config.enabled = true;

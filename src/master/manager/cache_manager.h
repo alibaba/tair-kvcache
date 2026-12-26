@@ -129,6 +129,9 @@ public:
     void StartRecoverRetryLoop();
     void StopRecoverRetryLoop();
     ErrorCode DoCleanup();
+    // After Start admission closes and all admitted Starts return, the
+    // session shards can only shrink. A zero sum is then conclusive.
+    bool HasPendingWriteSessions() const { return write_location_manager_->ExpireSize() != 0; }
     std::shared_ptr<RegistryManager> GetRegistryManager() { return registry_manager_; }
     [[nodiscard]] std::shared_ptr<MetricsLifecycle> metrics_lifecycle() const { return metrics_lifecycle_; }
 
@@ -588,7 +591,7 @@ private:
     // 需要清理 - 声明在 migration_manager_ 之后，反向析构时先于其依赖销毁；
     // 析构函数里也在 schedule_plan_executor_.reset() 之前显式 Stop + reset。
     std::shared_ptr<ReplicationTrigger> replication_trigger_;
-    // 无需清理 - SchedulePlanExecutor遗留的Plan会继续跑完
+    // 降主时中止写会话后，等待普通删除完成再卸载存储。
     std::unique_ptr<ReclaimerTaskSupervisor> reclaimer_task_supervisor_;
     // 无需清理 - 不包含运行时状态
     std::shared_ptr<EventManager> event_manager_;

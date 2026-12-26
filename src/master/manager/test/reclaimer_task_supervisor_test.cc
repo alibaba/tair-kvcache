@@ -1,5 +1,6 @@
 #include <chrono>
 #include <condition_variable>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -80,6 +81,16 @@ public:
     Stub stub_;
     std::unique_ptr<ReclaimerTaskSupervisor> task_supervisor_;
 };
+
+TEST_F(ReclaimerTaskSupervisorTest, DrainContinuesAfterBrokenPromise) {
+    task_supervisor_->Stop();
+    auto broken = std::make_shared<ReclaimerTaskSupervisor::ReclaimerTaskSupervisorCell>();
+    broken->result = std::promise<PlanExecuteResult>().get_future();
+    task_supervisor_->cell_queue_.Push(broken);
+    task_supervisor_->Submit("next", CacheLocationDelRequest{});
+    EXPECT_NO_THROW(task_supervisor_->Drain());
+    EXPECT_TRUE(task_supervisor_->cell_queue_.Empty());
+}
 
 TEST_F(ReclaimerTaskSupervisorTest, TestCacheMetaDelRequest) {
     CacheMetaDelRequest req;

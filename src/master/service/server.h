@@ -71,6 +71,7 @@ private:
     void RegisterEventPublishers(const std::shared_ptr<EventManager> &event_manager);
     bool CreateLeaderElector();
 
+    void DrainWriteSessions(std::chrono::milliseconds budget);
     void OnNoLongerLeader();
 
 protected:
@@ -90,6 +91,7 @@ protected:
 
 private:
     std::atomic<bool> stop_{false};
+    std::atomic<bool> lost_leadership_during_stop_{false};
     ServerConfig config_;
     std::shared_ptr<ServiceRequestExecutor> request_executor_;
     std::shared_ptr<ReportEventBodyBudget> report_event_body_budget_;
