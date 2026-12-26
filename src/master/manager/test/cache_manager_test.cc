@@ -2639,6 +2639,116 @@ TEST_F(WriteAllocationTest, ExpiredFinishCannotPublishServingRows) {
     ExpectRolledBack(8);
 }
 
+TEST_F(WriteAllocationTest, FinishRejectsMissingSecondLocation) {
+    ASSERT_NO_FATAL_FAILURE(Prepare());
+    auto *ctx = request_context_.get();
+    auto [ec, info] = cache_manager_->StartWriteCache(ctx, instance, {1, 2}, {}, {}, 30);
+    ASSERT_EQ(EC_OK, ec);
+    const auto keep_id = SingleWritingId(1);
+    ASSERT_FALSE(keep_id.empty());
+    const auto id = SingleWritingId(2);
+    ASSERT_FALSE(id.empty());
+    auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher(instance);
+    ASSERT_TRUE(searcher);
+    // Inject loss of one target after confirmation. The session still has both slots.
+    std::vector<std::vector<ErrorCode>> results;
+    ASSERT_EQ(EC_OK, searcher->BatchCADLocationStatus(ctx, {2}, {{{id, CLS_WRITING}}}, results));
+    ASSERT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK}}), results);
+    ASSERT_TRUE(cache_manager_->write_location_manager_->HasLocationId(id));
+
+    EXPECT_EQ(EC_MISMATCH,
+              cache_manager_->FinishWriteCache(ctx, instance, info.write_session_id(), BlockMaskOffset{2}));
+    MaintenanceScanBatch batch;
+    ASSERT_EQ(EC_OK, indexer->ScanLocationsForMaintenance(ctx, SCAN_BASE_CURSOR, 32, batch));
+    ASSERT_EQ(1u, batch.locations.size());
+    ASSERT_EQ(1u, batch.locations.front().count(keep_id));
+    ASSERT_TRUE(batch.locations.front().at(keep_id));
+    EXPECT_EQ(CLS_SERVING, batch.locations.front().at(keep_id)->status());
+    EXPECT_EQ(EC_ERROR, cache_manager_->FinishWriteCache(ctx, instance, info.write_session_id(), BlockMaskOffset{2}));
+}
+
+TEST_F(WriteAllocationTest, FinishCannotReviveDeletingLocation) {
+    ASSERT_NO_FATAL_FAILURE(Prepare());
+    auto *ctx = request_context_.get();
+    auto [ec, info] = cache_manager_->StartWriteCache(ctx, instance, {1}, {}, {}, 30);
+    ASSERT_EQ(EC_OK, ec);
+    const auto id = SingleWritingId(1);
+    ASSERT_FALSE(id.empty());
+    auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher(instance);
+    ASSERT_TRUE(searcher);
+    std::vector<std::vector<ErrorCode>> results;
+    ASSERT_EQ(EC_OK, searcher->BatchCASLocationStatus(ctx, {1}, {{{id, CLS_WRITING, CLS_DELETING}}}, results));
+    ASSERT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK}}), results);
+
+    EXPECT_EQ(EC_MISMATCH,
+              cache_manager_->FinishWriteCache(ctx, instance, info.write_session_id(), BlockMaskOffset{1}));
+    MaintenanceScanBatch batch;
+    ASSERT_EQ(EC_OK, indexer->ScanLocationsForMaintenance(ctx, SCAN_BASE_CURSOR, 32, batch));
+    ASSERT_EQ(1u, batch.locations.size());
+    const auto &row = batch.locations.front().at(id);
+    ASSERT_TRUE(row);
+    EXPECT_EQ(CLS_DELETING, row->status());
+}
+
+TEST_F(WriteAllocationTest, FinishWithoutLocalSessionLeavesConfirmedWritingForRecovery) {
+    ASSERT_NO_FATAL_FAILURE(Prepare());
+    auto *ctx = request_context_.get();
+    auto [ec, info] = cache_manager_->StartWriteCache(ctx, instance, {1}, {}, {}, 30);
+    ASSERT_EQ(EC_OK, ec);
+    const auto id = SingleWritingId(1);
+    ASSERT_FALSE(id.empty());
+    // Model a successor with the confirmed WRITING row but no session or decision receipt.
+    WriteLocationManager::WriteLocationInfo lost;
+    ASSERT_TRUE(cache_manager_->write_location_manager_->GetAndDelete(info.write_session_id(), lost));
+    EXPECT_NE(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, info.write_session_id(), BlockMaskOffset{1}));
+    EXPECT_EQ(id, SingleWritingId(1));
+    EXPECT_EQ(0u, backend->DeletedUriCount());
+}
+
+TEST_F(WriteAllocationTest, FinishCorrectedRequestPublishesConfirmedLocationAndChecksum) {
+    ASSERT_NO_FATAL_FAILURE(Prepare());
+    auto *ctx = request_context_.get();
+    auto [ec, info] = cache_manager_->StartWriteCache(ctx, instance, {1}, {}, {}, 30);
+    ASSERT_EQ(EC_OK, ec);
+    const auto id = SingleWritingId(1);
+    ASSERT_FALSE(id.empty());
+    using Options = CacheManager::FinishWriteCacheOptions;
+    EXPECT_EQ(EC_BADARGS,
+              cache_manager_->FinishWriteCache(ctx,
+                                               instance,
+                                               info.write_session_id(),
+                                               BlockMaskOffset{1},
+                                               Options::WithChecksumBatches({{"tp0", {}}})));
+    ASSERT_EQ(id, SingleWritingId(1));
+    ASSERT_EQ(EC_OK,
+              cache_manager_->FinishWriteCache(ctx,
+                                               instance,
+                                               info.write_session_id(),
+                                               BlockMaskOffset{1},
+                                               Options::WithChecksumBatches({{"tp0", {"published"}}})));
+    MaintenanceScanBatch batch;
+    ASSERT_EQ(EC_OK, indexer->ScanLocationsForMaintenance(ctx, SCAN_BASE_CURSOR, 32, batch));
+    ASSERT_EQ(1u, batch.locations.size());
+    const auto &row = batch.locations.front().at(id);
+    ASSERT_TRUE(row);
+    ASSERT_EQ(CLS_SERVING, row->status());
+    ASSERT_GT(row->SpecCount(), 0u);
+    ASSERT_EQ("tp0", row->SpecName(0));
+    EXPECT_EQ("published", row->SpecChecksum(0));
+}
+
+TEST_F(WriteAllocationTest, FinishExplicitFailureReclaimsAndRejectsLatePublish) {
+    ASSERT_NO_FATAL_FAILURE(Prepare());
+    auto *ctx = request_context_.get();
+    auto [ec, info] = cache_manager_->StartWriteCache(ctx, instance, {1}, {}, {}, 30);
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_FALSE(SingleWritingId(1).empty());
+    ASSERT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, info.write_session_id(), BlockMaskOffset{0}));
+    ExpectRolledBack(4);
+    EXPECT_NE(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, info.write_session_id(), BlockMaskOffset{1}));
+    EXPECT_EQ(0u, indexer->GetLocationCount());
+}
+
 TEST_F(WriteAllocationTest, UncertainRollbackRetainsDeletingUntilReplay) {
     ASSERT_NO_FATAL_FAILURE(Prepare());
     auto executor = cache_manager_->schedule_plan_executor();

@@ -2464,6 +2464,7 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
             MetaSearcher::LocationUpdateTask task{
                 .location_id = location_info.location_ids[block_key_idx],
                 .new_status = CacheLocationStatus::CLS_SERVING,
+                .expected_status = CacheLocationStatus::CLS_WRITING,
             };
             task.spec_checksums.reserve(options.checksum_batches.size());
             for (auto &batch : options.checksum_batches) {
@@ -2496,6 +2497,16 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
     if (!success_batch_keys.empty()) {
         ec = meta_searcher->BatchUpdateLocationStatus(
             request_context, success_batch_keys, success_batch_update_tasks, out_batch_results);
+        // The indexer reports execution separately from individual location results.
+        // A consumed session cannot be retried, and other keys may already be visible.
+        if (ec == EC_OK &&
+            (out_batch_results.size() != success_batch_keys.size() ||
+             !std::all_of(out_batch_results.begin(), out_batch_results.end(), [](const auto &row) {
+                 return row.size() == 1 && row.front() == EC_OK;
+             }))) {
+            request_context->error_tracer()->AddErrorMsg("failed to publish all requested writing locations");
+            ec = EC_MISMATCH;
+        }
         if (ec != EC_OK) {
             std::string detail_ec_str = MetaSearcher::BatchErrorCodeToStr(out_batch_results);
             PREFIX_LOG(WARN, "update location status failed, ec: %d, ec_batches: %s", ec, detail_ec_str.c_str());

@@ -4832,9 +4832,8 @@ ErrorCode MetaSearcher::BatchUpdateLocationStatus(RequestContext *request_contex
         }
     }
 
-    // Per-key modifier: OK slots flip to new_status and report EC_OK so the
-    // upsert ec eventually lands on them; NOENT slots are reported as EC_OK
-    // (idempotent no-op); hard errors are surfaced verbatim per slot.
+    // Check the precondition inside the same RMW as the checksum and status update.
+    // A skipped row retains its own error even when the overall RMW succeeds.
     auto modifier = [&keys, &batch_tasks](const std::vector<ErrorCode> &get_ecs,
                                           const LocationIdVector &loc_ids,
                                           size_t key_index,
@@ -4857,11 +4856,15 @@ ErrorCode MetaSearcher::BatchUpdateLocationStatus(RequestContext *request_contex
                 }
                 continue;
             }
+            const auto &task = batch_tasks[key_index][loc_index];
+            if (task.expected_status && locs[loc_index]->status() != *task.expected_status) {
+                modifier_ecs[loc_index] = EC_MISMATCH;
+                continue;
+            }
             updated = true;
-            // COW: copy the location, modify the copy, replace the pointer
             auto new_loc = std::make_shared<CacheLocation>(*locs[loc_index]);
-            new_loc->set_status(batch_tasks[key_index][loc_index].new_status);
-            new_loc->set_location_spec_checksums(batch_tasks[key_index][loc_index].spec_checksums);
+            new_loc->set_status(task.new_status);
+            new_loc->set_location_spec_checksums(task.spec_checksums);
             locs[loc_index] = std::move(new_loc);
         }
         if (!updated) {

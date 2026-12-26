@@ -495,6 +495,7 @@ public:
         // Optional independently stored spec payload checksums. Unnamed specs
         // and empty values leave existing checksums untouched.
         std::vector<SpecChecksum> spec_checksums;
+        std::optional<CacheLocationStatus> expected_status = std::nullopt;
     };
     ErrorCode BatchUpdateLocationStatus(RequestContext *request_context,
                                         const KeyVector &keys,
