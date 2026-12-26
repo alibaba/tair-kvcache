@@ -388,11 +388,15 @@ TEST_F(MetaCacheSizingTest, GroupUsageIsSampledOnceAcrossLiveIndexes) {
     group->Refresh();
     EXPECT_TRUE(group->ShouldReclaim());
 
+    const auto original_sample = group->ReclaimSample();
     second->used = 4 * kMiB + 1;
     group->Refresh();
+    // An older partial completion must not suppress the next round requested by a newer sample.
+    group->RefreshAfterPartialReclaim(original_sample);
+    EXPECT_TRUE(group->ShouldReclaim());
     EXPECT_TRUE(group->WriteStopped());
     --second->used;
-    group->Refresh();
+    group->RefreshAfterPartialReclaim(group->ReclaimSample());
     EXPECT_FALSE(group->WriteStopped());
     EXPECT_TRUE(group->ShouldReclaim());
 

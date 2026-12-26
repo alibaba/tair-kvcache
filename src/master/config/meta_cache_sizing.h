@@ -53,6 +53,7 @@ public:
     bool HasLiveCaches() const;
     size_t MeasureUsage() const;
     void Refresh();
+    void RefreshAfterPartialReclaim(uint64_t sample);
     // Only exceptional recovery snapshots contend here. Never hold mutex_ across metadata writes.
     std::unique_lock<std::mutex> TryLockSnapshotRecovery() {
         return std::unique_lock<std::mutex>(snapshot_recovery_mutex_, std::try_to_lock);
@@ -73,7 +74,7 @@ public:
 
 private:
     size_t MeasureUsageLocked(bool sample) const;
-    void RefreshLocked();
+    void RefreshLocked(uint64_t partial_sample = 0);
 
     mutable std::mutex mutex_;
     std::mutex snapshot_recovery_mutex_;
