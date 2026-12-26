@@ -99,7 +99,7 @@ def ask_once(tag: str, doc: str, question: str):
 
 
 def main():
-    print(f"目标: {args.url}  模型: {args.model}  每文档约 {args.tokens} token\n")
+    print(f"目标: {args.base_url}  模型: {args.model}  每文档约 {args.tokens} token\n")
     results = {}
     for key in ["A1", "B1", "A2", "B2"]:
         tag, doc, q = QUESTIONS[key]

@@ -47,7 +47,7 @@ ENGINE_LOGS = [p for p in os.environ.get("KVCM_ENGINE_LOGS", "").split(":") if p
 STATS = {
     "files": 0, "bytes": 0, "events_sent": 0, "snapshots": 0,
     "heartbeats": 0, "kvcm_up": 0, "last_report_ts": 0.0, "errors": 0,
-    "business_rejects": 0, "server_resets": 0,
+    "business_rejects": 0, "server_resets": 0, "config_errors": 0,
 }
 
 
@@ -93,20 +93,47 @@ def kvcm_health():
         return None
 
 
+def deployment_payload():
+    """本 sidecar 声明的 model_deployment(register 与一致性核对共用)。"""
+    return {
+        "model_name": os.environ.get("KVCM_MODEL_NAME", "external-engine"),
+        "dtype": os.environ.get("KVCM_DTYPE", "fp16"),
+        "use_mla": False, "tp_size": 1, "dp_size": 1, "pp_size": 1,
+        "extra": "event-report sidecar", "user_data": "",
+    }
+
+
 def register_instance():
     return _post(KVCM_META, "/api/registerInstance", {
         "instance_group": GROUP,
         "instance_id": INSTANCE,
-        "model_deployment": {
-            "model_name": os.environ.get("KVCM_MODEL_NAME", "external-engine"),
-            "dtype": os.environ.get("KVCM_DTYPE", "fp16"),
-            "use_mla": False, "tp_size": 1, "dp_size": 1, "pp_size": 1,
-            "extra": "event-report sidecar", "user_data": "",
-        },
+        "model_deployment": deployment_payload(),
         "block_size": BLOCK_SIZE_TOKENS,
         "default_query_type": "QT_PREFIX_MATCH",
         "location_spec_infos": [{"name": SPEC_NAME, "size": 4096}],
     })
+
+
+def verify_existing_instance_matches():
+    """DUPLICATE_ENTITY 时核对已注册实例的配置:一致才允许继续上报。
+
+    CacheManager 对兼容的重复注册返回 OK;DUPLICATE_ENTITY 意味着
+    model/layout/group 至少一项不一致——这是配置错误,不能吞掉
+    (否则权威快照会写进一个与当前配置不符的旧实例/旧配额组)。
+    """
+    try:
+        info = _post(KVCM_META, "/api/getInstanceInfo", {"instance_id": INSTANCE})
+    except (BusinessReject, urllib.error.URLError, OSError, json.JSONDecodeError):
+        return False
+    entry = info.get("instance_info") or {}
+    if isinstance(entry, list):
+        entry = entry[0] if entry else {}
+    dep = entry.get("model_deployment") or {}
+    mine = deployment_payload()
+    group_ok = (entry.get("instance_group_name") or GROUP) == GROUP
+    dtype_ok = (dep.get("dtype") or "").lower() == mine["dtype"].lower()
+    model_ok = dep.get("model_name") == mine["model_name"]
+    return group_ok and dtype_ok and model_ok
 
 
 def _blocks_payload(files):
@@ -275,6 +302,9 @@ class Metrics(BaseHTTPRequestHandler):
             "# HELP kvcm_sidecar_business_rejects 业务拒绝次数(HTTP 200 但 status!=OK)",
             "# TYPE kvcm_sidecar_business_rejects counter",
             "kvcm_sidecar_business_rejects %d" % STATS["business_rejects"],
+            "# HELP kvcm_sidecar_config_errors 配置不一致错误(实例已注册但 model/dtype/group 不符)",
+            "# TYPE kvcm_sidecar_config_errors counter",
+            "kvcm_sidecar_config_errors %d" % STATS["config_errors"],
             "# HELP kvcm_sidecar_server_resets 检测到的服务端账本重置次数",
             "# TYPE kvcm_sidecar_server_resets counter",
             "kvcm_sidecar_server_resets %d" % STATS["server_resets"],
@@ -326,6 +356,8 @@ def main():
     inventory = None       # 最近一次成功上报的清单
     pending_snapshot = True
     registered = False
+    once_success = False   # --once:注册+首份快照都成功才以 0 退出
+    once_attempts = 0      # --once:失败轮计数(限流/退避期间继续重试)
     last_hb = 0.0
     backoff = 1.0
 
@@ -355,6 +387,10 @@ def main():
                 if need_snap:
                     r = report_snapshot(files)
                     STATS["last_report_ts"] = now
+                    once_success = True
+                    if args.once:
+                        print("[kvcm-sidecar] --once 完成(OK)", flush=True)
+                        return 0
                     if consume_response(r, state):
                         pending_snapshot = True   # 响应里带了重对账信号
                     else:
@@ -377,8 +413,21 @@ def main():
                               "REPORTER_STALE", "EVENT_HOST_DOWN"):
                     registered = False
                 elif e.code == "DUPLICATE_ENTITY":
-                    # 实例已存在(上次注册仍在):视为已注册,直接进快照
-                    registered = True
+                    # 同名实例已存在:核对配置一致才继续;不一致=配置错误
+                    if verify_existing_instance_matches():
+                        registered = True
+                        pending_snapshot = True
+                        print("[kvcm-sidecar] 实例已存在且配置一致,继续上报",
+                              flush=True)
+                    else:
+                        STATS["config_errors"] += 1
+                        print("[kvcm-sidecar] FATAL: 已注册实例与当前配置不一致"
+                              "(model/dtype/group)——请统一 KVCM_* 配置,或更换 "
+                              "KVCM_INSTANCE 换新实例 ID", flush=True)
+                        if args.once:
+                            return 3
+                        time.sleep(60)
+                        continue
                 wait = 0.0
                 try:
                     wait = float(e.retry_after_ms or 0) / 1000.0
@@ -417,8 +466,11 @@ def main():
                 backoff = 1.0
 
         if args.once:
-            print("[kvcm-sidecar] --once 完成", flush=True)
-            return 0
+            once_attempts += 1
+            if once_attempts >= 5:
+                print("[kvcm-sidecar] --once 连续 5 轮未成功(注册或快照失败)",
+                      flush=True)
+                return 1
         time.sleep(args.interval)
 
 
