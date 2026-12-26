@@ -2172,6 +2172,7 @@ CacheManager::StartWriteCache(RequestContext *request_context,
             write_location_spec_names.insert(location->SpecName(i));
         }
     }
+    const uint64_t write_generation = schedule_plan_executor_->Deletes().Generation();
     write_location_manager_->Put(
         write_session_id,
         instance_id,
@@ -2179,8 +2180,15 @@ CacheManager::StartWriteCache(RequestContext *request_context,
         std::move(location_ids),
         std::move(write_location_spec_names),
         std::min(kMaxWriteTimeoutSeconds, write_timeout_seconds),
-        [this, trace_id, instance_id, write_session_id](
+        [this, trace_id, instance_id, write_session_id, write_generation](
             std::unique_ptr<WriteLocationManager::WriteLocationInfo> write_location_info) {
+            if (!schedule_plan_executor_ || !schedule_plan_executor_->Deletes().Accepting(write_generation)) {
+                KVCM_LOG_INFO("skip write session timeout cleanup after delete generation change, "
+                              "instance[%s] session[%s]",
+                              instance_id.c_str(),
+                              write_session_id.c_str());
+                return;
+            }
             RequestContext temp_request_context(trace_id + "_timeout_callback");
             BlockMaskOffset succeed_block = 0;
             auto ec = this->FinishWriteCache(
@@ -2243,6 +2251,9 @@ void CacheManager::RollbackAddLocations(RequestContext *request_context,
         metadata_rollback.location_ids.reserve(plan.pipeline_location_ids.size());
         for (const auto &location_id : plan.pipeline_location_ids) {
             metadata_rollback.location_ids.push_back({location_id});
+        }
+        if (schedule_plan_executor_) {
+            metadata_rollback.generation = schedule_plan_executor_->Deletes().Generation();
         }
         reclaimer_task_supervisor_->Submit(trace_id, std::move(metadata_rollback));
     }
@@ -2496,6 +2507,9 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
     }
 
     if (!failed_del_request.block_keys.empty()) {
+        if (schedule_plan_executor_) {
+            failed_del_request.generation = schedule_plan_executor_->Deletes().Generation();
+        }
         reclaimer_task_supervisor_->Submit(request_context->trace_id(), std::move(failed_del_request));
         // no need to wait delete finish here
     }
@@ -2660,6 +2674,19 @@ void CacheManager::PauseReclaimer() {
 void CacheManager::ResumeReclaimer() {
     schedule_plan_executor_->Deletes().SetPaused(false);
     cache_reclaimer_->Resume();
+    if (write_location_manager_) {
+        write_location_manager_->ResumeExpiration();
+    }
+}
+void CacheManager::PauseWriteExpiration() noexcept {
+    if (write_location_manager_) {
+        write_location_manager_->PauseExpiration();
+    }
+}
+void CacheManager::ResumeWriteExpiration() noexcept {
+    if (write_location_manager_) {
+        write_location_manager_->ResumeExpiration();
+    }
 }
 
 ErrorCode CacheManager::StartCacheGarbageCollector() {
@@ -6034,6 +6061,9 @@ ErrorCode CacheManager::DoRecoverOnce() {
     // Cleanup must wait for all instance workers.
     std::lock_guard<std::mutex> recover_guard(recover_run_mutex_);
     ActivateEventCleanupCallbacks();
+    if (write_location_manager_) {
+        write_location_manager_->ResumeExpiration();
+    }
     if (!registry_manager_) {
         KVCM_LOG_ERROR("CacheManager do recover failed, registry_manager is nullptr");
         return EC_ERROR;
@@ -6211,16 +6241,25 @@ ErrorCode CacheManager::DoCleanup() {
     }
     StopRecoverRetryLoop();
     if (schedule_plan_executor_) {
+        schedule_plan_executor_->Deletes().SetPaused(true);
+    }
+    // Discard local write sessions without invoking remote abort callbacks on
+    // demotion: the new leader's GC/reclaimer safely cleans up orphaned
+    // CLS_WRITING entries, and skipping remote aborts avoids slow or split-brain
+    // deletes during handover.
+    if (write_location_manager_) {
+        write_location_manager_->DrainExpiration();
+        write_location_manager_->DoCleanup(WriteLocationManager::CleanupMode::kDiscardSessions);
+    }
+    if (schedule_plan_executor_) {
+        constexpr auto kDemoteDeleteDrainTimeout = std::chrono::milliseconds(2000);
+        schedule_plan_executor_->CancelPendingDeletesAndDrain(kDemoteDeleteDrainTimeout);
         schedule_plan_executor_->DrainDeferredPrunes();
     }
     // Join retry before locking: it may be waiting to enter DoRecoverOnce.
     std::lock_guard<std::mutex> recover_guard(recover_run_mutex_);
     ClearEventCleanupCallbacks();
     DeactivateEventCleanupCallbacks();
-    // aborting write session need meta indexer
-    if (write_location_manager_) {
-        write_location_manager_->DoCleanup();
-    }
     {
         std::unique_lock lifecycle_guard(metrics_lifecycle_->mut_);
         // New requests must bind fresh lifetime handles after recovery. Late

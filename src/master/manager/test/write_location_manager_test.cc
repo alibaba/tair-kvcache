@@ -1,3 +1,8 @@
+#include <atomic>
+#include <condition_variable>
+#include <future>
+#include <mutex>
+
 #include "src/master/common/unittest.h"
 #include "src/master/manager/write_location_manager.h"
 
@@ -590,6 +595,88 @@ TEST_F(WriteLocationManagerTest, ConcurrentExpireAndPutWithSharedLocationId) {
     for (int k = 0; k < kSharedLocCount; ++k) {
         EXPECT_FALSE(manager.HasLocationId("shared_loc_" + std::to_string(k)));
     }
+}
+
+TEST_F(WriteLocationManagerTest, DiscardSessionsClearsStateWithoutInvokingCallbacks) {
+    int callback_count = 0;
+    manager_.Put("session_1", {1, 2}, {"loc_1", "loc_2"}, 1000, [&](WriteLocationInfoPtr) { ++callback_count; });
+    manager_.Put("session_2", {3}, {"loc_3"}, 1000, [&](WriteLocationInfoPtr) { ++callback_count; });
+    ASSERT_EQ(2u, manager_.ExpireSize());
+    ASSERT_TRUE(manager_.HasLocationId("loc_1"));
+    ASSERT_TRUE(manager_.HasLocationId("loc_3"));
+
+    manager_.DoCleanup(WriteLocationManager::CleanupMode::kDiscardSessions);
+
+    EXPECT_EQ(0, callback_count);
+    EXPECT_EQ(0u, manager_.ExpireSize());
+    EXPECT_FALSE(manager_.HasLocationId("loc_1"));
+    EXPECT_FALSE(manager_.HasLocationId("loc_2"));
+    EXPECT_FALSE(manager_.HasLocationId("loc_3"));
+
+    // Explicit kAbortSessions still invokes callbacks for runtime force-release use cases.
+    manager_.Put("session_3", {4}, {"loc_4"}, 1000, [&](WriteLocationInfoPtr) { ++callback_count; });
+    manager_.DoCleanup(WriteLocationManager::CleanupMode::kAbortSessions);
+    EXPECT_EQ(1, callback_count);
+    EXPECT_EQ(0u, manager_.ExpireSize());
+    EXPECT_FALSE(manager_.HasLocationId("loc_4"));
+}
+
+TEST_F(WriteLocationManagerTest, PauseAndDrainExpirationStopsAndDrainsCallbacks) {
+    WriteLocationManager manager;
+    std::atomic<int> callback_count{0};
+    manager.PauseExpiration();
+    manager.Start();
+    manager.Put("paused_session", {1}, {"loc_paused"}, 0, [&](WriteLocationInfoPtr) { ++callback_count; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    EXPECT_EQ(0, callback_count.load());
+    EXPECT_EQ(1u, manager.ExpireSize());
+
+    // Resuming expiration allows the already-expired session to fire.
+    manager.ResumeExpiration();
+    for (int i = 0; i < 100 && callback_count.load() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_EQ(1, callback_count.load());
+    EXPECT_EQ(0u, manager.ExpireSize());
+
+    // DrainExpiration waits for an in-flight callback and skips remaining callbacks in the same batch.
+    std::mutex cb_mutex;
+    std::condition_variable cb_cv;
+    bool entered = false;
+    bool release = false;
+    std::atomic<int> batch_callbacks{0};
+    auto make_blocking_cb = [&](WriteLocationInfoPtr) {
+        const int order = batch_callbacks.fetch_add(1);
+        if (order == 0) {
+            std::unique_lock<std::mutex> lock(cb_mutex);
+            entered = true;
+            cb_cv.notify_all();
+            cb_cv.wait_for(lock, std::chrono::seconds(5), [&] { return release; });
+        }
+    };
+    manager.PauseExpiration();
+    manager.Put("batch_1", {10}, {"loc_b1"}, 0, make_blocking_cb);
+    manager.Put("batch_2", {11}, {"loc_b2"}, 0, make_blocking_cb);
+    manager.Put("batch_3", {12}, {"loc_b3"}, 0, make_blocking_cb);
+    manager.ResumeExpiration();
+    {
+        std::unique_lock<std::mutex> lock(cb_mutex);
+        ASSERT_TRUE(cb_cv.wait_for(lock, std::chrono::seconds(5), [&] { return entered; }));
+    }
+    auto drain = std::async(std::launch::async, [&] { manager.DrainExpiration(); });
+    EXPECT_EQ(std::future_status::timeout, drain.wait_for(std::chrono::milliseconds(50)));
+    {
+        std::lock_guard<std::mutex> lock(cb_mutex);
+        release = true;
+    }
+    cb_cv.notify_all();
+    drain.get();
+    EXPECT_EQ(1, batch_callbacks.load());
+    EXPECT_EQ(0u, manager.ExpireSize());
+    EXPECT_FALSE(manager.HasLocationId("loc_b1"));
+    EXPECT_FALSE(manager.HasLocationId("loc_b2"));
+    EXPECT_FALSE(manager.HasLocationId("loc_b3"));
+    manager.Stop();
 }
 
 } // namespace kv_cache_manager

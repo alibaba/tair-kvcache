@@ -2263,6 +2263,78 @@ TEST_F(CacheManagerTest, TestCleanupStopsActiveCacheGarbageCollector) {
     EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager_->GetMetaIndexer("test_instance"));
 }
 
+TEST_F(CacheManagerTest, TestCleanupDiscardsWriteSessionsWithoutRemoteDeletes) {
+    std::vector<int64_t> keys{101, 102, 103};
+    auto [ec, start_info] =
+        cache_manager_->StartWriteCache(request_context_.get(), "test_instance", keys, {}, {}, 1000);
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(1u, cache_manager_->write_location_manager_->ExpireSize());
+
+    auto meta_indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer("test_instance");
+    ASSERT_NE(nullptr, meta_indexer);
+    CacheLocationMapVector initial_maps;
+    auto initial_read = meta_indexer->GetLocations(request_context_.get(), keys, initial_maps);
+    ASSERT_EQ(keys.size(), initial_read.error_codes.size());
+    std::vector<std::string> loc_ids;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_EQ(EC_OK, initial_read.error_codes[i]);
+        ASSERT_EQ(1u, initial_maps[i].size());
+        const auto &loc_id = initial_maps[i].begin()->first;
+        loc_ids.push_back(loc_id);
+        ASSERT_TRUE(cache_manager_->write_location_manager_->HasLocationId(loc_id));
+    }
+
+    ASSERT_EQ(EC_OK, cache_manager_->DoCleanup());
+
+    // Local tracking is discarded immediately without invoking FinishWriteCache(0).
+    EXPECT_EQ(0u, cache_manager_->write_location_manager_->ExpireSize());
+    for (const auto &loc_id : loc_ids) {
+        EXPECT_FALSE(cache_manager_->write_location_manager_->HasLocationId(loc_id));
+    }
+
+    // Metadata locations remain CLS_WRITING (not transitioned to CLS_DELETING or deleted by demoting node).
+    CacheLocationMapVector location_maps;
+    auto read_res = meta_indexer->GetLocations(request_context_.get(), keys, location_maps);
+    ASSERT_EQ(keys.size(), read_res.error_codes.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_EQ(EC_OK, read_res.error_codes[i]);
+        auto it = location_maps[i].find(loc_ids[i]);
+        ASSERT_NE(location_maps[i].end(), it);
+        EXPECT_EQ(CLS_WRITING, it->second->status());
+    }
+}
+
+TEST_F(CacheManagerTest, TestWriteTimeoutCallbackSkippedAfterDeleteGenerationChange) {
+    std::vector<int64_t> keys{201, 202};
+    auto [ec, start_info] =
+        cache_manager_->StartWriteCache(request_context_.get(), "test_instance", keys, {}, {}, 1000);
+    ASSERT_EQ(EC_OK, ec);
+
+    auto meta_indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer("test_instance");
+    ASSERT_NE(nullptr, meta_indexer);
+    CacheLocationMapVector initial_maps;
+    auto initial_read = meta_indexer->GetLocations(request_context_.get(), keys, initial_maps);
+    ASSERT_EQ(2u, initial_read.error_codes.size());
+    ASSERT_EQ(1u, initial_maps[0].size());
+    ASSERT_EQ(1u, initial_maps[1].size());
+    const std::string loc_id_0 = initial_maps[0].begin()->first;
+    const std::string loc_id_1 = initial_maps[1].begin()->first;
+
+    // Simulate leadership loss bumping delete generation (even if later resumed).
+    cache_manager_->PauseReclaimer();
+    cache_manager_->ResumeReclaimer();
+
+    // Triggering kAbortSessions after generation change must skip remote FinishWriteCache(0).
+    cache_manager_->write_location_manager_->DoCleanup(WriteLocationManager::CleanupMode::kAbortSessions);
+    EXPECT_EQ(0u, cache_manager_->write_location_manager_->ExpireSize());
+
+    CacheLocationMapVector location_maps;
+    auto read_res = meta_indexer->GetLocations(request_context_.get(), keys, location_maps);
+    ASSERT_EQ(2u, read_res.error_codes.size());
+    EXPECT_EQ(CLS_WRITING, location_maps[0].at(loc_id_0)->status());
+    EXPECT_EQ(CLS_WRITING, location_maps[1].at(loc_id_1)->status());
+}
+
 TEST_F(CacheManagerTest, TestStartWriteCache) {
     auto expected = std::pair<ErrorCode, std::string>(EC_OK, default_storage_configs);
     ASSERT_EQ(expected,

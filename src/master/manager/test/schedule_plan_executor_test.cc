@@ -826,6 +826,77 @@ TEST_F(BackendGcDeleteTest, OnlineDeletesCaptureGenerationBeforeQueueDelayAndCad
     EXPECT_EQ(CLS_DELETING, Locations(1).at("live")->status());
 }
 
+TEST_F(BackendGcDeleteTest, ExplicitGenerationLocationDeleteIsFencedOnPause) {
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    auto backend = AddBackend("files", type);
+    SetLocation(1, "pending", type, {"dummy://files/1?size=8"}, CLS_WRITING);
+    auto &admission = executor->Deletes();
+
+    CacheLocationDelRequest request{kTestInstanceName, {1}, {{"pending"}}};
+    request.generation = admission.Generation();
+    admission.SetPaused(true);
+
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, executor->Submit(request).get().status);
+    EXPECT_FALSE(executor->SubmitNonBlocking(request, ScheduleTaskClass::kSystem));
+    EXPECT_EQ(CLS_WRITING, Locations(1).at("pending")->status());
+    EXPECT_TRUE(backend->delete_batches.empty());
+
+    // An admitted delayed request with explicit generation is also fenced before physical delete.
+    admission.SetPaused(false);
+    request.generation = admission.Generation();
+    request.delay = std::chrono::milliseconds(50);
+    auto delayed = executor->Submit(request);
+    admission.SetPaused(true);
+    admission.SetPaused(false);
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, delayed.get().status);
+    EXPECT_TRUE(backend->delete_batches.empty());
+    EXPECT_FALSE(executor->IsLocationDeleteActive(kTestInstanceName, 1, "pending"));
+}
+
+TEST_F(BackendGcDeleteTest, CancelPendingDeletesAndDrainEvictsDelayedTasksAndDrainsActiveWorkers) {
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    auto backend = AddBackend("files", type);
+    SetLocation(1, "inflight", type, {"dummy://files/1?size=8"});
+    SetLocation(2, "delayed", type, {"dummy://files/2?size=8"});
+
+    std::promise<void> entered_delete;
+    auto entered = entered_delete.get_future();
+    std::promise<void> resume_delete;
+    auto resume = resume_delete.get_future();
+    backend->on_delete = [&]() {
+        entered_delete.set_value();
+        resume.wait();
+    };
+
+    // Submit one task that blocks inside backend->Delete, and one delayed task (30s).
+    CacheLocationDelRequest inflight_req{kTestInstanceName, {1}, {{"inflight"}}};
+    inflight_req.generation = executor->Deletes().Generation();
+    auto inflight_future = executor->Submit(inflight_req);
+    ASSERT_EQ(std::future_status::ready, entered.wait_for(std::chrono::seconds(5)));
+
+    CacheLocationDelRequest delayed_req{kTestInstanceName, {2}, {{"delayed"}}};
+    delayed_req.generation = executor->Deletes().Generation();
+    delayed_req.delay = std::chrono::seconds(30);
+    auto delayed_future = executor->Submit(delayed_req);
+    ASSERT_TRUE(executor->IsLocationDeleteActive(kTestInstanceName, 2, "delayed"));
+
+    // Bounded drain returns false promptly if an active delete worker exceeds the timeout,
+    // while still cancelling the 30s delayed task immediately.
+    auto drain = std::async(std::launch::async,
+                            [&]() { return executor->CancelPendingDeletesAndDrain(std::chrono::milliseconds(5000)); });
+    EXPECT_EQ(std::future_status::ready, delayed_future.wait_for(std::chrono::seconds(2)));
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, delayed_future.get().status);
+    EXPECT_FALSE(executor->IsLocationDeleteActive(kTestInstanceName, 2, "delayed"));
+    EXPECT_EQ(std::future_status::timeout, drain.wait_for(std::chrono::milliseconds(50)));
+
+    // Releasing the active worker lets drain complete cleanly.
+    resume_delete.set_value();
+    EXPECT_TRUE(drain.get());
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, inflight_future.get().status);
+    // Only the already-dispatched URI was sent; the 30s delayed URI was never deleted.
+    EXPECT_EQ((std::vector<std::string>{"dummy://files/1?size=8"}), DeletedUris(*backend));
+}
+
 TEST_F(BackendGcDeleteTest, ReplayRejectsDifferentBackendTypeBetweenPrecheckAndDispatch) {
     struct ReplayBackend : RecordingDeleteBackend {
         using RecordingDeleteBackend::RecordingDeleteBackend;

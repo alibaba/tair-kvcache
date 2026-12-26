@@ -88,13 +88,21 @@ void LeaderElector::Stop() {
 
     KVCM_LOG_INFO("stopping LeaderElector...");
 
-    uint64_t granted_epoch;
+    uint64_t granted_epoch = 0;
+    bool should_wait_cleanup = false;
+    std::chrono::steady_clock::time_point release_deadline{};
     // Revoke readiness before waiting for an outstanding coordination request.
     {
         std::lock_guard guard(transition_mutex_);
         stop_flag_ = true;
         granted_epoch = granted_epoch_;
-        LoseLeaseLocked(TimestampUtil::GetCurrentTimeUs());
+        const int64_t now = TimestampUtil::GetCurrentTimeUs();
+        const int64_t wait_budget_us = ComputeGracefulReleaseWaitUsLocked(now);
+        should_wait_cleanup = ShouldWaitForCleanupLocked() && wait_budget_us > 0;
+        if (should_wait_cleanup) {
+            release_deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(wait_budget_us);
+        }
+        LoseLeaseLocked(now);
     }
 
     // 停止选主线程
@@ -106,6 +114,13 @@ void LeaderElector::Stop() {
     if (lease_check_thread_ptr_) {
         lease_check_thread_ptr_->Stop();
         lease_check_thread_ptr_.reset();
+    }
+
+    // Wait (bounded) for StateTransitionWorker to finish demotion cleanup before
+    // releasing the remote lock, so a standby does not start recovery while the
+    // old leader is still draining in-flight operations.
+    if (should_wait_cleanup) {
+        WaitForDemotionBeforeRelease(release_deadline, "Stop");
     }
 
     // 释放锁
@@ -258,10 +273,13 @@ void LeaderElector::HoldLeader(int64_t current_time) {
                             : coordination_backend_->RenewLock(lock_key_, lock_value_, lease_timeout_us_ / 1000);
     std::unique_lock<std::mutex> lock(transition_mutex_);
     int64_t now = std::max(current_time, TimestampUtil::GetCurrentTimeUs());
+    const bool owner_releasing = release_in_progress_ || stop_flag_;
     if (request_epoch != lock_epoch_ || !CheckLeaseLocked(now)) {
         // A successful late renewal must not resurrect a revoked lease.
+        // If Stop() or DoDemote() owns releasing this lease after cleanup, do
+        // not unlock prematurely before demotion cleanup completes.
         lock.unlock();
-        if (ec == EC_OK) {
+        if (ec == EC_OK && !owner_releasing) {
             ReleaseLock(granted_epoch);
         }
         return;
@@ -326,7 +344,9 @@ void LeaderElector::Demote() {
 }
 
 void LeaderElector::DoDemote(int64_t current_time) {
-    uint64_t granted_epoch;
+    uint64_t granted_epoch = 0;
+    bool should_wait_cleanup = false;
+    std::chrono::steady_clock::time_point release_deadline{};
     {
         std::lock_guard guard(transition_mutex_);
         if (release_in_progress_) {
@@ -334,8 +354,17 @@ void LeaderElector::DoDemote(int64_t current_time) {
         }
         release_in_progress_ = true;
         granted_epoch = granted_epoch_;
+        const int64_t wait_budget_us = ComputeGracefulReleaseWaitUsLocked(current_time);
+        should_wait_cleanup = ShouldWaitForCleanupLocked() && wait_budget_us > 0;
+        if (should_wait_cleanup) {
+            release_deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(wait_budget_us);
+        }
         // Invalidate even an acquisition which has not returned yet.
         LoseLeaseLocked(current_time);
+    }
+
+    if (should_wait_cleanup) {
+        WaitForDemotionBeforeRelease(release_deadline, "Demote");
     }
 
     // 释放锁
@@ -411,6 +440,8 @@ bool LeaderElector::TransitionToState(RoleState target_state) {
 bool LeaderElector::ReconcileState() {
     uint64_t epoch = 0;
     bool recover = false;
+    bool should_release_failed_promotion = false;
+    uint64_t failed_promotion_epoch = 0;
     {
         std::lock_guard guard(transition_mutex_);
         if (!HasPendingTransitionLocked()) {
@@ -439,13 +470,14 @@ bool LeaderElector::ReconcileState() {
         }
         std::unique_lock guard(transition_mutex_);
         if (!promoted && epoch == lock_epoch_ && lock_acquired_) {
-            const auto failed_epoch = granted_epoch_;
+            failed_promotion_epoch = granted_epoch_;
+            should_release_failed_promotion = !release_in_progress_;
+            if (should_release_failed_promotion) {
+                release_in_progress_ = true;
+            }
             const auto now = TimestampUtil::GetCurrentTimeUs();
             LoseLeaseLocked(now);
             next_can_campaign_time_us_.store(std::max(next_can_campaign_time_us_.load(), now + lease_timeout_us_));
-            guard.unlock();
-            ReleaseLock(failed_epoch);
-            guard.lock();
         }
         if (epoch == lock_epoch_ && !stop_flag_ && CheckLeaseLocked(TimestampUtil::GetCurrentTimeUs())) {
             TransitionToState(RoleState::LEADER);
@@ -463,8 +495,14 @@ bool LeaderElector::ReconcileState() {
     }
     KVCM_LOG_INFO("begin cleanup");
     InvokeHandler(no_longer_leader_handler_);
+    if (should_release_failed_promotion) {
+        ReleaseLock(failed_promotion_epoch);
+    }
     {
         std::lock_guard guard(transition_mutex_);
+        if (should_release_failed_promotion) {
+            release_in_progress_ = false;
+        }
         TransitionToState(RoleState::FOLLOWER);
         KVCM_LOG_INFO("cleanup callback completed, role=FOLLOWER, epoch=%lu", lock_epoch_);
         transition_cv_.notify_all();
@@ -495,6 +533,46 @@ bool LeaderElector::CanCampaignLocked(int64_t current_time) const {
     // A started recovery must be cleaned up before this node can campaign again.
     return !stop_flag_ && !release_in_progress_ && !lock_acquired_.load() &&
            role_state_.load() == RoleState::FOLLOWER && current_time >= next_can_campaign_time_us_.load();
+}
+
+bool LeaderElector::ShouldWaitForCleanupLocked() const {
+    return state_transition_thread_ && state_transition_thread_->joinable() &&
+           std::this_thread::get_id() != state_transition_thread_->get_id() &&
+           role_state_.load() != RoleState::FOLLOWER;
+}
+
+int64_t LeaderElector::ComputeGracefulReleaseWaitUsLocked(int64_t current_time) const {
+    if (!lock_acquired_.load()) {
+        return 0;
+    }
+    const int64_t expiration_us = lease_expiration_time_us_.load();
+    if (expiration_us <= 0) {
+        return 0;
+    }
+    const int64_t now = std::max(current_time, TimestampUtil::GetCurrentTimeUs());
+    const int64_t remaining_safe_us = expiration_us - loop_interval_us_ - now;
+    if (remaining_safe_us <= 0) {
+        return 0;
+    }
+    const int64_t configured_cap_us = graceful_release_wait_us_.load();
+    if (configured_cap_us <= 0) {
+        return 0;
+    }
+    return std::min({remaining_safe_us, lease_timeout_us_ / 2, configured_cap_us});
+}
+
+void LeaderElector::WaitForDemotionBeforeRelease(std::chrono::steady_clock::time_point deadline, const char *caller) {
+    std::unique_lock<std::mutex> lock(transition_mutex_);
+    const bool completed =
+        transition_cv_.wait_until(lock, deadline, [this] { return role_state_.load() == RoleState::FOLLOWER; });
+    if (!completed) {
+        KVCM_LOG_WARN("LeaderElector::%s timed out waiting for demotion cleanup before releasing lock, "
+                      "role=%s, key=[%s] node=[%s]; releasing lock to avoid delaying failover",
+                      caller,
+                      RoleStateToString(role_state_.load()),
+                      lock_key_.c_str(),
+                      lock_value_.c_str());
+    }
 }
 
 bool LeaderElector::AcceptLease(int64_t current_time,
@@ -669,6 +747,12 @@ void LeaderElector::SetForbidCampaignLeaderTimeMs(int64_t forbid_time) { forbid_
 int64_t LeaderElector::GetForbidCampaignLeaderTimeMs() const { return forbid_campaign_time_ms_; }
 
 int64_t LeaderElector::GetLastLoopTimeUs() const { return last_loop_time_; }
+
+void LeaderElector::SetGracefulReleaseWaitMs(int64_t wait_ms) {
+    graceful_release_wait_us_.store(std::max<int64_t>(0, wait_ms) * 1000);
+}
+
+int64_t LeaderElector::GetGracefulReleaseWaitMs() const { return graceful_release_wait_us_.load() / 1000; }
 
 std::string LeaderElector::GetLeaderNodeID() const {
     std::unique_lock guard(current_lock_holder_mutex_);

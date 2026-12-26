@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -85,6 +86,11 @@ public:
     // 选主控制
     void SetForbidCampaignLeaderTimeMs(int64_t forbid_time);
     int64_t GetForbidCampaignLeaderTimeMs() const;
+    // Upper bound on waiting for demotion cleanup before releasing the remote
+    // coordination lock during Stop() / Demote(), preventing a stalled cleanup
+    // from delaying failover across the full lease TTL.
+    void SetGracefulReleaseWaitMs(int64_t wait_ms);
+    int64_t GetGracefulReleaseWaitMs() const;
     int64_t GetLastLoopTimeUs() const;
     static const char *RoleStateToString(const RoleState state);
 
@@ -105,6 +111,9 @@ private:
     bool HasPendingTransitionLocked() const;
     bool IsStableStateLocked() const;
     bool CanCampaignLocked(int64_t current_time) const;
+    bool ShouldWaitForCleanupLocked() const;
+    int64_t ComputeGracefulReleaseWaitUsLocked(int64_t current_time) const;
+    void WaitForDemotionBeforeRelease(std::chrono::steady_clock::time_point deadline, const char *caller);
     bool AcceptLease(int64_t current_time, int64_t expiration, uint64_t request_epoch, uint64_t granted_epoch = 0);
     bool CheckLeaseLocked(int64_t current_time);
     void LoseLeaseLocked(int64_t current_time);
@@ -157,8 +166,10 @@ private:
     HandlerFuncType leadership_lost_handler_;
 
     // === 其他配置 ===
+    static constexpr int64_t kDefaultGracefulReleaseWaitMs = 3000;
     std::atomic<int64_t> next_can_campaign_time_us_{0};
     std::atomic<int64_t> forbid_campaign_time_ms_{0};
+    std::atomic<int64_t> graceful_release_wait_us_{kDefaultGracefulReleaseWaitMs * 1000};
 
     // === 自身节点信息缓存 ===
     std::unique_ptr<NodeEndpointInfo> self_node_info_cache_;

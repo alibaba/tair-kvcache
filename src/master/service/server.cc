@@ -149,6 +149,7 @@ bool Server::Init(const ServerConfig &config) {
         return false;
     }
     cache_manager_->PauseReclaimer(); // Resume after DoRecover
+    cache_manager_->PauseWriteExpiration();
 
     // Set revisit interval histogram configuration
     auto boundaries = ServerConfig::ParseRevisitIntervalBuckets(config_.GetRevisitIntervalBuckets());
@@ -256,6 +257,7 @@ void Server::OnNoLongerLeader() {
     cache_manager_->RequestStopIdleInstanceReclaim();
     cache_manager_->PauseReclaimer();
 
+    cache_manager_->PauseWriteExpiration();
     meta_impl_->DisableLeaderOnlyRequests();
     admin_impl_->DisableLeaderOnlyRequests();
     if (kv_meta_manager_) {
@@ -637,9 +639,17 @@ bool Server::CreateLeaderElector() {
     ConfigurePromotion();
     leader_elector_->SetNoLongerLeaderHandler([this]() { OnNoLongerLeader(); });
     leader_elector_->SetLeadershipLostHandler([this]() {
-        cache_manager_->RequestStopIdleInstanceReclaim();
-        meta_impl_->DisableLeaderOnlyRequests();
-        admin_impl_->DisableLeaderOnlyRequests();
+        if (cache_manager_) {
+            cache_manager_->RequestStopIdleInstanceReclaim();
+            cache_manager_->PauseReclaimer();
+            cache_manager_->PauseWriteExpiration();
+        }
+        if (meta_impl_) {
+            meta_impl_->DisableLeaderOnlyRequests();
+        }
+        if (admin_impl_) {
+            admin_impl_->DisableLeaderOnlyRequests();
+        }
         if (kv_meta_impl_) {
             kv_meta_impl_->DisableLeaderOnlyRequests();
         }

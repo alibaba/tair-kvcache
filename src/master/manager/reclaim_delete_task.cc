@@ -235,6 +235,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
                 reservation && reservation->source == DeleteSource::Trim ? ScheduleTaskClass::kSystem
                                                                          : ScheduleTaskClass::kReclaim,
                 [self, deadline_reason]() {
+                    auto exec_guard = self->executor.TrackDeleteExecution(self->task->generation);
                     try {
                         self->Retry(deadline_reason);
                     } catch (const std::exception &e) {
@@ -244,7 +245,8 @@ struct Batch : std::enable_shared_from_this<Batch> {
                     }
                 },
                 Millis(wait_ms),
-                [self]() { self->Retain("cancelled"); })) {
+                [self]() { self->Retain("cancelled"); },
+                task->generation)) {
             Stop("local_error", "retry submission rejected");
         }
     }
@@ -678,6 +680,8 @@ struct Batch : std::enable_shared_from_this<Batch> {
 void SchedulePlanExecutor::RunReclaimDeleteTask(const CacheLocationDelRequest &request,
                                                 const std::shared_ptr<MetaIndexer> &indexer,
                                                 std::function<void(PlanExecuteResult)> complete) {
+    auto exec_guard =
+        TrackDeleteExecution(request.reservation ? std::optional(request.reservation->generation) : request.generation);
     ReclaimDeleteLocations locations;
     auto result = DoLocationDelTask(request, indexer, &locations);
     if (result.status == EC_SERVICE_NOT_LEADER) {

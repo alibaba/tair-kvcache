@@ -58,10 +58,20 @@ public:
         KEY_COUNT_MISMATCH,
         SPEC_NAME_MISMATCH,
     };
+    enum class CleanupMode {
+        // Invoke expiration callbacks for all tracked sessions (e.g., runtime force-release).
+        kAbortSessions,
+        // Drop local session state and location index without invoking callbacks
+        // (e.g., leadership loss / demotion where another leader may own the cluster).
+        kDiscardSessions,
+    };
     using CallBack = std::function<void(std::unique_ptr<WriteLocationInfo>)>;
     void Start();
     void Stop();
-    void DoCleanup();
+    void PauseExpiration() noexcept;
+    void ResumeExpiration() noexcept;
+    void DrainExpiration();
+    void DoCleanup(CleanupMode mode = CleanupMode::kAbortSessions);
     void Put(const std::string &write_session_id,
              std::vector<int64_t> &&keys,
              std::vector<std::string> &&location_ids,
@@ -130,8 +140,10 @@ private:
         size_t Size() const;
         bool Empty() const;
         bool IsLocationIndexEmpty() const;
-        int64_t DropByExpirePoint(int64_t cur_point); // drop by cur_point, return next expire_point
-        void DropAll();
+        int64_t DropByExpirePoint(
+            int64_t cur_point,
+            const std::atomic_bool *cancel_callbacks = nullptr); // drop by cur_point, return next expire_point
+        void DropAll(bool invoke_callbacks = true);
         void Put(ExpireUnitPtr unit);
         bool GetAndDelete(const std::string &write_session_id, WriteLocationInfo &location_info);
         TakeResult GetAndDeleteForFinish(const std::string &write_session_id,
@@ -184,9 +196,11 @@ private:
     std::thread expire_thread_;
     bool started_ = false;
     std::atomic_bool stop_ = false;
+    std::atomic_bool expiration_paused_ = false;
     alignas(64) std::atomic_int64_t next_sleep_time_us_;
     std::mutex stop_mutex_;
     std::condition_variable stop_cond_;
+    std::mutex expiration_lifecycle_mutex_;
 };
 
 } // namespace kv_cache_manager
