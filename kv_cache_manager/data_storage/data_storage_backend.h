@@ -185,6 +185,8 @@ public:
     // Read a cached observation of the backend's baseline in-flight reclaim load capacity.
     // Must perform no network/disk I/O.
     virtual StorageReclaimCapacity GetReclaimCapacity() const { return {}; }
+    // True only when replaying this URI cannot free a different allocation at the same address.
+    virtual bool SupportsIdempotentDelete(std::string_view /*raw_uri*/) const { return false; }
     // Whether ordinary Delete(uris, trace_id, cb) can safely release `raw_uri`.
     // Backends whose ordinary Delete drops allocation identity override this to reject identified URIs.
     virtual bool SupportsOrdinaryDelete(const std::string &raw_uri) const {

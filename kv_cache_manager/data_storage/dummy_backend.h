@@ -25,6 +25,8 @@ public:
 
     DataStorageType GetType() override;
     bool ShouldSkipConfirmedMissingBackendDelete() const override { return true; }
+    bool SupportsIdempotentDelete(std::string_view) const override { return idempotent_delete_; }
+    void SetSupportsIdempotentDelete(bool enabled) { idempotent_delete_ = enabled; }
     bool Available() override;
     [[nodiscard]] double GetStorageUsageRatio(const std::string &trace_id) const override;
 
@@ -50,6 +52,7 @@ private:
     DummyStorageSpec spec_;
     std::filesystem::path base_path_;
     bool memory_only_ = false;
+    bool idempotent_delete_ = false;
 };
 
 } // namespace kv_cache_manager

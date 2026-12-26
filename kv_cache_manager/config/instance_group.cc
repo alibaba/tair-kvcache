@@ -66,6 +66,7 @@ bool InstanceGroup::FromRapidValue(const rapidjson::Value &rapid_value) {
         }
         adaptive_reclaim_enabled_ = it->value.GetBool();
     }
+    KVCM_JSON_GET_DEFAULT_MACRO(rapid_value, "gc_deleting_cleanup_enabled", gc_deleting_cleanup_enabled_, true);
     std::string buckets_str;
     KVCM_JSON_GET_DEFAULT_MACRO(rapid_value, "revisit_interval_buckets", buckets_str, std::string(""));
     set_revisit_interval_buckets(buckets_str);
@@ -96,6 +97,9 @@ void InstanceGroup::ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &wr
     }
     if (!adaptive_reclaim_enabled_) {
         Put(writer, "adaptive_reclaim_enabled", false);
+    }
+    if (!gc_deleting_cleanup_enabled_) {
+        Put(writer, "gc_deleting_cleanup_enabled", false);
     }
     Put(writer, "event_report_storage_candidates", event_report_storage_candidates_);
     Put(writer, "revisit_interval_buckets", revisit_interval_buckets_str_);

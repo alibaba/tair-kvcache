@@ -226,6 +226,10 @@ curl -g -vvv -X POST http://localhost:6492/api/createInstanceGroup \
 
 ## Update Instance Group
 
+实例组顶层字段 `gc_deleting_cleanup_enabled` 默认开启，只控制后台 GC 对残留 `CLS_DELETING` 的回收。更新从该组下一批扫描生效，已在途的删除继续执行。直接调用 `UpdateInstanceGroup` 需提交完整配置，省略该字段会恢复默认值。
+
+使用 `python3 -m kvcm_ops update_instance_group -n test_group --gc_deleting_cleanup_enabled false` 可在线关闭，传 `true` 重新开启。使用新版 `kvcm_ops` 更新其他字段时，省略此参数会保留现值。
+
 `GROUP_LRU` 支持在 `instance_group.cache_config.reclaim_strategy` 下设置 `"group_lru_location_read_batch_size": 1024`。这是该组按全局冷序划分的初筛窗口大小，单位为 key，范围为 1 到 65536。提交完整配置时，省略或设为 `0` 恢复默认值 256。更新从下一轮回收生效。使用 [kvcm_ops](../configuration.md) 更新时，省略 `--group_lru_location_read_batch_size` 保留现值。
 
 可在 `instance_group` 顶层设置布尔字段 `adaptive_reclaim_enabled`。设为 `true`（省略时默认开启）开启自适应回收，`false` 恢复原有删除上限。更新前先获取完整组配置，保留其余字段，`current_version` 填原版本，`version` 加一。已接纳的批次和执行中的 Trim 沿用原模式。[生效范围](../design/free_busy_backpressure.md#按实例组在线切换)

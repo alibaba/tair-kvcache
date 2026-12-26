@@ -1151,7 +1151,17 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
     constexpr size_t kMaxTrimRounds = 5;
     std::optional<KeyType> previous_residual;
     const char *failure_reason = "scan remaining cache";
-    for (size_t trim_round = 1; trim_round <= kMaxTrimRounds; ++trim_round) {
+    // A FreeBusy retry can still hold a delete lease after dropping its strong indexer reference.
+    const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (meta_indexer.use_count() > 1 || schedule_plan_executor_->HasActiveDeletes(instance_id)) {
+        if (std::chrono::steady_clock::now() >= drain_deadline) {
+            ec = EC_TIMEOUT;
+            failure_reason = "indexer or active delete drain timeout";
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    for (size_t trim_round = 1; ec == EC_OK && trim_round <= kMaxTrimRounds; ++trim_round) {
         ec = TrimCacheWithIndexer(request_context, instance_id, meta_indexer, true);
         if (ec != EC_OK) {
             failure_reason = "trim cache";
