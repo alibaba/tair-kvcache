@@ -146,6 +146,31 @@ TEST_F(LeaderReconcileTest, LockChurnBeforeRecoveryCoalescesWithoutStaleCallback
     EXPECT_EQ(1, recoveries);
 }
 
+TEST_F(LeaderReconcileTest, DeferredCleanupBlocksCampaignButStillDiscoversTheNewLeader) {
+    Acquire();
+    Reconcile();
+    ASSERT_TRUE(ready);
+    elector->SetNoLongerLeaderHandler([this] { elector->SetCleanupPending(true); });
+    LoseLock();
+    Reconcile();
+    EXPECT_FALSE(elector->WaitForStableState(0));
+    const int campaigns = backend->campaigns;
+    Acquire();
+    EXPECT_EQ(campaigns, backend->campaigns);
+    ExpectBackendUnlocked();
+    ASSERT_EQ(EC_OK, backend->TryLock("lock", "other", 60000));
+    Acquire();
+    EXPECT_EQ("other", elector->GetLeaderNodeID());
+    EXPECT_FALSE(ready);
+    ASSERT_EQ(EC_OK, backend->Unlock("lock", "other"));
+    elector->SetCleanupPending(false);
+    EXPECT_TRUE(elector->WaitForStableState(0));
+    Acquire();
+    Reconcile();
+    EXPECT_EQ(2, recoveries);
+    EXPECT_TRUE(ready);
+}
+
 TEST_F(LeaderReconcileTest, LossDuringRecoveryBlocksCampaignThroughCleanupAndRecoversAgain) {
     BlockingPoint recovery;
     BlockingPoint cleanup;

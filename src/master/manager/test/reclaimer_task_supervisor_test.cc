@@ -169,6 +169,24 @@ TEST_F(ReclaimerTaskSupervisorTest, DrainContinuesAfterBrokenPromise) {
     EXPECT_TRUE(task_supervisor_->cell_queue_.Empty());
 }
 
+TEST_F(ReclaimerTaskSupervisorTest, DrainRetainsDeferredTargetsUntilTheResultArrives) {
+    task_supervisor_->Stop();
+    async_loc_hold = true;
+    task_supervisor_->SubmitDeferred("first", MakePruneRequest(1, {"loc_a"}));
+    auto drain = std::async(std::launch::async, [this] { task_supervisor_->Drain(); });
+    EXPECT_EQ(std::future_status::timeout, drain.wait_for(std::chrono::milliseconds(30)));
+    task_supervisor_->SubmitDeferred("duplicate", MakePruneRequest(1, {"loc_a"}));
+    EXPECT_EQ(1u, AsyncSubmitCount());
+    ReleaseAsyncPromises();
+    drain.get();
+    EXPECT_TRUE(task_supervisor_->pending_targets_.empty());
+    async_loc_hold = false;
+    task_supervisor_->SubmitDeferred("next", MakePruneRequest(1, {"loc_a"}));
+    EXPECT_EQ(2u, AsyncSubmitCount());
+    task_supervisor_->Drain();
+    EXPECT_TRUE(task_supervisor_->pending_targets_.empty());
+}
+
 TEST_F(ReclaimerTaskSupervisorTest, TestCacheMetaDelRequest) {
     CacheMetaDelRequest req;
     task_supervisor_->Submit("foo", std::move(req));

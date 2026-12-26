@@ -493,7 +493,7 @@ void LeaderElector::InvokeHandler(const HandlerFuncType &handler) {
 
 bool LeaderElector::CanCampaignLocked(int64_t current_time) const {
     // A started recovery must be cleaned up before this node can campaign again.
-    return !stop_flag_ && !release_in_progress_ && !lock_acquired_.load() &&
+    return !stop_flag_ && !release_in_progress_ && !cleanup_pending_ && !lock_acquired_.load() &&
            role_state_.load() == RoleState::FOLLOWER && current_time >= next_can_campaign_time_us_.load();
 }
 
@@ -616,7 +616,7 @@ bool LeaderElector::IsStableState() const {
 bool LeaderElector::IsStableStateLocked() const {
     RoleState state = role_state_.load();
     return (state == RoleState::LEADER || state == RoleState::FOLLOWER) && !HasPendingTransitionLocked() &&
-           !release_in_progress_;
+           !release_in_progress_ && !cleanup_pending_;
 }
 
 bool LeaderElector::WaitForStableState(int64_t timeout_ms) {
@@ -638,6 +638,12 @@ bool LeaderElector::WaitForStableState(int64_t timeout_ms) {
 int64_t LeaderElector::GetLeaseExpirationTime() const { return lease_expiration_time_us_.load(); }
 
 // ==================== 配置接口 ====================
+
+void LeaderElector::SetCleanupPending(bool pending) {
+    std::lock_guard guard(transition_mutex_);
+    cleanup_pending_ = pending;
+    transition_cv_.notify_all();
+}
 
 void LeaderElector::SetNoLongerLeaderHandler(const HandlerFuncType &handler) { no_longer_leader_handler_ = handler; }
 

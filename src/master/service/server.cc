@@ -59,6 +59,9 @@ Server::~Server() {
     if (leader_elector_) {
         leader_elector_->Stop();
     }
+    if (cleanup_task_.valid()) {
+        cleanup_task_.wait();
+    }
 }
 
 bool Server::Init(const ServerConfig &config) {
@@ -279,15 +282,46 @@ void Server::OnNoLongerLeader() {
         kv_meta_manager_->DoCleanup();
     }
 
-    ErrorCode ec = cache_manager_->DoCleanup();
-    if (ec != EC_OK) {
-        KVCM_LOG_ERROR("cache_manager DoCleanup failed ec=%d", ec);
+    // A deferred prune can hold the executor's lifecycle lock, and write
+    // rollback can wait on a delete future. Neither permits closing storage
+    // under the worker. Let the election callback return while cleanup owns storage.
+    if (leader_elector_) {
+        leader_elector_->SetCleanupPending(true);
     }
-    ec = registry_manager_->DoCleanup();
-    if (ec != EC_OK) {
-        KVCM_LOG_ERROR("registry_manager DoCleanup failed ec=%d", ec);
+    auto cleanup = [cache = cache_manager_, registry = registry_manager_, elector = leader_elector_] {
+        try {
+            ErrorCode ec = cache->DoCleanup();
+            if (ec != EC_OK) {
+                KVCM_LOG_ERROR("cache_manager DoCleanup failed ec=%d; campaign remains disabled", ec);
+                return;
+            }
+            ec = registry->DoCleanup();
+            if (ec != EC_OK) {
+                KVCM_LOG_ERROR("registry_manager DoCleanup failed ec=%d; campaign remains disabled", ec);
+                return;
+            }
+        } catch (const std::exception &e) {
+            KVCM_LOG_ERROR("cleanup failed; campaign remains disabled: %s", e.what());
+            return;
+        } catch (...) {
+            KVCM_LOG_ERROR("cleanup failed; campaign remains disabled");
+            return;
+        }
+        KVCM_LOG_INFO("Server cleanup completed");
+        if (elector) {
+            elector->SetCleanupPending(false);
+        }
+    };
+    try {
+        cleanup_task_ = std::async(std::launch::async, cleanup);
+    } catch (const std::system_error &e) {
+        KVCM_LOG_ERROR("cannot start cleanup worker, cleaning up synchronously: %s", e.what());
+        cleanup();
+        return;
     }
-    KVCM_LOG_INFO("Server cleanup completed");
+    if (cleanup_task_.wait_for(std::chrono::milliseconds(500)) != std::future_status::ready) {
+        KVCM_LOG_WARN("demotion cleanup still running; campaign disabled until cleanup completes");
+    }
 }
 
 bool Server::Start() {

@@ -2297,6 +2297,77 @@ TEST_F(CacheManagerTest, TestCleanupDrainsQueuedDeletesFromAbortedWriteSessions)
     }
 }
 
+TEST_F(CacheManagerTest, GarbageCollectorReplaysUnconfirmedReleaseFromTheRegisteredInstance) {
+    struct LostReplyBackend final : DeleteRecordingBackend {
+        using DeleteRecordingBackend::DeleteRecordingBackend;
+        bool SupportsIdempotentDelete(std::string_view) const override { return true; }
+        std::vector<ErrorCode>
+        Delete(const std::vector<DataStorageUri> &uris, const std::string &, std::function<void()>) override {
+            for (const auto &uri : uris) {
+                calls.push_back(uri.ToUriString());
+            }
+            return std::vector<ErrorCode>(uris.size(), calls.size() == 1 ? EC_TIMEOUT : EC_NOENT);
+        }
+        std::vector<std::string> calls;
+    };
+    // Reinitialize with GC enabled. The extra unnamed fixture group cannot participate in a registry scan.
+    cache_manager_.reset();
+    registry_manager_->instance_group_configs_.erase("test_group");
+    auto storage = registry_manager_->data_storage_manager();
+    auto original = storage->GetDataStorageBackend("hot_01");
+    ASSERT_TRUE(original);
+    auto backend = std::make_shared<LostReplyBackend>(original);
+    {
+        std::unique_lock lock(storage->rw_lock_);
+        storage->storage_map_["hot_01"] = backend;
+    }
+    CacheManager manager(metrics_registry_, registry_manager_);
+    CacheGarbageCollector::Config config;
+    config.enabled = true;
+    ASSERT_TRUE(manager.Init(2,
+                             /*cache_reclaimer_key_sampling_size_total=*/100,
+                             /*cache_reclaimer_key_sampling_size_per_task=*/1000,
+                             /*cache_reclaimer_del_batch_size=*/1000,
+                             /*cache_reclaimer_idle_interval_ms=*/100,
+                             /*cache_reclaimer_worker_size=*/1,
+                             CacheReclaimerAsyncDeleteConfig{},
+                             DEFAULT_SCHEDULE_PLAN_MIGRATION_WORKER_BUDGET,
+                             DEFAULT_META_QUERY_WORKER_COUNT,
+                             DEFAULT_META_QUERY_PARALLEL_THRESHOLD,
+                             DEFAULT_META_QUERY_CHUNK_SIZE,
+                             config));
+    ASSERT_EQ(EC_OK, manager.DoRecover());
+    const std::string instance = "test_instance";
+    const auto searcher = manager.meta_searcher_manager_->GetMetaSearcher(instance);
+    ASSERT_TRUE(searcher);
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    const std::string uri = "dummy://hot_01/failed?size=8";
+    std::vector<ErrorCode> results;
+    ASSERT_EQ(EC_OK,
+              searcher->BatchReplaceLocationSpecs(
+                  request_context_.get(), {7}, {{{"old", type, CLS_SERVING, {LocationSpec("tp0", uri)}}}}, results));
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), results);
+    auto executor = manager.schedule_plan_executor();
+    auto first = executor->Submit(CacheLocationDelRequest{instance, {7}, {{"old"}}});
+    ASSERT_EQ(EC_PARTIAL_OK, first.get().status);
+    EXPECT_EQ(8u, searcher->meta_indexer_->GetStorageUsageByType(type));
+    EXPECT_FALSE(executor->HasActiveDeletes(instance));
+
+    // Run one real scan synchronously so there is no timing race with the initial release.
+    auto &gc = *manager.cache_garbage_collector_;
+    gc.RegisterMetrics();
+    gc.ResetWorkerState();
+    gc.stop_requested_.store(false);
+    gc.RunOneTick();
+    ASSERT_EQ(1u, gc.inflight_deletes_.size());
+    auto &replay = gc.inflight_deletes_.front().future;
+    ASSERT_EQ(std::future_status::ready, replay.wait_for(std::chrono::seconds(5)));
+    EXPECT_EQ(EC_OK, replay.get().status);
+    EXPECT_EQ((std::vector<std::string>{uri, uri}), backend->calls);
+    EXPECT_EQ(0u, searcher->meta_indexer_->GetStorageUsageByType(type));
+    EXPECT_FALSE(executor->HasActiveDeletes(instance));
+}
+
 TEST_F(CacheManagerTest, TestCleanupStopsActiveCacheGarbageCollector) {
     CacheGarbageCollector::Config config;
     config.enabled = true;

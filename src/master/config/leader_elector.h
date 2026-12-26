@@ -61,6 +61,10 @@ public:
     // 主动降级
     void Demote();
 
+    // A demotion may hand off slow cleanup. Keep discovering other leaders but
+    // do not acquire another lease or report a stable follower until it finishes.
+    void SetCleanupPending(bool pending);
+
     // 设置回调（必须在 Start 之前调用）
     void SetNoLongerLeaderHandler(const HandlerFuncType &handler);
     void SetBecomeLeaderHandler(const HandlerFuncType &handler);
@@ -137,6 +141,7 @@ private:
     uint64_t lock_epoch_ = 0;
     uint64_t promotion_epoch_ = 0;
     bool release_in_progress_ = false;
+    bool cleanup_pending_ = false;
     mutable std::mutex transition_mutex_;
     std::condition_variable transition_cv_;
 

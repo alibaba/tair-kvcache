@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <string>
 
@@ -131,5 +132,8 @@ private:
     uint64_t last_request_rejected_ = 0;
     uint64_t last_request_discarded_ = 0;
     ServiceRequestExecutor::QueueWaitStats last_queue_wait_;
+    // The transition thread owns the only outstanding cleanup. Join it before
+    // destroying managers even if Stop returned while a backend was blocked.
+    std::future<void> cleanup_task_;
 };
 } // namespace kv_cache_manager

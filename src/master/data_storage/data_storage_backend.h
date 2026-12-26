@@ -47,13 +47,13 @@ struct StorageReclaimCapacity {
 };
 
 enum class DataStorageDeleteOutcome : uint8_t {
-    // Deleted or terminal ordinary error; caller may proceed with metadata cleanup.
+    // Ordinary result. Only EC_OK and EC_NOENT confirm physical release.
     kDeleted = 0,
     // Refused due to backend backpressure without side effects; caller should back off and retry.
     kBusy = 1,
     // Physical release stopped. Only an active reclaim task may conditionally clean up admitted metadata.
     kRetained = 2,
-    // Terminal storage failure. Report it, then conditionally retire the original metadata.
+    // Terminal for this attempt. GC may replay locations with idempotent delete support.
     kFailed = 3,
     // Transient route failure, explicitly not dispatched. Retry without capacity feedback.
     kRouteUnavailable = 4,

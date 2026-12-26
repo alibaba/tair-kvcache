@@ -411,11 +411,13 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
         CacheLocationConstPtr location;
         std::uint64_t size{0};
         bool skip_physical{false};
+        bool storage_failed{false};
     };
     struct PendingStorageUri {
         size_t candidate_index{0};
         std::string raw_uri;
         DataStorageUri uri;
+        size_t result_index{std::numeric_limits<size_t>::max()};
     };
 
     const bool is_reclaim_task = static_cast<bool>(task.reservation) || adaptive_locations != nullptr;
@@ -540,7 +542,7 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                 }
                 if (invalid_spec || (any_adaptive_backend && multiple_hosts) || missing_backend ||
                     unsupported_ordinary_delete) {
-                    // Never fall back to an unsafe Free. The already admitted Location still needs CAD.
+                    // Never fall back to an unsafe Free. A GC replay must preserve its original snapshot.
                     const char *reason = "invalid reclaim Location";
                     if (missing_backend) {
                         reason = "storage backend unavailable";
@@ -557,7 +559,7 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                                       block_key,
                                       location_id.c_str());
                     }
-                    cad_candidates.push_back({i, iter->second});
+                    cad_candidates.push_back({i, iter->second, 0, true});
                     continue;
                 }
             }
@@ -644,6 +646,7 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                             (skip_missing && task.confirmed_missing_uris.count(entry.uri.ToUriString()))) {
                             continue;
                         }
+                        entry.result_index = storage_uris.size();
                         storage_uris.push_back(std::move(entry.uri));
                     }
                     if (storage_uris.empty()) {
@@ -685,10 +688,11 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
             const bool skip_missing = !task.confirmed_missing_uris.empty() &&
                                       data_storage_manager_->ShouldSkipConfirmedMissingDelete(storage_unique_name);
             storage_uris.reserve(entries.size());
-            for (const auto &entry : entries) {
+            for (auto &entry : entries) {
                 if (skip_missing && task.confirmed_missing_uris.count(entry.uri.ToUriString()) != 0) {
                     continue;
                 }
+                entry.result_index = storage_uris.size();
                 storage_uris.push_back(entry.uri);
             }
             if (storage_uris.empty()) {
@@ -736,6 +740,17 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                 }
             }
         }
+        if (failed_count || delete_results.size() != storage_uris.size()) {
+            // Confirmed-missing specs have no result slot. An inconsistent reply cannot be aligned safely.
+            for (const auto &entry : entries) {
+                const auto i = entry.result_index;
+                if (i < storage_uris.size() &&
+                    (delete_results.size() != storage_uris.size() ||
+                     (delete_results[i] != EC_OK && delete_results[i] != EC_NOENT))) {
+                    cad_candidates[entry.candidate_index].storage_failed = true;
+                }
+            }
+        }
         if (failed_count > 0) {
             result.status = ErrorCode::EC_PARTIAL_OK;
             const std::string failure_message = StringUtil::FormatString(
@@ -764,22 +779,32 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
     LocationIdsPerKey batch_cad_tasks;
     LocationsPerKey expected_deleting;
     std::vector<std::vector<std::uint64_t>> batch_location_sizes;
+    FailedDeleteBatch replay;
+    size_t retained = 0;
     for (size_t idx = 0; idx < cad_candidates.size();) {
         const size_t block_idx = cad_candidates[idx].block_index;
         LocationIdVector cad_tasks;
-        auto &expected = expected_deleting.emplace_back();
+        CacheLocationVector expected;
         std::vector<std::uint64_t> location_sizes;
         for (; idx < cad_candidates.size() && cad_candidates[idx].block_index == block_idx; ++idx) {
-            location_sizes.push_back(cad_candidates[idx].size);
-            cad_tasks.push_back(cad_candidates[idx].location->id());
-            expected.push_back(std::move(cad_candidates[idx].location));
+            auto &candidate = cad_candidates[idx];
+            if ((candidate.skip_physical || candidate.storage_failed) &&
+                (task.replay_deleting || RetainFailedDelete(task.instance_id, *candidate.location, replay))) {
+                ++retained;
+                continue;
+            }
+            location_sizes.push_back(candidate.size);
+            cad_tasks.push_back(candidate.location->id());
+            expected.push_back(std::move(candidate.location));
         }
         if (!cad_tasks.empty()) {
             block_keys_to_delete.push_back(task.block_keys[block_idx]);
             batch_cad_tasks.emplace_back(std::move(cad_tasks));
+            expected_deleting.emplace_back(std::move(expected));
             batch_location_sizes.emplace_back(std::move(location_sizes));
         }
     }
+    Deletes().resources->RecordRetained("pending_replay", retained);
     if (!batch_cad_tasks.empty()) {
         std::vector<std::vector<ErrorCode>> delete_meta_results;
         if (!current()) {
@@ -1212,6 +1237,23 @@ bool SchedulePlanExecutor::FillActualTask(
 bool SchedulePlanExecutor::CanReplayDelete(const CacheLocation &location,
                                            DeleteBackendCache &backends,
                                            const DeleteReservation *reservation) const {
+    return CheckDeleteReplay(location, backends, reservation, /*require_writable=*/true);
+}
+
+bool SchedulePlanExecutor::RetainFailedDelete(const std::string &instance,
+                                              const CacheLocation &location,
+                                              FailedDeleteBatch &batch) const {
+    if (!batch.enabled.has_value()) {
+        batch.enabled = delete_replay_policy_ && delete_replay_policy_(instance);
+    }
+    // A read-only backend can recover. GC rechecks writability and identity before dispatch.
+    return *batch.enabled && CheckDeleteReplay(location, batch.backends, nullptr, /*require_writable=*/false);
+}
+
+bool SchedulePlanExecutor::CheckDeleteReplay(const CacheLocation &location,
+                                             DeleteBackendCache &backends,
+                                             const DeleteReservation *reservation,
+                                             bool require_writable) const {
     if (!location.SpecCount() || location.type() == DataStorageType::DATA_STORAGE_TYPE_UNKNOWN ||
         IsEventReportStorageType(location.type())) {
         return false;
@@ -1231,7 +1273,7 @@ bool SchedulePlanExecutor::CanReplayDelete(const CacheLocation &location,
                 it->second = data_storage_manager_->GetDataStorageBackend(storage);
             }
             backend = it->second.get();
-            if (!backend || backend->GetType() != location.type() || backend->InReadOnlyMode() ||
+            if (!backend || backend->GetType() != location.type() || (require_writable && backend->InReadOnlyMode()) ||
                 (reservation && backend->SupportsAdaptiveReclaim() &&
                  reservation->ExpectedBackend(storage).lock() != it->second)) {
                 return false;

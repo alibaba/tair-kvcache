@@ -34,7 +34,7 @@ KVCM 中普通缓存副本（`CacheLocation`）的删除分两阶段完成：
    - **分离准入快照与最终 `CAD` 快照**：最终 `CAD` 统一使用物理删除前已校验通过的 `CLS_DELETING` 对象快照（`CacheLocationConstPtr`）执行 `BatchDeleteLocations`，避免误传 `CAS` 前 `CLS_SERVING` 快照；`FreeBusy` 重试同步校验完整原始对象；
    - **删除同步**。重放与常规 GC、Reclaimer 一样，在 CAS 成功后、进入延迟队列前调用 `Sync(keys)`。
    - **在线删除的代次校验**。带预留的回收、GC、在线 Trim 和在线 RemoveCache 校验代次。无预留的 Location 删除和摘除索引后的实例清理沿用各自的生命周期，详见 §3.4.3。
-   - GC 跳过只读后端。FreeBusy 沿用现有的可写性检查、有界重试和强制 `CAD` 收尾逻辑。
+   - GC 跳过只读后端。FreeBusy 保留可写性检查和有界重试，物理释放未确认时按第 3.4.2 节决定是否保留原记录。
 
 ---
 
@@ -215,6 +215,9 @@ GC 根据后端能力选择已有的删除路径。`SupportsAdaptiveReclaim()` �
    - `DoLocationDelTask` 移交给 `adaptive_locations` 的 `iter->second` 本身即为已校验通过的 `CLS_DELETING` `CacheLocationConstPtr`；
    - `Batch::ReadTargets` 在退避重读时校验完整对象相等，防止同 URI 但其他元数据字段已变更的新记录被当作旧记录继续操作；
    - `Batch::Cad` 在首次释放及重试后都以保存的 `CLS_DELETING` 对象调用 `BatchDeleteLocations`。
+4. **普通删除和 FreeBusy 按 Location 判断释放结果**。所有 spec 均确认成功或不存在（`EC_NOENT`）时执行快照 CAD。普通删除的响应条数不匹配时，整次发送的结果均视为未确认。
+   - 超时、明确未发送、有界重试耗尽等导致任一 spec 未确认时，若 `kvcm.cache_gc.enabled` 与实例组的 `gc_deleting_cleanup_enabled` 同时开启，且该实例属于 GC 扫描范围，执行器按第 3.1 节核对所有 spec 的幂等能力。只读状态仅阻止发送，允许先保留记录。通过检查的 Location 保留完整 `CLS_DELETING` 和逻辑配额，任务报告部分失败并归还在途登记及预留。后续 GC 轮次重新校验并按完整快照重放，包括同一 Location 中已确认成功的 spec。
+   - 已通过 GC 重放准入的目标在释放失败时继续保留，直到后续轮次确认成功。普通删除中无法确认幂等能力的旧协议、混合身份记录以及关闭重放的实例沿用原有失败 CAD 行为。KVMeta 由单独的恢复流程处理。
 
 #### 3.4.3 删除代次与写会话清理
 
@@ -229,7 +232,7 @@ GC 根据后端能力选择已有的删除路径。`SupportsAdaptiveReclaim()` �
 
 | 场景 | 行为与收敛保障 |
 |---|---|
-| **删除再次失败** | GC 游标单向推进，每轮扫描后休眠。自适应路径对 Busy 和路由暂不可用沿用既有有界退避。执行期终止错误仍可能触发强制快照 CAD。任务结束时释放在途登记与预留 |
+| **删除再次失败** | GC 游标单向推进，每轮扫描后休眠。自适应路径对 Busy 和路由暂不可用沿用既有有界退避。重放失败保留原记录，任务结束时释放在途登记与预留 |
 | **前序任务 `Sync()` / 投递失败提前退出** | 元数据虽留在 `CLS_DELETING` 且在途表已释放，但 GC 拾取后在 `Sync(keys)` 成功后重新等待完整的 `group.delay_before_delete_ms`，保证此前已获取 URI 的客户端拥有完整读者宽限窗口。 |
 | **多入口并发** | `CLS_SERVING / CLS_WRITING` 由 CAS 仲裁，`CLS_DELETING` 按第 3.2.2 节独占处理。退避重读与最终 CAD 均比对完整快照，保留同名但已变化的记录 |
 | **Redis 超时、切换及异步备份失败** | 主存储重读或 `Sync(keys)` 失败时停止本次重放。恢复后，GC 根据当前主存储视图重新发现残留。`memory_primary` 沿用下述异步备份的一致性边界 |
@@ -244,7 +247,7 @@ GC 根据后端能力选择已有的删除路径。`SupportsAdaptiveReclaim()` �
 - 代次检查无法撤销已经发出的网络请求。跨进程重放依赖后端的分配身份和幂等契约。
 - `RemoveCache`、`RemoveInstance` 等直接删除路径仍调用普通 `Delete`。若后端仅按地址释放，处理历史残留时可能误删复用该地址的新分配。最终 `CAD` 只能保护元数据，直接删除的分配身份校验另行处理。
 - `FinishWriteCache` 在极窄的并发窗口内仍可能将 `CLS_DELETING` 改回 `CLS_SERVING`。本次未修改写会话状态机。
-- 物理释放未确认时，既有强制 CAD 可能使逻辑配额收敛但留下物理分配。元数据已清除后 GC 无法再重放该记录。
+- 当普通删除不满足第 3.4.2 节的保留条件时，物理释放未确认仍可能执行 CAD 并留下物理分配。元数据已清除后 GC 无法再重放该记录。
 - GC 关闭、后端不支持重放或依赖持续不可用时，无法承诺残留清理的时间上界。单次任务沿用已有超时、退避和资源限制。
 
 ---
@@ -258,7 +261,7 @@ GC 重放复用既有低基数指标和聚合日志。普通删除保留原有�
 - `cache_gc.candidate_count{reason="stale_deleting"}`：GC 扫描识别出的可安全清理残留 `CLS_DELETING` 数量；
 - `cache_gc.candidate_dropped_count{reason="stale_deleting", cause="total_budget|inflight_limit"}`：因单批上限或 GC 流控窗口满而顺延至后续轮次的候选数；
 - `cache_gc.delete_target_count` / `cache_gc.delete_result_count{status}`：实际提交数与任务终态统计；
-- `cache_reclaimer.free_busy_retained_location_count{reason}` 区分 `delete_in_progress`、`replay_backend_unavailable` 和 `replay_sync_failed` 等保留原因。
+- `cache_reclaimer.free_busy_retained_location_count{reason}` 区分 `delete_in_progress`、`replay_backend_unavailable` 和 `replay_sync_failed` 等保留原因。`reason="pending_replay"` 统计因物理释放未确认而保留的 Location 次数。同一目标多轮失败会多次计数，当前残留量应以元数据为准。
 - 每轮实例扫描结束时汇总 `stale_deleting` 数量。Trim 和实例清理遇到在途冲突时按批限频告警，完成回调保留部分失败状态，避免上层重复告警。GC 重放失败使用按存储批次聚合的告警和 `cache_reclaimer.delete_failed_specs{reason}`。
 
 ### 5.2 测试覆盖清单

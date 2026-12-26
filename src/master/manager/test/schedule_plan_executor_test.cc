@@ -861,6 +861,54 @@ TEST_F(BackendGcDeleteTest, ReplayRejectsDifferentBackendTypeBetweenPrecheckAndD
     EXPECT_EQ(replacement, data_storage_manager_->GetDataStorageBackend("files"));
     EXPECT_TRUE(original->delete_batches.empty());
     EXPECT_TRUE(replacement->delete_batches.empty());
+    EXPECT_EQ(CLS_DELETING, Locations(1).at("old")->status());
+}
+
+TEST_F(BackendGcDeleteTest, OrdinaryDeleteRetainsOnlyFailedReplayableLocationsForGc) {
+    struct ReplayBackend : RecordingDeleteBackend {
+        using RecordingDeleteBackend::RecordingDeleteBackend;
+        bool SupportsIdempotentDelete(std::string_view uri) const override {
+            return uri.find("alloc_generation=") != std::string_view::npos;
+        }
+    };
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    auto backend = std::make_shared<ReplayBackend>("files", type);
+    data_storage_manager_->storage_map_["files"] = backend;
+    size_t policy_reads = 0;
+    executor->SetDeleteReplayPolicy([&](const std::string &instance) {
+        ++policy_reads;
+        return instance == kTestInstanceName;
+    });
+    const std::string skipped = "dummy://files/1?alloc_generation=1&size=8";
+    const std::string unknown = "dummy://files/2?alloc_generation=2&size=8";
+    const std::string absent = "dummy://files/3?alloc_generation=3&size=8";
+    const std::string released = "dummy://files/4?alloc_generation=4&size=8";
+    const std::string legacy = "dummy://files/5?size=8";
+    backend->delete_results_by_uri = {{unknown, EC_TIMEOUT}, {absent, EC_NOENT}, {legacy, EC_ERROR}};
+    SetLocation(1, "unknown", type, {skipped, unknown});
+    SetLocation(2, "absent", type, {absent});
+    SetLocation(2, "released", type, {released});
+    SetLocation(2, "legacy", type, {legacy});
+    auto request = Request(1, {"unknown"}, {skipped});
+    const auto second = Request(2, {"absent", "released", "legacy"}, {});
+    request.block_keys.push_back(2);
+    request.location_ids.push_back(second.location_ids.front());
+    request.expected_location_values.push_back(second.expected_location_values.front());
+
+    auto result = Run(request);
+    EXPECT_EQ(EC_PARTIAL_OK, result.status);
+    EXPECT_EQ(3u, result.reclaimed_locations);
+    EXPECT_EQ(1u, policy_reads);
+    EXPECT_EQ(CLS_DELETING, Locations(1).at("unknown")->status());
+    EXPECT_TRUE(Locations(2).empty());
+    EXPECT_EQ(16u, indexer->GetStorageUsageByType(type));
+    EXPECT_FALSE(executor->HasActiveDeletes(kTestInstanceName));
+    EXPECT_THAT(DeletedUris(*backend), UnorderedElementsAre(unknown, absent, released, legacy));
+
+    backend->short_result = true;
+    SetLocation(3, "incomplete", type, {released});
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Request(3, {"incomplete"}, {})).status);
+    EXPECT_EQ(CLS_DELETING, Locations(3).at("incomplete")->status());
 }
 
 TEST_F(BackendGcDeleteTest, FinalCadRejectsReplacementWhileStorageDeleteRuns) {
@@ -1067,6 +1115,73 @@ public:
     std::shared_ptr<FreeBusyResources> resources;
     const DataStorageType type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
 };
+
+TEST_F(FreeBusyDeleteTest, FailedReleaseAndUndispatchedReplayKeepSnapshotUntilConfirmed) {
+    auto backend =
+        Backend("pool", {{ScriptedReply::kReleaseUnconfirmed}, {ScriptedReply::kNotSent}, {ScriptedReply::kSuccess}});
+    backend->allow_ordinary_delete = false;
+    executor->SetDeleteReplayPolicy([](const std::string &) { return true; });
+    const std::string uri = "pace://pool/1?alloc_generation=5&node_id=11&size=8";
+    SetLocation(1, "old", type, {uri});
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"old"})).status);
+    ASSERT_EQ(CLS_DELETING, Locations(1).at("old")->status());
+    const auto snapshot = Locations(1).at("old")->ToJsonString();
+    EXPECT_EQ(8u, indexer->GetStorageUsageByType(type));
+    EXPECT_EQ(0u, resources->reserved.load());
+    EXPECT_FALSE(executor->HasActiveDeletes(kTestInstanceName));
+    EXPECT_EQ(1u, Retained("pending_replay"));
+    EXPECT_EQ(0u, Outcomes("storage_failed"));
+
+    auto &admission = executor->Deletes();
+    for (bool confirmed : {false, true}) {
+        auto request = Request(1, {"old"}, {});
+        request.replay_deleting = true;
+        request.demand.Add(
+            admission.Describe(*Locations(1).at("old"), kTestInstanceName.size(), DeleteSource::GC, {}, request.demand));
+        request.reservation = admission.TryReserve(DeleteSource::GC, request.demand);
+        ASSERT_TRUE(request.reservation);
+        request.free_busy = request.reservation->protocol;
+        EXPECT_EQ(confirmed ? EC_OK : EC_PARTIAL_OK, Run(request).status);
+        EXPECT_FALSE(executor->HasActiveDeletes(kTestInstanceName));
+        EXPECT_EQ(0u, admission.resources->reserved.load());
+        if (!confirmed) {
+            EXPECT_EQ(snapshot, Locations(1).at("old")->ToJsonString());
+            EXPECT_EQ(8u, indexer->GetStorageUsageByType(type));
+        }
+    }
+    EXPECT_EQ(2u, Retained("pending_replay"));
+    EXPECT_EQ(1u, Outcomes("released"));
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{uri}, {uri}, {uri}}), backend->calls);
+    EXPECT_EQ(0u, backend->ordinary_calls);
+    EXPECT_TRUE(Locations(1).empty());
+    EXPECT_EQ(0u, indexer->GetStorageUsageByType(type));
+}
+
+TEST_F(FreeBusyDeleteTest, FailedReleaseRequiresGcAndIdempotenceForEverySpec) {
+    auto backend = Backend("pool",
+                           {{ScriptedReply::kReleaseUnconfirmed},
+                            {ScriptedReply::kReleaseUnconfirmed},
+                            {ScriptedReply::kNotSent}});
+    bool enabled = false;
+    executor->SetDeleteReplayPolicy([&](const std::string &) { return enabled; });
+    const std::string uri = "pace://pool/1?alloc_generation=5&node_id=11&size=8";
+    SetLocation(1, "disabled", type, {uri});
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(1, {"disabled"})).status);
+    EXPECT_TRUE(Locations(1).empty());
+
+    enabled = true;
+    SetLocation(2, "mixed", type, {uri, "pace://pool/2?node_id=11&size=8"});
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(2, {"mixed"})).status);
+    EXPECT_TRUE(Locations(2).empty());
+    EXPECT_EQ(2u, Outcomes("storage_failed"));
+
+    backend->on_retry = [&] { backend->read_only = true; };
+    SetLocation(3, "pending", type, {uri});
+    EXPECT_EQ(EC_PARTIAL_OK, Run(Evict(3, {"pending"})).status);
+    EXPECT_EQ(CLS_DELETING, Locations(3).at("pending")->status());
+    EXPECT_EQ(1u, Retained("pending_replay"));
+    EXPECT_EQ(0u, resources->reserved.load());
+}
 
 TEST_F(FreeBusyDeleteTest, NonAdaptiveReplayRequiresOrdinaryDelete) {
     struct ConditionalOnly : FakeAdaptiveBackend {

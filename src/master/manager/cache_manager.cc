@@ -870,6 +870,20 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
                                                                      metrics_registry_,
                                                                      schedule_plan_migration_worker_budget,
                                                                      limits);
+    if (cache_gc_config.enabled) {
+        schedule_plan_executor_->SetDeleteReplayPolicy(
+            [weak = std::weak_ptr<RegistryManager>(registry_manager_)](const std::string &instance) {
+                const auto registry = weak.lock();
+                RequestContext context("delete_replay_policy");
+                const auto info = registry ? registry->GetInstanceInfo(&context, instance) : nullptr;
+                // GC scans registered cache instances only. KVMeta has a separate recovery path.
+                if (!info || IsKvMetaInstance(*info)) {
+                    return false;
+                }
+                const auto group = registry->GetInstanceGroupConfig(info->instance_group_name());
+                return group && group->gc_deleting_cleanup_enabled();
+            });
+    }
     event_manager_ = std::make_shared<EventManager>();
     if (!event_manager_) {
         KVCM_LOG_WARN("create EventManager failed");

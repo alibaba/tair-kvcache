@@ -1,5 +1,6 @@
 #include <chrono>
 #include <future>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 
@@ -8,6 +9,8 @@
 #include "src/master/config/leader_elector.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/manager/cache_manager.h"
+#include "src/master/manager/reclaimer_task_supervisor.h"
+#include "src/master/manager/schedule_plan_executor.h"
 #include "src/master/service/admin_service_impl.h"
 #include "src/master/service/kv_meta_service_impl.h"
 #include "src/master/service/meta_service_impl.h"
@@ -176,6 +179,60 @@ TEST_F(ServerLifecycleTest, WriteDrainRequiresValidLeaseAndIsBoundedForAbandoned
     EXPECT_TRUE(server_.meta_impl_->draining_writes_.load());
     EXPECT_TRUE(server_.cache_manager_->HasPendingWriteSessions());
     server_.leader_elector_->lock_acquired_.store(false);
+}
+
+TEST_F(ServerLifecycleTest, DemotionWaitsOnlyForItsBudgetButKeepsRegistryUntilDeleteCompletes) {
+    ASSERT_TRUE(StartRpcServer(false));
+    auto elector = server_.leader_elector_;
+    elector->role_state_.store(RoleState::LEADER);
+    server_.registry_manager_->recover_complete_.store(true);
+    auto cell = std::make_shared<ReclaimerTaskSupervisor::ReclaimerTaskSupervisorCell>();
+    std::promise<PlanExecuteResult> deletion;
+    cell->result = deletion.get_future();
+    server_.cache_manager_->reclaimer_task_supervisor_->cell_queue_.Push(cell);
+
+    // An outstanding delete must not pin the election thread or allow another
+    // term on this process. Always release the promise before joining.
+    auto demote = std::async(std::launch::async, [elector] { return elector->ReconcileState(); });
+    EXPECT_EQ(std::future_status::ready, demote.wait_for(3s));
+    EXPECT_TRUE(server_.registry_manager_->recover_complete_.load());
+    EXPECT_FALSE(elector->IsStableState());
+    {
+        std::lock_guard lock(elector->transition_mutex_);
+        EXPECT_FALSE(elector->CanCampaignLocked(TimestampUtil::GetCurrentTimeUs()));
+    }
+    deletion.set_value({EC_OK, ""});
+    EXPECT_TRUE(demote.get());
+    EXPECT_TRUE(elector->WaitForStableState(3000));
+    EXPECT_FALSE(server_.registry_manager_->recover_complete_.load());
+    std::lock_guard lock(elector->transition_mutex_);
+    EXPECT_TRUE(elector->CanCampaignLocked(TimestampUtil::GetCurrentTimeUs()));
+}
+
+TEST_F(ServerLifecycleTest, StopCanCloseRpcWhileADeferredPruneStillHoldsItsLease) {
+    ASSERT_TRUE(StartRpcServer(false));
+    auto elector = server_.leader_elector_;
+    elector->role_state_.store(RoleState::LEADER);
+    server_.registry_manager_->recover_complete_.store(true);
+    auto executor = server_.cache_manager_->schedule_plan_executor();
+    std::shared_lock prune(executor->deferred_prune_lifecycle_mutex_);
+    auto demote = std::async(std::launch::async, [elector] { return elector->ReconcileState(); });
+    const auto status = demote.wait_for(3s);
+    EXPECT_EQ(std::future_status::ready, status);
+    std::future<void> stopped;
+    if (status == std::future_status::ready) {
+        stopped = std::async(std::launch::async, [this] { server_.Stop(); });
+        EXPECT_EQ(std::future_status::ready, stopped.wait_for(3s));
+    }
+    EXPECT_TRUE(server_.registry_manager_->recover_complete_.load());
+    EXPECT_FALSE(elector->IsStableState());
+    prune.unlock();
+    EXPECT_TRUE(demote.get());
+    if (stopped.valid()) {
+        stopped.get();
+    }
+    EXPECT_TRUE(elector->WaitForStableState(3000));
+    EXPECT_FALSE(server_.registry_manager_->recover_complete_.load());
 }
 
 TEST_F(ServerLifecycleTest, ServerInitPropagatesWriteLocationManagerShardConfig) {

@@ -76,6 +76,8 @@ KVCM 将分配回包中的可选 `alloc_generation` 原样写入 URI。旧分配
 
 重读遇到超时、I/O 错误或后端通用读取错误时，每个 storage 批次有一次额外的读机会。Executor 归还名额，按初始退避间隔加抖动重新投递，沿用原截止时间。整批读完并核对身份后才发 Free。读取失败不会产生 Meta busy 反馈或增加 Free 重试次数。再次读失败、数据损坏或返回结构异常时停止重发，保留该批未核实的目标，记为 `primary_read`。
 
+下表中，物理释放失败后尝试 CAD 的规则适用于未启用 GC 重放或无法确认幂等能力的目标。符合[GC 重放条件](cache_gc_deleting_location_cleanup.md#342-严格分离准入快照与最终-cad-快照)的目标在释放未确认时保留完整 `DELETING` 记录和逻辑配额，交给后续 GC 轮次处理。同一批次内已成功的分段不再重试，后续 GC 轮次会重新核对并重放该 Location 的全部分段。
+
 | 该批最后得到的结果 | KVCM 如何收尾 |
 |---|---|
 | 本地身份非法或批次超限 | 停止 Free，报错并尝试 CAD |
@@ -155,7 +157,7 @@ Linux/libstdc++ 容器中的校准使用 8 字符 Location ID、30 字符实例�
 - `delete_admission.cluster_locations` 和 `delete_admission.cluster_bytes` 分别显示每个 mempool 的在途 Location 数和待删字节数。`cluster` 标签取记账用的 `endpoint/<接入地址>` 或 `storage/<存储名>`，`quota=used` 表示当前占用，`quota=effective` 在正常时显示最近检查的组对应的基准额度，退避时显示集群共享的收紧额度。单个组仍须满足自己的基准额度。冷却期间暂停新准入，已接纳的工作仍计入占用。
 - `delete_admission.window_block_count` 按 `source=reclaimer|gc|trim` 统计本地准入受阻的检查次数。`reason=group` 表示组基准额度不足，`cooldown` 表示集群正在冷却，`recovery` 表示恢复中的共享额度不足。重复检查会重复计数，Trim 仅估算空窗口能放多少项时不计数。
 - `delete_admission.trim_wait_count` 统计实际等待准入的 Trim 批次数，每批首次等待时加一。`delete_admission.trim_wait_us` 累计这些批次等待额度的微秒数，包括降主取消前的等待。两个计数均按进程汇总，观察一轮压测前后的增量，可估算每个受阻批次的平均等待时间。
-- `free_busy_retained_location_count{reason}` 按 Location 统计因取消、主存储重读失败或原实例索引失效而停止清理的累计次数。当前残留须单独核实。
+- `free_busy_retained_location_count{reason}` 按 Location 统计因取消、主存储重读失败、原实例索引失效或等待 GC 重放（`pending_replay`）而停止清理的累计次数。当前残留须单独核实。
 - `cache_reclaimer.delete_result_locations{outcome}` 和 `cache_reclaimer.delete_result_bytes{outcome}` 统计结构化删除的 CAD 结果。每个分段首次确认终止失败时计入 `cache_reclaimer.delete_failed_specs{reason}`，同一 Location 的其他分段退避期间不重复计数。每轮按存储和原因汇总告警，附一个 URI 样例。
 
 ## 6. 三路删除统一流控
