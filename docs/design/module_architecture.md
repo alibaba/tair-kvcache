@@ -80,7 +80,7 @@ client 覆盖元数据面与数据面两条链路，其对应关系如下（管�
 | KVMeta 对象侧路 | `KvMetaObjectClient` → `KvMetaClient` + `KvMetaTransferClient` | `protocol`、`internal/stub`、`internal/sdk`、`data_storage` | 元数据经独立 KVMetaService；数据直接读写存储后端 |
 
 `StartWriteCache` 携带逐块标签和可选的刷新目标。`CacheManager` 在筛选写入位置时收集标签匹配且已有副本需要更新的 key。
-`MetaIndexer` 在当前实例的分片锁内重新检查副本，只替换 `SERVING`、`WRITING` 副本的标签。已有副本充足时跳写，需要补副本时新副本同时获得对应标签。此前返回的读快照保留原值，迁移在创建目标副本时继承源的当前标签。[StartWriteCache 接口说明](../api/meta_service.md#start-write-cache)
+`MetaIndexer` 在当前实例的分片锁内重新检查副本，只替换 `SERVING`、`WRITING` 副本的标签。采用带缓存的持久主存储时，除异步 Redis 外，若热视图与持久视图的 location 集合不一致，则跳过该键的标签刷新。已有副本充足时跳写，需要补副本时新副本同时获得对应标签。此前返回的读快照保留原值，迁移在创建目标副本时继承源的当前标签。[StartWriteCache 接口说明](../api/meta_service.md#start-write-cache)
 
 **客户端侧提供多种等价的元数据面入口**，最终都落到服务端同一套 `*ServiceImpl`（`grpc_service`/`http_service` 只是传输适配层）：
 
@@ -402,14 +402,14 @@ flowchart LR
 - **增量为主、快照可选**：`ADD`/`DELETE` 可持续上报；具备全量能力的 reporter 可低频发送 `SNAPSHOT` 做对账。成功 snapshot 会提交 `committed_snapshot_version`；KVCM 在 reporter 提供的 URI 上追加 `s_version`，作为该 reporter 的查询栅栏，不修改数据面。
 - **生命周期**：`EVENT_NODE_REGISTER`/`HEARTBEAT` 维护 reporter liveness；节点失活或当前进程尚未收到合法事件时，其 metadata 不会被查询返回；后台 GC 结合 reporter lifecycle 与 snapshot generation 清理 stale metadata。
 - **查询**：`GetCacheLocation` 过滤 EventReport Location，`GetCacheLocationsByBackend` 可命中 EventReport Location；`GetHostCacheState` 以 `top_k_host_count` 和 `backend_types` 计算主机级本地/全局连续命中块数，供调度器评估跨机复用。
-- **排空期间的热块复制**：`GetCacheLocation` 和 `GetCacheLocationsByBackend` 都在裁剪 spec 前调用 `ReplicationTrigger`。多后端查询保留每个 key 与其全部返回 Location 的对应关系；触发器只为排空节点上的热块排队，并复用同一套窗口检查与去重逻辑。诊断记录见 [存储节点替换期间的复制诊断](../develop/replication_audit.md)。
+- **排空期间的热块复制**：`GetCacheLocation` 和 `GetCacheLocationsByBackend` 都在裁剪 spec 前调用 `ReplicationTrigger`。多后端查询保留每个 key 与其全部返回 Location 的对应关系；触发器只为排空节点上的热块排队，并复用同一套窗口检查与去重逻辑。搬迁范围只含位于排空节点上的 spec。复制完成后，`MigrationManager` 经 `MetaSearcher::BatchAdoptReplicaSpecs` 在一次 targeted 读改写、同一分片锁内交换源与目标两行的 spec 集合：源换入新地址，目标换成被放弃的旧地址并成为 CLS_DELETING tombstone。源保留 ID、create time、分片个数与顺序，因此始终单独覆盖整个 block，终态仍是单个 Location；不变量是任意时刻每个已分配地址恰好被一行元数据引用。退休前须取得权威读回证明（`Sync` 后一次读回两行）。退休按热视图的完整 tombstone 快照执行条件删除，只删除该元数据字段，不删除整键，并在对应行的删除受理后扣减用量。若持久行已消失但热行仍在，须移除热行，不另行补偿扣减；退休不提交任何物理删除。交换载荷一旦构造，其后的非 `EC_OK` 结果均进入收敛流程。热视图尚未收敛时，保留活跃任务条目（`kUnresolvedReplica`）与去重标记，由 system worker 按证据重试交换，每个主节点任期共用一条收敛扫描链。若在线 trim 删除了原有两行，后台在确认两侧均无原有行后释放任务名额；`RemoveInstance` 在 indexer 摘除之后、detached trim 之前放弃这些围栏，drain 等待忽略它们。容量回收和 GC 按批取得候选 block 的活跃复制围栏快照。删除准入在状态 CAS 加锁前重新检查当前围栏，跳过受保护的行。仅当精确清理请求的复制任务标识与当前任务一致、且交换不处于未解决状态时，才可通过自身围栏；普通删除和客户端 `RemoveCache` 不携带该标识。客户端 `RemoveCache` 若遇到围栏，会在改写元数据前拒绝整批请求并返回可重试状态。在线 trim 不受活跃复制围栏限制；采用带缓存的持久主存储时，必须在分片锁内核对持久地址归属并读回删除状态，才准入物理释放。读路径 prune 携带探测时的 Location 快照作为删除期望值，其准入经 `ReclaimerTaskSupervisor::SubmitDeferred` 在有界后台执行，不占用请求线程。诊断记录见 [存储节点替换期间的复制诊断](../develop/replication_audit.md)。
 - **数据面**：ReportEvent 只写 metadata；缓存数据仍由对应缓存系统持有，读取不经过 KVCM。
 
 `ReportEvent` 与 `GetHostCacheState` 均为 Leader-only；`EventReportBackend` 负责 EventReport 类型的后端状态与清理判定，不搬运数据。完整语义见 [ReportEvent 与查询接口行为](../api/report_event.md) 和 [ReportEvent 增量上报与权威快照设计](report_event_snapshot_uri_version.md)。
 
 ### 4.9 HA 故障转移
 
-`LeaderElector`（config）基于 `CoordinationBackend`（memory/file/redis/nacos）的分布式锁选主。Follower 不处理元数据面/管控面业务读写，只服务 `GetClusterInfo`、健康检查、集群监控和 Leader 运维类请求。`Server` 在成为 Leader 时调用 `CacheManager::DoRecover` 恢复状态，随后启动 GC、恢复 Reclaimer、依次启动 `MigrationManager` 和 `ReplicationTrigger`，并在持锁轮次与租约仍有效时开放 leader-only 请求。失锁时先同步关闭请求入口；选主层暂停本节点竞选，等待已开始的恢复返回并串行清理，同时继续刷新主节点发现信息。降级回调通知 GC/Reclaimer 停止新工作并排空 leader-only 请求，再等待 GC 结束、依次停止 `ReplicationTrigger` 和 `MigrationManager`，最后调用 `DoCleanup` 清理运行时状态（正在进行的写入按失败处理）。Python `KvCacheManagerClient` 使用服务发现 URL 时，会在每次 Leader 刷新前重新选择一个 Manager 发现端点，避免把 Leader 查询入口固定在单个节点上；Java `AutoFailoverClient` 在收到 `SERVER_NOT_LEADER` 或连接失败后也会重新发现 Leader 并重试。
+`LeaderElector`（config）基于 `CoordinationBackend`（memory/file/redis/nacos）的分布式锁选主。Follower 不处理元数据面/管控面业务读写，只服务 `GetClusterInfo`、健康检查、集群监控和 Leader 运维类请求。`Server` 在成为 Leader 时调用 `CacheManager::DoRecover` 恢复状态，随后启动 GC、恢复 Reclaimer、依次启动 `MigrationManager` 和 `ReplicationTrigger`，并在持锁轮次与租约仍有效时开放 leader-only 请求。失锁时先同步关闭请求入口；选主层暂停本节点竞选，等待已开始的恢复返回并串行清理，同时继续刷新主节点发现信息。降级回调通知 GC/Reclaimer 停止新工作并排空 leader-only 请求，再等待 GC 结束、依次停止 `ReplicationTrigger` 和 `MigrationManager`，最后调用 `DoCleanup` 清理运行时状态（正在进行的写入按失败处理）。迁移停止时，旧任期排队的副本收敛任务失效，已准入的收敛任务在索引器摘除前结束。后台缺失清理同样按任期拒绝旧任务，并在索引器摘除前等待在途操作结束。Python `KvCacheManagerClient` 使用服务发现 URL 时，会在每次 Leader 刷新前重新选择一个 Manager 发现端点，避免把 Leader 查询入口固定在单个节点上；Java `AutoFailoverClient` 在收到 `SERVER_NOT_LEADER` 或连接失败后也会重新发现 Leader 并重试。
 
 `CacheManager` 使用独立的有界 worker 恢复 Instance，每任务持有自己的 `RequestContext`，执行前在 CacheManager 的
 `metrics_lifecycle` 共享锁内重新读取 Registry；已删除的快照条目直接跳过，不重新注册。

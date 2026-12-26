@@ -584,7 +584,7 @@ void AdminServiceImpl::RemoveCache(RequestContext *request_context,
                                     std::vector<int64_t>(request->token_ids().begin(), request->token_ids().end()),
                                     block_mask_req);
     if (ec_info != EC_OK) {
-        status->set_code(proto::admin::INTERNAL_ERROR);
+        status->set_code(ToAdminPbError(ec_info));
         request_context->set_status_code(status->code());
         status->set_message("Failed to remove cache");
         KVCM_LOG_ERROR("[traceId: %s] RemoveCache failed", request->trace_id().c_str());

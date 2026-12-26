@@ -239,6 +239,7 @@ kvcm.delete_admission.trim_bytes=0
 
 # leader 后台 metadata GC，默认开启。处理超过 grace 的 CLS_WRITING、
 # MightExist 明确 missing 的普通 CLS_SERVING 以及 EventReport metadata 回收。
+# 在支持幂等删除的后端上，残留 CLS_DELETING 回收还受实例组 gc_deleting_cleanup_enabled 控制（默认 true，可在线更新）。
 kvcm.cache_gc.enabled=true
 # active round 的 tick 间隔；每个 tick 最多推进一个 backend batch。
 kvcm.cache_gc.scan_interval_ms=100

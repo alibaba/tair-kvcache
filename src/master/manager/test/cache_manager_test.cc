@@ -1748,6 +1748,30 @@ TEST_F(CacheManagerTest, TestRemoveInstanceIndexerDrainWaitExceedsDefaultTimeout
     EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("test_instance"));
 }
 
+TEST_F(CacheManagerTest, RemoveInstanceDrainsDeleteLeaseAfterIndexerDetach) {
+    AddDummyLocationsForTrim(1, "hot_01");
+    auto &executor = *cache_manager_->schedule_plan_executor_;
+    auto pending =
+        executor.PrepareDeleteTask(CacheMetaDelRequest{"test_instance", {0}}, executor.Deletes().Generation());
+    ASSERT_TRUE(pending.needs_physical_delete);
+    // FreeBusy holds the lease but only a weak indexer while waiting to retry.
+    pending.indexer.reset();
+    auto remove = std::async(std::launch::async, [this] {
+        RequestContext context("remove_during_delete_backoff");
+        return cache_manager_->RemoveInstance(&context, "default", "test_instance");
+    });
+    auto &manager = *cache_manager_->meta_indexer_manager_;
+    for (int i = 0; i < 3000 && manager.GetMetaIndexer("test_instance"); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(nullptr, manager.GetMetaIndexer("test_instance"));
+    EXPECT_EQ(std::future_status::timeout, remove.wait_for(std::chrono::milliseconds(50)));
+    pending.lease.reset();
+    EXPECT_EQ(EC_OK, remove.get());
+    EXPECT_FALSE(executor.HasActiveDeletes("test_instance"));
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("test_instance"));
+}
+
 TEST_F(CacheManagerTest, TestRemoveInstanceAllowsRegistrationDuringTrimButRejectsDuplicateRemoval) {
     AddDummyLocationsForTrim(1, "hot_01");
     auto data_storage_manager = registry_manager_->data_storage_manager();
@@ -4348,6 +4372,28 @@ TEST_F(CacheManagerTest, TestRemoveCache) {
         const auto &metas = cache_metas.metas();
         ASSERT_EQ(3, cache_locations_view.size());
         ASSERT_EQ(3, metas.size());
+    }
+
+    {
+        auto indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer("placeholder_id");
+        CacheLocationMapVector before;
+        ASSERT_EQ(EC_OK, indexer->GetLocations(request_context_.get(), keys, before).ec);
+        ASSERT_FALSE(before.front().empty());
+        auto migration = cache_manager_->migration_manager();
+        migration->DebugInsertActiveCopyTask("placeholder_id", keys.front(), before.front().begin()->first);
+        EXPECT_EQ(EC_EXIST,
+                  cache_manager_->RemoveCache(request_context_.get(), "placeholder_id", keys, {}, block_mask));
+        CacheLocationMapVector after;
+        ASSERT_EQ(EC_OK, indexer->GetLocations(request_context_.get(), keys, after).ec);
+        ASSERT_EQ(before.size(), after.size());
+        for (size_t i = 0; i < before.size(); ++i) {
+            ASSERT_EQ(before[i].size(), after[i].size());
+            for (const auto &[id, original] : before[i]) {
+                EXPECT_TRUE(after[i].at(id)->Equals(*original));
+            }
+        }
+        std::lock_guard lock(migration->task_mutex_);
+        ASSERT_TRUE(migration->RemoveActiveTaskLocked("placeholder_id", keys.front()));
     }
 
     {

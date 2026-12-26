@@ -187,8 +187,19 @@ cc_library(
 
 cc_library(
     name = "schedule_plan_executor",
-    srcs = ["delete_admission.cc", "reclaim_delete_task.cc", "schedule_plan_executor.cc"],
-    hdrs = ["delete_admission.h", "delete_limits.h", "free_busy.h", "schedule_plan_executor.h"],
+    srcs = [
+        "active_delete_tracker.cc",
+        "delete_admission.cc",
+        "reclaim_delete_task.cc",
+        "schedule_plan_executor.cc",
+    ],
+    hdrs = [
+        "active_delete_tracker.h",
+        "delete_admission.h",
+        "delete_limits.h",
+        "free_busy.h",
+        "schedule_plan_executor.h",
+    ],
     deps = [
         "//src/master/meta:meta_indexer",
         "//src/master/common",
