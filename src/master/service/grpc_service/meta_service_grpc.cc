@@ -18,6 +18,7 @@
 #include <pthread.h>
 #endif
 
+#include "src/master/common/distribution_profile_generated.h"
 #include "src/master/common/logger.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/timestamp_util.h"
@@ -149,7 +150,7 @@ private:
 
     void Poll(grpc::ServerCompletionQueue *cq) {
 #ifdef __linux__
-        pthread_setname_np(pthread_self(), "kvcm_meta_cq");
+        pthread_setname_np(pthread_self(), distribution::kThreadNameMetaCq);
 #endif
         void *raw_tag = nullptr;
         bool ok = false;

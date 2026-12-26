@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "src/master/common/build_version.h"
+#include "src/master/common/distribution_profile_generated.h"
 
 namespace kv_cache_manager {
 
@@ -266,7 +267,9 @@ void DumpToFd(int fd, int sig, siginfo_t *info, void *const *frames, int depth) 
     char buf[64];
     size_t n;
 
-    WriteStr(fd, "*** KVCM CrashHandler caught signal ");
+    WriteStr(fd, "*** ");
+    WriteStr(fd, distribution::kProductName);
+    WriteStr(fd, " CrashHandler caught signal ");
     n = WriteUint(buf, static_cast<uint64_t>(sig));
     WriteAll(fd, buf, n);
     WriteStr(fd, " (");

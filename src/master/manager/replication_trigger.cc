@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/master/common/distribution_profile_generated.h"
 #include "src/master/common/env_util.h"
 #include "src/master/common/logger.h"
 #include "src/master/common/loop_thread.h"
@@ -194,8 +195,10 @@ void ReplicationTrigger::Start() {
     RegisterReplicaMarkReleaseCallback();
     // 先刷新一次再进周期循环，避免启动后第一秒读路径看到的还是空快照。
     RefreshDrainingSnapshot();
-    snapshot_loop_ = LoopThread::CreateLoopThread(
-        [this]() { RefreshDrainingSnapshot(); }, kSnapshotLoopIntervalUs, "kvcm_replication_snapshot", false);
+    snapshot_loop_ = LoopThread::CreateLoopThread([this]() { RefreshDrainingSnapshot(); },
+                                                  kSnapshotLoopIntervalUs,
+                                                  distribution::kThreadNameReplicationSnapshot,
+                                                  false);
     worker_thread_ = std::thread([this]() { WorkerLoop(); });
     KVCM_LOG_INFO("ReplicationTrigger started: draining_storage_count=%zu max_concurrency=%d batch_size=%d",
                   GetSnapshot()->first_seen_ms.size(),

@@ -38,6 +38,7 @@ cc_library(
     deps = [
         "//src/master/config:nacos_config",
         "//src/master/common",
+        "//src/master/common:distribution_profile",
         "//src/master/common:env_util",
         "//src/master/manager:cache_garbage_collector",
         "//src/master/metrics:metrics_reporter_factory",
@@ -56,6 +57,7 @@ cc_library(
         ":server_config",
         ":worker_api",
         "//src/master/common:build_version",
+        "//src/master/common:distribution_profile",
         ":service_request_executor",
         ":grpc_wrapper",
         "//src/master/common",
@@ -102,6 +104,7 @@ cc_library(
         ":worker_api",
         "//src/master/common:build_version",
         "//src/master/common:crash_handler",
+        "//src/master/common:distribution_profile",
         "//src/master/common:logger",
     ],
 )

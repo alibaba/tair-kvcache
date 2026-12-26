@@ -16,11 +16,16 @@
 
 #include "src/master/common/build_version.h"
 #include "src/master/common/crash_handler.h"
+#include "src/master/common/distribution_profile_generated.h"
 #include "src/master/common/unittest.h"
 
 using namespace kv_cache_manager;
 
 namespace {
+
+std::string ExpectedCrashHeader() { return std::string(distribution::kProductName) + " CrashHandler"; }
+
+std::string ExpectedCrashBanner() { return "*** " + ExpectedCrashHeader() + " caught signal"; }
 
 // 把 child_pipe_write 重定向到 stderr，确保 handler 写 stderr 时被父进程收到
 void RedirectStderrTo(int fd) {
@@ -120,8 +125,8 @@ TEST_F(CrashHandlerTest, HandlesSigsegvWritesToStderr) {
         _exit(0);
     });
     EXPECT_TRUE(ChildAbnormal(r.wstatus)) << "child exited normally, wstatus=" << r.wstatus;
-    EXPECT_NE(std::string::npos, r.stderr_output.find("KVCM CrashHandler")) << "no header in stderr:\n"
-                                                                            << r.stderr_output;
+    EXPECT_NE(std::string::npos, r.stderr_output.find(ExpectedCrashHeader())) << "no header in stderr:\n"
+                                                                              << r.stderr_output;
     EXPECT_NE(std::string::npos, r.stderr_output.find("SIGSEGV")) << "no SIGSEGV in stderr:\n" << r.stderr_output;
     // backtrace_symbols_fd 输出形如 "./bin(func+0x..)[0x..]"，至少应包含 "0x"
     EXPECT_NE(std::string::npos, r.stderr_output.find("0x")) << "no stack frames in stderr:\n" << r.stderr_output;
@@ -153,7 +158,7 @@ TEST_F(CrashHandlerTest, WritesToCrashLogFile) {
     ASSERT_GT(st.st_size, 0) << "crash.log is empty";
     std::string content = SlurpFile(log_path);
     EXPECT_NE(std::string::npos, content.find("SIGSEGV")) << "log content:\n" << content;
-    EXPECT_NE(std::string::npos, content.find("KVCM CrashHandler")) << "log content:\n" << content;
+    EXPECT_NE(std::string::npos, content.find(ExpectedCrashHeader())) << "log content:\n" << content;
 }
 
 TEST_F(CrashHandlerTest, NormalSignalsUnaffected) {
@@ -167,7 +172,7 @@ TEST_F(CrashHandlerTest, NormalSignalsUnaffected) {
     ASSERT_TRUE(WIFSIGNALED(r.wstatus));
     EXPECT_EQ(SIGUSR1, WTERMSIG(r.wstatus));
     // CrashHandler 不应该被触发
-    EXPECT_EQ(std::string::npos, r.stderr_output.find("KVCM CrashHandler"))
+    EXPECT_EQ(std::string::npos, r.stderr_output.find(ExpectedCrashHeader()))
         << "stderr unexpectedly contains crash header:\n"
         << r.stderr_output;
 }
@@ -182,8 +187,8 @@ TEST_P(CrashSignalParamTest, HandlesSignal) {
         _exit(0);
     });
     EXPECT_TRUE(ChildAbnormal(r.wstatus)) << "sig=" << sig << " wstatus=" << r.wstatus;
-    EXPECT_NE(std::string::npos, r.stderr_output.find("KVCM CrashHandler")) << "sig=" << sig << " stderr:\n"
-                                                                            << r.stderr_output;
+    EXPECT_NE(std::string::npos, r.stderr_output.find(ExpectedCrashHeader())) << "sig=" << sig << " stderr:\n"
+                                                                              << r.stderr_output;
 }
 
 INSTANTIATE_TEST_SUITE_P(AllCrashSignals,
@@ -270,7 +275,7 @@ TEST_F(CrashHandlerTest, ConcurrentCrashesDoNotDeadlock) {
         _exit(0);
     });
     EXPECT_TRUE(ChildAbnormal(r.wstatus)) << "wstatus=" << r.wstatus;
-    EXPECT_NE(std::string::npos, r.stderr_output.find("KVCM CrashHandler")) << "stderr:\n" << r.stderr_output;
+    EXPECT_NE(std::string::npos, r.stderr_output.find(ExpectedCrashHeader())) << "stderr:\n" << r.stderr_output;
     EXPECT_NE(std::string::npos, r.stderr_output.find("End of stack trace"))
         << "stderr (truncated handler output may indicate deadlock):\n"
         << r.stderr_output;
@@ -338,7 +343,7 @@ TEST_F(CrashHandlerTest, DefaultInstallWritesToLogsDir) {
     ASSERT_GT(st.st_size, 0);
     std::string content = SlurpFile(expected_path);
     EXPECT_NE(std::string::npos, content.find("SIGSEGV"));
-    EXPECT_NE(std::string::npos, content.find("KVCM CrashHandler"));
+    EXPECT_NE(std::string::npos, content.find(ExpectedCrashHeader()));
 }
 
 TEST_F(CrashHandlerTest, CrashLogStructuredFields) {
@@ -353,7 +358,7 @@ TEST_F(CrashHandlerTest, CrashLogStructuredFields) {
     });
     EXPECT_TRUE(ChildAbnormal(r.wstatus));
     std::string content = SlurpFile(log_path);
-    EXPECT_NE(std::string::npos, content.find("*** KVCM CrashHandler caught signal"));
+    EXPECT_NE(std::string::npos, content.find(ExpectedCrashBanner()));
     EXPECT_NE(std::string::npos, content.find("SIGSEGV"));
     EXPECT_NE(std::string::npos, content.find("version:"));
     EXPECT_NE(std::string::npos, content.find("si_code:"));
@@ -679,7 +684,8 @@ TEST_F(CrashHandlerTest, AltStackOnWorkerEnablesCrashHandler) {
         _exit(0);
     });
     EXPECT_TRUE(ChildAbnormal(r.wstatus)) << "wstatus=" << r.wstatus;
-    EXPECT_NE(std::string::npos, r.stderr_output.find("KVCM CrashHandler")) << "handler did not run on worker thread:\n"
-                                                                            << r.stderr_output;
+    EXPECT_NE(std::string::npos, r.stderr_output.find(ExpectedCrashHeader()))
+        << "handler did not run on worker thread:\n"
+        << r.stderr_output;
     EXPECT_NE(std::string::npos, r.stderr_output.find("SIGSEGV")) << r.stderr_output;
 }

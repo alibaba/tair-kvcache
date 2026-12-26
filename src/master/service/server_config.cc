@@ -39,6 +39,21 @@ bool ParseBackoffMs(const std::string &value, uint32_t &out) {
     return value.find_first_not_of("0123456789") == std::string::npos && ParseUint32Setting(value, out) && out > 0;
 }
 
+std::string EscapeSingleLine(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (char ch : text) {
+        if (ch == '\n') {
+            out.append("\\n");
+        } else if (ch == '\r') {
+            out.append("\\r");
+        } else {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 uint32_t ServerConfig::ResolveServiceIoThreadNum(unsigned int hardware_threads) const {
@@ -115,46 +130,46 @@ DeleteLimits ServerConfig::GetDeleteLimits() const {
 
 // clang-format off
 std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSettingsMap = {
-    {"kvcm.registry_storage.uri",
+    {"registry_storage.uri",
      [](const std::string &value, ServerConfig *config) {
          config->registry_storage_uri_ = value;
          return true;
      }},
-    {"kvcm.coordination.uri",
+    {"coordination.uri",
      [](const std::string &value, ServerConfig *config) {
          config->coordination_uri_ = value;
          return true;
      }},
-    {"kvcm.distributed_lock.uri",
+    {"distributed_lock.uri",
      [](const std::string &value, ServerConfig *config) {
-         // Backward compatibility: only set if not already set by kvcm.coordination.uri
+         // Backward compatibility: only set if not already set by coordination.uri
          if (config->coordination_uri_.empty()) {
              config->coordination_uri_ = value;
          }
          return true;
      }},
-    {"kvcm.leader_elector.node_id",
+    {"leader_elector.node_id",
      [](const std::string &value, ServerConfig *config) {
          config->leader_elector_node_id_ = value;
          return true;
      }},
-    {"kvcm.leader_elector.lease_ms",
+    {"leader_elector.lease_ms",
      [](const std::string &value, ServerConfig *config) {
          size_t end = 0;
          config->leader_elector_lease_ms_ = std::stol(value, &end);
          return end == value.size();
      }},
-    {"kvcm.leader_elector.loop_interval_ms",
+    {"leader_elector.loop_interval_ms",
      [](const std::string &value, ServerConfig *config) {
          config->leader_elector_loop_interval_ms_ = std::stol(value);
          return true;
      }},
-    {"kvcm.service.io_thread_num",
+    {"service.io_thread_num",
      [](const std::string &value, ServerConfig *config) {
          config->service_io_thread_num_ = std::stoi(value);
          return true;
      }},
-    {"kvcm.service.grpc_max_threads",
+    {"service.grpc_max_threads",
      [](const std::string &value, ServerConfig *config) {
          std::size_t parsed_length = 0;
          const auto parsed = std::stoll(value, &parsed_length);
@@ -164,13 +179,13 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->service_grpc_max_threads_ = static_cast<int32_t>(parsed);
          return true;
      }},
-    {"kvcm.service.grpc_max_receive_message_bytes",
+    {"service.grpc_max_receive_message_bytes",
      [](const std::string &value, ServerConfig *config) {
          std::size_t parsed_length = 0;
          config->service_grpc_max_receive_message_bytes_ = std::stoi(value, &parsed_length);
          return parsed_length == value.size() && config->service_grpc_max_receive_message_bytes_ > 0;
      }},
-    {"kvcm.service.grpc_memory_quota_bytes",
+    {"service.grpc_memory_quota_bytes",
      [](const std::string &value, ServerConfig *config) {
          if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
              return false;
@@ -183,7 +198,7 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->service_grpc_memory_quota_bytes_ = parsed;
          return true;
      }},
-    {"kvcm.service.http_report_event_body_budget_bytes",
+    {"service.http_report_event_body_budget_bytes",
      [](const std::string &value, ServerConfig *config) {
          uint32_t bytes = 0;
          if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos ||
@@ -193,63 +208,63 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->http_report_event_body_budget_bytes_ = bytes;
          return true;
      }},
-    {"kvcm.service.grpc_cq_thread_num",
+    {"service.grpc_cq_thread_num",
      [](const std::string &value, ServerConfig *config) {
          return !value.empty() && value.front() != '-' &&
                 ParseUint32Setting(value, config->service_grpc_cq_thread_num_);
      }},
-    {"kvcm.service.worker_thread_num",
+    {"service.worker_thread_num",
      [](const std::string &value, ServerConfig *config) {
          return !value.empty() && value.front() != '-' &&
                 ParseUint32Setting(value, config->service_worker_thread_num_);
      }},
-    {"kvcm.service.worker_queue_capacity",
+    {"service.worker_queue_capacity",
      [](const std::string &value, ServerConfig *config) {
          return !value.empty() && value.front() != '-' &&
                 ParseUint32Setting(value, config->service_worker_queue_capacity_);
      }},
-    {"kvcm.service.worker_shutdown_mode",
+    {"service.worker_shutdown_mode",
      [](const std::string &value, ServerConfig *config) {
          config->service_worker_shutdown_mode_ = value;
          return value == "discard_pending" || value == "drain";
      }},
-    {"kvcm.service.rpc_port",
+    {"service.rpc_port",
      [](const std::string &value, ServerConfig *config) {
          config->service_rpc_port_ = std::stoi(value);
          return true;
      }},
-    {"kvcm.service.http_port",
+    {"service.http_port",
      [](const std::string &value, ServerConfig *config) {
          config->service_http_port_ = std::stoi(value);
          return true;
      }},
-    {"kvcm.service.admin_rpc_port",
+    {"service.admin_rpc_port",
      [](const std::string &value, ServerConfig *config) {
          config->service_admin_rpc_port_ = std::stoi(value);
          return true;
      }},
-    {"kvcm.service.admin_http_port",
+    {"service.admin_http_port",
      [](const std::string &value, ServerConfig *config) {
          config->service_admin_http_port_ = std::stoi(value);
          return true;
      }},
-    {"kvcm.kv_meta.enabled",
+    {"kv_meta.enabled",
      [](const std::string &value, ServerConfig *config) {
          config->kv_meta_enabled_ = value == "true";
          return value == "true" || value == "false";
      }},
-    {"kvcm.service.enable_debug_service",
+    {"service.enable_debug_service",
      [](const std::string &value, ServerConfig *config) {
          config->enable_debug_service_ = value == "true";
          return true;
      }},
-    {"kvcm.logger.log_level",
+    {"logger.log_level",
      [](const std::string &value, ServerConfig *config) {
          // 0: auto, 1: fatal, 2: error, 3: warn, 4: info, 5: debug
          config->log_level_ = std::stoi(value);
          return true;
      }},
-    {"kvcm.logger.access_log_payload_mode",
+    {"logger.access_log_payload_mode",
      [](const std::string &value, ServerConfig *config) {
          if (value != "metadata" && value != "full") {
              return false;
@@ -257,17 +272,17 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->include_access_log_payload_ = value == "full";
          return true;
      }},
-    {"kvcm.startup_config",
+    {"startup_config",
      [](const std::string &value, ServerConfig *config) {
          config->startup_config_ = value;
          return true;
      }},
-    {"kvcm.schedule_plan_executor_thread_count",
+    {"schedule_plan_executor_thread_count",
      [](const std::string &value, ServerConfig *config) {
          config->schedule_plan_executor_thread_count_ = std::stoi(value);
          return true;
      }},
-    {"kvcm.schedule_plan_migration_worker_budget",
+    {"schedule_plan_migration_worker_budget",
      [](const std::string &value, ServerConfig *config) {
          try {
              std::size_t parsed_length = 0;
@@ -281,19 +296,19 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
              return false;
          }
      }},
-    {"kvcm.meta_query.worker_count",
+    {"meta_query.worker_count",
      [](const std::string &value, ServerConfig *config) {
          return ParseUint32Setting(value, config->meta_query_worker_count_);
      }},
-    {"kvcm.meta_query.parallel_threshold",
+    {"meta_query.parallel_threshold",
      [](const std::string &value, ServerConfig *config) {
          return ParseUint32Setting(value, config->meta_query_parallel_threshold_);
      }},
-    {"kvcm.meta_query.chunk_size",
+    {"meta_query.chunk_size",
      [](const std::string &value, ServerConfig *config) {
          return ParseUint32Setting(value, config->meta_query_chunk_size_);
      }},
-    {"kvcm.write_location_manager.session_shard_count",
+    {"write_location_manager.session_shard_count",
      [](const std::string &value, ServerConfig *config) {
          uint32_t parsed = 0;
          if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos ||
@@ -303,7 +318,7 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->write_location_manager_session_shard_count_ = parsed;
          return true;
      }},
-    {"kvcm.write_location_manager.location_shard_count",
+    {"write_location_manager.location_shard_count",
      [](const std::string &value, ServerConfig *config) {
          uint32_t parsed = 0;
          if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos ||
@@ -313,59 +328,59 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->write_location_manager_location_shard_count_ = parsed;
          return true;
      }},
-    {"kvcm.delete_admission.reclaimer_requests", DeleteLimitSetting("reclaimer_requests")},
-    {"kvcm.delete_admission.reclaimer_locations", DeleteLimitSetting("reclaimer_locations")},
-    {"kvcm.delete_admission.reclaimer_bytes", DeleteLimitSetting("reclaimer_bytes")},
-    {"kvcm.delete_admission.gc_requests", DeleteLimitSetting("gc_requests")},
-    {"kvcm.delete_admission.gc_locations", DeleteLimitSetting("gc_locations")},
-    {"kvcm.delete_admission.gc_bytes", DeleteLimitSetting("gc_bytes")},
-    {"kvcm.delete_admission.trim_requests", DeleteLimitSetting("trim_requests")},
-    {"kvcm.delete_admission.trim_locations", DeleteLimitSetting("trim_locations")},
-    {"kvcm.delete_admission.trim_bytes", DeleteLimitSetting("trim_bytes")},
-    {"kvcm.cache_reclaimer.key_sampling_size_total",
+    {"delete_admission.reclaimer_requests", DeleteLimitSetting("reclaimer_requests")},
+    {"delete_admission.reclaimer_locations", DeleteLimitSetting("reclaimer_locations")},
+    {"delete_admission.reclaimer_bytes", DeleteLimitSetting("reclaimer_bytes")},
+    {"delete_admission.gc_requests", DeleteLimitSetting("gc_requests")},
+    {"delete_admission.gc_locations", DeleteLimitSetting("gc_locations")},
+    {"delete_admission.gc_bytes", DeleteLimitSetting("gc_bytes")},
+    {"delete_admission.trim_requests", DeleteLimitSetting("trim_requests")},
+    {"delete_admission.trim_locations", DeleteLimitSetting("trim_locations")},
+    {"delete_admission.trim_bytes", DeleteLimitSetting("trim_bytes")},
+    {"cache_reclaimer.key_sampling_size_total",
      [](const std::string &value, ServerConfig *config) {
          config->cache_reclaimer_key_sampling_size_total_ = std::stoull(value);
          return true;
      }},
-    {"kvcm.cache_reclaimer.key_sampling_size_per_task",
+    {"cache_reclaimer.key_sampling_size_per_task",
      [](const std::string &value, ServerConfig *config) {
          config->cache_reclaimer_key_sampling_size_per_task_ = std::stoull(value);
          return true;
      }},
-    {"kvcm.cache_reclaimer.del_batch_size",
+    {"cache_reclaimer.del_batch_size",
      [](const std::string &value, ServerConfig *config) {
          config->cache_reclaimer_del_batch_size_ = std::stoull(value);
          return true;
      }},
-    {"kvcm.cache_reclaimer.idle_interval_ms",
+    {"cache_reclaimer.idle_interval_ms",
      [](const std::string &value, ServerConfig *config) {
          config->cache_reclaimer_idle_interval_ms_ = std::stol(value);
          return true;
      }},
-    {"kvcm.cache_reclaimer.worker_size",
+    {"cache_reclaimer.worker_size",
      [](const std::string &value, ServerConfig *config) {
          config->cache_reclaimer_worker_size_ = std::stol(value);
          return true;
      }},
-    {"kvcm.cache_reclaimer.inflight_delete_timeout_ms",
+    {"cache_reclaimer.inflight_delete_timeout_ms",
      [](const std::string &value, ServerConfig *config) {
          config->cache_reclaimer_inflight_delete_timeout_ms_ = std::stoull(value);
          return true;
      }},
-    {"kvcm.cache_reclaimer.pending_location_limit_per_group_type",
+    {"cache_reclaimer.pending_location_limit_per_group_type",
      [](const std::string &value, ServerConfig *config) {
          config->cache_reclaimer_pending_location_limit_per_group_type_ = std::stoull(value);
          return true;
      }},
-    {"kvcm.cache_reclaimer.free_busy_initial_backoff_ms",
+    {"cache_reclaimer.free_busy_initial_backoff_ms",
      [](const std::string &value, ServerConfig *config) {
          return ParseBackoffMs(value, config->free_busy_initial_backoff_ms_);
      }},
-    {"kvcm.cache_reclaimer.free_busy_max_backoff_ms",
+    {"cache_reclaimer.free_busy_max_backoff_ms",
      [](const std::string &value, ServerConfig *config) {
          return ParseBackoffMs(value, config->free_busy_max_backoff_ms_);
      }},
-    {"kvcm.cache_reclaimer.free_busy_retry_memory_limit_bytes",
+    {"cache_reclaimer.free_busy_retry_memory_limit_bytes",
      [](const std::string &value, ServerConfig *config) {
          if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
              return false;
@@ -373,22 +388,22 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->free_busy_retry_memory_limit_bytes_ = std::stoull(value);
          return config->free_busy_retry_memory_limit_bytes_ > 0;
      }},
-    {"kvcm.cache_reclaimer.pending_bytes_limit_per_group_type",
+    {"cache_reclaimer.pending_bytes_limit_per_group_type",
      [](const std::string &value, ServerConfig *config) {
          config->cache_reclaimer_pending_bytes_limit_per_group_type_ = std::stoull(value);
          return true;
      }},
-    {"kvcm.cache_reclaimer.pending_delete_handler_limit",
+    {"cache_reclaimer.pending_delete_handler_limit",
      [](const std::string &value, ServerConfig *config) {
          config->cache_reclaimer_pending_delete_handler_limit_ = std::stoull(value);
          return true;
      }},
-    {"kvcm.cache_reclaimer.pending_bytes_limit",
+    {"cache_reclaimer.pending_bytes_limit",
      [](const std::string &value, ServerConfig *config) {
          config->cache_reclaimer_pending_bytes_limit_ = std::stoull(value);
          return true;
      }},
-    {"kvcm.cache_reclaimer.group_lru_min_sampling_ratio",
+    {"cache_reclaimer.group_lru_min_sampling_ratio",
      [](const std::string &value, ServerConfig *config) {
          if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
              return false;
@@ -396,7 +411,7 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->cache_reclaimer_group_lru_min_sampling_ratio_ = std::stoull(value);
          return config->cache_reclaimer_group_lru_min_sampling_ratio_ > 0;
      }},
-    {"kvcm.cache_reclaimer.group_lru_recover_sampling_ratio_pct",
+    {"cache_reclaimer.group_lru_recover_sampling_ratio_pct",
      [](const std::string &value, ServerConfig *config) {
          if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
              return false;
@@ -405,7 +420,7 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          return config->cache_reclaimer_group_lru_recover_sampling_ratio_pct_ == 0 ||
                 config->cache_reclaimer_group_lru_recover_sampling_ratio_pct_ >= 100;
      }},
-    {"kvcm.cache_reclaimer.recover_key_sampling_size_per_task",
+    {"cache_reclaimer.recover_key_sampling_size_per_task",
      [](const std::string &value, ServerConfig *config) {
          if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
              return false;
@@ -413,7 +428,7 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->cache_reclaimer_recover_key_sampling_size_per_task_ = std::stoull(value);
          return true;
      }},
-    {"kvcm.cache_reclaimer.group_lru_max_sampling_size",
+    {"cache_reclaimer.group_lru_max_sampling_size",
      [](const std::string &value, ServerConfig *config) {
          if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
              return false;
@@ -421,7 +436,7 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->cache_reclaimer_group_lru_max_sampling_size_ = std::stoull(value);
          return config->cache_reclaimer_group_lru_max_sampling_size_ > 0;
      }},
-    {"kvcm.cache_reclaimer.group_lru_max_delete_requests_per_round",
+    {"cache_reclaimer.group_lru_max_delete_requests_per_round",
      [](const std::string &value, ServerConfig *config) {
          if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
              return false;
@@ -429,118 +444,118 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->cache_reclaimer_group_lru_max_delete_requests_per_round_ = std::stoull(value);
          return config->cache_reclaimer_group_lru_max_delete_requests_per_round_ > 0;
      }},
-    {"kvcm.cache_gc.enabled",
+    {"cache_gc.enabled",
      [](const std::string &value, ServerConfig *config) {
          config->cache_gc_enabled_ = value == "true";
          return value == "true" || value == "false";
      }},
-    {"kvcm.cache_gc.scan_interval_ms",
+    {"cache_gc.scan_interval_ms",
      [](const std::string &value, ServerConfig *config) {
          config->cache_gc_scan_interval_ms_ = std::stoll(value);
          return true;
      }},
-    {"kvcm.cache_gc.round_pause_ms",
+    {"cache_gc.round_pause_ms",
      [](const std::string &value, ServerConfig *config) {
          config->cache_gc_round_pause_ms_ = std::stoll(value);
          return true;
      }},
-    {"kvcm.cache_gc.scan_batch_size",
+    {"cache_gc.scan_batch_size",
      [](const std::string &value, ServerConfig *config) {
          config->cache_gc_scan_batch_size_ = std::stoull(value);
          return true;
      }},
-    {"kvcm.cache_gc.orphan_writing_grace_period_ms",
+    {"cache_gc.orphan_writing_grace_period_ms",
      [](const std::string &value, ServerConfig *config) {
          config->cache_gc_orphan_writing_grace_period_ms_ = std::stoll(value);
          return true;
      }},
-    {"kvcm.cache_gc.max_inflight_delete_requests",
+    {"cache_gc.max_inflight_delete_requests",
      [](const std::string &value, ServerConfig *config) {
          config->cache_gc_max_inflight_delete_requests_ = std::stoull(value);
          return true;
      }},
-    {"kvcm.cache_gc.event_report_cleanup_enabled",
+    {"cache_gc.event_report_cleanup_enabled",
      [](const std::string &value, ServerConfig *config) {
          config->cache_gc_event_report_cleanup_enabled_ = value == "true";
          return value == "true" || value == "false";
      }},
-    {"kvcm.cache_gc.event_report_action_batch_size",
+    {"cache_gc.event_report_action_batch_size",
      [](const std::string &value, ServerConfig *config) {
          config->cache_gc_event_report_action_batch_size_ = std::stoull(value);
          return true;
      }},
-    {"kvcm.cache_gc.event_report_cleanup_during_recover_enabled",
+    {"cache_gc.event_report_cleanup_during_recover_enabled",
      [](const std::string &value, ServerConfig *config) {
          config->cache_gc_event_report_cleanup_during_recover_enabled_ = value == "true";
          return value == "true" || value == "false";
      }},
-    {"kvcm.metrics.reporter_type",
+    {"metrics.reporter_type",
      [](const std::string &value, ServerConfig *config) {
          config->metrics_reporter_type_ = value;
          return true;
      }},
-    {"kvcm.metrics.reporter_config",
+    {"metrics.reporter_config",
      [](const std::string &value, ServerConfig *config) {
          config->metrics_reporter_config_ = value;
          return true;
      }},
-    {"kvcm.metrics.prefix",
+    {"metrics.prefix",
      [](const std::string &value, ServerConfig *config) {
          config->metrics_prefix_ = value;
          return true;
      }},
-    {"kvcm.metrics.env_tag_mappings",
+    {"metrics.env_tag_mappings",
      [](const std::string &value, ServerConfig *config) {
          config->metrics_env_tag_mappings_ = value;
          return true;
      }},
-    {"kvcm.metrics.redis_health_probe_enabled",
+    {"metrics.redis_health_probe_enabled",
      [](const std::string &value, ServerConfig *config) {
          config->redis_health_probe_enabled_ = value == "true";
          return value == "true" || value == "false";
      }},
-    {"kvcm.metrics.report_interval_ms",
+    {"metrics.report_interval_ms",
      [](const std::string &value, ServerConfig *config) {
          config->metrics_report_interval_ms_ = std::stol(value);
          return true;
      }},
-    {"kvcm.event.event_publishers_configs", [](const std::string &value, ServerConfig *config) {
+    {"event.event_publishers_configs", [](const std::string &value, ServerConfig *config) {
          config->event_publishers_configs_ = value;
          return true;
      }},
-    {"kvcm.service.advertised_host",
+    {"service.advertised_host",
      [](const std::string &value, ServerConfig *config) {
          config->advertised_host_ = value;
          return true;
      }},
-    {"kvcm.service.custom_info",
+    {"service.custom_info",
      [](const std::string &value, ServerConfig *config) {
          config->custom_info_ = value;
          return true;
      }},
-    {"kvcm.metrics.enable_prometheus",
+    {"metrics.enable_prometheus",
      [](const std::string &value, ServerConfig *config) {
          config->enable_prometheus_ = value == "true";
          return true;
      }},
-    {"kvcm.metrics.prometheus_prefix",
+    {"metrics.prometheus_prefix",
      [](const std::string &value, ServerConfig *config) {
          config->prometheus_prefix_override_ = value;
          return true;
      }},
-    {"kvcm.metrics.revisit_interval_buckets",
+    {"metrics.revisit_interval_buckets",
      [](const std::string &value, ServerConfig *config) {
          config->revisit_interval_buckets_ = value;
          return true;
      }}};
 // clang-format on
 
-bool ServerConfig::Parse(const std::string &config_file, const EnvironMap &environ) {
+bool ServerConfig::Parse(const std::string &config_file, const EnvironMap &environ, bool quiet_empty_file) {
     // 1. 默认配置
     // 2. 以文件的配置作为基础配置
     // 3. 使用环境变量覆盖基础配置
     UpdateDefaultConfig();
-    if (!ParseFromFile(config_file)) {
+    if (!ParseFromFile(config_file, quiet_empty_file)) {
         fprintf(stderr, "Parse config file [%s] failed\n", config_file.c_str());
         return false;
     }
@@ -562,7 +577,7 @@ void ServerConfig::ResolveMetricsPrefix() {
     } else if (!metrics_prefix_.empty()) {
         prometheus_prefix_ = metrics_prefix_;
     } else {
-        prometheus_prefix_ = "kvcm";
+        prometheus_prefix_ = std::string(distribution_profile_->default_metrics_prefix);
     }
 }
 
@@ -580,7 +595,9 @@ bool ServerConfig::ResolveMetricsEnvTags() {
         const auto entry = metrics_env_tag_mappings_.substr(start, end - start);
         const auto equal = entry.find('=');
         if (equal == std::string::npos || entry.find('=', equal + 1) != std::string::npos) {
-            fprintf(stderr, "Invalid kvcm.metrics.env_tag_mappings entry [%s]: expected tag=ENV_NAME\n", entry.c_str());
+            const auto key_name =
+                distribution::FormatDisplayConfigKey("metrics.env_tag_mappings", *distribution_profile_);
+            fprintf(stderr, "Invalid %s entry [%s]: expected tag=ENV_NAME\n", key_name.c_str(), entry.c_str());
             return false;
         }
         auto tag = entry.substr(0, equal);
@@ -588,9 +605,9 @@ bool ServerConfig::ResolveMetricsEnvTags() {
         StringUtil::Trim(tag);
         StringUtil::Trim(env_name);
         if (tag.empty() || env_name.empty() || !mappings.emplace(tag, env_name).second) {
-            fprintf(stderr,
-                    "Invalid kvcm.metrics.env_tag_mappings entry [%s]: empty name or duplicate tag\n",
-                    entry.c_str());
+            const auto key_name =
+                distribution::FormatDisplayConfigKey("metrics.env_tag_mappings", *distribution_profile_);
+            fprintf(stderr, "Invalid %s entry [%s]: empty name or duplicate tag\n", key_name.c_str(), entry.c_str());
             return false;
         }
         if (end == std::string::npos) {
@@ -615,6 +632,7 @@ bool ServerConfig::ResolveMetricsEnvTags() {
 }
 
 void ServerConfig::UpdateDefaultConfig() {
+    effective_settings_.clear();
     service_rpc_port_ = default_service_ports_.first;
     service_http_port_ = default_service_ports_.second;
     for (auto &entry : worker_settings_)
@@ -640,7 +658,7 @@ void ServerConfig::UpdateDefaultConfig() {
     prometheus_common_tags_.clear();
     enable_prometheus_ = true;
     prometheus_prefix_override_.clear();
-    prometheus_prefix_ = "kvcm";
+    prometheus_prefix_ = std::string(distribution_profile_->default_metrics_prefix);
     metrics_report_interval_ms_ = 20000;
     redis_health_probe_enabled_ = true;
     coordination_uri_.clear();
@@ -689,37 +707,51 @@ void ServerConfig::UpdateDefaultConfig() {
     cache_gc_event_report_action_batch_size_ = 256;
 }
 
-bool ServerConfig::ApplySetting(const std::string &key, const std::string &value, int line) {
-    auto setting = kSettingsMap.find(key);
-    if (setting != kSettingsMap.end()) {
-        try {
-            if (setting->second(value, this))
-                return true;
-        } catch (const std::exception &) {}
-    } else {
-        auto extra = worker_settings_.find(key);
-        if (extra == worker_settings_.end()) {
+bool ServerConfig::ApplySetting(
+    const std::string &key, const std::string &value, bool is_prefixed_key, int line, const std::string &display_key) {
+    const std::string &reported_key = display_key.empty() ? key : display_key;
+    if (is_prefixed_key) {
+        auto setting = kSettingsMap.find(key);
+        if (setting != kSettingsMap.end()) {
+            try {
+                if (setting->second(value, this)) {
+                    effective_settings_[key] = value;
+                    return true;
+                }
+            } catch (const std::exception &) {}
             if (line)
-                fprintf(stderr, "Unknown config key at line %d: %s\n", line, key.c_str());
+                fprintf(stderr, "Parse value failed at line %d: %s = %s\n", line, reported_key.c_str(), value.c_str());
             else
-                fprintf(stderr, "Unknown config key %s\n", key.c_str());
-            return true;
-        }
-        if (!value.empty()) {
-            extra->second = value;
-            return true;
+                fprintf(stderr, "Invalid value for config: %s = %s\n", reported_key.c_str(), value.c_str());
+            return false;
         }
     }
+
+    auto extra = worker_settings_.find(reported_key);
+    if (extra == worker_settings_.end()) {
+        if (line)
+            fprintf(stderr, "Unknown config key at line %d: %s\n", line, reported_key.c_str());
+        else
+            fprintf(stderr, "Unknown config key %s\n", reported_key.c_str());
+        return true;
+    }
+    if (!value.empty()) {
+        extra->second = value;
+        effective_settings_[reported_key] = value;
+        return true;
+    }
     if (line)
-        fprintf(stderr, "Parse value failed at line %d: %s = %s\n", line, key.c_str(), value.c_str());
+        fprintf(stderr, "Parse value failed at line %d: %s = %s\n", line, reported_key.c_str(), value.c_str());
     else
-        fprintf(stderr, "Invalid value for config: %s = %s\n", key.c_str(), value.c_str());
+        fprintf(stderr, "Invalid value for config: %s = %s\n", reported_key.c_str(), value.c_str());
     return false;
 }
 
-bool ServerConfig::ParseFromFile(const std::string &config_file) {
+bool ServerConfig::ParseFromFile(const std::string &config_file, bool quiet_empty_file) {
     if (config_file.empty()) {
-        fprintf(stdout, "Config file is empty, ignored.\n");
+        if (!quiet_empty_file) {
+            fprintf(stdout, "Config file is empty, ignored.\n");
+        }
         return true;
     }
     std::ifstream in(config_file);
@@ -727,6 +759,17 @@ bool ServerConfig::ParseFromFile(const std::string &config_file) {
         fprintf(stderr, "Open config file %s failed.\n", config_file.c_str());
         return false;
     }
+    struct FileEntry {
+        std::string key;
+        std::string raw_key;
+        std::string value;
+        int32_t line_no = 0;
+        std::size_t precedence = 0;
+        bool matched_prefix = false;
+        bool active = true;
+    };
+    std::vector<FileEntry> entries;
+    std::unordered_map<std::string, std::size_t> best_entry_index;
     bool success = true;
     std::string line;
     int32_t line_no = 0;
@@ -747,67 +790,229 @@ bool ServerConfig::ParseFromFile(const std::string &config_file) {
             success = false;
             continue;
         }
-        std::string key = line.substr(0, eq_pos);
+        std::string raw_key = line.substr(0, eq_pos);
         std::string val = line.substr(eq_pos + 1);
-        StringUtil::Trim(key);
+        StringUtil::Trim(raw_key);
         StringUtil::Trim(val);
-        if (!ApplySetting(key, val, line_no))
+
+        const auto stripped = distribution::StripConfigPrefix(raw_key, *distribution_profile_);
+        if (!stripped.matched) {
+            std::string unmatched_key = raw_key;
+            entries.push_back({std::move(unmatched_key),
+                               std::move(raw_key),
+                               std::move(val),
+                               line_no,
+                               stripped.precedence,
+                               false,
+                               true});
+            continue;
+        }
+
+        std::string rel_key(stripped.key);
+        auto it = best_entry_index.find(rel_key);
+        if (it == best_entry_index.end()) {
+            best_entry_index[rel_key] = entries.size();
+            entries.push_back({std::move(rel_key),
+                               std::move(raw_key),
+                               std::move(val),
+                               line_no,
+                               stripped.precedence,
+                               true,
+                               true});
+        } else {
+            const FileEntry &best = entries[it->second];
+            if (stripped.precedence < best.precedence) {
+                if (val != best.value) {
+                    fprintf(stderr,
+                            "Config key conflict in %s: %s (line %d) overrides %s (line %d)\n",
+                            config_file.c_str(),
+                            raw_key.c_str(),
+                            line_no,
+                            best.raw_key.c_str(),
+                            best.line_no);
+                }
+                for (auto &entry : entries) {
+                    if (entry.active && entry.matched_prefix && entry.key == rel_key &&
+                        entry.precedence > stripped.precedence) {
+                        entry.active = false;
+                    }
+                }
+                it->second = entries.size();
+                entries.push_back({std::move(rel_key),
+                                   std::move(raw_key),
+                                   std::move(val),
+                                   line_no,
+                                   stripped.precedence,
+                                   true,
+                                   true});
+            } else if (stripped.precedence > best.precedence) {
+                if (val != best.value) {
+                    fprintf(stderr,
+                            "Config key conflict in %s: %s (line %d) overrides %s (line %d)\n",
+                            config_file.c_str(),
+                            best.raw_key.c_str(),
+                            best.line_no,
+                            raw_key.c_str(),
+                            line_no);
+                }
+            } else {
+                it->second = entries.size();
+                entries.push_back({std::move(rel_key),
+                                   std::move(raw_key),
+                                   std::move(val),
+                                   line_no,
+                                   stripped.precedence,
+                                   true,
+                                   true});
+            }
+        }
+    }
+    for (const auto &entry : entries) {
+        if (!entry.active) {
+            continue;
+        }
+        if (!ApplySetting(entry.key, entry.value, entry.matched_prefix, entry.line_no, entry.raw_key)) {
             success = false;
+        }
     }
     return success;
 }
 
 bool ServerConfig::ParseFromEnviron(const EnvironMap &environ) {
-    EnvironMap copy_environ = environ;
-    UpdateEnviron(copy_environ);
+    EnvironMap prefixed_environ;
+    EnvironMap unprefixed_environ;
+    EnvironMap display_keys;
+    std::unordered_map<std::string, std::size_t> key_precedence;
+
+    // Sort incoming keys so conflict precedence and diagnostics are deterministic.
+    std::vector<std::pair<std::string, std::string>> sorted_environ(environ.begin(), environ.end());
+    std::sort(sorted_environ.begin(), sorted_environ.end());
+    for (const auto &[k, v] : sorted_environ) {
+        std::string raw_key = k;
+        std::string val = v;
+        StringUtil::Trim(raw_key);
+        StringUtil::Trim(val);
+        const auto stripped = distribution::StripConfigPrefix(raw_key, *distribution_profile_);
+        if (!stripped.matched) {
+            unprefixed_environ[raw_key] = std::move(val);
+            continue;
+        }
+
+        std::string rel_key(stripped.key);
+        auto it = key_precedence.find(rel_key);
+        if (it == key_precedence.end()) {
+            key_precedence[rel_key] = stripped.precedence;
+            display_keys[rel_key] = raw_key;
+            prefixed_environ[std::move(rel_key)] = std::move(val);
+        } else if (stripped.precedence < it->second) {
+            if (val != prefixed_environ[rel_key]) {
+                fprintf(stderr,
+                        "Config key conflict: %s overrides %s\n",
+                        raw_key.c_str(),
+                        display_keys[rel_key].c_str());
+            }
+            it->second = stripped.precedence;
+            display_keys[rel_key] = raw_key;
+            prefixed_environ[rel_key] = std::move(val);
+        } else if (stripped.precedence > it->second) {
+            if (val != prefixed_environ[rel_key]) {
+                fprintf(stderr,
+                        "Config key conflict: %s overrides %s\n",
+                        display_keys[rel_key].c_str(),
+                        raw_key.c_str());
+            }
+        } else {
+            display_keys[rel_key] = raw_key;
+            prefixed_environ[rel_key] = std::move(val);
+        }
+    }
+
+    UpdateEnviron(prefixed_environ, unprefixed_environ, &display_keys);
     report_event_full_access_log_ = EnvUtil::GetEnv("KVCM_REPORT_EVENT_FULL_ACCESS_LOG", false);
     get_host_cache_state_full_access_log_ = EnvUtil::GetEnv("KVCM_GET_HOST_CACHE_STATE_FULL_ACCESS_LOG", false);
 
     bool success = true;
-    for (const auto &[k, v] : copy_environ) {
-        std::string key = k, val = v;
-        StringUtil::Trim(key);
+    for (const auto &[key, raw_val] : prefixed_environ) {
+        std::string val = raw_val;
         StringUtil::Trim(val);
-        if (!ApplySetting(key, val))
+        const auto display_it = display_keys.find(key);
+        const std::string &display_key = display_it != display_keys.end() ? display_it->second : key;
+        if (!ApplySetting(key, val, true, 0, display_key))
+            success = false;
+    }
+    for (const auto &[key, raw_val] : unprefixed_environ) {
+        std::string val = raw_val;
+        StringUtil::Trim(val);
+        if (!ApplySetting(key, val, false, 0, key))
             success = false;
     }
     return success;
 }
 
-void ServerConfig::UpdateEnviron(EnvironMap &environ) {
-    // TODO 环境变量和原始ENV的覆盖关系
-    // 系统环境变量具有最高优先级，覆盖了传入的environ中的同名配置项
-    // 优先查带 `.` 的 key（如 kvcm.registry_storage.uri），查不到再尝试将 `.`
-    // 替换为 `_` 后查（如 kvcm_registry_storage_uri），兼容 bash 等不支持
-    // 变量名包含 `.` 的场景。
-    auto collect = [&](const std::string &key, bool keep_empty) {
-        const char *value = EnvUtil::GetEnvRaw(key.c_str());
-        if (!value || (!*value && !keep_empty)) {
+void ServerConfig::UpdateEnviron(EnvironMap &prefixed_environ,
+                                 EnvironMap &unprefixed_environ,
+                                 EnvironMap *display_keys) {
+    // 系统环境变量具有最高优先级，覆盖传入的 environ 中的同名配置项。
+    for (const auto &entry : kSettingsMap) {
+        const auto candidates = distribution::BuildConfigEnvCandidates(entry.first, *distribution_profile_);
+        for (const auto &candidate : candidates) {
+            const auto lookup = EnvUtil::LookupRawWithSource(candidate.c_str());
+            if (lookup.value != nullptr) {
+                if (*lookup.value != '\0') {
+                    prefixed_environ[entry.first] = lookup.value;
+                    if (display_keys != nullptr) {
+                        (*display_keys)[entry.first] =
+                            distribution::FormatDisplayConfigKey(entry.first, *distribution_profile_);
+                    }
+                    break;
+                }
+                if (lookup.from_hook) {
+                    // Explicit empty hook overrides suppress lower-priority environment aliases.
+                    break;
+                }
+            }
+        }
+    }
+    for (const auto &entry : worker_settings_) {
+        const std::string &key = entry.first;
+        const char *value = EnvUtil::GetEnvRawWithProfile(key.c_str(), *distribution_profile_);
+        if (!value) {
             std::string underscore_key = key;
             std::replace(underscore_key.begin(), underscore_key.end(), '.', '_');
             if (underscore_key != key) {
-                value = EnvUtil::GetEnvRaw(underscore_key.c_str());
+                value = EnvUtil::GetEnvRawWithProfile(underscore_key.c_str(), *distribution_profile_);
             }
         }
-        if (value && (*value || keep_empty)) {
-            environ[key] = value;
+        if (value) {
+            unprefixed_environ[key] = value;
         }
-    };
-    for (const auto &entry : kSettingsMap)
-        collect(entry.first, false);
-    for (const auto &entry : worker_settings_)
-        collect(entry.first, true);
+    }
+}
+
+std::string ServerConfig::DumpEffectiveConfig() const {
+    std::string out;
+    for (const auto &[key, raw_value] : effective_settings_) {
+        out.append(key);
+        out.push_back('=');
+        out.append(EscapeSingleLine(raw_value));
+        out.push_back('\n');
+    }
+    return out;
 }
 
 bool ServerConfig::Check() {
     const bool nacos = coordination_uri_.rfind("nacos://", 0) == 0;
     if (nacos != (registry_storage_uri_.rfind("nacos://", 0) == 0)) {
-        fprintf(stderr, "Nacos requires both kvcm.coordination.uri and kvcm.registry_storage.uri to use nacos://\n");
+        const auto coord_key = distribution::FormatDisplayConfigKey("coordination.uri", *distribution_profile_);
+        const auto reg_key = distribution::FormatDisplayConfigKey("registry_storage.uri", *distribution_profile_);
+        fprintf(stderr, "Nacos requires both %s and %s to use nacos://\n", coord_key.c_str(), reg_key.c_str());
         return false;
     }
-    if (nacos &&
-        !CheckMasterNacosConfig(
-            coordination_uri_, registry_storage_uri_, GetLeaderElectorLeaseMs(), leader_elector_loop_interval_ms_)) {
+    if (nacos && !CheckMasterNacosConfig(coordination_uri_,
+                                         registry_storage_uri_,
+                                         GetLeaderElectorLeaseMs(),
+                                         leader_elector_loop_interval_ms_,
+                                         distribution_profile_->display_config_prefix)) {
         return false;
     }
     // registry_storage_uri is optional: when empty, RegistryStorageBackendFactory
@@ -816,13 +1021,16 @@ bool ServerConfig::Check() {
     // A synchronous server needs a polling thread in addition to a handler.
     // Zero derives the quota from hardware concurrency; -1 keeps the framework default.
     if (service_grpc_max_threads_ < -1 || service_grpc_max_threads_ == 1) {
-        fprintf(stderr, "kvcm.service.grpc_max_threads must be -1 (framework default), 0 (auto), or at least 2\n");
+        const auto grpc_key = distribution::FormatDisplayConfigKey("service.grpc_max_threads", *distribution_profile_);
+        fprintf(stderr, "%s must be -1 (framework default), 0 (auto), or at least 2\n", grpc_key.c_str());
         return false;
     }
 
     if (!MetricsReporterFactory::IsSupportedType(metrics_reporter_type_)) {
+        const auto reporter_key = distribution::FormatDisplayConfigKey("metrics.reporter_type", *distribution_profile_);
         fprintf(stderr,
-                "Unsupported kvcm.metrics.reporter_type [%s], supported types: %s\n",
+                "Unsupported %s [%s], supported types: %s\n",
+                reporter_key.c_str(),
                 metrics_reporter_type_.c_str(),
                 MetricsReporterFactory::SupportedTypes());
         return false;

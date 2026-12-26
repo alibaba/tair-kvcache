@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/master/common/distribution_profile_generated.h"
 #include "src/master/common/error_code.h"
 
 namespace kv_cache_manager {
@@ -79,7 +80,7 @@ template <typename Function>
 ErrorCode RunBoundedParallel(size_t count, size_t concurrency, Function &&function) noexcept {
     return detail::RunBoundedParallelWithFactory(
         count, concurrency, std::forward<Function>(function), [](const auto &work) {
-            return autil::Thread::createThread(work, "kvcm_parallel");
+            return autil::Thread::createThread(work, distribution::kThreadNameParallel);
         });
 }
 

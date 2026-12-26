@@ -240,6 +240,7 @@ cc_library(
         ":migration_manager",
         ":replication_audit",
         "//src/master/common",
+        "//src/master/common:distribution_profile",
         "//src/master/common:env_util",
         "//src/master/common:loop_thread",
         "//src/master/common:standard_uri",

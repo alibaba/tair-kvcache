@@ -2,6 +2,8 @@
 
 #include "src/master/common/unittest.h"
 #include "src/master/service/command_line.h"
+#include "src/master/service/server_config.h"
+#include "src/master/service/worker.h"
 
 using namespace kv_cache_manager;
 
@@ -53,6 +55,35 @@ TEST_F(CommandLineTest, TestParseCmdLine) {
     ASSERT_EQ("value2", environ["key_b"]);
     ASSERT_EQ("6381", environ["kvcm.service.rpc_port"]);
     ASSERT_EQ("6382", environ["kvcm.service.http_port"]);
+    ASSERT_FALSE(command_args.ShouldDumpConfig());
+}
+
+TEST_F(CommandLineTest, DumpConfigExitsWithoutCreatingWorker) {
+    ServerConfig config;
+    std::vector<std::string> arg_vec = {
+        "kv_cache_manager",
+        "--dump-config",
+        "-e",
+        "kvcm.service.admin_http_port=7492",
+        "-e",
+        "kvcm.service.rpc_port=7381",
+    };
+    auto argv = BuildArgv(arg_vec);
+    bool worker_created = false;
+    testing::internal::CaptureStdout();
+    const int rc = CommandLine::RunWorker(static_cast<int>(argv.size()),
+                                          const_cast<const char **>(argv.data()),
+                                          config,
+                                          [&](const CommandArgs &) -> std::unique_ptr<Worker> {
+                                              worker_created = true;
+                                              return nullptr;
+                                          });
+    const std::string output = testing::internal::GetCapturedStdout();
+    FreeArgv(argv);
+
+    EXPECT_EQ(0, rc);
+    EXPECT_FALSE(worker_created);
+    EXPECT_EQ("service.admin_http_port=7492\nservice.rpc_port=7381\n", output);
 }
 
 TEST_F(CommandLineTest, TerminationSignalOnWorkerOnlyNotifiesMainThread) {

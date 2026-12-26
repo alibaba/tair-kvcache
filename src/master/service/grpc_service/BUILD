@@ -29,6 +29,7 @@ cc_library(
         "meta_service_grpc.h",
     ],
     deps = [
+        "//src/master/common:distribution_profile",
         "//src/master/common:request_context",
         "//src/master/config",
         "//src/master/manager:cache_manager",

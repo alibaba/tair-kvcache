@@ -205,7 +205,9 @@ int main(int argc, char **argv) {
     kv_cache_manager::ScopedEnv env_log_to_console("KVCM_LOG_TO_CONSOLE", "1");
 #endif
     kv_cache_manager::LoggerBroker::InitLogger("");
-    if (kv_cache_manager::EnvUtil::GetEnv("KVCM_LOG_LEVEL", "").empty()) {
+    if (kv_cache_manager::EnvUtil::GetEnvWithProfile(
+            "KVCM_LOG_LEVEL", std::string(""), kv_cache_manager::distribution::CommonProfile())
+            .empty()) {
         kv_cache_manager::LoggerBroker::SetLogLevel(kv_cache_manager::Logger::LEVEL_DEBUG);
     };
 

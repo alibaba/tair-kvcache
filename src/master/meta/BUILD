@@ -293,6 +293,7 @@ cc_library(
         "//src/master/common",
         "//src/master/common:bounded_parallel",
         "//src/master/common:client_pool",
+        "//src/master/common:distribution_profile",
         "//src/master/common:env_util",
         "//src/master/common:redis_client",
         "//src/master/common:standard_uri",

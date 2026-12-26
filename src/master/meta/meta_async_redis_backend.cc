@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "src/master/common/bounded_parallel.h"
+#include "src/master/common/distribution_profile_generated.h"
 #include "src/master/common/env_util.h"
 #include "src/master/common/logger.h"
 #include "src/master/common/request_context.h"
@@ -44,7 +45,7 @@ std::shared_ptr<RedisClient> MetaAsyncRedisBackend::CreateRedisClient() const {
 }
 
 autil::ThreadPtr MetaAsyncRedisBackend::CreateConsumerThread(int queue_id) {
-    return autil::Thread::createThread([this, queue_id] { ConsumerLoop(queue_id); }, "kvcm_consumer");
+    return autil::Thread::createThread([this, queue_id] { ConsumerLoop(queue_id); }, distribution::kThreadNameConsumer);
 }
 
 ErrorCode MetaAsyncRedisBackend::Init(const std::string &instance_id,
