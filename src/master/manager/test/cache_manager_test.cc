@@ -1748,6 +1748,30 @@ TEST_F(CacheManagerTest, TestRemoveInstanceIndexerDrainWaitExceedsDefaultTimeout
     EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("test_instance"));
 }
 
+TEST_F(CacheManagerTest, RemoveInstanceDrainsDeleteLeaseAfterIndexerDetach) {
+    AddDummyLocationsForTrim(1, "hot_01");
+    auto &executor = *cache_manager_->schedule_plan_executor_;
+    auto pending =
+        executor.PrepareDeleteTask(CacheMetaDelRequest{"test_instance", {0}}, executor.Deletes().Generation());
+    ASSERT_TRUE(pending.needs_physical_delete);
+    // FreeBusy holds the lease but only a weak indexer while waiting to retry.
+    pending.indexer.reset();
+    auto remove = std::async(std::launch::async, [this] {
+        RequestContext context("remove_during_delete_backoff");
+        return cache_manager_->RemoveInstance(&context, "default", "test_instance");
+    });
+    auto &manager = *cache_manager_->meta_indexer_manager_;
+    for (int i = 0; i < 3000 && manager.GetMetaIndexer("test_instance"); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(nullptr, manager.GetMetaIndexer("test_instance"));
+    EXPECT_EQ(std::future_status::timeout, remove.wait_for(std::chrono::milliseconds(50)));
+    pending.lease.reset();
+    EXPECT_EQ(EC_OK, remove.get());
+    EXPECT_FALSE(executor.HasActiveDeletes("test_instance"));
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("test_instance"));
+}
+
 TEST_F(CacheManagerTest, TestRemoveInstanceAllowsRegistrationDuringTrimButRejectsDuplicateRemoval) {
     AddDummyLocationsForTrim(1, "hot_01");
     auto data_storage_manager = registry_manager_->data_storage_manager();

@@ -1156,10 +1156,22 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
         ec = EC_TIMEOUT;
         failure_reason = "indexer drain timeout";
     }
+    if (!is_kv_meta) {
+        // A FreeBusy retry can still hold a delete lease after dropping its strong indexer reference.
+        const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (meta_indexer.use_count() > 1 || schedule_plan_executor_->HasActiveDeletes(instance_id)) {
+            if (std::chrono::steady_clock::now() >= drain_deadline) {
+                ec = EC_TIMEOUT;
+                failure_reason = "indexer or active delete drain timeout";
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
     // This exceptional KVMeta removal retires metadata only. Fixed-block trim
     // cannot establish that an object's DMA stopped, so never free its remote
     // allocations here (including SERVING objects still held by readers).
-    for (size_t trim_round = 1; !is_kv_meta && trim_round <= kMaxTrimRounds; ++trim_round) {
+    for (size_t trim_round = 1; ec == EC_OK && !is_kv_meta && trim_round <= kMaxTrimRounds; ++trim_round) {
         ec = TrimCacheWithIndexer(request_context, instance_id, meta_indexer, true);
         if (ec != EC_OK) {
             failure_reason = "trim cache";

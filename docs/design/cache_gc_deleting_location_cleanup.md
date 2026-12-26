@@ -1,0 +1,281 @@
+# 后台扫描 GC 清理残留 `CLS_DELETING` Location 设计
+
+关联：[后台扫描 GC](cache_garbage_collector.md)、[自适应回收与反压退避设计](free_busy_backpressure.md)、[Meta 内存主存储与 Redis 异步备份](meta_memory_primary_async_backup.md)、[性能指南](../develop/performance_guidelines.md)。
+
+## 1. 背景与目标
+
+### 1.1 问题背景
+
+KVCM 中普通缓存副本（`CacheLocation`）的删除分两阶段完成：
+
+1. **准入标记**：在 `SchedulePlanExecutor` 中读取元数据，将目标状态 CAS 更新为 `CLS_DELETING` 并在分片锁外执行 `MetaIndexer::Sync(keys)`；
+2. **延迟释放与收尾**：等待 `delay_before_delete_ms` 读者宽限期结束后，调用存储后端释放物理空间，最终执行条件删除（`CAD`）移除元数据并扣减逻辑配额。
+
+当进程在 `CAS(→ CLS_DELETING)` 提交之后、最终 `CAD` 完成之前遭遇中断（例如 `Sync()` 超时失败、延迟任务投递失败、主备切换降级取消、进程重启，或退避重试期间主存储连续读失败），元数据中会留下无活跃任务持有的残留 `CLS_DELETING` Location。由于 `CLS_DELETING` 在最终 `CAD` 前仍占用 `MetaIndexer` 的逻辑容量与 key 计数，且可能持有底层存储分配的空间，若长期不清理会造成逻辑配额与物理空间泄漏。
+
+在早期后台 GC（[cache_garbage_collector.md](cache_garbage_collector.md#12-当前已知的异常状态)）中，`CLS_DELETING` 被显式排除在自动恢复范围之外：当底层存储 URI 不携带分配版本身份时，无法区分“物理空间尚未释放”与“物理空间已释放甚至已被新对象重用”，盲目重发物理 `Delete()` 存在误删重分配地址（UAF）的风险。
+
+允许重放的后端必须能识别原始分配，例如用 `node_id` 和 `alloc_generation` 区分相同地址上的不同分配。只要存在历史元数据，分配身份就必须保持唯一，条件删除在进程重启、节点退役和地址复用后也必须保持幂等。无法满足这两个前提的后端应关闭重放。
+
+### 1.2 设计目标与边界
+
+本设计在保持最小变更、保持正常读写成功路径和水位驱逐策略不变的前提下，支持后台 GC 安全回收已存在的残留 `CLS_DELETING` Location：
+
+1. **单入口由后台 GC 统一发起**：
+   - 每批扫描读取 `InstanceGroup.gc_deleting_cleanup_enabled`（默认 `true`）。通过 `UpdateInstanceGroup` 关闭后，从下一批起跳过该组残留的 `CLS_DELETING`，不影响在途删除、其他 GC 任务和水位驱逐。
+   - `CacheGarbageCollector` 在 Leader 上常驻按游标全量巡检，不受水位阈值限制，高低水位均能主动收敛残留 `CLS_DELETING`；同时单向游标推进 + 轮间休眠（`round_pause_ms`）天然不存在针对同一冷 key 的紧循环重试问题。
+   - **不修改 `CacheReclaimer`**：水位驱逐的采样、Group LRU、水位 credit、分层保留及本地维护性轮转（`TouchKeysForMaintenance`）保持不变。
+2. **Backend + URI 级幂等能力与同存储约束门控**：默认所有存储后端不支持幂等重放（fail-closed）；仅当 Location 的所有 spec 归属同一 `storage_unique_name`（host）、后端非只读且明确声明各 URI 均支持幂等物理删除时，GC 才允许对其发起清理；旧版无身份裸地址及非幂等存储后端一律跳过。
+3. **分片在途表与完整读者宽限期等待**
+   - `SchedulePlanExecutor` 按副本记录在途任务数。普通删除在 CAS 前登记，由元数据 CAS 选出执行者。已处于 `CLS_DELETING` 的副本仅在计数为零时允许接手。
+   - **完整读者宽限等待**：前序任务结束（如 `CAS(→ CLS_DELETING)` 后 `Sync()` 失败提前退出，或切主前刚写入 `CLS_DELETING`）并不代表原读者宽限期已满。GC 拾取残留 `CLS_DELETING` 后单独组批，在重新准入且 `Sync(keys)` 成功后等待完整的 `InstanceGroup` `delay_before_delete_ms`（定时队列等待，不占 worker）；
+   - GC 沿用后端已有的删除路径，跳过无法通过该路径幂等释放的 Location。
+4. **分离准入与 CAD 快照，沿用删除同步机制和降主门禁**
+   - **分离准入快照与最终 `CAD` 快照**：最终 `CAD` 统一使用物理删除前已校验通过的 `CLS_DELETING` 对象快照（`CacheLocationConstPtr`）执行 `BatchDeleteLocations`，避免误传 `CAS` 前 `CLS_SERVING` 快照；`FreeBusy` 重试同步校验完整原始对象；
+   - **删除同步**。重放与常规 GC、Reclaimer 一样，在 CAS 成功后、进入延迟队列前调用 `Sync(keys)`。
+   - **在线删除的代次校验**。带预留的回收、GC、在线 Trim 和在线 RemoveCache 校验代次。无预留的 Location 删除和摘除索引后的实例清理沿用各自的生命周期，详见 §3.4.3。
+   - GC 跳过只读后端。FreeBusy 沿用现有的可写性检查、有界重试和强制 `CAD` 收尾逻辑。
+
+---
+
+## 2. 总体设计
+
+```mermaid
+flowchart LR
+    GC["CacheGarbageCollector (LoopThread)"] -->|"1. 发现 CLS_DELETING<br/>校验同 host + 幂等 URI + 非只读"| CheckActive["2. 预查 IsLocationDeleteActive == false"]
+    CheckActive -->|"3. 独立 deleting_request<br/>delay = group.delay_before_delete_ms"| Admit["SchedulePlanExecutor::PrepareDeleteTaskImpl"]
+    Admit -->|"4. Accepting(gen) + 主存储快照复核 + Lease::Acquire<br/>CAS(CLS_DELETING->CLS_DELETING) + Sync(keys)"| Delay["5. 定时队列等待完整 delay_before_delete_ms"]
+    Delay -->|"6. 沿用后端已有的幂等删除路径<br/>基于 CLS_DELETING 对象快照的 BatchDeleteLocations"| Done["PromiseCompletion (RAII 释放独占与配额)"]
+```
+
+| 模块 / 文件 | 改动职责 |
+|---|---|
+| [`data_storage_backend.h`](../../src/master/data_storage/data_storage_backend.h) / [`dummy_backend.h`](../../src/master/data_storage/dummy_backend.h) | 新增默认返回 `false` 的 `SupportsIdempotentDelete(std::string_view raw_uri) const`。扩展后端按 URI 声明支持，`DummyBackend` 提供单测开关 |
+| [`active_delete_tracker.h`](../../src/master/manager/active_delete_tracker.h) / [`schedule_plan_executor.cc`](../../src/master/manager/schedule_plan_executor.cc) / [`reclaim_delete_task.cc`](../../src/master/manager/reclaim_delete_task.cc) | 分片登记删除任务，独占接手 `CLS_DELETING`，复用既有存储删除路径，检查在线任务代次及完整对象快照 |
+| [`cache_garbage_collector.h`](../../src/master/manager/cache_garbage_collector.h) / [`cache_garbage_collector.cc`](../../src/master/manager/cache_garbage_collector.cc) | `GetNextMaintenanceBatch` 与 `BuildDeleteActions` 支持按剩余请求槽位切分并单独构造携带 `delay = group.delay_before_delete_ms` 的 `stale_deleting` 物理删除请求 |
+
+模块间的依赖方向保持 `manager → meta → config → data_storage → common` 单向不变，不新增组件依赖边。
+
+---
+
+## 3. 详细设计
+
+### 3.1 存储层幂等删除能力与多 spec 同存储约束
+
+在 `DataStorageBackend` 基类中新增只读能力查询接口，默认 fail-closed 返回 `false`：
+
+```cpp
+class DataStorageBackend {
+public:
+    // 当 URI 对应的 Location 已处于 CLS_DELETING 时，是否允许安全重发 Delete()
+    // 而不会误释放已被重分配给新对象的底层存储空间。
+    virtual bool SupportsIdempotentDelete(std::string_view raw_uri) const {
+        (void)raw_uri;
+        return false;
+    }
+};
+```
+
+各后端行为约束：
+
+- **支持条件释放的扩展后端**应按物理删除使用的协议校验 URI，包括存储名、地址、节点身份和分配代次。历史裸地址、缺字段、无效值及无法保证幂等的记录均返回 `false`。
+- **未声明能力的生产后端**沿用默认值。启用后台 GC 不会为这些后端开启历史删除重放。
+- **测试后端（`DummyBackend`）**：默认返回 `false`（保持全部既有单测语义不变），提供 `SetSupportsIdempotentDelete(bool)` 供单元测试验证幂等回收闭环。
+
+**多 spec Location 准入条件**：一个 `CacheLocation` 只有同时满足以下条件，才具备 `stale_deleting` 回收资格：
+1. `location.SpecCount() > 0`，且 `location.type()` 为有效的非 `EventReport` 存储类型；
+2. **同一 `storage_unique_name`（host）约束**：Location 内所有 spec 解析出的 `host` 必须非空且完全相同（与 `RunReclaimDeleteTask` / `DoLocationDelTask` 对单 Location 归属单一存储实例的执行器不变量保持一致，避免跨 host 异常记录在执行器侧跳过物理释放而直接按失败 `CAD`）；
+3. 该 `host` 对应的存储后端当前已注册、`backend->GetType() == location.type()`、未处于只读降级态（`!backend->InReadOnlyMode()`）；
+4. Location 内**每一个 spec** 均满足 `backend->SupportsIdempotentDelete(spec_uri) == true`（若混有旧裸 GA spec 与带身份的新 spec，整体按不支持处理，不拆分重放）。
+5. 如果后端未接入 FreeBusy，每个 spec 还必须满足 `backend->SupportsOrdinaryDelete(spec_uri) == true`。
+
+批内校验通过局部 `host -> backend` 映射缓存后端指针，不在逐 spec 循环中重复获取 `DataStorageManager` 注册表锁。
+
+### 3.2 进程内在途表与既有删除链路
+
+#### 3.2.1 64 分片在途表（`ActiveDeleteTracker`）
+
+**谁可以接手删除，取决于任务读到的副本状态。**
+
+- `CLS_SERVING` 或 `CLS_WRITING`。多个任务都可以登记，由元数据 CAS 选出唯一能把副本改为 `CLS_DELETING` 的执行者。如果先登记的任务放弃或 CAS 失败，其他任务仍有机会完成删除。登记必须早于 CAS，否则 GC 可能在状态刚变更时把正在删除的副本误当成残留。
+- `CLS_DELETING`。`DELETING → DELETING` 的 CAS 可以多次成功。任务必须在同一把分片锁内确认该副本没有在途登记并取得首个引用，才能接手。GC 扫描时的预查仅用于筛选，最终由 `Lease::Acquire` 仲裁。
+
+`SchedulePlanExecutor` 的两个删除入口共用这张表。`PrepareDeleteTaskImpl` 处理 Reclaimer、GC、在线 Trim 和写失败回滚。`SubmitMetaDelete` 处理 RemoveCache 和摘除索引后的 RemoveInstance 清理。
+
+每个 `(instance_id, block_key, location_id)` 槽位只保存一个引用计数 `count`。
+
+| 阶段 | 对引用计数的操作 |
+|---|---|
+| `Lease::Acquire` | 每个获准参与 CAS 的任务加一 |
+| `Lease::RetainSuccessful` | CAS 成功的项保留原引用，失败的项减一 |
+| 任务完成或取消 | 释放该任务剩余的引用，计数归零时移除槽位和空的上层条目 |
+
+引用覆盖 `Sync(keys)`、读者宽限期、物理删除、退避和最终 CAD。同一个任务内，某个副本可能已完成 CAD，其他存储批次仍在退避。此时同名副本如果被重建并再次进入删除，旧任务退出只释放自己的引用，新任务仍受保护。遇到在途冲突时，GC 留待后续轮次重新检查。
+
+在途表按实例和块键散列到 64 个分片，每个阶段按分片批量加锁。首个槽位内联存放，额外槽位由 `extra` 持有以保持指针稳定。分片哈希表避免逐批 `reserve()`，详见[性能指南](../develop/performance_guidelines.md#4-常见坑与经验提示)。
+
+#### 3.2.2 `CLS_DELETING` 独占冲突处理与对既有链路的影响边界
+
+进程内独占只针对读到 `CLS_DELETING` 的目标。各入口沿用已有的异步完成方式，不额外安排冲突重试。
+
+| 请求来源 | `CLS_DELETING` 独占冲突时的处理 |
+|---|---|
+| **`CacheGarbageCollector`** | 跳过该在途 Location；若当前持有者最终未能删掉元数据，后续 GC 轮次自然重新扫描收敛 |
+| **`CacheReclaimer`** | 本身不处理 `CLS_DELETING`（扫描与准入阶段直接跳过），不触发该冲突 |
+| **`TrimCache`** | 跳过冲突项。其余项成功时批次返回 `EC_PARTIAL_OK`，上层汇总为 `EC_ERROR` |
+| **`RemoveInstance`** | 固定块实例摘除索引后，在首次 Trim 前等待旧任务释放索引和该实例的删除登记。等待超时恢复索引并返回 `EC_TIMEOUT`，保留原有重试入口。若 Trim 仍遇到冲突，沿用部分失败语义 |
+| **`RemoveCache`** | 跳过在途的 `CLS_DELETING`，按批记录冲突。保留对外异步提交语义 |
+| **写失败回滚** | 正常回滚目标为当次会话创建的 `CLS_WRITING`。若目标已处于在途 `CLS_DELETING`，直接跳过 |
+
+**对既有代码链路的影响边界**：
+
+1. **正常读写成功热路径（零改动、零开销）**：`GetCacheLocation`、`StartWriteCache`、`FinishWriteCache` 成功路径、`ReportEvent` 等完全不触碰 `ActiveDeleteTracker`；`CacheReclaimer` 扫描采样阶段也不查该表，继续使用其单线程无锁 `PendingLocationIndex`。
+2. **常规删除 `CLS_SERVING / CLS_WRITING`** 通过分片登记进入元数据 CAS。登记不拒绝并发主动删除。每个阶段每个涉及的分片只加锁一次，完成登记后释放锁，再执行元数据或存储操作。
+3. **主动清理 `CLS_DELETING`** 仍可处理空闲目标。遇到在途目标时遵照上表处理，避免重复发送物理删除。
+4. **内存占用边界**：删除按批更新分片，GC 只查询候选所在分片。槽位由登记计数标明占用，空候选行不创建块。只有摘除索引的管理请求按实例依次查分片，每次只持一把锁，等待期间不持分片锁。
+
+#### 3.2.3 复用既有物理删除路径
+
+GC 根据后端能力选择已有的删除路径。`SupportsAdaptiveReclaim()` 为 `true` 的后端沿用 FreeBusy 条件释放，关闭自适应流控只改变发送节奏。其他后端走普通 `Delete`，仅当每个 URI 都支持普通删除和幂等重放时才准入。仅支持条件释放且未接入 FreeBusy 的后端由 GC 跳过，保留 `CLS_DELETING` 元数据。
+
+`RemoveCache`、`RemoveInstance` 和写失败回滚仍通过 `DataStorageManager::Delete` 按存储批量删除。受管回收任务仍通过 `WithRegisteredBackend` 派发。两条路径沿用原有的存储注册表读锁。普通删除路径重放时，若预检后同名后端被替换，派发前须重新核对后端类型、普通删除能力和 URI 幂等能力。类型不匹配时跳过物理删除，沿用已有的部分失败和 CAD 收尾逻辑。
+
+### 3.3 重新等待完整 `delay_before_delete_ms` 与 GC 独立请求构造
+
+#### 3.3.1 为什么残留 `CLS_DELETING` 必须重新等待完整的 `delay_before_delete_ms`
+
+前序删除任务已经结束（不在 `ActiveDeleteTracker` 中）**并不等价于**原有的读者宽限期已经走完。典型时序如下（设 `delay_before_delete_ms = 1000ms`）：
+
+| 时刻 | 事件 |
+|---|---|
+| `0ms` | 客户端通过 `GetCacheLocation` 获取 Location 并开始远端读取 |
+| `10ms` | `CacheReclaimer` 将该 Location `CAS` 更新为 `CLS_DELETING` |
+| `20ms` | `MetaIndexer::Sync()` 超时失败（或二次 `SubmitRaw` 失败），任务提前结束并释放在途表，元数据保留 `CLS_DELETING` |
+| `100ms` | `CacheGarbageCollector` 扫到该空闲 `CLS_DELETING` Location |
+
+若 GC 在 `100ms` 以 `delay = 0` 直接执行物理释放，将在 `1010ms` 读者宽限期届满前提前回收底层空间。主备切换前旧主刚写入 `CLS_DELETING` 即崩溃的场景同理。
+
+因此，GC 拾取的残留 `CLS_DELETING` **统一在重新准入且 `Sync(keys)` 成功后，重新等待一次所属 `InstanceGroup` 完整的 `delay_before_delete_ms`**：
+
+- 若 `InstanceGroup` 配置对象缺失（`group == nullptr`），无法确认该组读者宽限期，fail-closed 跳过该批 `CLS_DELETING`；
+- 否则取 `delay_ms = (group->cache_config() && group->cache_config()->reclaim_strategy()) ? std::max<int32_t>(0, reclaim_strategy->delay_before_delete_ms()) : 0`，令 `stale_deleting` 请求的 `delay = std::chrono::milliseconds(delay_ms)`；
+- 延迟等待复用 `SchedulePlanExecutor` 现有的定时任务队列（`wait_until`），等待期间**不占用 worker 线程**；同时天然覆盖主备切换遗留与准入中断遗留两类场景，无需维护切主启动时间栅栏。
+- **关于在线调小 `delay_before_delete_ms` 的约定**：通过 `AdminService::UpdateInstanceGroup` 在线调小 `delay_before_delete_ms` 属于运维显式缩短该组全局读者宽限窗口，GC 与 `CacheReclaimer` 保持一致，直接按当前最新生效的组配置执行，不额外维护历史配置版本状态。
+
+#### 3.3.2 批次切分与 `deleting_request` 独立提交
+
+由于同一次扫描切片中：
+- `orphan_writing` 与 `storage_missing` 无需读者宽限等待（`delay = 0`）；
+- `stale_deleting` 需要携带 `delay = std::chrono::milliseconds(delay_ms)`；
+- `EventReport` 走独立的 metadata-only 请求；
+
+`CacheGarbageCollector` 将三类动作解耦为独立的请求槽位管理：
+
+1. **`GetNextMaintenanceBatch` 按剩余请求槽位切片**：将原本的 `bool single_action` 泛化为 `size_t max_actions`（取 `RemainingRequests(DeleteSource::GC, adaptive)` 与 `3` 的较小值）。请求槽位不足三类时，先排除在途或不支持重放的 `CLS_DELETING`，避免它们切碎扫描批次。切片遍历 `buffered_scan` 时统计当前切片已覆盖的动作类别掩码（普通 `delay=0` 物理删除、`CLS_DELETING` 延迟物理删除、`EventReport` 元数据清理）；若纳入下一个 Location 会使动作类别数超过 `max_actions`，则停止本 tick 切片，剩余快照保留在 `buffered_scan` 中由后续 tick 继续消费，不丢失候选、不推进后端游标。
+2. **`BuildDeleteActions` 候选筛选与优先级**：
+   - 新增 `CandidateReason::kStaleDeleting`（指标标签 `"stale_deleting"`）；
+   - 对 `location->status() == CLS_DELETING` 的条目依次检查：`group != nullptr` → 不在 GC 本地 `pending_locations_` → `!schedule_plan_executor_->IsLocationDeleteActive(instance_id, block_key, location_id)` → 满足 3.1 的同 host、幂等 URI 与非只读条件；
+   - 同一切片的三类请求共同累计需求量，按优先级使用剩余额度，再分别预留和派发（最多 `scan_batch_size` 个目标）：
+     `orphan_writing (0) > storage_missing (1) > stale_deleting (2) > event_report_down_host (3) > event_report_recovery_absent_host (4) > event_report_stale_snapshot (5)`；
+   - 选中的 `stale_deleting` 目标写入独立的 `actions.deleting_request`，设置 `replay_deleting = true`、`authoritative_read = true` 与完整宽限时间，`expected_location_values` 保存完整 `location->ToJsonString()`，`confirmed_missing_uris` 为空。
+3. **`RunOneTick` 按序提交**：依次尝试提交非空的 `executor_request`（`delay=0`）、`deleting_request`（`delay=delay_ms`）和 `event_report_request`；后序动作提交前再次核对 `RemainingRequests(DeleteSource::GC, adaptive)`，槽位耗尽时记录 `cache_gc.candidate_dropped_count{reason, cause="inflight_limit"}`。
+
+### 3.4 Executor 准入、锁外同步、快照 `CAD` 与降主停写
+
+#### 3.4.1 GC 重放准入与锁外 `Sync(keys)`
+
+在 `SchedulePlanExecutor::PrepareDeleteTaskImpl` 中：
+
+- 仅允许带 `DeleteSource::GC` 预留、`replay_deleting`、`authoritative_read` 及扫描快照的请求走重放分支。
+  1. 从当前主存储重读目标，要求状态仍为 `CLS_DELETING`。
+  2. `CanReplayDelete` 复核第 3.1 节条件，并核对自适应后端与预留时的注册实例一致。
+  3. 校验主存储重读出的当前值与 GC 扫描快照 `expected_location_value` 完全一致；
+  4. 以 `CLS_DELETING` 为预期状态和目标状态构建 CAS 任务，交由 `Lease::Acquire` 独占筛选。
+  5. 执行 `BatchCASLocationStatus(..., authoritative_read=true)`，对 CAS 成功的目标在分片锁外调用 `indexer->Sync(actual.block_keys)`。同步成功后再等待完整读者宽限期。若同步失败或超时，本次不执行物理删除，任务结束时释放在途登记和预留。
+- `Trim` 按第 3.2.2 节处理在途冲突。`CacheReclaimer` 仍跳过 `CLS_DELETING`。
+
+在 `memory_primary` 运行阶段，`CLS_DELETING → CLS_DELETING` 的 CAS 也会重新提交备份写入。普通入队失败时按既有配置尝试 `ForceUpsert`，最终未入队的目标不能进入物理删除。重放沿用[异步备份设计 §8.1](meta_memory_primary_async_backup.md#81-锁外-sync) 的锁外 `Sync(keys)`，不额外回读 Redis。预留随现有删除任务释放。
+
+#### 3.4.2 严格分离准入快照与最终 `CAD` 快照
+
+现有 `CacheLocationDelRequest` 中的两类准入快照语义不同：
+- `expected_location_values` 在 `FillActualTask` 中已被改写为 `CAS` 后的 `CLS_DELETING` JSON 字符串；
+- `expected_locations`（如 `Trim` 与 `CacheReclaimer` 自适应目标）在 `FillActualTask` 中保留的是 **`CAS` 前的 `CLS_SERVING` 原始对象指针**，且 `CacheReclaimer` 混合存储批次中非自适应后端槽位为 `nullptr`；
+- `SubmitMetaDelete`（`RemoveCache`）在准入阶段不携带输入快照。
+
+由于 `MetaSearcher::BatchDeleteLocations` 对 `CacheLocationConstPtr` 默认执行包含 `status` 在内的精确相等比较（`ignore_status = false`），绝不能直接将 `task.expected_locations` 原样传给最终 `CAD`，否则普通后端 `Trim` 会在物理删除成功后因 `CLS_DELETING != CLS_SERVING` 报 `EC_MISMATCH` 而永久残留 `CLS_DELETING`。
+
+因此将两阶段快照严格分离：
+
+1. **准入与物理删除前校验快照**：保持使用 `task.expected_location_values` 与 `task.expected_locations`（`DoLocationDelTask` 物理删除前重读校验继续使用 `ignore_status = true` 比对 `task.expected_locations`），用于确认目标自扫描/准入以来未被替换。
+2. **最终 `CAD` 快照（统一取物理删除前已校验通过的 `CLS_DELETING` 对象）**：
+   - 在 `DoLocationDelTask` 物理删除前筛选 `cad_candidates` 时，直接把已确认 `status() == CLS_DELETING` 且通过准入快照校验的非空 `iter->second`（`CacheLocationConstPtr`）保存在 `PendingCadCandidate` 中；
+   - 物理删除结束后，按实际进入 `CAD` 的 `cad_candidates` 子集 1:1 构造非空 `expected_deleting` 二维数组，统一调用 `MetaSearcher::BatchDeleteLocations(..., &expected_deleting)` 完成条件删除（无需额外 JSON 序列化或对象拷贝，同时自动为 `RemoveCache` 等原本无输入快照的路径补齐“物理删除期间未被同名替换”的快照保护）。
+3. **`FreeBusy` 自适应路径（`reclaim_delete_task.cc`）对齐**：
+   - `DoLocationDelTask` 移交给 `adaptive_locations` 的 `iter->second` 本身即为已校验通过的 `CLS_DELETING` `CacheLocationConstPtr`；
+   - `Batch::ReadTargets` 在退避重读时校验完整对象相等，防止同 URI 但其他元数据字段已变更的新记录被当作旧记录继续操作；
+   - `Batch::Cad` 在首次释放及重试后都以保存的 `CLS_DELETING` 对象调用 `BatchDeleteLocations`。
+
+#### 3.4.3 删除代次与写会话清理
+
+1. `CacheReclaimer`、GC（含重放）和在线 `TrimCache` 复用 `DeleteReservation::generation`。在线 `RemoveCache` 在首次投递前捕获代次。沿用暂停时推进代次、恢复时重新开放准入的逻辑。
+2. 上述任务在 CAS 前、延迟唤醒后、物理删除派发和最终 CAD 前检查代次和实例索引身份。FreeBusy 已在准入时捕获代次，重试沿用 `FreeBusyTask::Active()` 和原有取消返回码。FreeBusy 在发送前通过 `can_send` 复核，失去归属时停止后续操作。
+3. 无预留的 `CacheLocationDelRequest` 沿用原有准入和取消语义，涵盖写失败回滚、读路径清理、迁移和 KVMeta。优雅停机仍由 `PauseReclaimer → DoCleanup → DropAll → FinishWriteCache` 直接回滚会话列出的失败项。与其他删除共用在途登记，跳过已有的 `CLS_DELETING`。
+4. 固定块 `RemoveInstance` 摘除索引后，等待旧索引持有者和该实例在途删除登记排空，合计最多 30 秒。FreeBusy 在退避时可能只持索引弱引用，唤醒后发现索引已摘除即退出并释放登记。随后通过显式传入索引的 `Submit` 执行独立清理，无需在注册表中重新查找已摘除的索引。
+
+---
+
+## 4. 分布式故障、只读降级与 HA 收敛分析
+
+| 场景 | 行为与收敛保障 |
+|---|---|
+| **删除再次失败** | GC 游标单向推进，每轮扫描后休眠。自适应路径对 Busy 和路由暂不可用沿用既有有界退避。执行期终止错误仍可能触发强制快照 CAD。任务结束时释放在途登记与预留 |
+| **前序任务 `Sync()` / 投递失败提前退出** | 元数据虽留在 `CLS_DELETING` 且在途表已释放，但 GC 拾取后在 `Sync(keys)` 成功后重新等待完整的 `group.delay_before_delete_ms`，保证此前已获取 URI 的客户端拥有完整读者宽限窗口。 |
+| **多入口并发** | `CLS_SERVING / CLS_WRITING` 由 CAS 仲裁，`CLS_DELETING` 按第 3.2.2 节独占处理。退避重读与最终 CAD 均比对完整快照，保留同名但已变化的记录 |
+| **Redis 超时、切换及异步备份失败** | 主存储重读或 `Sync(keys)` 失败时停止本次重放。恢复后，GC 根据当前主存储视图重新发现残留。`memory_primary` 沿用下述异步备份的一致性边界 |
+| **存储后端只读或暂不可用** | GC 扫描和准入阶段跳过此类重放目标，等待后续轮次。FreeBusy 在派发时复核可写性，执行期失败沿用现有收尾策略 |
+| **存储节点重启、扩缩容或退役** | GC 重放只操作原分配身份。只有后端协议能确认原对象已释放或不存在，才可视为幂等成功。不得按地址去释放新对象 |
+| **KVCM 主备切换** | 暂停受代次保护的删除并推进代次。新主恢复索引后，孤立写记录按既有写会话规则处理，符合条件的 `CLS_DELETING` 由 GC 重新等待完整宽限期。最终 CAD 成功后按现有规则扣减逻辑容量和 key 计数 |
+
+### 已知边界
+
+- 主动停机与真实失租仍共用写会话清理流程。真实失租后，直接写失败回滚仍可能访问共享存储。严格区分这两种生命周期需要单独处理。
+- `memory_primary` 的 `Sync(keys)` 只等待屏障前的队列操作处理完成，无法逐笔确认 Redis 写入。若写入在屏障入队前已单独失败，后续同步仍可能成功。此时若 Redis 仍为 `CLS_SERVING`，物理释放后、元数据删除持久化前发生故障，恢复时可能重新暴露已释放的地址。常规 GC 和 Reclaimer 也有这一窗口。
+- 代次检查无法撤销已经发出的网络请求。跨进程重放依赖后端的分配身份和幂等契约。
+- `RemoveCache`、`RemoveInstance` 等直接删除路径仍调用普通 `Delete`。若后端仅按地址释放，处理历史残留时可能误删复用该地址的新分配。最终 `CAD` 只能保护元数据，直接删除的分配身份校验另行处理。
+- `FinishWriteCache` 在极窄的并发窗口内仍可能将 `CLS_DELETING` 改回 `CLS_SERVING`。本次未修改写会话状态机。
+- 物理释放未确认时，既有强制 CAD 可能使逻辑配额收敛但留下物理分配。元数据已清除后 GC 无法再重放该记录。
+- GC 关闭、后端不支持重放或依赖持续不可用时，无法承诺残留清理的时间上界。单次任务沿用已有超时、退避和资源限制。
+
+---
+
+## 5. 可观测性与测试方案
+
+### 5.1 可观测性
+
+GC 重放复用既有低基数指标和聚合日志。普通删除保留原有诊断粒度，指标标签不包含 key、location 或 URI。
+
+- `cache_gc.candidate_count{reason="stale_deleting"}`：GC 扫描识别出的可安全清理残留 `CLS_DELETING` 数量；
+- `cache_gc.candidate_dropped_count{reason="stale_deleting", cause="total_budget|inflight_limit"}`：因单批上限或 GC 流控窗口满而顺延至后续轮次的候选数；
+- `cache_gc.delete_target_count` / `cache_gc.delete_result_count{status}`：实际提交数与任务终态统计；
+- `cache_reclaimer.free_busy_retained_location_count{reason}` 区分 `delete_in_progress`、`replay_backend_unavailable` 和 `replay_sync_failed` 等保留原因。
+- 每轮实例扫描结束时汇总 `stale_deleting` 数量。Trim 和实例清理遇到在途冲突时按批限频告警，完成回调保留部分失败状态，避免上层重复告警。GC 重放失败使用按存储批次聚合的告警和 `cache_reclaimer.delete_failed_specs{reason}`。
+
+### 5.2 测试覆盖清单
+
+1. **幂等门控与同存储 host 约束测试**：
+   - 开启幂等支持的后端上，残留 `CLS_DELETING` Location 被 GC 识别为 `stale_deleting`，等待完整 `delay_before_delete_ms` 后触发后端 `Delete()` 并通过完整快照 `CAD` 完成元数据、逻辑容量与 key 数扣减（验证场景包括 `local`、`redis`、`local_and_redis` 与 `memory_primary`）；
+   - 默认不支持幂等的后端、无 `alloc_generation` 的旧裸 GA URI、参数非法 URI、多 spec 混合幂等与非幂等 URI，以及多 spec 跨不同 `storage_unique_name`（host）的 `CLS_DELETING` Location，GC 均静默跳过，不触发后端 `Delete()` 且不删除元数据。
+2. **完整读者宽限期与 `Sync(keys)` 失败处理**
+   - 模拟前序删除 `CAS(→ CLS_DELETING)` 后因 `Sync()` 失败提前结束（在途表已释放），GC 随后扫到该残留 `CLS_DELETING` 时，严格等待 `group.delay_before_delete_ms` 到期后才发出后端 `Delete()`；同批的 `orphan_writing` / `storage_missing` 仍以 `delay = 0` 独立执行；
+   - 验证剩余请求槽位为 `1` 或 `2` 时，`GetNextMaintenanceBatch` 按动作类别切分缓存批次，不丢弃后续候选；
+   - 在 `memory_primary=true` 下模拟普通入队失败，检查重放是否重新提交 `CLS_DELETING` 并走 `ForceUpsert`。若随后 `Sync(keys)` 失败，应保留元数据、跳过物理释放并归还在途预留。
+3. **在途引用计数与 GC 重放路由测试**
+   - `CLS_SERVING / CLS_WRITING` 允许多个任务同时登记。验证一方失败退出不会阻止另一方成功，从登记到任务结束期间 GC 不能接手。同名副本被重新创建后，前一批次释放自己的登记不会使新任务失去保护。
+   - `CLS_DELETING` 独占冲突时不重复下发物理删除，`TrimCache` 批次报告 `EC_PARTIAL_OK`。
+   - 验证仅支持条件释放且未接入 FreeBusy 的后端被 GC 跳过，不执行物理删除或 `CAD`。接入 FreeBusy 的后端沿用条件释放。
+4. **分离准入/`CAD` 快照、只读降级与任务归属测试**：
+   - 验证普通后端与自适应后端的 `TrimCache`、`CacheReclaimer` 混合存储批次在 `CLS_SERVING → CLS_DELETING` 正常流转后，基于 `CLS_DELETING` 对象快照的最终 `CAD` 正常删除元数据、无 `EC_MISMATCH` 误判；若物理删除期间同 ID 被重建为新快照（含同 URI 不同属性），`ReadTargets` 与最终 `CAD` 均能识别并保留新记录；
+   - 后端 `InReadOnlyMode() == true` 时，GC 扫描期与 Executor 准入期均跳过 `CLS_DELETING`、零 Free 请求发出；恢复可写后下一轮正常清理；
+   - 暂停后验证带预留的延迟任务和在线 RemoveCache 停止派发。验证无预留的 Location 清理保持原有行为，优雅停机回滚未完成的写会话并释放配额。
+   - 模拟摘除索引后仍有 FreeBusy 删除登记，验证释放登记后首次 `RemoveInstance` 即可完成。

@@ -478,6 +478,7 @@ void ProtoConvert::InstanceGroupToProto(const InstanceGroup &instance_group_info
     proto_instance_group->set_adaptive_reclaim_bytes_scale(instance_group_info.adaptive_reclaim_bytes_scale());
     proto_instance_group->set_adaptive_reclaim_decay_factor(instance_group_info.adaptive_reclaim_decay_factor());
     proto_instance_group->set_adaptive_reclaim_enabled(instance_group_info.adaptive_reclaim_enabled());
+    proto_instance_group->set_gc_deleting_cleanup_enabled(instance_group_info.gc_deleting_cleanup_enabled());
 }
 void ProtoConvert::InstanceGroupFromProto(const proto::admin::InstanceGroup *proto_instance_group,
                                           InstanceGroup &instance_group_info) {
@@ -534,6 +535,11 @@ void ProtoConvert::InstanceGroupFromProto(const proto::admin::InstanceGroup *pro
         proto_instance_group->adaptive_reclaim_enabled_presence_case() ==
                 proto::admin::InstanceGroup::kAdaptiveReclaimEnabled
             ? proto_instance_group->adaptive_reclaim_enabled()
+            : true);
+    instance_group_info.set_gc_deleting_cleanup_enabled(
+        proto_instance_group->gc_deleting_cleanup_enabled_presence_case() ==
+                proto::admin::InstanceGroup::kGcDeletingCleanupEnabled
+            ? proto_instance_group->gc_deleting_cleanup_enabled()
             : true);
 }
 

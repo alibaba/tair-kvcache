@@ -161,8 +161,10 @@ private:
 
     struct ScanDeleteActions {
         CacheLocationDelRequest executor_request;
+        CacheLocationDelRequest deleting_request;
         EventReportMetadataDelRequest event_report_request;
         std::map<std::string, size_t> executor_reason_counts;
+        std::map<std::string, size_t> deleting_reason_counts;
         std::map<std::string, size_t> event_report_reason_counts;
     };
 
@@ -170,7 +172,13 @@ private:
     ErrorCode GetNextMaintenanceBatch(MetaIndexer &indexer,
                                       InstanceScanEntry &entry,
                                       MaintenanceScanBatch &out,
-                                      bool single_action);
+                                      size_t max_actions,
+                                      const InstanceGroup *group);
+    bool CanSelectReplay(const InstanceGroup *group,
+                         const std::string &instance,
+                         KeyType key,
+                         const CacheLocation &location,
+                         SchedulePlanExecutor::DeleteBackendCache &backends) const;
     EventReportBackendRoute LookupEventReportBackend(const std::string &instance_id,
                                                       DataStorageType storage_type) const;
     void PollInflightDeletes() noexcept;
