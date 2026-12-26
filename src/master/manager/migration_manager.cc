@@ -10,6 +10,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "src/master/common/env_util.h"
 #include "src/master/common/logger.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/string_util.h"
@@ -903,51 +904,16 @@ std::vector<ErrorCode> MigrationManager::SubmitReplicaBatch(const std::string &t
         group.batch.push_back(std::move(request));
     }
 
-    // 独立并发额度：与真实迁移的 group 预算互不蚕食（真实迁移 group 名非空，复制恒为空）。
-    // 本入口只由 ReplicationTrigger 的单 worker 线程调用，故这里不必与 BatchSubmit 的短准入锁
-    // 合并成同一临界区；每组提交后重新读表，已 reserve 的任务对下一组立即可见。
-    const bool limited = copy_limit.max_concurrency != SIZE_MAX;
-    auto remaining_slots = [this, &copy_limit, limited]() -> std::size_t {
-        if (!limited) {
-            return SIZE_MAX;
-        }
-        std::lock_guard<std::mutex> lock(task_mutex_);
-        const auto active = ActiveReplicaCountForGroupUnsafe(std::string());
-        return copy_limit.max_concurrency > active ? copy_limit.max_concurrency - active : 0;
-    };
-
+    // The replica budget is checked and reserved atomically inside BatchSubmit.
+    // Preparation may run concurrently; a snapshot of free slots is insufficient.
     for (auto &group : groups) {
-        const std::size_t slots_available = remaining_slots();
-        std::size_t submit_count = group.batch.size();
-        if (submit_count > slots_available) {
-            // 超出额度的项按背压拒绝；调用方据此清掉自己的去重键，等下一次读再触发。
-            submit_count = slots_available;
-            for (std::size_t i = submit_count; i < group.slots.size(); ++i) {
-                results[group.slots[i]] = EC_OUT_OF_LIMIT;
-                const auto &request = group.batch[i];
-                LogReplicationAudit("replica_skipped",
-                                    request.instance_id,
-                                    request.block_key,
-                                    trace_id,
-                                    [&](ReplicationAuditWriter &writer) {
-                                        AuditString(writer, "src_location_id", request.src_location_id);
-                                        AuditString(writer, "reason", "concurrency_limit");
-                                        writer.Key("max_concurrency");
-                                        writer.Uint64(copy_limit.max_concurrency);
-                                        AuditSpecs(writer, "source_specs", request.src_specs);
-                                    });
-            }
-        }
-        if (submit_count == 0) {
-            continue;
-        }
+        const std::size_t submit_count = group.batch.size();
         std::vector<MigrationRequest> batch;
         batch.reserve(submit_count);
         for (std::size_t i = 0; i < submit_count; ++i) {
             batch.push_back(std::move(group.batch[i]));
         }
-        // 传空 limit：group 额度已在上面核算过，BatchSubmit 的既有 group 统计保持不变。
-        const auto submitted = BatchSubmit(trace_id, std::move(batch), CopyConcurrencyLimit());
+        const auto submitted = BatchSubmit(trace_id, std::move(batch), copy_limit, false, true);
         for (std::size_t i = 0; i < submit_count && i < submitted.size(); ++i) {
             results[group.slots[i]] = submitted[i];
         }
@@ -958,7 +924,8 @@ std::vector<ErrorCode> MigrationManager::SubmitReplicaBatch(const std::string &t
 std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id,
                                                      std::vector<MigrationRequest> requests,
                                                      CopyConcurrencyLimit copy_limit,
-                                                     bool lifecycle_lock_held) {
+                                                     bool lifecycle_lock_held,
+                                                     bool replica_limit) {
     if (requests.empty()) {
         return {};
     }
@@ -1148,8 +1115,9 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         }
         std::lock_guard<std::mutex> lock(task_mutex_);
         std::size_t available_group_slots = SIZE_MAX;
-        if (copy_limit.enabled()) {
-            const auto active = ActiveTaskCountForGroupUnsafe(copy_limit.instance_group_name);
+        if (copy_limit.enabled() || (replica_limit && copy_limit.max_concurrency != SIZE_MAX)) {
+            const auto active = replica_limit ? ActiveReplicaCountForGroupUnsafe(std::string())
+                                             : ActiveTaskCountForGroupUnsafe(copy_limit.instance_group_name);
             available_group_slots = copy_limit.max_concurrency > active ? copy_limit.max_concurrency - active : 0;
         }
         for (auto &item : items) {
@@ -1160,6 +1128,10 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             // instance 正在 drain 时拒绝（覆盖 reclaimer + admin 两路，与 Submit 一致）。
             if (draining_instances_.count(request.instance_id) > 0) {
                 item.MarkFailed(EC_ERROR);
+                continue;
+            }
+            if (replica_limit && !request.is_replica_request) {
+                item.MarkFailed(EC_BADARGS);
                 continue;
             }
             if (copy_limit.enabled() && request.instance_group_name != copy_limit.instance_group_name) {
@@ -1174,7 +1146,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             }
             // 在同一个 task_mutex_ 临界区内先 reserve 再检查剩余 slot：这样即使 slot 已满，
             // 同 block 重复项仍稳定返回 EC_EXIST；非重复项则立即回滚临时 reservation。
-            if (copy_limit.enabled() && available_group_slots == 0) {
+            if ((copy_limit.enabled() || replica_limit) && available_group_slots == 0) {
                 RemovePreparingTaskLocked(request.instance_id, request.block_key, item.context.copy_task_id);
                 item.MarkFailed(EC_OUT_OF_LIMIT);
                 continue;
@@ -1191,7 +1163,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             }
             // 只有并发和字节两项准入都成功才占用本批次 slot；较大的请求因字节不足
             // 被拒绝时，后续较小请求仍可使用这个 slot。
-            if (copy_limit.enabled()) {
+            if (copy_limit.enabled() || (replica_limit && copy_limit.max_concurrency != SIZE_MAX)) {
                 --available_group_slots;
             }
         }
@@ -1461,6 +1433,8 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             release_preparing(*item);
         }
 
+        std::vector<CacheLocationCopyRequest> sync_requests;
+        std::vector<BatchCopyItem *> sync_items;
         // ---- phase 3b: 逐项补齐提交快照、转 kRunning、提交 executor ----
         for (auto *item : bind_items) {
             if (!item->eligible || !item->target_bound) {
@@ -1519,60 +1493,72 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             copy_req.src_uris = std::move(item->src_uris);
             copy_req.dst_uris = std::move(item->dst_uris);
 
-            std::future<PlanExecuteResult> future;
-            bool native_async = false;
-            if (ctx.copy_execution_mode == MigrationCopyExecutionMode::ASYNC_REQUIRED) {
-                auto async_submit =
-                    schedule_plan_executor_->SubmitAsyncCopy(copy_req, ctx.async_operation_id, req.async_copy_options);
-                future = std::move(async_submit.future);
-                if (!async_submit.submit_result.accepted) {
-                    if (async_submit.submit_result.acceptance_unknown) {
-                        OnTaskUnknown(ctx.instance_id,
-                                      ctx.block_key,
-                                      async_submit.submit_result.detail.empty() ? "copy_submit_acceptance_unknown"
-                                                                                : async_submit.submit_result.detail,
-                                      false);
-                    } else {
-                        OnTaskFailedInternal(ctx.instance_id,
-                                             ctx.block_key,
-                                             async_submit.submit_result.detail.empty()
-                                                 ? "copy_submit_rejected"
-                                                 : async_submit.submit_result.detail,
-                                             false);
-                    }
-                    item->MarkFailed(async_submit.submit_result.status);
-                    continue;
-                }
-                native_async = true;
-                RecordCopySubmission(ctx, trace_id);
-            } else {
-                future = schedule_plan_executor_->Submit(copy_req);
+            if (ctx.copy_execution_mode != MigrationCopyExecutionMode::ASYNC_REQUIRED) {
+                copy_req.total_bytes = ctx.total_bytes;
+                sync_requests.push_back(std::move(copy_req));
+                sync_items.push_back(item);
+                continue;
             }
-            if (!future.valid()) {
-                if (native_async) {
-                    // accepted=true means the remote operation may already be
-                    // running.  Losing the completion channel is not a safe
-                    // failure; ordinary Delete must enforce safe allocation lifetime.
-                    OnTaskUnknown(ctx.instance_id, ctx.block_key, "copy_submit_invalid_future_after_acceptance");
+            auto async_submit =
+                schedule_plan_executor_->SubmitAsyncCopy(copy_req, ctx.async_operation_id, req.async_copy_options);
+            auto future = std::move(async_submit.future);
+            if (!async_submit.submit_result.accepted) {
+                if (async_submit.submit_result.acceptance_unknown) {
+                    OnTaskUnknown(ctx.instance_id,
+                                  ctx.block_key,
+                                  async_submit.submit_result.detail.empty() ? "copy_submit_acceptance_unknown"
+                                                                            : async_submit.submit_result.detail,
+                                  false);
                 } else {
-                    CompleteCopyTaskAsFailed(ctx, "copy_submit_invalid_future", false);
+                    OnTaskFailedInternal(ctx.instance_id,
+                                         ctx.block_key,
+                                         async_submit.submit_result.detail.empty() ? "copy_submit_rejected"
+                                                                                   : async_submit.submit_result.detail,
+                                         false);
                 }
+                item->MarkFailed(async_submit.submit_result.status);
+                continue;
+            }
+            RecordCopySubmission(ctx, trace_id);
+            if (!future.valid()) {
+                // Acceptance does not prove that the remote writer drained.
+                OnTaskUnknown(ctx.instance_id, ctx.block_key, "copy_submit_invalid_future_after_acceptance");
                 item->MarkFailed(EC_ERROR);
                 continue;
             }
-
-            if (!native_async) {
-                RecordCopySubmission(ctx, trace_id);
-            }
             {
                 std::lock_guard<std::mutex> lock(pending_mutex_);
-                PendingCopy pending{
-                    ctx.instance_id, ctx.block_key, copy_req.src_uris.size(), std::move(future), native_async};
-                pending_copies_.push_back(std::move(pending));
+                pending_copies_.push_back(
+                    {ctx.instance_id, ctx.block_key, copy_req.src_uris.size(), std::move(future), true});
             }
             pending_cv_.notify_one();
 
             item->result = EC_OK;
+        }
+        const auto batch_gas =
+            std::clamp<int32_t>(EnvUtil::GetEnv<int32_t>("KVCM_MIGRATION_COPY_BATCH_MAX_GAS", 32), 1, 32);
+        const auto batch_bytes =
+            std::max<int64_t>(1, EnvUtil::GetEnv<int64_t>("KVCM_MIGRATION_COPY_BATCH_MAX_BYTES", 8LL * 1024 * 1024));
+        auto sync_futures = schedule_plan_executor_->SubmitCopyBatch(sync_requests, batch_gas, batch_bytes);
+        for (size_t i = 0; i < sync_items.size(); ++i) {
+            auto &item = *sync_items[i];
+            auto &ctx = item.context;
+            if (!sync_futures[i].valid()) {
+                CompleteCopyTaskAsFailed(ctx, "copy_batch_invalid_future", false);
+                item.MarkFailed(EC_ERROR);
+                continue;
+            }
+            RecordCopySubmission(ctx, trace_id);
+            {
+                std::lock_guard<std::mutex> lock(pending_mutex_);
+                pending_copies_.push_back({ctx.instance_id,
+                                           ctx.block_key,
+                                           sync_requests[i].src_uris.size(),
+                                           std::move(sync_futures[i]),
+                                           false});
+            }
+            pending_cv_.notify_one();
+            item.result = EC_OK;
         }
     } // if (!add_block_keys.empty())
 
@@ -1632,7 +1618,9 @@ void MigrationManager::RecordCopySubmission(const CopyTaskContext &ctx, const st
 void MigrationManager::CompleteCopyTaskAsUnknown(const CopyTaskContext &ctx,
                                                  const std::string &fail_reason,
                                                  bool record_completion) {
-    stat_async_copy_unknown_.fetch_add(1, std::memory_order_relaxed);
+    if (ctx.copy_execution_mode == MigrationCopyExecutionMode::ASYNC_REQUIRED) {
+        stat_async_copy_unknown_.fetch_add(1, std::memory_order_relaxed);
+    }
     // UNKNOWN is not proof of drain. Submit one ordinary deletion attempt;
     // PACE must protect any allocation still used by I/O. Released Copy credit
     // does not imply that the target allocation has been freed.
@@ -2446,6 +2434,7 @@ void MigrationManager::SubmitSourceLocationDelete(const CopyTaskContext &ctx) {
 }
 
 void MigrationManager::MonitorLoop() {
+    std::size_t not_ready_scans = 0;
     while (running_.load(std::memory_order_relaxed)) {
         ProcessExpiredMarks();
 
@@ -2467,13 +2456,20 @@ void MigrationManager::MonitorLoop() {
         if (!has_cell) {
             continue;
         }
-        auto status = cell.future.wait_for(kFutureWaitTime);
+        auto status = cell.future.wait_for(std::chrono::microseconds(0));
         if (status != std::future_status::ready) {
             // 尚未完成，放回队尾稍后再查。
-            std::lock_guard<std::mutex> lock(pending_mutex_);
+            std::unique_lock<std::mutex> lock(pending_mutex_);
             pending_copies_.push_back(std::move(cell));
+            // Poll each pending future without blocking on an earlier slow copy.
+            // Only back off after a full scan made no completion progress.
+            if (++not_ready_scans >= pending_copies_.size()) {
+                not_ready_scans = 0;
+                pending_cv_.wait_for(lock, kFutureWaitTime);
+            }
             continue;
         }
+        not_ready_scans = 0;
         PlanExecuteResult result;
         try {
             result = cell.future.get();
@@ -2486,9 +2482,9 @@ void MigrationManager::MonitorLoop() {
                                        .terminal = false,
                                        .safe_to_reuse_dst = false};
         }
-        if (result.status == EC_OK && (!cell.native_async || (result.terminal && result.safe_to_reuse_dst))) {
+        if (result.status == EC_OK && result.terminal && result.safe_to_reuse_dst) {
             OnTaskSuccess(cell.instance_id, cell.block_key);
-        } else if (cell.native_async && (!result.terminal || !result.safe_to_reuse_dst)) {
+        } else if (!result.terminal || !result.safe_to_reuse_dst) {
             OnTaskUnknown(cell.instance_id, cell.block_key, result.error_message);
         } else {
             OnTaskFailed(cell.instance_id, cell.block_key, result.status);
@@ -3024,6 +3020,7 @@ bool MigrationManager::RemoveActiveTaskLocked(const std::string &instance_id, in
         active_tasks_by_instance_.erase(instance_iter); // 内层空则收回外层，避免 stale 空 map
     }
     UpdateActiveTasksGauge();
+    replica_capacity_cv_.notify_all();
     return true;
 }
 
@@ -3204,6 +3201,15 @@ size_t MigrationManager::ActiveReplicaCountForGroupUnsafe(const std::string &ins
         }
     }
     return total;
+}
+
+void MigrationManager::WaitForReplicaCapacity(size_t limit, size_t free_slots, std::chrono::microseconds timeout) {
+    free_slots = std::min(limit, std::max<size_t>(1, free_slots));
+    std::unique_lock<std::mutex> lock(task_mutex_);
+    replica_capacity_cv_.wait_for(lock, timeout, [&] {
+        const auto active = ActiveReplicaCountForGroupUnsafe(std::string());
+        return active <= limit && free_slots <= limit - active;
+    });
 }
 
 size_t MigrationManager::ActiveReplicaCount() const {
