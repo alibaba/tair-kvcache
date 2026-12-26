@@ -2,14 +2,18 @@
 """kvcm_event_sidecar -- 外部引擎会话缓存 ⇄ Tair KVCache(KVCM) 账本桥.
 
 职责:
-  1. 扫描 Strata 引擎的会话缓存落盘目录(spill roots),维护文件清单;
+  1. 扫描引擎会话缓存落盘目录(spill roots),维护文件清单;
   2. 以 EventReport 订阅者身份向 KVCM 汇报缓存状态:
      - 启动/清单变化时发 EVENT_BLOCK_SNAPSHOT(权威全量);
-     - 新文件 EVENT_BLOCK_ADD,消失 EVENT_BLOCK_DELETE(增量);
-  3. 暴露轻量 Prometheus 指标(默认 :9402/metrics);
-  4. KVCM 不可用时指数退避重试,绝不影响引擎(纯旁路)。
-
-KVCM 重启后:本进程重新 registerInstance 并重发全量快照,账本状态自动重建。
+     - 周期性 EVENT_HEARTBEAT(独立于目录变化;默认 EventReport 存储的 liveness
+       超时 30s,快照不会刷新 reporter 存活,不发心跳上报会被判失活并 GC);
+  3. 信任边界:KVCM 的 HTTP 200 不代表业务成功——每次都校验响应
+     header.status.code,失败时保留待发清单并按 retry_after_ms 退避;
+  4. 服务端重置对账:跟踪响应里的 committed_snapshot_version,发现回退
+     或 snapshot_required=true 时强制重发全量快照(覆盖 KVCM 在两次扫描
+     之间重启恢复、本地账本被清空的场景);
+  5. 暴露轻量 Prometheus 指标(默认 :9402/metrics);
+  6. KVCM 不可用时指数退避重试,绝不影响引擎(纯旁路)。
 
 用法: KVCM_SPILL_ROOTS=/data/spill python3 kvcm_event_sidecar.py [--once] [--interval 2]
 依赖: 仅 Python3 标准库。
@@ -29,24 +33,33 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # ---------------- 配置(环境变量可覆盖) ----------------
 KVCM_META = os.environ.get("KVCM_META_HTTP", "http://127.0.0.1:6382")
 KVCM_ADMIN = os.environ.get("KVCM_ADMIN_HTTP", "http://127.0.0.1:6492")
-GROUP = os.environ.get("KVCM_GROUP", "strata_group")
-INSTANCE = os.environ.get("KVCM_INSTANCE", "strata-qwen4-35b")
-HOST_IP_PORT = os.environ.get("KVCM_HOST_IP_PORT", "127.0.0.1:11434")
+GROUP = os.environ.get("KVCM_GROUP", "engine_group")
+INSTANCE = os.environ.get("KVCM_INSTANCE", "external-engine")
+HOST_IP_PORT = os.environ.get("KVCM_HOST_IP_PORT", "127.0.0.1:8000")
 STORAGE_TYPE = os.environ.get("KVCM_STORAGE_TYPE", "ST_EVENT_REPORT_L2")
 SPEC_NAME = os.environ.get("KVCM_SPEC_NAME", "spill0")
-BLOCK_SIZE_TOKENS = int(os.environ.get("KVCM_BLOCK_SIZE", "16"))  # 仅用于登记口径
+BLOCK_SIZE_TOKENS = int(os.environ.get("KVCM_BLOCK_SIZE", "16"))
 METRICS_PORT = int(os.environ.get("KVCM_SIDECAR_METRICS_PORT", "9402"))
-SPILL_ROOTS = [
-    p for p in os.environ.get("KVCM_SPILL_ROOTS", "").split(":") if p
-]
-ENGINE_LOGS = [  # 只读解析,用于统计 parked/spilled/restored 事件计数(可选)
-    p for p in os.environ.get("KVCM_ENGINE_LOGS", "").split(":") if p
-]
+HEARTBEAT_INTERVAL_S = float(os.environ.get("KVCM_HEARTBEAT_INTERVAL_S", "15"))
+SPILL_ROOTS = [p for p in os.environ.get("KVCM_SPILL_ROOTS", "").split(":") if p]
+ENGINE_LOGS = [p for p in os.environ.get("KVCM_ENGINE_LOGS", "").split(":") if p]
 
 STATS = {
     "files": 0, "bytes": 0, "events_sent": 0, "snapshots": 0,
-    "kvcm_up": 0, "last_report_ts": 0.0, "errors": 0,
+    "heartbeats": 0, "kvcm_up": 0, "last_report_ts": 0.0, "errors": 0,
+    "business_rejects": 0, "server_resets": 0,
 }
+
+
+class BusinessReject(Exception):
+    """HTTP 通了但 KVCM 返回业务失败(header.status.code != OK)。"""
+
+    def __init__(self, code, message, retry_after_ms=None):
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+        self.retry_after_ms = retry_after_ms
+
 
 # ---------------- KVCM HTTP 客户端(标准库) ----------------
 _trace = [0]
@@ -60,7 +73,14 @@ def _post(base, path, payload, timeout=8):
         headers={"Content-Type": "application/json", "Accept": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode() or "{}")
+        data = json.loads(resp.read().decode() or "{}")
+    header = data.get("header") or {}
+    status = header.get("status") or {}
+    code = status.get("code", "")
+    if code and code != "OK":
+        # HTTP 200 但业务失败:如 SNAPSHOT_RATE_LIMITED / INSTANCE_NOT_EXIST 等。
+        raise BusinessReject(code, status.get("message", ""), data.get("retry_after_ms"))
+    return data
 
 
 def kvcm_health():
@@ -78,9 +98,10 @@ def register_instance():
         "instance_group": GROUP,
         "instance_id": INSTANCE,
         "model_deployment": {
-            "model_name": "qwen4-35b-a3b-strata", "dtype": "int8",
+            "model_name": os.environ.get("KVCM_MODEL_NAME", "external-engine"),
+            "dtype": os.environ.get("KVCM_DTYPE", "fp16"),
             "use_mla": False, "tp_size": 1, "dp_size": 1, "pp_size": 1,
-            "extra": "strata-conv-cache", "user_data": "strata-vm-box3090",
+            "extra": "event-report sidecar", "user_data": "",
         },
         "block_size": BLOCK_SIZE_TOKENS,
         "default_query_type": "QT_PREFIX_MATCH",
@@ -88,8 +109,8 @@ def register_instance():
     })
 
 
-def report_snapshot(files):
-    """files: list of (path, size) —— 全量权威快照。
+def _blocks_payload(files):
+    """files: list of (path, size) → snapshot 的 blocks 列表。
 
     URI 遵循 event_report:// 约定(event_report://<host>/<medium>/<key>?size=..),
     真实落盘路径放在 path 参数里供人读与自用;KVCM 只当不透明串存。
@@ -98,30 +119,69 @@ def report_snapshot(files):
     for path, size in files:
         key = int.from_bytes(hashlib.sha1(path.encode()).digest()[:8], "big")
         key = key & ((1 << 62) - 1)  # 保持正 int64
-        uri = ("event_report://strata-box3090/ssd/%d?size=%d&path=%s"
+        uri = ("event_report://sidecar/ssd/%d?size=%d&path=%s"
                % (key, size, urllib.parse.quote(path, safe="")))
         blocks.append({
             "block_key": str(key),
             "medium": "ssd",
-            "specs": [{
-                "name": SPEC_NAME,
-                "uri": uri,
-                "checksum": "",
-            }],
+            "specs": [{"name": SPEC_NAME, "uri": uri, "checksum": ""}],
         })
+    return blocks
+
+
+def report_snapshot(files):
     payload = {
         "instance_id": INSTANCE,
         "host_ip_port": HOST_IP_PORT,
         "storage_type": STORAGE_TYPE,
         "events": [{
             "event_type": "EVENT_BLOCK_SNAPSHOT",
-            "block_snapshot": {"blocks": blocks},
+            "block_snapshot": {"blocks": _blocks_payload(files)},
         }],
     }
     r = _post(KVCM_META, "/api/reportEvent", payload, timeout=15)
     STATS["snapshots"] += 1
     STATS["events_sent"] += 1
     return r
+
+
+def send_heartbeat():
+    """独立于目录变化的 reporter 心跳:liveness 不随快照刷新。"""
+    payload = {
+        "instance_id": INSTANCE,
+        "host_ip_port": HOST_IP_PORT,
+        "storage_type": STORAGE_TYPE,
+        "events": [{"event_type": "EVENT_HEARTBEAT"}],
+    }
+    r = _post(KVCM_META, "/api/reportEvent", payload, timeout=8)
+    STATS["heartbeats"] += 1
+    STATS["events_sent"] += 1
+    return r
+
+
+# ---------------- 响应后处理:业务状态与对账信号 ----------------
+def consume_response(r, state):
+    """从成功响应里提取对账信号。返回 True 表示需要重发全量快照。
+
+    state 维护:csv_version(上次 committed_snapshot_version)/ seen_csv。
+    """
+    need_full = False
+    csv = r.get("committed_snapshot_version")
+    if csv not in (None, ""):
+        try:
+            csv_n = int(csv)
+            if state.get("seen_csv") and csv_n < state.get("csv_version", 0):
+                # 版本回退 = KVCM 侧重启/账本重建 → 强制全量
+                need_full = True
+                STATS["server_resets"] += 1
+            state["csv_version"] = max(state.get("csv_version", 0), csv_n)
+            state["seen_csv"] = True
+        except (TypeError, ValueError):
+            pass
+    if r.get("snapshot_required"):
+        need_full = True  # 服务端明确要求全量(空版本提示/事件缺口)
+        STATS["server_resets"] += 1
+    return need_full
 
 
 # ---------------- 清单扫描 ----------------
@@ -132,10 +192,8 @@ def scan_spill_roots():
             continue
         for dirpath, _dirnames, filenames in os.walk(root):
             for fn in filenames:
-                if fn.startswith("."):
-                    continue  # .lock 等内部文件
-                if fn.endswith(".tmp"):
-                    continue  # 原子发布的临时文件
+                if fn.startswith(".") or fn.endswith(".tmp"):
+                    continue  # 内部锁文件 / 原子发布的临时文件
                 fp = os.path.join(dirpath, fn)
                 try:
                     st = os.stat(fp)
@@ -148,7 +206,6 @@ def scan_spill_roots():
 
 
 def count_engine_log_events():
-    """从引擎日志统计 parked/spilled 计数(只读,容错)。"""
     n_park = n_spill = n_restore = 0
     for logf in ENGINE_LOGS:
         try:
@@ -177,24 +234,33 @@ class Metrics(BaseHTTPRequestHandler):
         lines = [
             "# HELP kvcm_sidecar_spill_files spill 落盘文件数",
             "# TYPE kvcm_sidecar_spill_files gauge",
-            f"kvcm_sidecar_spill_files {STATS['files']}",
+            "kvcm_sidecar_spill_files %d" % STATS["files"],
             "# HELP kvcm_sidecar_spill_bytes spill 落盘字节量",
             "# TYPE kvcm_sidecar_spill_bytes gauge",
-            f"kvcm_sidecar_spill_bytes {STATS['bytes']}",
+            "kvcm_sidecar_spill_bytes %d" % STATS["bytes"],
             "# HELP kvcm_sidecar_events_sent 已发送 ReportEvent 数",
             "# TYPE kvcm_sidecar_events_sent counter",
-            f"kvcm_sidecar_events_sent {STATS['events_sent']}",
+            "kvcm_sidecar_events_sent %d" % STATS["events_sent"],
             "# HELP kvcm_sidecar_snapshots 全量快照次数",
             "# TYPE kvcm_sidecar_snapshots counter",
-            f"kvcm_sidecar_snapshots {STATS['snapshots']}",
+            "kvcm_sidecar_snapshots %d" % STATS["snapshots"],
+            "# HELP kvcm_sidecar_heartbeats 心跳次数",
+            "# TYPE kvcm_sidecar_heartbeats counter",
+            "kvcm_sidecar_heartbeats %d" % STATS["heartbeats"],
+            "# HELP kvcm_sidecar_business_rejects 业务拒绝次数(HTTP 200 但 status!=OK)",
+            "# TYPE kvcm_sidecar_business_rejects counter",
+            "kvcm_sidecar_business_rejects %d" % STATS["business_rejects"],
+            "# HELP kvcm_sidecar_server_resets 检测到的服务端账本重置次数",
+            "# TYPE kvcm_sidecar_server_resets counter",
+            "kvcm_sidecar_server_resets %d" % STATS["server_resets"],
             "# HELP kvcm_sidecar_kvcm_up KVCM 可达性",
             "# TYPE kvcm_sidecar_kvcm_up gauge",
-            f"kvcm_sidecar_kvcm_up {STATS['kvcm_up']}",
+            "kvcm_sidecar_kvcm_up %d" % STATS["kvcm_up"],
             "# HELP strata_conv_cache_log_events 引擎日志事件计数(spilled/restored/parked)",
             "# TYPE strata_conv_cache_log_events gauge",
-            f"strata_conv_cache_log_events{{kind=\"parked\"}} {park}",
-            f"strata_conv_cache_log_events{{kind=\"spilled\"}} {spill}",
-            f"strata_conv_cache_log_events{{kind=\"restored\"}} {restore}",
+            'strata_conv_cache_log_events{kind="parked"} %d' % park,
+            'strata_conv_cache_log_events{kind="spilled"} %d' % spill,
+            'strata_conv_cache_log_events{kind="restored"} %d' % restore,
         ]
         body = ("\n".join(lines) + "\n").encode()
         self.send_response(200)
@@ -214,55 +280,93 @@ def main():
     ap.add_argument("--interval", type=float, default=2.0, help="扫描周期秒")
     args = ap.parse_args()
 
-    print(f"[kvcm-sidecar] group={GROUP} instance={INSTANCE} "
-          f"roots={SPILL_ROOTS} kvcm={KVCM_META}", flush=True)
+    if not SPILL_ROOTS:
+        print("[kvcm-sidecar] 未配置 KVCM_SPILL_ROOTS,无事可做", file=sys.stderr)
+        return 2
 
-    # 指标服务(后台线程化)
+    print("[kvcm-sidecar] group=%s instance=%s roots=%s kvcm=%s heartbeat=%.0fs"
+          % (GROUP, INSTANCE, SPILL_ROOTS, KVCM_META, HEARTBEAT_INTERVAL_S),
+          flush=True)
+
     import threading
     try:
         srv = ThreadingHTTPServer(("0.0.0.0", METRICS_PORT), Metrics)
         srv.daemon_threads = True
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-        print(f"[kvcm-sidecar] metrics on :{METRICS_PORT}/metrics", flush=True)
+        print("[kvcm-sidecar] metrics on :%d/metrics" % METRICS_PORT, flush=True)
     except OSError as e:
-        print(f"[kvcm-sidecar] metrics port busy({e}),继续无指标运行", flush=True)
+        print("[kvcm-sidecar] metrics port busy(%s),继续无指标运行" % e, flush=True)
 
-    last_files = None
+    state = {"csv_version": 0, "seen_csv": False}
+    inventory = None       # 最近一次成功上报的清单
+    pending_snapshot = True
+    registered = False
+    last_hb = 0.0
     backoff = 1.0
+
     while True:
         files = scan_spill_roots()
         STATS["files"], STATS["bytes"] = len(files), sum(s for _, s in files)
 
-        if kvcm_health() is not None:
-            backoff = 1.0
-            try:
-                if last_files is None:
-                    register_instance()
-                    report_snapshot(files)
-                    print(f"[kvcm-sidecar] 注册+全量快照: {len(files)} 个文件 "
-                          f"{STATS['bytes']/1048576:.1f} MiB", flush=True)
-                elif files != last_files:
-                    # 清单变化 → 重发权威快照(简单可靠;频控由扫描周期保证)
-                    report_snapshot(files)
-                    print(f"[kvcm-sidecar] 快照更新: {len(files)} 个文件 "
-                          f"{STATS['bytes']/1048576:.1f} MiB", flush=True)
-                last_files = files
-                STATS["last_report_ts"] = time.time()
-            except (urllib.error.HTTPError, urllib.error.URLError, OSError,
-                    json.JSONDecodeError) as e:
-                STATS["errors"] += 1
-                print(f"[kvcm-sidecar] KVCM 调用失败({e}),{backoff:.0f}s 后重试",
-                      flush=True)
-                time.sleep(backoff)
-                backoff = min(backoff * 2, 30)
-                # 失败后强制全量重报
-                last_files = None
-        else:
+        if kvcm_health() is None:
             if backoff == 1.0:
                 print("[kvcm-sidecar] KVCM 不可达,进入退避重试(引擎不受影响)",
                       flush=True)
             backoff = min(backoff * 2, 30)
-            last_files = None  # KVCM 恢复后重新注册+全量
+            pending_snapshot = True   # 恢复后重新 register + 全量
+            registered = False
+        else:
+            try:
+                if not registered:
+                    register_instance()
+                    registered = True
+                    pending_snapshot = True
+                    print("[kvcm-sidecar] reporter 已注册", flush=True)
+
+                need_snap = pending_snapshot or (inventory != files)
+                now = time.time()
+                due_hb = (now - last_hb) >= HEARTBEAT_INTERVAL_S
+
+                if need_snap:
+                    r = report_snapshot(files)
+                    STATS["last_report_ts"] = now
+                    if consume_response(r, state):
+                        pending_snapshot = True   # 响应里带了重对账信号
+                    else:
+                        pending_snapshot = False
+                        inventory = files   # 只有业务成功才推进清单
+                    print("[kvcm-sidecar] 快照: %d 文件 %.1f MiB"
+                          % (len(files), STATS["bytes"]/1048576.0), flush=True)
+                    last_hb = now   # 快照也算与 KVCM 的交互;心跳计时顺延
+                    backoff = 1.0
+                elif due_hb:
+                    send_heartbeat()
+                    last_hb = now
+                    backoff = 1.0
+            except BusinessReject as e:
+                STATS["errors"] += 1
+                STATS["business_rejects"] += 1
+                pending_snapshot = True
+                # reporter 丢失/实例不存在:重新注册
+                if e.code in ("INSTANCE_NOT_EXIST", "REPORTER_NOT_EXIST",
+                              "REPORTER_STALE", "EVENT_HOST_DOWN"):
+                    registered = False
+                wait = (e.retry_after_ms or 0) / 1000.0
+                wait = max(wait, backoff)
+                print("[kvcm-sidecar] 业务拒绝(%s),%.1fs 后重试,待发清单保留"
+                      % (e.code, min(wait, 30)), flush=True)
+                time.sleep(min(wait, 30))
+                backoff = min(backoff * 2, 30)
+            except (urllib.error.HTTPError, urllib.error.URLError, OSError,
+                    json.JSONDecodeError) as e:
+                STATS["errors"] += 1
+                pending_snapshot = True
+                print("[kvcm-sidecar] 调用失败(%s),%.1fs 后重试" % (e, backoff),
+                      flush=True)
+                time.sleep(min(backoff, 30))
+                backoff = min(backoff * 2, 30)
+            else:
+                backoff = 1.0
 
         if args.once:
             print("[kvcm-sidecar] --once 完成", flush=True)

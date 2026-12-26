@@ -22,7 +22,8 @@ import time
 import urllib.request
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--url", default=os.environ.get("OPENAI_BASE_URL", "http://127.0.0.1:8000"))
+ap.add_argument("--base-url", "--url", dest="base_url",
+                default=os.environ.get("OPENAI_BASE_URL", "http://127.0.0.1:8000"))
 ap.add_argument("--model", default=os.environ.get("OPENAI_MODEL", ""), help="模型名,必填(或环境变量 OPENAI_MODEL)")
 ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", ""))
 ap.add_argument("--tokens", type=int, default=40000, help="每个文档的目标 token 量(中文约 4 字/token 估算)")
@@ -72,7 +73,7 @@ def ask_once(tag: str, doc: str, question: str):
         "max_tokens": 220,
     }).encode()
     req = urllib.request.Request(
-        args.url.rstrip("/") + "/v1/chat/completions", data=body, method="POST",
+        args.base_url.rstrip("/") + "/v1/chat/completions", data=body, method="POST",
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {args.api_key}"},
     )
     t0 = time.time()
