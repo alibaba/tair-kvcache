@@ -151,6 +151,7 @@ private:
     uint64_t lock_epoch_ = 0;
     uint64_t promotion_epoch_ = 0;
     bool release_in_progress_ = false;
+    bool local_release_pending_ = false;
     bool cleanup_pending_ = false;
     mutable std::mutex transition_mutex_;
     std::condition_variable transition_cv_;

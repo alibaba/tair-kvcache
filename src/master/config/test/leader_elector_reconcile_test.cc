@@ -186,6 +186,51 @@ TEST_F(LeaderReconcileTest, EligibilityIsRequiredAcrossAcquisitionAndEveryAdmitt
     EXPECT_FALSE(elector->CurrentTerm().IsValid());
 }
 
+TEST_F(LeaderReconcileTest, EligibilityLossBetweenRenewalsLetsStandbyAcquireBeforeExpiry) {
+    uint64_t generation = 1;
+    elector->ConfigureLocalLease([&] { return generation; });
+    Acquire();
+    Reconcile();
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(1, backend->renewals);
+
+    generation = 0;
+    EXPECT_FALSE(elector->DoCheckLeaseTimeout(TimestampUtil::GetCurrentTimeUs()));
+    EXPECT_FALSE(ready);
+    Acquire(); // Give the lock loop a turn without waiting for demotion cleanup.
+    EXPECT_EQ(1, backend->renewals);
+    ASSERT_EQ(EC_OK, backend->TryLock("lock", "standby", 60000));
+    Acquire();
+    EXPECT_EQ("standby", elector->GetLeaderNodeID());
+}
+
+TEST_F(LeaderReconcileTest, RestoredEligibilityCannotReuseOwnerUntilUnlockReturns) {
+    uint64_t generation = 1;
+    elector->ConfigureLocalLease([&] { return generation; });
+    Acquire();
+    Reconcile();
+    ASSERT_TRUE(ready);
+    const auto old_term = elector->CurrentTerm();
+    ++generation; // The dependency recovered between polls.
+    EXPECT_FALSE(elector->DoCheckLeaseTimeout(TimestampUtil::GetCurrentTimeUs()));
+    Reconcile();
+
+    BlockingPoint unlock;
+    backend->before_unlock = [&] { unlock.Block(); };
+    auto loop = std::async(std::launch::async, [&] { Acquire(); });
+    EXPECT_TRUE(unlock.WaitEntered());
+    EXPECT_FALSE(elector->IsStableState());
+    EXPECT_EQ(1, backend->campaigns);
+    EXPECT_EQ(1, backend->renewals);
+    unlock.Release();
+    loop.get();
+    backend->before_unlock = {};
+    Reconcile();
+    EXPECT_TRUE(ready);
+    EXPECT_FALSE(old_term.IsValid());
+    EXPECT_EQ(2, backend->campaigns);
+}
+
 TEST_F(LeaderReconcileTest, LocalDeadlineCannotBeRevivedByDelayedRedisResponses) {
     int64_t now = 100;
     elector->local_lease_ = std::make_shared<Lease>([&] { return now; });

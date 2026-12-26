@@ -166,9 +166,19 @@ void LeaderElector::CampaignLeader(int64_t current_time) {
     uint64_t request_epoch;
     bool campaign_allowed;
     {
-        std::lock_guard guard(transition_mutex_);
+        std::unique_lock guard(transition_mutex_);
         if (stop_flag_ || lock_acquired_.load()) {
             return;
+        }
+        if (local_release_pending_ && !release_in_progress_) {
+            // The lock loop serializes renewals and campaigns. Finish the old
+            // unlock here before another term can reuse the same owner value.
+            guard.unlock();
+            DoDemote(current_time);
+            guard.lock();
+            if (stop_flag_) {
+                return;
+            }
         }
         request_epoch = lock_epoch_;
         campaign_allowed = CanCampaignLocked(current_time);
@@ -350,6 +360,7 @@ bool LeaderElector::CheckLeaseLocked(int64_t current_time) {
     int64_t lease_expiration_time_us = GetLeaseExpirationTime();
     if (current_time > lease_expiration_time_us - loop_interval_us_ || !IsLeader()) {
         KVCM_LOG_WARN("lease timeout, current[%ld] expiration[%ld]", current_time, lease_expiration_time_us);
+        local_release_pending_ = local_lease_ != nullptr;
         LoseLeaseLocked(current_time);
         return false;
     }
@@ -625,6 +636,10 @@ void LeaderElector::ReleaseLock(uint64_t granted_epoch) {
     // read the old self-held key must not publish it after this cleanup.
     std::lock_guard transition_guard(transition_mutex_);
     if (!lock_acquired_.load()) {
+        if (local_release_pending_) {
+            local_release_pending_ = false;
+            transition_cv_.notify_all();
+        }
         ++lock_epoch_;
         std::unique_lock holder_guard(current_lock_holder_mutex_);
         if (current_lock_holder_ == lock_value_) {
@@ -664,7 +679,7 @@ bool LeaderElector::IsStableState() const {
 bool LeaderElector::IsStableStateLocked() const {
     RoleState state = role_state_.load();
     return (state == RoleState::LEADER || state == RoleState::FOLLOWER) && !HasPendingTransitionLocked() &&
-           !release_in_progress_ && !cleanup_pending_;
+           !release_in_progress_ && !local_release_pending_ && !cleanup_pending_;
 }
 
 bool LeaderElector::WaitForStableState(int64_t timeout_ms) {
