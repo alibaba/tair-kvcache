@@ -344,7 +344,7 @@ ClientErrorCode SdkWrapper::Get(const std::vector<DataStorageUri> &remote_uris,
         for (const auto &group : groups) grace_ms = std::max(grace_ms, group.sdk->ReadDrainGraceMs());
         const int64_t io_deadline_ms = host_entry_deadline_ms - grace_ms;
         if (io_deadline_ms <= SteadyClockMs()) return ER_SDK_TIMEOUT_BUFFER_SAFE;
-        ec = RunSynchronousHostGet(std::move(groups), io_deadline_ms, host_entry_deadline_ms,
+        ec = RunSynchronousHostIO(std::move(groups), io_deadline_ms, host_entry_deadline_ms,
                                    read_recovery_cancelled, recovery.get());
     } else {
         // Preserve the ordinary SDK's stage budget after grouping. Only KVMeta
@@ -393,13 +393,15 @@ ClientErrorCode SdkWrapper::Get(const std::vector<DataStorageUri> &remote_uris,
     return ec;
 }
 
-ClientErrorCode SdkWrapper::RunSynchronousHostGet(std::vector<SdkGroup> groups, int64_t io_deadline_ms,
+ClientErrorCode SdkWrapper::RunSynchronousHostIO(std::vector<SdkGroup> groups, int64_t io_deadline_ms,
                                                  int64_t return_deadline_ms,
                                                  const std::shared_ptr<const std::atomic<bool>> &cancelled,
-                                                 ReadRecovery *recovery) const {
+                                                 ReadRecovery *recovery,
+                                                 std::vector<DataStorageUri> *write_results) const {
     if (DeadlineExpired(io_deadline_ms)) return ER_SDK_TIMEOUT_BUFFER_SAFE;
     if (wait_task_thread_pool_->isFull()) return ER_SDK_ERROR_BUFFER_SAFE;
 
+    const auto unsafe_error = write_results ? ER_SDKWRITE_ERROR : ER_SDKREAD_ERROR;
     using Result = SdkInterface::SynchronousReadResult;
     using HostReadCompletion = ReadRecovery::HostReadCompletion;
     auto stopped = [cancelled, io_deadline_ms] {
@@ -419,23 +421,25 @@ ClientErrorCode SdkWrapper::RunSynchronousHostGet(std::vector<SdkGroup> groups, 
     };
 
     enum class State { Queued, Running, Cancelled };
-    struct ReadTask {
+    struct Task {
         std::atomic<State> state{State::Queued};
         SdkGroup group;
+        // Results are private to the worker until the entire batch succeeds.
+        std::vector<DataStorageUri> actual;
         std::future<HostReadCompletion> future;
     };
-    struct ReadBatch {
-        explicit ReadBatch(size_t count) : tasks(count) {}
-        std::vector<ReadTask> tasks;
+    struct Batch {
+        explicit Batch(size_t count) : tasks(count) {}
+        std::vector<Task> tasks;
         std::atomic<bool> failed{false};
     };
-    // A cancelled closure may remain in the pool after Get returns. Keep only
+    // A cancelled closure may remain in the pool after the caller returns. Keep only
     // a weak reference there so neither the buffers nor queries stay pinned.
-    std::shared_ptr<ReadBatch> batch;
+    std::shared_ptr<Batch> batch;
     size_t submitted = 0;
     try {
-        batch = std::make_shared<ReadBatch>(groups.size());
-        std::weak_ptr<ReadBatch> weak_batch = batch;
+        batch = std::make_shared<Batch>(groups.size());
+        std::weak_ptr<Batch> weak_batch = batch;
         for (size_t i = 0; i < groups.size(); ++i) {
             if (batch->failed.load()) break;
             if (stopped()) {
@@ -443,7 +447,8 @@ ClientErrorCode SdkWrapper::RunSynchronousHostGet(std::vector<SdkGroup> groups, 
                 break;
             }
             batch->tasks[i].group = std::move(groups[i]);
-            auto run = [weak_batch, i, stopped, io_deadline_ms, track = recovery != nullptr]() -> HostReadCompletion {
+            auto run = [weak_batch, i, stopped, io_deadline_ms, write = write_results != nullptr, unsafe_error,
+                        track = recovery != nullptr]() -> HostReadCompletion {
                 auto batch = weak_batch.lock();
                 if (!batch) return {{ER_TASK_CANCELLED}, {}};
                 auto &task = batch->tasks[i];
@@ -456,7 +461,12 @@ ClientErrorCode SdkWrapper::RunSynchronousHostGet(std::vector<SdkGroup> groups, 
                 try {
                     Result result{ER_OK};
                     SdkInterface::ReadSafetyQuery query;
-                    if (track) {
+                    if (write) {
+                        result = group.sdk->PutSynchronousHost(group.uris, group.buffers, task.actual, io_deadline_ms);
+                        if (result.code == ER_OK && DeadlineExpired(io_deadline_ms)) {
+                            result = {ER_SDK_TIMEOUT_BUFFER_SAFE, io_deadline_ms};
+                        }
+                    } else if (track) {
                         result.code = group.sdk->GetWithReadSafety(
                             group.uris, group.buffers, io_deadline_ms, query, &result.decision_ms);
                     } else {
@@ -469,7 +479,7 @@ ClientErrorCode SdkWrapper::RunSynchronousHostGet(std::vector<SdkGroup> groups, 
                     return {result, std::move(query)};
                 } catch (...) {
                     batch->failed.store(true);
-                    return {{ER_SDKREAD_ERROR, SteadyClockMs()}, {}};
+                    return {{unsafe_error, SteadyClockMs()}, {}};
                 }
             };
             auto future = wait_task_thread_pool_->TryAsync(std::move(run));
@@ -520,13 +530,23 @@ ClientErrorCode SdkWrapper::RunSynchronousHostGet(std::vector<SdkGroup> groups, 
             if (recovery) recovery->CompleteHostGroup(i, std::move(completion));
         } catch (...) {
             if (recovery) recovery->unrecoverable = true;
-            collect({ER_SDKREAD_ERROR, SteadyClockMs()});
+            collect({unsafe_error, SteadyClockMs()});
         }
     }
     if (pending) return ER_SDK_TIMEOUT;
+    if (first.code == ER_OK && write_results) {
+        for (const auto &task : batch->tasks) {
+            if (task.actual.size() != task.group.indices.size()) return ER_SDK_ERROR_BUFFER_SAFE;
+        }
+        for (auto &task : batch->tasks) {
+            for (size_t j = 0; j < task.actual.size(); ++j) {
+                (*write_results)[task.group.indices[j]] = std::move(task.actual[j]);
+            }
+        }
+    }
     if (first.code == ER_OK) return ER_OK;
     if (first.code == ER_SDK_TIMEOUT) return all_buffer_safe ? ER_SDK_TIMEOUT_BUFFER_SAFE : ER_SDK_TIMEOUT;
-    return all_buffer_safe ? ER_SDK_ERROR_BUFFER_SAFE : ER_SDKREAD_ERROR;
+    return all_buffer_safe ? ER_SDK_ERROR_BUFFER_SAFE : unsafe_error;
 }
 
 bool SdkWrapper::QueryReadBufferSafety(const std::string &read_execution_id, int64_t deadline_ms) {
@@ -602,10 +622,20 @@ void SdkWrapper::DiscardReadRecovery(const std::string &read_execution_id) {
     }
 }
 
+int64_t SdkWrapper::PutDeadline(int64_t parent_deadline_ms) const {
+    return wrapper_config_ ? ClampDeadline(wrapper_config_->timeout_config().put_timeout_ms(), parent_deadline_ms)
+                           : parent_deadline_ms;
+}
+
 ClientErrorCode SdkWrapper::Put(const std::vector<DataStorageUri> &remote_uris,
                                 const BlockBuffers &local_buffers,
                                 std::shared_ptr<std::vector<DataStorageUri>> actual_remote_uris,
-                                int64_t parent_deadline_ms) {
+                                int64_t parent_deadline_ms,
+                                int64_t host_entry_deadline_ms) {
+    if (!wrapper_config_ || !actual_remote_uris) return ER_SDK_ERROR_BUFFER_SAFE;
+    if (!wait_for_completion_ && host_entry_deadline_ms <= 0) {
+        host_entry_deadline_ms = PutDeadline(parent_deadline_ms);
+    }
     auto ec = Valid(remote_uris, local_buffers);
     if (ec != ER_OK) {
         KVCM_LOG_WARN("put failed, remote_uris or local_buffers invalid.");
@@ -616,9 +646,37 @@ ClientErrorCode SdkWrapper::Put(const std::vector<DataStorageUri> &remote_uris,
     if (ec != ER_OK) {
         return ER_SDK_ERROR_BUFFER_SAFE;
     }
-    const int64_t deadline_ms = wait_for_completion_ || parent_deadline_ms > 0
-                                    ? ClampDeadline(wrapper_config_->timeout_config().put_timeout_ms(), parent_deadline_ms)
-                                    : 0;
+    if (!wait_for_completion_) {
+        int grace_ms = 0;
+        size_t host_groups = 0;
+        for (const auto &group : groups) {
+            if (group.sdk->UsesSynchronousHostWrite(group.buffers)) {
+                ++host_groups;
+                grace_ms = std::max(grace_ms, group.sdk->ReadDrainGraceMs());
+            }
+        }
+        // Never silently downgrade a protected write in a mixed batch.
+        if (host_groups != 0) {
+            if (host_groups != groups.size()) return ER_SDK_ERROR_BUFFER_SAFE;
+            const auto io_deadline_ms = host_entry_deadline_ms - grace_ms;
+            if (io_deadline_ms <= SteadyClockMs()) return ER_SDK_TIMEOUT_BUFFER_SAFE;
+            std::vector<DataStorageUri> results(remote_uris.size());
+            ec = RunSynchronousHostIO(std::move(groups), io_deadline_ms, host_entry_deadline_ms,
+                                     nullptr, nullptr, &results);
+            if (ec != ER_OK) {
+                KVCM_LOG_WARN("Synchronous PUT returned code=%d groups=%zu source_safe=%d",
+                              static_cast<int>(ec), host_groups, IsGroupBufferSafe(ec));
+                return ec;
+            }
+            *actual_remote_uris = std::move(results);
+            return ER_OK;
+        }
+    }
+    const bool transparent_host_put =
+        !wait_for_completion_ && std::all_of(groups.begin(), groups.end(), [](const SdkGroup &group) {
+            return group.sdk->Type() == SdkType::TAIR_MEMPOOL && group.sdk->IsTransparentHostWrite(group.buffers);
+        });
+    const int64_t deadline_ms = wait_for_completion_ || parent_deadline_ms > 0 ? PutDeadline(parent_deadline_ms) : 0;
     actual_remote_uris->resize(remote_uris.size());
 
     // Build task vector and result containers for parallel dispatch
@@ -641,6 +699,12 @@ ClientErrorCode SdkWrapper::Put(const std::vector<DataStorageUri> &remote_uris,
     ec = RunWithTimeoutParallel(OpType::PUT, std::move(tasks), timeout_ms, deadline_ms);
     if (ec != ER_OK) {
         KVCM_LOG_WARN("put failed, sdk error: %d", static_cast<int>(ec));
+        // The failed write is discarded. Late reads may outlive reuse of a
+        // source slot, so the caller must keep the fixed MR pool registered.
+        if (transparent_host_put) {
+            if (ec == ER_SDK_TIMEOUT) return ER_SDK_TIMEOUT_BUFFER_SAFE;
+            if (ec == ER_SDKWRITE_ERROR) return ER_SDK_ERROR_BUFFER_SAFE;
+        }
         return ec;
     }
 
