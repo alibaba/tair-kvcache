@@ -230,6 +230,31 @@ TEST_F(SnapshotUriUtilsTest, CanonicalSnapshotAppendMatchesStandardUriWithoutAll
     }
 }
 
+TEST_F(SnapshotUriUtilsTest, CanonicalSnapshotAppendRequiresPrevalidatedClientTagOffset) {
+    constexpr const char *version = "01234567";
+    EventReportClientTag tag;
+    ASSERT_TRUE(SnapshotUriUtils::EncodeClientId("00000000-0000-4000-8000-000000000001", tag));
+    for (const auto *uri : {"event_report://host/mem",
+                            "event_report://host/mem?obj_id=1",
+                            "event_report://host/mem?a=1&obj_id=2&size=3&z=4"}) {
+        CanonicalSnapshotUriAppendInfo info;
+        ASSERT_TRUE(SnapshotUriUtils::ParseCanonicalUriForSnapshotAppend(uri, info));
+        std::string out;
+        EXPECT_FALSE(SnapshotUriUtils::AddPrevalidatedSnapshotVersionToCanonicalUri(uri, info, version, out, tag));
+        EXPECT_TRUE(out.empty());
+        ASSERT_TRUE(SnapshotUriUtils::ParseCanonicalUriForSnapshotAppend(uri, info, true));
+        ASSERT_TRUE(SnapshotUriUtils::AddPrevalidatedSnapshotVersionToCanonicalUri(uri, info, version, out, tag));
+        DataStorageUri parsed(uri);
+        parsed.SetParam(SnapshotUriUtils::kClientTagParam, std::string(tag.View()));
+        parsed.SetParam(SnapshotUriUtils::kSnapshotVersionParam, version);
+        EXPECT_EQ(parsed.ToUriString(), out);
+    }
+
+    CanonicalSnapshotUriAppendInfo info;
+    const std::string supplied_tag = "event_report://host/mem?c=" + std::string(tag.View());
+    EXPECT_FALSE(SnapshotUriUtils::ParseCanonicalUriForSnapshotAppend(supplied_tag, info, true));
+}
+
 TEST_F(SnapshotUriUtilsTest, CanonicalSnapshotAppendDefersNoncanonicalUrisToStandardParser) {
     const std::vector<std::string> noncanonical_uris = {
         "event_report://host:08080/mem?size=1",

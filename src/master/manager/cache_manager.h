@@ -394,6 +394,11 @@ private:
     std::string idle_scan_after_;
     class ReportEventProcessor;
     ErrorCode CheckFixedBlockInstance(RequestContext *request_context, const std::string &instance_id) const;
+    static ErrorCode ValidateReportEventRequest(const std::string &trace_id,
+                                                const proto::meta::ReportEventRequest &request,
+                                                proto::meta::Status &response_status,
+                                                DataStorageType &requested_type,
+                                                EventReportClientTag &client_tag);
 
     ErrorCode TrimCacheWithIndexer(RequestContext *request_context,
                                    const std::string &instance_id,
