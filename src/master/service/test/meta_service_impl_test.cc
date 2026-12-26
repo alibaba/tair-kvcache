@@ -307,6 +307,48 @@ TEST_F(MetaServiceImplTest, WriteDrainCoversStartSessionAndFinishWithoutReopenin
     EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, rejected.header().status().code());
 }
 
+TEST_F(MetaServiceImplTest, AdmittedMutationsDoNotRedirectAfterLosingLeadership) {
+    Stub stub;
+    StubCacheRead(stub, &CacheManager::StartWriteCache, [](CacheManager *, RequestContext *, auto...) {
+        return std::make_pair(EC_SERVICE_NOT_LEADER, StartWriteCacheInfo{});
+    });
+    StubCacheRead(stub, &CacheManager::FinishWriteCache, [](CacheManager *, RequestContext *, auto...) {
+        return EC_SERVICE_NOT_LEADER;
+    });
+    StubCacheRead(stub, &CacheManager::RemoveCache, [](CacheManager *, RequestContext *, auto...) {
+        return EC_SERVICE_NOT_LEADER;
+    });
+    service_->EnableLeaderOnlyRequests();
+
+    RequestContext start("lost-during-allocation");
+    proto::meta::StartWriteCacheRequest request;
+    request.set_instance_id("instance");
+    request.add_block_keys(1);
+    proto::meta::StartWriteCacheResponse started;
+    service_->StartWriteCache(&start, &request, &started);
+    EXPECT_EQ(proto::meta::SERVICE_NOT_READY, started.header().status().code());
+    EXPECT_NE("Server draining write sessions", started.header().status().message());
+    EXPECT_TRUE(started.write_session_id().empty());
+    EXPECT_EQ(0, started.locations_size());
+
+    RequestContext finish("lost-during-commit");
+    proto::meta::FinishWriteCacheRequest complete;
+    complete.set_instance_id("instance");
+    complete.set_write_session_id("session");
+    complete.mutable_success_blocks();
+    proto::meta::CommonResponse finished;
+    service_->FinishWriteCache(&finish, &complete, &finished);
+    EXPECT_EQ(proto::meta::SERVICE_NOT_READY, finished.header().status().code());
+
+    RequestContext remove("lost-during-remove");
+    proto::meta::RemoveCacheRequest erase;
+    erase.set_instance_id("instance");
+    erase.add_block_keys(1);
+    proto::meta::CommonResponse removed;
+    service_->RemoveCache(&remove, &erase, &removed);
+    EXPECT_EQ(proto::meta::SERVICE_NOT_READY, removed.header().status().code());
+}
+
 TEST_F(MetaServiceImplTest, LostTermBeforeDeliveryRemovesSessionAndUrisFromReply) {
     Stub stub;
     StubCacheRead(stub, &CacheManager::StartWriteCache, [](CacheManager *cache, RequestContext *, auto...) {
@@ -333,7 +375,8 @@ TEST_F(MetaServiceImplTest, LostTermBeforeDeliveryRemovesSessionAndUrisFromReply
     request.add_block_keys(1);
     proto::meta::StartWriteCacheResponse response;
     service_->StartWriteCache(&context, &request, &response);
-    EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, response.header().status().code());
+    EXPECT_EQ(proto::meta::SERVICE_NOT_READY, response.header().status().code());
+    EXPECT_NE("Server draining write sessions", response.header().status().message());
     EXPECT_TRUE(response.write_session_id().empty());
     EXPECT_FALSE(response.has_block_mask());
     EXPECT_EQ(0, response.locations_size());

@@ -137,6 +137,12 @@ namespace kv_cache_manager {
 
 namespace {
 
+// SERVER_NOT_LEADER lets clients redirect a request rejected at admission.
+// The manager may already have allocated storage or consumed a write session.
+proto::meta::ErrorCode MutationErrorAfterAdmission(ErrorCode ec) {
+    return ec == EC_SERVICE_NOT_LEADER ? proto::meta::SERVICE_NOT_READY : ToMetaPbError(ec);
+}
+
 class WriteCallGuard {
 public:
     explicit WriteCallGuard(std::atomic<int> &count) : count_(count) { ++count_; }
@@ -804,7 +810,7 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
     CacheLocationViewVecWrapper cache_locations_res(std::move(start_write_cache.second.locations_mut()));
 
     if (ec_info != EC_OK) {
-        status->set_code(ToMetaPbError(ec_info));
+        status->set_code(MutationErrorAfterAdmission(ec_info));
         request_context->set_status_code(status->code());
         status->set_message("Failed to start write cache : " + request_context->error_tracer()->ToJsonString());
         KVCM_LOG_ERROR("[traceId: %s] StartWriteCache failed", request->trace_id().c_str());
@@ -824,7 +830,7 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
             response->clear_write_session_id();
             response->clear_block_mask();
             response->clear_locations();
-            status->set_code(proto::meta::SERVER_NOT_LEADER);
+            status->set_code(proto::meta::SERVICE_NOT_READY);
             request_context->set_status_code(status->code());
             status->set_message("Leadership lost before write session delivery");
             RequestContext rollback(request_context->trace_id());
@@ -887,7 +893,7 @@ void MetaServiceImpl::FinishWriteCache(RequestContext *request_context,
         CacheManager::FinishWriteCacheOptions::WithChecksumBatches(std::move(checksum_batches)));
 
     if (ec_info != EC_OK) {
-        status->set_code(ToMetaPbError(ec_info));
+        status->set_code(MutationErrorAfterAdmission(ec_info));
         request_context->set_status_code(status->code());
         status->set_message("Failed to finish write cache : " + request_context->error_tracer()->ToJsonString());
         KVCM_LOG_ERROR("[traceId: %s] FinishWriteCache failed", request->trace_id().c_str());
@@ -930,7 +936,7 @@ void MetaServiceImpl::RemoveCache(RequestContext *request_context,
                                     std::vector<int64_t>(request->token_ids().begin(), request->token_ids().end()),
                                     block_mask_req);
     if (ec_info != EC_OK) {
-        status->set_code(ToMetaPbError(ec_info));
+        status->set_code(MutationErrorAfterAdmission(ec_info));
         request_context->set_status_code(status->code());
         status->set_message("Failed to remove cache : " + request_context->error_tracer()->ToJsonString());
         KVCM_LOG_ERROR("[traceId: %s] RemoveCache failed", request->trace_id().c_str());
