@@ -22,7 +22,7 @@ clients → 外部引擎(OpenAI 兼容服务)
                  │    EVENT_BLOCK_SNAPSHOT(权威全量)/ EVENT_BLOCK_ADD / EVENT_BLOCK_DELETE
                  │    spec.uri = event_report://<host>/ssd/<key>?size=N&path=…
                  └─ :9402/metrics(Prometheus:文件数/字节/事件数/KVCM 可达性)
-KVCM master:strata_group(quota 16G, POLICY_LRU, 水位 0.8)+ ST_EVENT_REPORT_L2 仓库
+KVCM master:strata_group(+ ST_EVENT_REPORT_L2 仓库;EventReport 不参与配额水位,容量由引擎侧管理)
 ```
 
 分工:**引擎是数据面与逐出执行者**(自身 LRU + 落盘成本模型),**KVCM 是控制面**(配额账本、全局索引、指标与审计),Sidecar 是二者的桥。KVCM 重启后,Sidecar 重新 registerInstance 并重发全量快照,账本自动重建。
@@ -76,4 +76,4 @@ curl -s http://127.0.0.1:9402/metrics
 ## 已知边界
 
 - 引擎落盘层的跨重启回读策略由引擎自身决定(部分引擎对"同文档分叉 prompt"不自动回读),KVCM 账本如实反映目录清单,不改变引擎行为;
-- 配额口径:EventReport 块的字节量来自 URI `size` 参数,与 `quota_config` 的比较由 KVCM 完成水位判断。
+- 容量口径:**EventReport 类存储不参与 KVCM 的配额水位判断**(`StorageUsageData::GetStorageUsage` 排除该类型,reclaimer 亦跳过其 storage-type 水位线)——KVCM 侧配置的 `quota_config` 对本模式不产生强制作用。缓存的容量与逐出由引擎自身的 LRU/落盘成本模型负责,账本只承担索引与观测;若需要强制容量上限,应在引擎侧设置(如 spill 预算旗标)。

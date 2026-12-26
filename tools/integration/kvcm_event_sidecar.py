@@ -215,25 +215,18 @@ def send_heartbeat(files):
 def consume_response(r, state):
     """从成功响应里提取对账信号。返回 True 表示需要重发全量快照。
 
-    state 维护:csv_version(上次 committed_snapshot_version)/ seen_csv。
+    committed_snapshot_version 是不透明令牌(随机十六进制,文档明确禁止
+    排序比较),只保存字符串用于观测;对账只信任显式信号 snapshot_required
+    ——数值比大小会误判(含字母 token 被拒、纯数字回退被当成重启)。
     """
-    need_full = False
     csv = r.get("committed_snapshot_version")
     if csv not in (None, ""):
-        try:
-            csv_n = int(csv)
-            if state.get("seen_csv") and csv_n < state.get("csv_version", 0):
-                # 版本回退 = KVCM 侧重启/账本重建 → 强制全量
-                need_full = True
-                STATS["server_resets"] += 1
-            state["csv_version"] = max(state.get("csv_version", 0), csv_n)
-            state["seen_csv"] = True
-        except (TypeError, ValueError):
-            pass
+        state["csv_version"] = str(csv)  # 仅观测,不做任何数值/排序比较
     if r.get("snapshot_required"):
-        need_full = True  # 服务端明确要求全量(空版本提示/事件缺口)
+        # 服务端明确要求全量(事件缺口/重置提示)——唯一可信的对账信号
         STATS["server_resets"] += 1
-    return need_full
+        return True
+    return False
 
 
 # ---------------- 清单扫描 ----------------
@@ -267,9 +260,10 @@ def count_engine_log_events():
                 except OSError:
                     pass
                 chunk = f.read().decode("utf-8", "ignore")
-            n_spill = chunk.count("spilled")
-            n_restore = chunk.count("restored")
-            n_park = chunk.count("parked")
+            # 多日志累加(而非覆盖),计数反映全部引擎日志
+            n_spill += chunk.count("spilled")
+            n_restore += chunk.count("restored")
+            n_park += chunk.count("parked")
         except OSError:
             pass
     return n_park, n_spill, n_restore
