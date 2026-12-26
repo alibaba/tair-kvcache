@@ -1162,6 +1162,8 @@ TEST_P(MetaServiceGrpcDispatchTest, DiscardPendingCompletesCallsWithoutWaitingFo
     EXPECT_TRUE(closed.status.ok());
     EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, closed.response.header().status().code());
     EXPECT_EQ("service is stopping", closed.response.header().status().message());
+    EXPECT_TRUE(closed.response.leader_node_id().empty());
+    EXPECT_FALSE(closed.response.has_leader_endpoint());
     EXPECT_EQ(2u, GrpcResponseCount("OK"));
     EXPECT_EQ(0u, GrpcResponseCount("RESOURCE_EXHAUSTED"));
     {

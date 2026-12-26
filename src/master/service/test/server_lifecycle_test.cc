@@ -98,6 +98,40 @@ TEST_F(ServerLifecycleTest, LeadershipLossImmediatelyClosesKvMetaAdmission) {
     EXPECT_FALSE(server_.meta_impl_->draining_writes_.load());
 }
 
+TEST_F(ServerLifecycleTest, PromotionPropagatesBackendLeaseToWritePublication) {
+    ASSERT_TRUE(StartRpcServer(false));
+    auto &elector = *server_.leader_elector_;
+    // The coordination backend supplies the term, as with a Nacos lease.
+    auto lease = std::make_shared<Lease>([] { return 1; });
+    lease->Grant(1, 100);
+    elector.lease_ = lease;
+    elector.role_state_.store(RoleState::PROMOTING);
+    elector.lock_acquired_.store(true);
+    elector.lease_expiration_time_us_.store(TimestampUtil::GetCurrentTimeUs() + 60000000);
+    ASSERT_TRUE(server_.OnBecomeLeader());
+    ASSERT_TRUE(server_.cache_manager_->IsWriteTermCurrent());
+
+    lease->Revoke();
+    lease->Grant(2, 200);
+    EXPECT_TRUE(elector.CurrentTerm().IsValid());
+    EXPECT_FALSE(server_.cache_manager_->IsWriteTermCurrent());
+    elector.lock_acquired_.store(false);
+    server_.OnNoLongerLeader();
+}
+
+TEST_F(ServerLifecycleTest, StopBeforePromotionPermanentlyClosesStartAdmission) {
+    ASSERT_TRUE(StartRpcServer(false));
+    auto &elector = *server_.leader_elector_;
+    elector.role_state_.store(RoleState::FOLLOWER);
+    elector.lock_acquired_.store(true);
+    elector.lease_expiration_time_us_.store(TimestampUtil::GetCurrentTimeUs() + 60000000);
+    server_.DrainWriteSessions(10ms);
+    // A promotion callback can finish after the shutdown thread checked the role.
+    server_.meta_impl_->EnableLeaderOnlyRequests(elector.CurrentTerm());
+    EXPECT_TRUE(server_.meta_impl_->draining_writes_.load());
+    elector.lock_acquired_.store(false);
+}
+
 TEST_F(ServerLifecycleTest, StopWithdrawsAdminReadinessWhileWaitingForPendingWrite) {
     ASSERT_TRUE(StartRpcServer(false));
     GrantLeaseWithPendingWrite();
@@ -168,7 +202,8 @@ TEST_F(ServerLifecycleTest, WriteDrainRequiresValidLeaseAndIsBoundedForAbandoned
     auto &expiration = server_.leader_elector_->lease_expiration_time_us_;
     const auto valid_until = expiration.exchange(TimestampUtil::GetCurrentTimeUs());
     server_.DrainWriteSessions(10ms);
-    EXPECT_FALSE(server_.meta_impl_->draining_writes_.load());
+    EXPECT_TRUE(server_.meta_impl_->draining_writes_.load());
+    EXPECT_TRUE(server_.cache_manager_->HasPendingWriteSessions());
 
     expiration.store(valid_until);
     const auto begin = std::chrono::steady_clock::now();

@@ -43,6 +43,8 @@ KVCacheManager 支持多节点高可用（HA）部署模式。多个 KVCM 实例
 
 数据面和管控面的读写请求均由 Leader 处理。Follower 不处理业务请求，仅提供 Leader 查询（GetClusterInfo）、健康检查（CheckHealth）和运维监控（GetManagerClusterInfo）等能力。客户端收到 Follower 的拒绝后，应重新通过 GetClusterInfo 发现当前 Leader，将请求发往正确的节点。
 
+正在停机的实例与正常 Follower 有不同的发现能力。选举线程退出后，原实例不再跟踪新主。请求执行器关闭准入后，短暂保留的监听端口只负责向迟到的 RPC 返回明确拒绝。此时 `GetClusterInfo` 也会返回 `SERVER_NOT_LEADER`，不提供新主地址。客户端需保留其他在线的发现入口。仅配置即将退出的单一地址无法保证接管期间持续可用。对于已经受理的写，失去任期后的失败响应也不能作为自动重放依据。
+
 ## 3. 核心组件
 
 ### 3.1 CoordinationBackend

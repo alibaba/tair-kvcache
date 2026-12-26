@@ -241,9 +241,7 @@ bool Server::OnBecomeLeader() {
     }
     if (leader_elector_->RunIfCurrentPromotionValid([this, kv_meta_ready, &term]() {
             cache_manager_->AllowIdleInstanceReclaim();
-            if (dynamic_cast<CoordinationRedisBackend *>(coordination_backend_.get())) {
-                cache_manager_->SetWriteTerm(term);
-            }
+            cache_manager_->SetWriteTerm(term);
             meta_impl_->EnableLeaderOnlyRequests(term);
             if (kv_meta_manager_ && kv_meta_ready) {
                 kv_meta_impl_->EnableLeaderOnlyRequests(term);
@@ -877,12 +875,12 @@ void Server::DrainWriteSessions(std::chrono::milliseconds budget) {
                TimestampUtil::GetCurrentTimeUs() <= leader_elector_->GetLeaseExpirationTime() - margin_us &&
                !lost_leadership_during_stop_.load();
     };
-    if (!meta_impl_ || !admin_impl_ || !leader_elector_ || !still_leader()) {
+    if (!meta_impl_ || !admin_impl_ || !leader_elector_) {
         return;
     }
 
-    // Withdraw from discovery before refusing Starts. Keep election and
-    // Meta live for outstanding Finishes, without holding an election lock.
+    // Close Start before checking the role. A concurrent promotion may
+    // reopen general admission, but cannot undo this one-way drain.
     admin_impl_->DisableLeaderOnlyRequests();
     meta_impl_->BeginWriteDrain();
     while (still_leader()) {
@@ -938,9 +936,9 @@ void Server::Stop() {
     }
     const bool was_leader = leader_elector_ && leader_elector_->IsLeader();
     DrainWriteSessions(std::chrono::milliseconds(500));
-    // Revoke Leader readiness before closing the business queue. During the
-    // potentially slow cleanup, requests must still reach the original
-    // SERVER_NOT_LEADER gate and GetClusterInfo must remain callable.
+    // While the elector drains, requests can still reach the role gate.
+    // Once it stops, its last observed leader is no longer refreshed. The
+    // listener then only rejects late RPCs, including GetClusterInfo.
     StopElection();
     if (request_executor_) {
         request_executor_->CloseAdmission(config_.GetServiceWorkerShutdownMode() == "drain"
