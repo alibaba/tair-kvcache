@@ -482,6 +482,9 @@ def main():
                 print("[kvcm-sidecar] 快照: %d 文件 %.1f MiB"
                       % (len(current), STATS["bytes"]/1048576.0), flush=True)
                 last_hb = now
+                if args.once:
+                    print("[kvcm-sidecar] --once 完成(OK)", flush=True)
+                    return 0
             else:
                 # ── 增量:ADD/DELETE 无快照冷却,瞬态文件也能在一个周期内入账 ──
                 adds = [(p, s) for p, s in current.items()

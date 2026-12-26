@@ -62,6 +62,14 @@ QUESTIONS = {
 }
 
 
+def _endpoint():
+    """归一化 base URL:容忍带或不带 /v1 后缀(双写 /v1/v1 会 404)。"""
+    base = args.base_url.rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    return base + "/v1/chat/completions"
+
+
 def ask_once(tag: str, doc: str, question: str):
     body = json.dumps({
         "model": args.model,
@@ -73,7 +81,7 @@ def ask_once(tag: str, doc: str, question: str):
         "max_tokens": 220,
     }).encode()
     req = urllib.request.Request(
-        args.base_url.rstrip("/") + "/v1/chat/completions", data=body, method="POST",
+        _endpoint(), data=body, method="POST",
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {args.api_key}"},
     )
     t0 = time.time()
