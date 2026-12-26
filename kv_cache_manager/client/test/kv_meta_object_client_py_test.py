@@ -188,6 +188,31 @@ def _client(
 
 
 class KvMetaObjectMetadataTest(unittest.TestCase):
+    def test_native_get_capability_is_independent_and_uses_the_open_client(self):
+        client, native, pybind = _client()
+        self.addCleanup(client.close)
+        self.assertFalse(client.supports_native_object_get)
+        with self.assertRaises(ImportError):
+            client.native_object_get_api()
+        pybind.KV_META_OBJECT_NATIVE_GET_VERSION = 1
+        with self.assertRaises(ImportError):
+            client.native_object_get_api()
+        handle = object()
+        native.native_object_get_api = lambda: handle
+        self.assertTrue(client.supports_native_object_get)
+        self.assertIs(client.native_object_get_api(), handle)
+        self.assertFalse(native.calls)
+        for attr in ("KV_META_OBJECT_NATIVE_GET_VERSION", "KV_META_OBJECT_METADATA_VERSION"):
+            setattr(pybind, attr, 2)
+            self.assertFalse(client.supports_native_object_get)
+            with self.assertRaises(ImportError):
+                client.native_object_get_api()
+            setattr(pybind, attr, 1)
+        client.close()
+        with self.assertRaises(RuntimeError):
+            client.native_object_get_api()
+        self.assertEqual(native.close_calls, 1)
+
     def test_hit_miss_and_typed_timeout_use_the_existing_native_client(self):
         client, native, _ = _client()
         self.addCleanup(client.close)
@@ -1244,6 +1269,8 @@ class KvMetaObjectNativeBindingContractTest(unittest.TestCase):
         )
         self.assertTrue(all(hasattr(kvcm_py_client, name) for name in required))
         self.assertEqual(kvcm_py_client.KV_META_OBJECT_ADDRESS_UPDATE_VERSION, 1)
+        self.assertEqual(kvcm_py_client.KV_META_OBJECT_NATIVE_GET_VERSION, 1)
+        self.assertTrue(callable(kvcm_py_client.KvMetaObjectClient.native_object_get_api))
         self.assertTrue(callable(kvcm_py_client.KvMetaObjectClient.UpdateMetadataAddresses))
         self.assertEqual(
             kvcm_py_client.KV_META_OBJECT_API_VERSION,

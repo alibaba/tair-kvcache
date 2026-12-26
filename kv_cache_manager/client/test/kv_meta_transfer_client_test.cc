@@ -15,6 +15,7 @@
 #include <string>
 #include <sys/mman.h>
 #include <thread>
+#include <utility>
 #include <unistd.h>
 
 #include "kv_cache_manager/client/src/internal/config/client_config.h"
@@ -106,7 +107,7 @@ TEST_F(KvMetaTransferConfigTest, RequiresTheIsolatedValueMarkerAndIdentity) {
     EXPECT_EQ(ER_INVALID_CLIENT_CONFIG, ValidateKvMetaTransferClientConfig(wrong_block, init_params_));
 }
 
-class RecordingSdk final : public SdkInterface {
+class RecordingSdk final : public ObjectTransferBackend {
 public:
     ClientErrorCode Init(const std::shared_ptr<SdkBackendConfig> &config,
                          const std::shared_ptr<StorageConfig> &) override {
@@ -155,6 +156,17 @@ public:
         return result;
     }
 
+    ClientErrorCode GetObject(const std::vector<DataStorageUri> &uris, const BlockBuffers &buffers,
+                              ObjectTransferContext *transfer) override {
+        on_transfer(*transfer);
+        return Get(uris, buffers);
+    }
+    ClientErrorCode PutObject(const std::vector<DataStorageUri> &uris, const BlockBuffers &buffers,
+                              std::shared_ptr<std::vector<DataStorageUri>> actual, ObjectTransferContext *transfer) override {
+        on_transfer(*transfer);
+        return Put(uris, buffers, std::move(actual));
+    }
+    std::function<void(ObjectTransferContext &)> on_transfer;
     void *registered_base{nullptr};
     std::size_t registered_size{0};
     ClientErrorCode load_result = ER_OK;
@@ -438,6 +450,11 @@ public:
         }
         return {ER_OK, std::move(result)};
     }
+    std::pair<ClientErrorCode, KvMetaGetResult>
+    GetWithDeadline(const std::string &trace, const std::vector<std::string> &keys,
+                    std::chrono::steady_clock::time_point) override {
+        return Get(trace, keys);
+    }
     std::pair<ClientErrorCode, KvMetaStartWriteResult> StartWrite(const std::string &trace,
                                                                   const std::vector<std::string> &keys,
                                                                   const std::vector<std::uint64_t> &sizes,
@@ -489,6 +506,50 @@ BlockBuffer RegionBuffer(char *base, std::size_t size) {
     BlockBuffer buffer;
     buffer.iovs.push_back({MemoryType::CPU, base, size, false});
     return buffer;
+}
+
+TEST(KvMetaTransferClientTest, OnlyTrackedSingleObjectsHandOffTheWorkerFence) {
+    struct Late final : ObjectTransferContext::Fence {
+        int Query() noexcept override { return std::exchange(pending, false) ? 0 : 1; }
+        bool pending = true;
+    };
+    RecordingSdkFactory factory;
+    RecordingSdk *sdk = nullptr;
+    auto transfer = MakeTransferClient(factory, sdk);
+    auto metadata = std::make_unique<ConcurrentMetadata>();
+    auto *meta = metadata.get();
+    KvMetaObjectClientImpl client(std::move(metadata), std::move(transfer), 32, 30);
+    const auto caller = std::this_thread::get_id();
+    sdk->on_transfer = [caller](ObjectTransferContext &operation) {
+        EXPECT_NE(caller, std::this_thread::get_id());
+        EXPECT_FALSE(operation.fence);
+        operation.fence = std::make_unique<Late>();
+    };
+    char data[8]{};
+    auto block = RegionBuffer(data, sizeof(data));
+    auto [ec, hit] = client.GetObjectMeta("8", 500, "read");
+    ASSERT_EQ(ER_OK, ec);
+    ASSERT_TRUE(hit);
+    auto read = std::make_shared<ObjectTransferContext>();
+    BlockBuffer split{{{MemoryType::CPU, data, 4}, {MemoryType::CPU, data + 4, 4}}};
+    EXPECT_EQ(ER_OK, client.LoadObject(*hit, split, "split", read).ec);
+    EXPECT_FALSE(read->fence);
+    sdk->load_result = ER_SDK_TIMEOUT;
+    EXPECT_TRUE(client.LoadObject(*hit, block, "load", read).data_transfer_may_be_inflight);
+    ASSERT_TRUE(read->fence);
+    EXPECT_EQ(0, read->fence->Query());
+
+    auto write = std::make_shared<ObjectTransferContext>();
+    sdk->before_io = [](const auto &) { throw std::runtime_error("after submit"); };
+    auto result = client.SaveObject("save", {"key"}, {8}, {block}, {}, write);
+    EXPECT_EQ(ER_SDKWRITE_ERROR, result.ec);
+    EXPECT_TRUE(result.data_transfer_may_be_inflight);
+    EXPECT_EQ(0, meta->finish_count.load());
+    ASSERT_TRUE(write->fence);
+    write.reset();
+    client.Close();
+    EXPECT_EQ(1, read->fence->Query());
+    EXPECT_EQ(ER_CLIENT_NOT_EXISTS, client.LoadFromMeta(*hit, block, "closed").ec);
 }
 
 TEST(KvMetaTransferClientConcurrencyTest, SingleClientHasMultipleDifferentSizeReadsAndWritesInFlight) {

@@ -11,6 +11,13 @@
 
 using namespace kv_cache_manager;
 
+// Public buffers cross the shared-library boundary as vectors. Their stride
+// must remain compatible with pre-tracking LP64 callers.
+#if INTPTR_MAX == INT64_MAX
+static_assert(sizeof(Iov) == 32 && alignof(Iov) == 8);
+static_assert(offsetof(Iov, type) == 0 && offsetof(Iov, base) == 8 && offsetof(Iov, size) == 16 &&
+              offsetof(Iov, ignore) == 24);
+#endif
 static_assert(offsetof(RegistSpan, base) == 0);
 static_assert(offsetof(RegistSpan, size) == sizeof(void *));
 static_assert(sizeof(RegistSpan) == sizeof(void *) + sizeof(size_t));

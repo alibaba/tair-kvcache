@@ -7,6 +7,7 @@
 #include "kv_cache_manager/client/include/common.h"
 #include "kv_cache_manager/client/src/internal/config/client_config.h"
 #include "kv_cache_manager/client/src/internal/config/sdk_config.h"
+#include "kv_cache_manager/client/src/internal/sdk/object_transfer.h"
 #include "kv_cache_manager/client/src/internal/sdk/sdk_type.h"
 #include "kv_cache_manager/data_storage/data_storage_uri.h"
 
@@ -35,6 +36,11 @@ public:
                         const BlockBuffers &local_buffers,
                         std::shared_ptr<std::vector<DataStorageUri>> actual_remote_uris);
 
+    ClientErrorCode GetObject(const std::vector<DataStorageUri> &uris, const BlockBuffers &buffers,
+                              const ObjectTransfer &transfer);
+    ClientErrorCode PutObject(const std::vector<DataStorageUri> &uris, const BlockBuffers &buffers,
+                              std::shared_ptr<std::vector<DataStorageUri>> actual, const ObjectTransfer &transfer);
+
 private:
     enum class OpType : uint8_t {
         GET = 0,
@@ -49,7 +55,8 @@ private:
         BlockBuffers buffers;
     };
 
-    ClientErrorCode Valid(const std::vector<DataStorageUri> &remote_uris, const BlockBuffers local_buffers);
+    ObjectTransferBackend *ObjectBackend(const std::vector<SdkGroup> &groups) const;
+    ClientErrorCode Valid(const std::vector<DataStorageUri> &remote_uris, const BlockBuffers &local_buffers);
     std::shared_ptr<SdkInterface> GetSdk(const DataStorageUri &remote_uri);
 
     // 按 URI hostname 分组，每组关联对应 SDK；任一 hostname 无对应 SDK 时返回错误

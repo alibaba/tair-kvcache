@@ -252,8 +252,18 @@ KvMetaObjectResult KvMetaObjectClientImpl::SaveObjectsWithUserData(
     const std::vector<std::uint64_t> &value_sizes,
     const BlockBuffers &object_buffers,
     const std::vector<KvMetaObjectUserData> &user_data) {
+    return SaveObject(trace_id, keys, value_sizes, object_buffers, user_data, {});
+}
+
+KvMetaObjectResult KvMetaObjectClientImpl::SaveObject(
+    const std::string &trace_id,
+    const std::vector<std::string> &keys,
+    const std::vector<std::uint64_t> &value_sizes,
+    const BlockBuffers &object_buffers,
+    const std::vector<KvMetaObjectUserData> &user_data,
+    const ObjectTransfer &transfer) {
     bool may_be_inflight = false;
-    const auto ec = SaveObjectsImpl(trace_id, keys, value_sizes, object_buffers, may_be_inflight, user_data);
+    const auto ec = SaveObjectsImpl(trace_id, keys, value_sizes, object_buffers, may_be_inflight, user_data, transfer);
     return {ec, may_be_inflight};
 }
 
@@ -262,7 +272,8 @@ ClientErrorCode KvMetaObjectClientImpl::SaveObjectsImpl(const std::string &trace
                                                         const std::vector<std::uint64_t> &value_sizes,
                                                         const BlockBuffers &object_buffers,
                                                         bool &data_transfer_may_be_inflight,
-                                                        const std::vector<KvMetaObjectUserData> &user_data) {
+                                                        const std::vector<KvMetaObjectUserData> &user_data,
+                                                        const ObjectTransfer &transfer) {
     const auto validation_ec = ValidateRequest(keys, value_sizes, object_buffers, max_object_bytes_);
     if (validation_ec != ER_OK) {
         return validation_ec;
@@ -323,7 +334,11 @@ ClientErrorCode KvMetaObjectClientImpl::SaveObjectsImpl(const std::string &trace
     UriStrVec actual_uris;
     data_transfer_may_be_inflight = true;
     try {
-        auto result = transfer_client_->SaveObjects(requested_uris, missing_sizes, missing_buffers);
+        auto *client = transfer && keys.size() == 1
+                           ? dynamic_cast<KvMetaTransferClientImpl *>(transfer_client_.get())
+                           : nullptr;
+        auto result = client ? client->SaveObject(requested_uris, missing_sizes, missing_buffers, transfer)
+                             : transfer_client_->SaveObjects(requested_uris, missing_sizes, missing_buffers);
         save_ec = result.first;
         actual_uris = std::move(result.second);
     } catch (...) {
@@ -427,10 +442,13 @@ ClientErrorCode KvMetaObjectClientImpl::LoadObjectsImpl(const std::string &trace
 KvMetaObjectResult KvMetaObjectClientImpl::LoadPayload(const std::string &trace_id,
                                                        const UriStrVec &uris,
                                                        const std::vector<std::uint64_t> &sizes,
-                                                       const BlockBuffers &buffers) {
+                                                       const BlockBuffers &buffers,
+                                                       const ObjectTransfer &transfer) {
     ClientErrorCode ec = ER_SDKREAD_ERROR;
     try {
-        ec = transfer_client_->LoadObjects(uris, sizes, buffers);
+        auto *client = transfer ? dynamic_cast<KvMetaTransferClientImpl *>(transfer_client_.get()) : nullptr;
+        ec = client ? client->LoadObject(uris, sizes, buffers, transfer)
+                    : transfer_client_->LoadObjects(uris, sizes, buffers);
     } catch (...) {
         KVCM_LOG_WARN("KVMeta object data-plane load threw, trace_id[%s]", trace_id.c_str());
         return {ec, true};
@@ -495,6 +513,11 @@ KvMetaObjectClientImpl::GetObjectMeta(const std::string &key, std::uint32_t time
 
 KvMetaObjectResult
 KvMetaObjectClientImpl::LoadFromMeta(const ObjectMeta &meta, const BlockBuffer &buffer, const std::string &trace_id) {
+    return LoadObject(meta, buffer, trace_id, {});
+}
+
+KvMetaObjectResult KvMetaObjectClientImpl::LoadObject(const ObjectMeta &meta, const BlockBuffer &buffer, const std::string &trace_id,
+                                                     const ObjectTransfer &transfer) {
     if (meta.owner_.lock() != metadata_owner_) {
         return {ER_INVALID_PARAMS, false};
     }
@@ -511,7 +534,7 @@ KvMetaObjectClientImpl::LoadFromMeta(const ObjectMeta &meta, const BlockBuffer &
     if (!operation.admitted()) {
         return {ER_CLIENT_NOT_EXISTS, false};
     }
-    return LoadPayload(trace_id, {meta.location_.location_specs.front().uri}, {size}, {buffer});
+    return LoadPayload(trace_id, {meta.location_.location_specs.front().uri}, {size}, {buffer}, transfer);
 }
 
 ClientErrorCode KvMetaObjectClientImpl::UpdateMetadataAddresses(const std::vector<std::string> &addresses) {

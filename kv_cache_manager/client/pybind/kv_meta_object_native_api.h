@@ -53,11 +53,26 @@ typedef KvcmObjectNativeResultV2 KvcmObjectNativeLoadV1(void *context, const Kvc
 }
 #endif
 
+// Optional suffix for exact, single-buffer native calls. The caller owns
+// the output until the synchronous call returns. A non-null receipt can be
+// polled only after return and is consumed at the first nonzero result.
+// The three scalar fields are opaque callback arguments, not transport IDs.
+// Do not duplicate the owner. Poll serially, or pass abandon=1 exactly once
+// instead of polling to completion. Keep the SDK loaded until then.
+// CPU memory on this entry point must be private (never registered for DMA).
+typedef struct KvcmObjectNativeDrain {
+    uint64_t mapping;
+    uint64_t task;
+    int32_t read_gpu;
+    int (*poll)(uint64_t, uint64_t, int32_t, int);
+} KvcmObjectNativeDrain;
+
 typedef struct KvcmObjectNativeApiV2 {
     uint32_t version;
     uint32_t struct_size;
     void *context;
     KvcmObjectNativeSaveV2 *save;
+    KvcmObjectNativeResultV2 (*save_tracked)(void *, const KvcmObjectNativeSaveRequestV2 *, KvcmObjectNativeDrain *);
 } KvcmObjectNativeApiV2;
 
 // One read capability for the ObjectMeta returned from the existing Get. No
@@ -72,6 +87,50 @@ typedef struct KvcmObjectNativeLoadApiV1 {
     uint64_t object_size;
     uint8_t has_userdata1;
     int32_t userdata1;
+    KvcmObjectNativeResultV2 (*load_tracked)(void *, const KvcmObjectNativeLoadRequestV1 *, KvcmObjectNativeDrain *);
 } KvcmObjectNativeLoadApiV1;
+
+#define KVCM_OBJECT_NATIVE_GET_CAPSULE_V1 "kv_cache_manager.ObjectNativeGet.v1"
+#define KVCM_OBJECT_NATIVE_GET_VERSION_1 1U
+
+// Absolute CLOCK_MONOTONIC deadline, including any admission and retries.
+// The key and trace are borrowed byte spans, valid until get() returns.
+typedef struct KvcmObjectNativeGetRequestV1 {
+    const char *key;
+    size_t key_size;
+    const char *trace_id;
+    size_t trace_id_size;
+    int64_t deadline_ns;
+} KvcmObjectNativeGetRequestV1;
+
+// An on-time ER_OK with no load is a miss. Preserve the SDK code even
+// if the deadline elapsed on an error. Never publish a late hit.
+typedef struct KvcmObjectNativeGetResultV1 {
+    int32_t code;
+    uint8_t timed_out;
+    const KvcmObjectNativeLoadApiV1 *load;
+    int64_t native_ns; // Time inside GetObjectMeta, zero for a preflight rejection.
+} KvcmObjectNativeGetResultV1;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef KvcmObjectNativeGetResultV1 KvcmObjectNativeGetV1(void *context, const KvcmObjectNativeGetRequestV1 *request);
+typedef void KvcmObjectNativeReleaseLoadV1(const KvcmObjectNativeLoadApiV1 *load);
+#ifdef __cplusplus
+}
+#endif
+
+// Keep this capsule alive until all calls and late workers have drained.
+// Release every non-null get result exactly once after its last use, with
+// this API's release_load. Never release a Python-owned native load this way.
+typedef struct KvcmObjectNativeGetApiV1 {
+    uint32_t version;
+    uint32_t struct_size;
+    void *context;
+    const void *client_identity;
+    KvcmObjectNativeGetV1 *get;
+    KvcmObjectNativeReleaseLoadV1 *release_load;
+} KvcmObjectNativeGetApiV1;
 
 #endif

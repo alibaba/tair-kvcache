@@ -151,6 +151,13 @@ ClientErrorCode KvMetaTransferClientImpl::Init(const std::string &client_config,
 ClientErrorCode KvMetaTransferClientImpl::LoadObjects(const UriStrVec &uri_str_vec,
                                                       const std::vector<std::uint64_t> &value_sizes,
                                                       const BlockBuffers &object_buffers) {
+    return LoadObject(uri_str_vec, value_sizes, object_buffers, {});
+}
+
+ClientErrorCode KvMetaTransferClientImpl::LoadObject(const UriStrVec &uri_str_vec,
+                                                      const std::vector<std::uint64_t> &value_sizes,
+                                                      const BlockBuffers &object_buffers,
+                                                      const ObjectTransfer &transfer) {
     if (const auto ec = ValidateObjects(uri_str_vec, value_sizes, object_buffers); ec != ER_OK) {
         return ec;
     }
@@ -159,12 +166,17 @@ ClientErrorCode KvMetaTransferClientImpl::LoadObjects(const UriStrVec &uri_str_v
     }
     // Init selects completion-wait mode. The wrapper remains immutable and
     // drains this operation's host tasks on exceptions without closing peers.
-    const auto ec = sdk_wrapper_->Get(ParseLocations(uri_str_vec), object_buffers);
-    return ec;
+    return sdk_wrapper_->GetObject(ParseLocations(uri_str_vec), object_buffers, transfer);
 }
 
 std::pair<ClientErrorCode, UriStrVec> KvMetaTransferClientImpl::SaveObjects(
     const UriStrVec &uri_str_vec, const std::vector<std::uint64_t> &value_sizes, const BlockBuffers &object_buffers) {
+    return SaveObject(uri_str_vec, value_sizes, object_buffers, {});
+}
+
+std::pair<ClientErrorCode, UriStrVec> KvMetaTransferClientImpl::SaveObject(
+    const UriStrVec &uri_str_vec, const std::vector<std::uint64_t> &value_sizes, const BlockBuffers &object_buffers,
+    const ObjectTransfer &transfer) {
     if (const auto ec = ValidateObjects(uri_str_vec, value_sizes, object_buffers); ec != ER_OK) {
         return {ec, {}};
     }
@@ -172,7 +184,7 @@ std::pair<ClientErrorCode, UriStrVec> KvMetaTransferClientImpl::SaveObjects(
         return {ER_INVALID_SDKWRAPPER_CONFIG, {}};
     }
     auto actual_locations = std::make_shared<std::vector<DataStorageUri>>();
-    const auto ec = sdk_wrapper_->Put(ParseLocations(uri_str_vec), object_buffers, actual_locations);
+    const auto ec = sdk_wrapper_->PutObject(ParseLocations(uri_str_vec), object_buffers, actual_locations, transfer);
     if (ec != ER_OK) {
         // Reserve these codes for this client's pre-I/O validation above.
         // A backend can report the same code after submitting work; do not
