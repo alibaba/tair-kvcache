@@ -137,6 +137,7 @@ struct DeleteCandidate {
     CacheLocationConstPtr location;
     std::string expected_location_value;
     CandidateReason reason{CandidateReason::kOrphanWriting};
+    bool replay_selected{false};
     std::set<std::string> confirmed_missing_uris;
     std::shared_ptr<EventReportBackend> event_report_backend;
     std::string event_report_backend_unique_name;
@@ -1350,9 +1351,9 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
     };
     std::map<KeyType, RequestTargets> executor_targets;
     std::map<KeyType, std::vector<EventReportMetadataDeleteTarget>> event_report_targets;
-    std::vector<std::pair<CandidateKey, const DeleteCandidate *>> ordered_candidates;
+    std::vector<std::pair<CandidateKey, DeleteCandidate *>> ordered_candidates;
     ordered_candidates.reserve(candidates.size());
-    for (const auto &[candidate_key, candidate] : candidates) {
+    for (auto &[candidate_key, candidate] : candidates) {
         ordered_candidates.emplace_back(candidate_key, &candidate);
     }
     std::sort(ordered_candidates.begin(), ordered_candidates.end(), [](const auto &lhs, const auto &rhs) {
@@ -1360,6 +1361,16 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
         const int rhs_priority = CandidatePriority(rhs.second->reason);
         return lhs_priority != rhs_priority ? lhs_priority < rhs_priority : lhs.first < rhs.first;
     });
+    // A failed replay stays eligible. Rotate only its priority class so that even a one-location
+    // budget gives every member of a stable slice the first attempt once per cycle.
+    if (const auto it = candidate_counts.find(CandidateReason::kStaleDeleting);
+        round_id_ > 1 && it != candidate_counts.end() && it->second > 1) {
+        const auto first = std::find_if(ordered_candidates.begin(), ordered_candidates.end(), [](const auto &entry) {
+            return entry.second->reason == CandidateReason::kStaleDeleting;
+        });
+        const auto count = it->second;
+        std::rotate(first, first + (round_id_ - 1) % count, first + count);
+    }
 
     size_t selected = 0;
     // All requests in this slice share the same admission window.
@@ -1368,7 +1379,7 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
     combined.scale = demand.scale;
     std::set<KeyType> event_report_selected_keys;
     for (const auto &[candidate_key, candidate_ptr] : ordered_candidates) {
-        const auto &candidate = *candidate_ptr;
+        auto &candidate = *candidate_ptr;
         const auto &[block_key, location_id] = candidate_key;
         if (pending_locations_.find(PendingLocationKey{instance_id, block_key, location_id}) !=
             pending_locations_.end()) {
@@ -1415,14 +1426,7 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
             if (!add_candidate(replay.demand)) {
                 continue;
             }
-            // Same priority candidates are ordered by (key, id).
-            if (replay.block_keys.empty() || replay.block_keys.back() != block_key) {
-                replay.block_keys.push_back(block_key);
-                replay.location_ids.emplace_back();
-                replay.expected_location_values.emplace_back();
-            }
-            replay.location_ids.back().push_back(location_id);
-            replay.expected_location_values.back().push_back(candidate.expected_location_value);
+            candidate.replay_selected = true;
             ++actions.deleting_reason_counts[CandidateReasonName(candidate.reason)];
         } else {
             if (!add_candidate(actions.executor_request.demand)) {
@@ -1436,6 +1440,22 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
             ++actions.executor_reason_counts[CandidateReasonName(candidate.reason)];
         }
         ++selected;
+    }
+    // Rotation can split a key across both ends of the slice. Emit each key once in (key, id) order.
+    if (replay.demand.size.locations > 0) {
+        for (auto &[key, candidate] : candidates) {
+            if (!candidate.replay_selected) {
+                continue;
+            }
+            const auto &[block_key, location_id] = key;
+            if (replay.block_keys.empty() || replay.block_keys.back() != block_key) {
+                replay.block_keys.push_back(block_key);
+                replay.location_ids.emplace_back();
+                replay.expected_location_values.emplace_back();
+            }
+            replay.location_ids.back().push_back(location_id);
+            replay.expected_location_values.back().push_back(std::move(candidate.expected_location_value));
+        }
     }
     actions.executor_request.block_keys.reserve(executor_targets.size());
     actions.executor_request.location_ids.reserve(executor_targets.size());

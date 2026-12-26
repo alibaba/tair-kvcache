@@ -500,6 +500,20 @@ public:
         gc.stop_requested_.store(false);
     }
 
+    std::unique_ptr<CacheGarbageCollector> MakeReplayGc(const CacheGarbageCollector::Config &config, uint64_t limit) {
+        DeleteLimits limits;
+        limits.sources[1] = {config.max_inflight_delete_requests, {limit, 0}};
+        limits.compatibility_sources[1] = limits.sources[1];
+        executor_ = std::make_shared<SchedulePlanExecutor>(
+            1, meta_indexer_manager_, data_storage_manager_, metrics_registry_, 1, limits);
+        auto gc = MakeGc(config);
+        PrepareForSingleStep(*gc);
+        auto backend = std::make_shared<DummyBackend>(metrics_registry_);
+        backend->SetSupportsIdempotentDelete(true);
+        storage_backends["files"] = backend;
+        return gc;
+    }
+
     std::shared_ptr<EventReportBackend>
     AddEventReportBackend(const std::string &storage_name,
                           DataStorageType type = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5) {
@@ -896,16 +910,7 @@ TEST_F(CacheGarbageCollectorTest, DeletingCleanupSwitchTakesEffectOnTheNextBatch
 TEST_F(CacheGarbageCollectorTest, OrdinaryAndReplayActionsShareTheLocationBudget) {
     auto config = DefaultConfig();
     config.scan_batch_size = 4;
-    DeleteLimits limits;
-    limits.sources[1] = {config.max_inflight_delete_requests, {2, 0}};
-    limits.compatibility_sources[1] = limits.sources[1];
-    executor_ = std::make_shared<SchedulePlanExecutor>(
-        1, meta_indexer_manager_, data_storage_manager_, metrics_registry_, 1, limits);
-    auto gc = MakeGc(config);
-    PrepareForSingleStep(*gc);
-    auto backend = std::make_shared<DummyBackend>(metrics_registry_);
-    backend->SetSupportsIdempotentDelete(true);
-    storage_backends["files"] = backend;
+    auto gc = MakeReplayGc(config, 2);
     const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
     CacheLocationMap locations{{"first", MakeStoredLocation("first", CLS_DELETING, type, {"dummy://files/a?size=8"})},
                                {"second", MakeStoredLocation("second", CLS_DELETING, type, {"dummy://files/b?size=8"})},
@@ -919,6 +924,55 @@ TEST_F(CacheGarbageCollectorTest, OrdinaryAndReplayActionsShareTheLocationBudget
     auto first = executor_->Deletes().TryReserve(DeleteSource::GC, actions.executor_request.demand);
     ASSERT_TRUE(first);
     EXPECT_TRUE(executor_->Deletes().TryReserve(DeleteSource::GC, actions.deleting_request.demand));
+}
+
+TEST_F(CacheGarbageCollectorTest, FailedReplayDoesNotStarveAnotherLocationOnTheSameKey) {
+    auto config = DefaultConfig();
+    config.round_pause_ms = 0;
+    auto gc = MakeReplayGc(config, 1);
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    const auto first = MakeStoredLocation("a", CLS_DELETING, type, {"dummy://files/a?size=8"});
+    const auto second = MakeStoredLocation("b", CLS_DELETING, type, {"dummy://files/b?size=8"});
+    const auto both = MakeBatch(SCAN_BASE_CURSOR, {7}, {{{"a", first}, {"b", second}}});
+    const auto retained = MakeBatch(SCAN_BASE_CURSOR, {7}, {{{"a", first}}});
+    scan_responses["instance_a"] = {{EC_OK, both}, {EC_OK, both}, {EC_OK, retained}};
+
+    // A failed release leaves both snapshots eligible. Only the successful replay of b removes its record.
+    submit_mode = SubmitMode::kReadyPartial;
+    gc->RunOneTick();
+    submit_mode = SubmitMode::kReadyOk;
+    gc->RunOneTick();
+    gc->RunOneTick();
+    ASSERT_EQ(3u, submitted_requests.size());
+    EXPECT_EQ(LocationIdsPerKey{{"a"}}, submitted_requests[0].location_ids);
+    EXPECT_EQ(LocationIdsPerKey{{"b"}}, submitted_requests[1].location_ids);
+    EXPECT_EQ(LocationIdsPerKey{{second->ToJsonString()}}, submitted_requests[1].expected_location_values);
+    EXPECT_EQ(LocationIdsPerKey{{"a"}}, submitted_requests[2].location_ids);
+}
+
+TEST_F(CacheGarbageCollectorTest, ReplayRotationPreservesPriorityAndGroupsWrappedKeys) {
+    auto config = DefaultConfig();
+    config.scan_batch_size = 5;
+    auto gc = MakeReplayGc(config, 4);
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    const auto a = MakeStoredLocation("a", CLS_DELETING, type, {"dummy://files/a?size=8"});
+    const auto b = MakeStoredLocation("b", CLS_DELETING, type, {"dummy://files/b?size=8"});
+    const auto c = MakeStoredLocation("c", CLS_DELETING, type, {"dummy://files/c?size=8"});
+    const auto d = MakeStoredLocation("d", CLS_DELETING, type, {"dummy://files/d?size=8"});
+    const auto orphan = MakeLocation("orphan", CLS_WRITING, OldCreateTimeUs(config, 1));
+    const auto batch =
+        MakeBatch(SCAN_BASE_CURSOR, {7, 8}, {{{"a", a}, {"b", b}, {"c", c}}, {{"d", d}, {"orphan", orphan}}});
+
+    // The orphan takes one slot. Replay admits c, d, a in that order, wrapping back to key 7.
+    gc->round_id_ = 3;
+    const auto group = group_configs.at("group_a");
+    const auto actions = gc->BuildDeleteActions("instance_a", batch, TimestampUtil::GetCurrentTimeUs(), group.get());
+    EXPECT_EQ(LocationIdsPerKey{{"orphan"}}, actions.executor_request.location_ids);
+    const auto &replay = actions.deleting_request;
+    EXPECT_EQ((KeyVector{7, 8}), replay.block_keys);
+    EXPECT_EQ((LocationIdsPerKey{{"a", "c"}, {"d"}}), replay.location_ids);
+    EXPECT_EQ((LocationIdsPerKey{{a->ToJsonString(), c->ToJsonString()}, {d->ToJsonString()}}),
+              replay.expected_location_values);
 }
 
 TEST_F(CacheGarbageCollectorTest, ActionLimitLeavesTheNextClassInTheScanBuffer) {
