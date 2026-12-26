@@ -298,6 +298,8 @@ public:
 
     void PauseReclaimer();
     void ResumeReclaimer();
+    void PauseWriteExpiration() noexcept;
+    void ResumeWriteExpiration() noexcept;
     ErrorCode StartCacheGarbageCollector();
     void EnableIdleInstanceReclaim(std::function<bool()> leader_ready = {}) noexcept {
         idle_leader_ready_ = std::move(leader_ready);

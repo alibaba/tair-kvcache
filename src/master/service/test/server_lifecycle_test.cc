@@ -58,13 +58,20 @@ TEST_F(ServerLifecycleTest, DisabledKvMetaDoesNotAlterPrimaryMetaListener) {
 
 TEST_F(ServerLifecycleTest, LeadershipLossImmediatelyClosesKvMetaAdmission) {
     ASSERT_TRUE(StartRpcServer(true));
+    server_.cache_manager_->ResumeReclaimer();
     server_.kv_meta_impl_->EnableLeaderOnlyRequests();
     ASSERT_TRUE(server_.kv_meta_impl_->is_accepting_leader_only_requests_.load());
+    const uint64_t gen_before = server_.cache_manager_->schedule_plan_executor()->Deletes().Generation();
+    ASSERT_TRUE(server_.cache_manager_->schedule_plan_executor()->Deletes().Accepting(gen_before));
+    ASSERT_FALSE(server_.cache_manager_->write_location_manager_->expiration_paused_.load());
 
     ASSERT_TRUE(server_.leader_elector_->leadership_lost_handler_);
     server_.leader_elector_->leadership_lost_handler_();
 
     EXPECT_FALSE(server_.kv_meta_impl_->is_accepting_leader_only_requests_.load());
+    EXPECT_FALSE(server_.cache_manager_->schedule_plan_executor()->Deletes().Accepting(gen_before));
+    EXPECT_TRUE(server_.cache_manager_->cache_reclaimer()->IsPaused());
+    EXPECT_TRUE(server_.cache_manager_->write_location_manager_->expiration_paused_.load());
 }
 
 TEST_F(ServerLifecycleTest, ServerInitPropagatesWriteLocationManagerShardConfig) {

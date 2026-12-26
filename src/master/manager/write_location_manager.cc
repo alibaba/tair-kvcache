@@ -73,7 +73,8 @@ bool WriteLocationManager::SessionIdMap::IsLocationIndexEmpty() const {
     return true;
 }
 
-int64_t WriteLocationManager::SessionIdMap::DropByExpirePoint(int64_t cur_point) {
+int64_t WriteLocationManager::SessionIdMap::DropByExpirePoint(int64_t cur_point,
+                                                              const std::atomic_bool *cancel_callbacks) {
     std::vector<ExpireUnitPtr> prepare_to_expire_units;
     for (size_t i = 0; i < session_shard_count_; ++i) {
         auto &shard = session_shards_[i];
@@ -92,6 +93,10 @@ int64_t WriteLocationManager::SessionIdMap::DropByExpirePoint(int64_t cur_point)
         RemoveFromLocationIndex(unit->write_location_info.location_ids);
     }
     for (auto &unit : prepare_to_expire_units) {
+        if (cancel_callbacks && cancel_callbacks->load(std::memory_order_acquire)) {
+            KVCM_LOG_INFO("Write session expiration paused mid-batch, skipping remaining callbacks");
+            break;
+        }
         KVCM_LOG_DEBUG("Expiring write_session [%s]", unit->write_session_id.c_str());
         std::unique_ptr<WriteLocationInfo> write_location_info = std::make_unique<WriteLocationInfo>();
         *write_location_info = std::move(unit->write_location_info);
@@ -111,7 +116,7 @@ int64_t WriteLocationManager::SessionIdMap::DropByExpirePoint(int64_t cur_point)
     return min_next_point;
 }
 
-void WriteLocationManager::SessionIdMap::DropAll() {
+void WriteLocationManager::SessionIdMap::DropAll(bool invoke_callbacks) {
     std::vector<ExpireUnitPtr> prepare_to_expire_units;
     for (size_t i = 0; i < session_shard_count_; ++i) {
         auto &shard = session_shards_[i];
@@ -125,6 +130,9 @@ void WriteLocationManager::SessionIdMap::DropAll() {
     }
     for (auto &unit : prepare_to_expire_units) {
         RemoveFromLocationIndex(unit->write_location_info.location_ids);
+    }
+    if (!invoke_callbacks) {
+        return;
     }
     for (auto &unit : prepare_to_expire_units) {
         KVCM_LOG_DEBUG("Expiring write_session [%s]", unit->write_session_id.c_str());
@@ -266,7 +274,7 @@ void WriteLocationManager::Start() {
 void WriteLocationManager::Stop() {
     {
         std::lock_guard<std::mutex> lock(stop_mutex_);
-        stop_.store(true, std::memory_order_relaxed);
+        stop_.store(true, std::memory_order_release);
     }
     stop_cond_.notify_all();
 
@@ -275,9 +283,27 @@ void WriteLocationManager::Stop() {
     }
 }
 
-void WriteLocationManager::DoCleanup() {
-    KVCM_LOG_DEBUG("Cleaning up all write sessions");
-    session_id_map_.DropAll();
+void WriteLocationManager::PauseExpiration() noexcept { expiration_paused_.store(true, std::memory_order_release); }
+
+void WriteLocationManager::ResumeExpiration() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(stop_mutex_);
+        expiration_paused_.store(false, std::memory_order_release);
+    }
+    stop_cond_.notify_all();
+}
+
+void WriteLocationManager::DrainExpiration() {
+    PauseExpiration();
+    std::lock_guard<std::mutex> lock(expiration_lifecycle_mutex_);
+}
+
+void WriteLocationManager::DoCleanup(CleanupMode mode) {
+    const bool invoke_callbacks = (mode == CleanupMode::kAbortSessions);
+    KVCM_LOG_INFO("Cleaning up all write sessions, mode=%s, size=%zu",
+                  invoke_callbacks ? "abort" : "discard",
+                  session_id_map_.Size());
+    session_id_map_.DropAll(invoke_callbacks);
     next_sleep_time_us_.store(kDefaultExpireLoopSleepTimeUs, std::memory_order_relaxed);
 }
 
@@ -290,26 +316,37 @@ void WriteLocationManager::StoreMinNextSleepTimeUs(int64_t next_sleep_time_us) {
 
 void WriteLocationManager::ExpireLoop() {
     KVCM_LOG_INFO("ExpireLoop started");
-    while (!stop_.load(std::memory_order_relaxed)) {
-        ExpireUnitPtr unit_ptr_to_expire;
+    while (!stop_.load(std::memory_order_acquire)) {
         {
-            {
-                std::unique_lock lock(stop_mutex_);
-                stop_cond_.wait_for(lock, std::chrono::microseconds(next_sleep_time_us_), [this]() {
-                    return stop_.load(std::memory_order_relaxed);
+            std::unique_lock lock(stop_mutex_);
+            if (expiration_paused_.load(std::memory_order_acquire)) {
+                stop_cond_.wait(lock, [this]() {
+                    return stop_.load(std::memory_order_acquire) || !expiration_paused_.load(std::memory_order_acquire);
                 });
-            }
-
-            if (session_id_map_.Empty()) {
-                KVCM_INTERVAL_LOG_DEBUG(100, "expire queue empty");
                 continue;
             }
-            int64_t cur_point = TimestampUtil::GetSteadyTimeUs();
-            if (int64_t next_point = session_id_map_.DropByExpirePoint(cur_point); next_point > 0) {
-                StoreMinNextSleepTimeUs(next_point - cur_point);
-            } else {
-                next_sleep_time_us_.store(kDefaultExpireLoopSleepTimeUs, std::memory_order_relaxed);
-            }
+            stop_cond_.wait_for(
+                lock, std::chrono::microseconds(next_sleep_time_us_.load(std::memory_order_relaxed)), [this]() {
+                    return stop_.load(std::memory_order_acquire) || expiration_paused_.load(std::memory_order_acquire);
+                });
+        }
+
+        if (stop_.load(std::memory_order_acquire) || expiration_paused_.load(std::memory_order_acquire)) {
+            continue;
+        }
+        std::lock_guard<std::mutex> expire_lock(expiration_lifecycle_mutex_);
+        if (stop_.load(std::memory_order_acquire) || expiration_paused_.load(std::memory_order_acquire)) {
+            continue;
+        }
+        if (session_id_map_.Empty()) {
+            KVCM_INTERVAL_LOG_DEBUG(100, "expire queue empty");
+            continue;
+        }
+        int64_t cur_point = TimestampUtil::GetSteadyTimeUs();
+        if (int64_t next_point = session_id_map_.DropByExpirePoint(cur_point, &expiration_paused_); next_point > 0) {
+            StoreMinNextSleepTimeUs(next_point - cur_point);
+        } else {
+            next_sleep_time_us_.store(kDefaultExpireLoopSleepTimeUs, std::memory_order_relaxed);
         }
     }
 }
