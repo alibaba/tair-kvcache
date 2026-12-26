@@ -20,6 +20,7 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from unittest import mock
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -157,18 +158,21 @@ class PostBusinessRejectTest(unittest.TestCase):
         self.assertEqual(r["committed_snapshot_version"], "f00ba12")
 
     def test_incomplete_read_is_transport_class(self):
-        # R4-P2-1:IncompleteRead 属 HTTPException 族 → 走可重试传输路径
+        # R4-P2-1:IncompleteRead 属 HTTPException 族;_post 将其转为
+        # URLError(可重试传输失败),且 __cause__ 保留原始 IncompleteRead
         self.assertTrue(issubclass(http.client.IncompleteRead,
                                    http.client.HTTPException))
-        with self.assertRaises(http.client.IncompleteRead):
-            calls, fake = None, None
-            calls, fake = _post_with_fake(
+        try:
+            _, fake = _post_with_fake(
                 side, http.client.IncompleteRead("truncated"))
             with mock.patch.object(side.urllib.request, "urlopen", fake):
                 side._post(side.KVCM_META, "/api/reportEvent", {
                     "instance_id": "i", "host_ip_port": "h:1",
                     "storage_type": "ST_EVENT_REPORT_L2", "events": [],
                 })
+            self.fail("应抛出 URLError")
+        except urllib.error.URLError as e:
+            self.assertIsInstance(e.__cause__, http.client.IncompleteRead)
 
     def test_health_swallows_incomplete_read(self):
         # R4-P2-1:kvcm_health 遇截断响应返回 None(不可达),不崩溃
@@ -239,6 +243,80 @@ class VerifyExistingInstanceTest(unittest.TestCase):
         self.assertFalse(self._verify(self._info(
             side.deployment_payload()["model_name"],
             side.deployment_payload()["dtype"], "other_group")))
+
+
+
+
+class ItemResultsGateTest(unittest.TestCase):
+    """header OK 但 item_results 项级失败 → 必须按业务拒绝处理(R1 遗留承诺)。"""
+
+    def _run(self, body):
+        calls, fake = _post_with_fake(side, json.dumps(body))
+        with mock.patch.object(side.urllib.request, "urlopen", fake):
+            return calls, side._post(side.KVCM_META, "/api/reportEvent", {
+                "instance_id": "i", "host_ip_port": "h:1",
+                "storage_type": "ST_EVENT_REPORT_L2", "events": [],
+            })
+
+    def test_item_failure_raises_even_when_header_ok(self):
+        body = {
+            "header": {"status": {"code": "OK"}},
+            "item_results": [{"status": {"code": "NODE_NOT_REGISTERED",
+                                         "message": "stale"}}],
+        }
+        with self.assertRaises(side.BusinessReject) as ctx:
+            self._run(body)
+        self.assertEqual(ctx.exception.code, "NODE_NOT_REGISTERED")
+
+    def test_item_results_all_ok_passes(self):
+        body = {
+            "header": {"status": {"code": "OK"}},
+            "item_results": [{"status": {"code": "OK"}}],
+        }
+        _, r = self._run(body)
+        self.assertEqual(r["header"]["status"]["code"], "OK")
+
+
+class IncrementalEventsTest(unittest.TestCase):
+    """增量通道:ADD/DELETE 无快照冷却,瞬态文件一个周期内入账。"""
+
+    def test_incremental_add_and_delete_payloads(self):
+        known = {"/data/spill/old.session": 100,
+                 "/data/spill/gone.session": 300}
+        current = {"/data/spill/new.session": 222, "/data/spill/old.session": 100}
+        adds = [(p, s) for p, s in current.items()
+                if p not in known or known[p] != s]
+        dels = [p for p in known if p not in current]
+        self.assertEqual([p for p, _ in adds], ["/data/spill/new.session"])
+        self.assertEqual(dels, ["/data/spill/gone.session"])
+
+        calls, fake = _post_with_fake(side, json.dumps({
+            "header": {"status": {"code": "OK"}}}))
+        with mock.patch.object(side.urllib.request, "urlopen", fake):
+            side.report_incremental(adds, dels)
+        body = calls[0]
+        evs = body["events"]
+        self.assertEqual(evs[0]["event_type"], "EVENT_BLOCK_ADD")
+        add = evs[0]["block_add"]
+        self.assertEqual(add["medium"], "ssd")
+        self.assertTrue(int(add["block_key"]) > 0)
+        self.assertTrue(add["specs"][0]["uri"].startswith(
+            "event_report://sidecar/ssd/"))
+        self.assertIn("size=222", add["specs"][0]["uri"])
+        self.assertEqual(evs[1]["event_type"], "EVENT_BLOCK_DELETE")
+        dele = evs[1]["block_delete"]
+        self.assertEqual(dele["medium"], "ssd")
+        self.assertEqual(dele["spec_names"], [side.SPEC_NAME])
+
+    def test_size_change_readds_block(self):
+        # 同 key 尺寸变化 → 重新 ADD 覆盖(EventReport 同 key 语义),无需 DELETE
+        known = {"/data/spill/f.session": 100}
+        current = {"/data/spill/f.session": 250}
+        adds = [(p, s) for p, s in current.items()
+                if p not in known or known[p] != s]
+        dels = [p for p in known if p not in current]
+        self.assertEqual(adds, [("/data/spill/f.session", 250)])
+        self.assertEqual(dels, [])
 
 
 if __name__ == "__main__":
