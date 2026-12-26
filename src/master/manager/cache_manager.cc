@@ -3581,8 +3581,30 @@ ErrorCode CacheManager::GenWriteLocation(RequestContext *request_context,
         default_indices.push_back(i);
     }
     if (!default_indices.empty()) {
+        if (!location_spec_group_names.empty() && location_spec_group_names.size() != keys.size()) {
+            return EC_BADARGS;
+        }
+        std::uint64_t requested_bytes = 0;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            for (const auto &spec : instance_info->location_spec_infos()) {
+                if (!location_spec_group_names.empty()) {
+                    const auto [ec, included] = IsSpecNameInSpecGroup(trace_id,
+                                                                   instance_id,
+                                                                   spec.name(),
+                                                                   location_spec_group_names[i],
+                                                                   instance_info->location_spec_groups());
+                    RETURN_IF_EC_NOT_OK(ec);
+                    if (!included) {
+                        continue;
+                    }
+                }
+                if (spec.size() > 0) {
+                    requested_bytes += static_cast<std::uint64_t>(spec.size());
+                }
+            }
+        }
         const auto select_result = data_storage_selector_->SelectCacheWriteDataStorageBackend(
-            request_context, instance_info->instance_group_name(), target_storage_type, excluded_storage_types);
+            request_context, instance_info->instance_group_name(), target_storage_type, excluded_storage_types, requested_bytes);
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, select_result.ec, "select storage backend failed");
         for (const auto idx : default_indices) {
             indices_by_storage[select_result.name].push_back(idx);
