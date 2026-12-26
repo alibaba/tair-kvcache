@@ -2118,6 +2118,9 @@ CacheManager::StartWriteCache(RequestContext *request_context,
     }
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, ManagerFilterWriteCache);
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, filter_ec, StartWriteCacheInfo, "filter write cache failed");
+    if (!IsWriteTermCurrent()) {
+        return {EC_SERVICE_NOT_LEADER, StartWriteCacheInfo{}};
+    }
 
     if (!refresh.keys.empty()) {
         // Revalidate the live locations under the index lock before replacing their metadata.
@@ -2163,8 +2166,14 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                               &pending);
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, GenWriteLocation);
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, StartWriteCacheInfo, "start write cache failed");
-        KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, ManagerBatchAddLocation);
         std::vector<MetaSearcher::AddLocationResult> add_results;
+        if (!IsWriteTermCurrent()) {
+            // Nothing has reached the index. Release only this request's allocations.
+            add_results.resize(new_keys.size());
+            RollbackAddLocations(request_context, instance_id, new_keys, new_locations, add_results);
+            return {EC_SERVICE_NOT_LEADER, StartWriteCacheInfo{}};
+        }
+        KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, ManagerBatchAddLocation);
         std::function<void(const std::string &)> protect_writing;
         if (!pending.empty()) {
             protection.emplace(*write_location_manager_);
@@ -2189,12 +2198,20 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                 ec = EC_IO_ERROR;
             } else {
                 for (const auto &allocation : pending) {
+                    if (!IsWriteTermCurrent()) {
+                        ec = EC_SERVICE_NOT_LEADER;
+                        break;
+                    }
                     ec = storage->ConfirmWriteAllocations(allocation, trace_id);
                     if (ec != EC_OK) {
                         break;
                     }
                 }
             }
+        }
+        // A blocked metadata write or confirmation may have outlived its term.
+        if (ec == EC_OK && !IsWriteTermCurrent()) {
+            ec = EC_SERVICE_NOT_LEADER;
         }
         if (ec != EC_OK) {
             RollbackAddLocations(request_context, instance_id, new_keys, new_locations, add_results);
@@ -2464,6 +2481,16 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
     ErrorCode ec = ErrorCode::EC_OK;
     KVCM_METRICS_COLLECTOR_SET_METRICS(
         service_metrics_collector, manager, request_key_count, success_batch_keys.size());
+    if (!success_batch_keys.empty() && !IsWriteTermCurrent()) {
+        // The session was consumed but no success was published. Reuse the
+        // ordinary abort path and never turn stale writes into serving rows.
+        for (size_t i = 0; i < success_batch_keys.size(); ++i) {
+            failed_del_request.block_keys.push_back(success_batch_keys[i]);
+            failed_del_request.location_ids.push_back({success_batch_location_ids[i]});
+        }
+        reclaimer_task_supervisor_->Submit(trace_id, std::move(failed_del_request));
+        return EC_SERVICE_NOT_LEADER;
+    }
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, ManagerBatchUpdateLocation);
     std::vector<std::vector<ErrorCode>> out_batch_results;
     if (!success_batch_keys.empty()) {

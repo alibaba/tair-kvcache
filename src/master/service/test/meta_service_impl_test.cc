@@ -307,6 +307,39 @@ TEST_F(MetaServiceImplTest, WriteDrainCoversStartSessionAndFinishWithoutReopenin
     EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, rejected.header().status().code());
 }
 
+TEST_F(MetaServiceImplTest, LostTermBeforeDeliveryRemovesSessionAndUrisFromReply) {
+    Stub stub;
+    StubCacheRead(stub, &CacheManager::StartWriteCache, [](CacheManager *cache, RequestContext *, auto...) {
+        cache->write_location_manager_->Put("session", {1}, {"location"}, 60, [](auto) {});
+        auto expired = std::make_shared<Lease>([] { return 10; });
+        expired->Grant(1, 10);
+        cache->SetWriteTerm(LeaseTerm(expired));
+        CacheLocationVector locations;
+        std::vector<LocationSpec> specs;
+        specs.emplace_back("tp0", "nfs://a");
+        locations.push_back(std::make_shared<CacheLocation>(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, specs));
+        return std::make_pair(
+            EC_OK, StartWriteCacheInfo("session", {}, CacheLocationViewVecWrapper(std::move(locations))));
+    });
+    StubCacheRead(stub, &CacheManager::FinishWriteCache, [](CacheManager *cache, RequestContext *, auto...) {
+        WriteLocationManager::WriteLocationInfo session;
+        EXPECT_TRUE(cache->write_location_manager_->GetAndDelete("session", session));
+        return EC_OK;
+    });
+    service_->EnableLeaderOnlyRequests();
+    RequestContext context("expired-before-delivery");
+    proto::meta::StartWriteCacheRequest request;
+    request.set_instance_id("instance");
+    request.add_block_keys(1);
+    proto::meta::StartWriteCacheResponse response;
+    service_->StartWriteCache(&context, &request, &response);
+    EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, response.header().status().code());
+    EXPECT_TRUE(response.write_session_id().empty());
+    EXPECT_FALSE(response.has_block_mask());
+    EXPECT_EQ(0, response.locations_size());
+    EXPECT_TRUE(service_->WriteSessionsDrained());
+}
+
 TEST_F(MetaServiceImplTest, FillsMultiRecordReadResponses) {
     static const auto make_locations = [] {
         CacheLocationVector locations;

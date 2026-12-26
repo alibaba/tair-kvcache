@@ -18,6 +18,7 @@
 #include "src/master/common/concurrent_hash_map.h"
 #include "src/master/common/error_code.h"
 #include "src/master/config/instance_info.h"
+#include "src/master/config/lease.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/data_storage/snapshot_uri_utils.h"
 #include "src/master/manager/cache_garbage_collector.h"
@@ -131,6 +132,10 @@ public:
     ErrorCode DoCleanup();
     // After Start admission closes and all admitted Starts return, the
     // session shards can only shrink. A zero sum is then conclusive.
+    // Installed during promotion, after the previous term drained and before
+    // leader-only requests are admitted. A default term has no dependency.
+    void SetWriteTerm(LeaseTerm term) { write_term_ = std::move(term); }
+    bool IsWriteTermCurrent() const { return write_term_.IsValid(); }
     bool HasPendingWriteSessions() const { return write_location_manager_->ExpireSize() != 0; }
     std::shared_ptr<RegistryManager> GetRegistryManager() { return registry_manager_; }
     [[nodiscard]] std::shared_ptr<MetricsLifecycle> metrics_lifecycle() const { return metrics_lifecycle_; }
@@ -576,6 +581,7 @@ private:
     // 需要清理
     std::shared_ptr<MetaIndexerManager> meta_indexer_manager_;
     // 需要清理 - 所有正在执行的写入均按失败处理
+    LeaseTerm write_term_;
     std::shared_ptr<WriteLocationManager> write_location_manager_;
     // 需要清理
     std::shared_ptr<MetaSearcherManager> meta_searcher_manager_;

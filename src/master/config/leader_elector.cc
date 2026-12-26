@@ -34,6 +34,16 @@ void LeaderElector::ConfigurePromotion(std::function<bool()> promote, std::funct
     publish_epoch_ = std::move(publish);
 }
 
+void LeaderElector::ConfigureLocalLease(std::function<uint64_t()> eligibility) {
+    local_lease_ = std::make_shared<Lease>(TimestampUtil::GetSteadyTimeMs, std::move(eligibility));
+}
+
+int64_t LeaderElector::NextLocalDeadlineMs() const {
+    // Start the budget before sending the lock request. A slow reply consumes
+    // that budget and cannot extend the deadline past the coordinator's TTL.
+    return local_lease_ ? local_lease_->NowMs() + (lease_timeout_us_ - loop_interval_us_) / 1000 : 0;
+}
+
 uint64_t LeaderElector::ReadyEpoch() const {
     std::lock_guard lock(transition_mutex_);
     return IsLeader() && role_state_.load() == RoleState::LEADER &&
@@ -201,6 +211,25 @@ void LeaderElector::CampaignLeader(int64_t current_time) {
         }
     }
 
+    if (local_lease_) {
+        if (!current_value.empty() && current_value != lock_value_) {
+            return;
+        }
+        const auto eligibility = local_lease_->Eligibility();
+        if (!eligibility) {
+            return;
+        }
+        // A discovery GET and PTTL need not describe the same owner. When
+        // recovering a lost acquisition reply, verify ownership by renewing
+        // atomically before starting another local term.
+        const auto deadline = NextLocalDeadlineMs();
+        ec = current_value.empty() ? coordination_backend_->TryLock(lock_key_, lock_value_, lease_timeout_us_ / 1000)
+                                   : coordination_backend_->RenewLock(lock_key_, lock_value_, lease_timeout_us_ / 1000);
+        if (ec == EC_OK) {
+            AcceptLease(current_time, current_time + lease_timeout_us_, request_epoch, 0, eligibility, deadline);
+        }
+        return;
+    }
     if (Fenced()) {
         if (!current_value.empty() && current_value != lock_value_)
             return;
@@ -250,6 +279,7 @@ void LeaderElector::HoldLeader(int64_t current_time) {
         granted_epoch = granted_epoch_;
     }
 
+    const auto deadline = NextLocalDeadlineMs();
     ErrorCode ec = Fenced() ? coordination_backend_->UpdateEpochLease(lock_key_,
                                                                       lock_value_,
                                                                       CoordinationBackend::LeaseAction::Renew,
@@ -268,6 +298,12 @@ void LeaderElector::HoldLeader(int64_t current_time) {
     }
 
     if (ec == EC_OK) {
+        if (local_lease_ && !local_lease_->Renew(local_lease_->NowMs(), deadline)) {
+            LoseLeaseLocked(now);
+            lock.unlock();
+            ReleaseLock(granted_epoch);
+            return;
+        }
         lease_expiration_time_us_.store(current_time + lease_timeout_us_);
         if (!CheckLeaseLocked(now)) {
             lock.unlock();
@@ -500,13 +536,20 @@ bool LeaderElector::CanCampaignLocked(int64_t current_time) const {
 bool LeaderElector::AcceptLease(int64_t current_time,
                                 int64_t expiration,
                                 uint64_t request_epoch,
-                                uint64_t granted_epoch) {
+                                uint64_t granted_epoch,
+                                uint64_t eligibility,
+                                int64_t local_deadline_ms) {
     {
         std::lock_guard guard(transition_mutex_);
         int64_t now = std::max(current_time, TimestampUtil::GetCurrentTimeUs());
         if (request_epoch == lock_epoch_ && CanCampaignLocked(now) && (!Fenced() || granted_epoch > granted_epoch_) &&
-            now <= expiration - loop_interval_us_) {
+            now <= expiration - loop_interval_us_ &&
+            (!local_lease_ || (eligibility && eligibility == local_lease_->Eligibility() &&
+                               local_lease_->NowMs() < local_deadline_ms))) {
             ++lock_epoch_;
+            if (local_lease_) {
+                local_lease_->Grant(lock_epoch_, local_deadline_ms, eligibility);
+            }
             granted_epoch_ = granted_epoch;
             if (publish_epoch_) {
                 publish_epoch_(granted_epoch_, false);
@@ -535,6 +578,9 @@ void LeaderElector::LoseLeaseLocked(int64_t current_time) {
     if (was_acquired) {
         if (lease_) {
             lease_->Revoke();
+        }
+        if (local_lease_) {
+            local_lease_->Revoke();
         }
         int64_t forbid_time = forbid_campaign_time_ms_.load();
         if (forbid_time > 0) {
@@ -589,7 +635,9 @@ void LeaderElector::ReleaseLock(uint64_t granted_epoch) {
 
 // ==================== 查询接口 ====================
 
-bool LeaderElector::IsLeader() const { return lock_acquired_.load() && (!lease_ || lease_->IsValid()); }
+bool LeaderElector::IsLeader() const {
+    return lock_acquired_.load() && (!lease_ || lease_->IsValid()) && (!local_lease_ || local_lease_->IsValid());
+}
 
 RoleState LeaderElector::GetRoleState() const { return role_state_.load(); }
 
@@ -678,6 +726,12 @@ int64_t LeaderElector::GetLastLoopTimeUs() const { return last_loop_time_; }
 
 std::string LeaderElector::GetLeaderNodeID() const {
     std::unique_lock guard(current_lock_holder_mutex_);
+    // Discovery may see our lock during promotion or before the lease checker
+    // runs after a process pause. Do not advertise a stale local endpoint.
+    if (local_lease_ && current_lock_holder_ == lock_value_ &&
+        (role_state_.load() != RoleState::LEADER || !IsLeader())) {
+        return {};
+    }
     return current_lock_holder_;
 }
 

@@ -200,15 +200,26 @@ bool Server::Init(const ServerConfig &config) {
 bool Server::OnBecomeLeader() {
     KVCM_LOG_INFO("Server promoted to leader, starting recover...");
     const auto term = leader_elector_->CurrentTerm();
+    if (!term.IsValid()) {
+        return false;
+    }
     ErrorCode ec = registry_manager_->DoRecover(term, config_.startup_config());
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("registry_manager recover failed node=[%s] ec=%d", leader_elector_->GetSelfNodeID().c_str(), ec);
         return false;
     }
 
+    if (!term.IsValid()) {
+        return false;
+    }
     ec = cache_manager_->DoRecover();
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("cache_manager recover failed node=[%s] ec=%d", leader_elector_->GetSelfNodeID().c_str(), ec);
+        return false;
+    }
+    // A blocking recovery can return after revocation. Do not start
+    // maintenance on that stale snapshot while waiting for demotion.
+    if (!term.IsValid()) {
         return false;
     }
     ec = cache_manager_->StartCacheGarbageCollector();
@@ -230,6 +241,9 @@ bool Server::OnBecomeLeader() {
     }
     if (leader_elector_->RunIfCurrentPromotionValid([this, kv_meta_ready, &term]() {
             cache_manager_->AllowIdleInstanceReclaim();
+            if (dynamic_cast<CoordinationRedisBackend *>(coordination_backend_.get())) {
+                cache_manager_->SetWriteTerm(term);
+            }
             meta_impl_->EnableLeaderOnlyRequests(term);
             if (kv_meta_manager_ && kv_meta_ready) {
                 kv_meta_impl_->EnableLeaderOnlyRequests(term);
@@ -709,6 +723,9 @@ Server::CreateCoordination(const ServerConfig &config, const std::string &, std:
 }
 
 void Server::ConfigurePromotion() {
+    if (dynamic_cast<CoordinationRedisBackend *>(coordination_backend_.get())) {
+        leader_elector_->ConfigureLocalLease(std::move(leader_eligibility_));
+    }
     leader_elector_->ConfigurePromotion([this] { return OnBecomeLeader(); });
 }
 

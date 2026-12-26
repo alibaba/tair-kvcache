@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -24,6 +26,12 @@ public:
     virtual ~ProcessExtension() = default;
     virtual bool Start(const ProcessExtensionContext &context) = 0;
     virtual void Stop() noexcept = 0;
+
+    // Optional dependency of the ordinary Redis election. A non-blocking,
+    // thread-safe observation returns zero while ineligible, otherwise the
+    // same positive value for one uninterrupted term. Never reuse a term.
+    // An empty callback means no dependency. It may outlive the server.
+    virtual std::function<uint64_t()> LeaderEligibility() const { return {}; }
 
     // Post-hoc registry injection: the host calls this after Server::Init has
     // built the shared metrics_registry, so process-scoped services (e.g. the

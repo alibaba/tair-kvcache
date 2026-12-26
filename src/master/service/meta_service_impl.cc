@@ -818,6 +818,20 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
             // metadata. Keep this legacy response checksum-free.
             ProtoConvert::CacheLocationViewToProto(cache_location, location_meta, false);
         }
+        if (!cache_manager_->IsWriteTermCurrent()) {
+            // Session insertion, event publication and response encoding can
+            // block after the final allocation check. No address was disclosed.
+            response->clear_write_session_id();
+            response->clear_block_mask();
+            response->clear_locations();
+            status->set_code(proto::meta::SERVER_NOT_LEADER);
+            request_context->set_status_code(status->code());
+            status->set_message("Leadership lost before write session delivery");
+            RequestContext rollback(request_context->trace_id());
+            (void)cache_manager_->FinishWriteCache(
+                &rollback, request->instance_id(), write_session_id_res, BlockMaskOffset{0});
+            return;
+        }
         status->set_code(proto::meta::OK);
         request_context->set_status_code(status->code());
         status->set_message("Write cache session started successfully");

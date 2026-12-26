@@ -2607,6 +2607,38 @@ TEST_F(WriteAllocationTest, TimeoutRollsBackAllWritingLocationsWithoutExposingUr
     ExpectRolledBack(8);
 }
 
+TEST_F(WriteAllocationTest, TermExpiredDuringConfirmationCannotDeliverSession) {
+    ASSERT_NO_FATAL_FAILURE(Prepare());
+    auto lease = std::make_shared<Lease>([] { return 1; });
+    lease->Grant(1, 100);
+    cache_manager_->SetWriteTerm(LeaseTerm(lease));
+    backend->confirm = [lease](const auto &, const auto &) {
+        lease->Revoke();
+        lease->Grant(2, 200); // Reacquiring must not revive the in-flight request.
+        return EC_OK;
+    };
+    auto [ec, info] = cache_manager_->StartWriteCache(request_context_.get(), instance, {1}, {}, {}, 30);
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, ec);
+    EXPECT_EQ(1u, backend->confirmations.load());
+    EXPECT_TRUE(info.write_session_id().empty());
+    EXPECT_TRUE(info.locations().cache_locations_view().empty());
+    ExpectRolledBack(4);
+}
+
+TEST_F(WriteAllocationTest, ExpiredFinishCannotPublishServingRows) {
+    ASSERT_NO_FATAL_FAILURE(Prepare());
+    auto lease = std::make_shared<Lease>([] { return 1; });
+    lease->Grant(1, 100);
+    cache_manager_->SetWriteTerm(LeaseTerm(lease));
+    auto [ec, info] = cache_manager_->StartWriteCache(request_context_.get(), instance, {1, 2}, {}, {}, 30);
+    ASSERT_EQ(EC_OK, ec);
+    lease->Revoke();
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER,
+              cache_manager_->FinishWriteCache(
+                  request_context_.get(), instance, info.write_session_id(), BlockMaskOffset{1}));
+    ExpectRolledBack(8);
+}
+
 TEST_F(WriteAllocationTest, UncertainRollbackRetainsDeletingUntilReplay) {
     ASSERT_NO_FATAL_FAILURE(Prepare());
     auto executor = cache_manager_->schedule_plan_executor();
