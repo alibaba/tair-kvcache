@@ -21,6 +21,7 @@
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import sys
@@ -88,7 +89,9 @@ def kvcm_health():
         r = _post(KVCM_ADMIN, "/api/checkHealth", {})
         STATS["kvcm_up"] = 1
         return r
-    except (urllib.error.URLError, OSError, json.JSONDecodeError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError,
+            json.JSONDecodeError):
+        # HTTPException 覆盖 IncompleteRead 等响应截断:转为可重试的不可达
         STATS["kvcm_up"] = 0
         return None
 
@@ -346,7 +349,7 @@ def main():
     except OSError as e:
         print("[kvcm-sidecar] metrics port busy(%s),继续无指标运行" % e, flush=True)
 
-    state = {"csv_version": 0, "seen_csv": False}
+    state = {"csv_version": "", "seen_csv": False}
     inventory = None       # 最近一次成功上报的清单
     pending_snapshot = True
     registered = False
@@ -355,116 +358,133 @@ def main():
     last_hb = 0.0
     backoff = 1.0
 
+    def once_fail(reason):
+        """--once 失败轮:计数+5 轮上限。返回 True 表示应退出 1。"""
+        nonlocal once_attempts
+        once_attempts += 1
+        if once_attempts >= 5:
+            print("[kvcm-sidecar] --once 连续 5 轮未成功(%s)" % reason, flush=True)
+            return True
+        return False
+
     while True:
+        # ── 健康探测先行:不可达时按退避等待,且跳过 spill 扫描(故障期不加大 FS 负载)──
+        if kvcm_health() is None:
+            if backoff == 1.0:
+                print("[kvcm-sidecar] KVCM 不可达,按退避等待(引擎不受影响)",
+                      flush=True)
+            pending_snapshot = True   # 恢复后重新 register + 全量
+            registered = False
+            if args.once:
+                if once_fail("KVCM 不可达"):
+                    return 1
+            time.sleep(min(backoff, 30))
+            backoff = min(backoff * 2, 30)
+            continue
+
+        backoff = 1.0
         files = scan_spill_roots()
         STATS["files"], STATS["bytes"] = len(files), sum(s for _, s in files)
 
-        if kvcm_health() is None:
-            if backoff == 1.0:
-                print("[kvcm-sidecar] KVCM 不可达,进入退避重试(引擎不受影响)",
-                      flush=True)
-            backoff = min(backoff * 2, 30)
-            pending_snapshot = True   # 恢复后重新 register + 全量
-            registered = False
-        else:
-            try:
-                if not registered:
-                    register_instance()
+        try:
+            if not registered:
+                register_instance()
+                registered = True
+                pending_snapshot = True
+                print("[kvcm-sidecar] reporter 已注册", flush=True)
+
+            need_snap = pending_snapshot or (inventory != files)
+            now = time.time()
+            due_hb = (now - last_hb) >= HEARTBEAT_INTERVAL_S
+
+            if need_snap:
+                r = report_snapshot(files)
+                STATS["last_report_ts"] = now
+                once_success = True
+                once_attempts = 0
+                if args.once:
+                    print("[kvcm-sidecar] --once 完成(OK)", flush=True)
+                    return 0
+                if consume_response(r, state):
+                    pending_snapshot = True   # 响应里带了重对账信号
+                else:
+                    pending_snapshot = False
+                    inventory = files   # 只有业务成功才推进清单
+                print("[kvcm-sidecar] 快照: %d 文件 %.1f MiB"
+                      % (len(files), STATS["bytes"]/1048576.0), flush=True)
+                last_hb = now   # 快照也算与 KVCM 的交互;心跳计时顺延
+            elif due_hb:
+                send_heartbeat(files)
+                last_hb = now
+        except BusinessReject as e:
+            STATS["errors"] += 1
+            STATS["business_rejects"] += 1
+            pending_snapshot = True
+            # reporter 丢失/实例不存在:重新注册
+            if e.code in ("INSTANCE_NOT_EXIST", "REPORTER_NOT_EXIST",
+                          "REPORTER_STALE", "EVENT_HOST_DOWN"):
+                registered = False
+            elif e.code == "DUPLICATE_ENTITY":
+                # 同名实例已存在:核对配置一致才继续;不一致=配置错误
+                if verify_existing_instance_matches():
                     registered = True
                     pending_snapshot = True
-                    print("[kvcm-sidecar] reporter 已注册", flush=True)
-
-                need_snap = pending_snapshot or (inventory != files)
-                now = time.time()
-                due_hb = (now - last_hb) >= HEARTBEAT_INTERVAL_S
-
-                if need_snap:
-                    r = report_snapshot(files)
-                    STATS["last_report_ts"] = now
-                    once_success = True
-                    if args.once:
-                        print("[kvcm-sidecar] --once 完成(OK)", flush=True)
-                        return 0
-                    if consume_response(r, state):
-                        pending_snapshot = True   # 响应里带了重对账信号
-                    else:
-                        pending_snapshot = False
-                        inventory = files   # 只有业务成功才推进清单
-                    print("[kvcm-sidecar] 快照: %d 文件 %.1f MiB"
-                          % (len(files), STATS["bytes"]/1048576.0), flush=True)
-                    last_hb = now   # 快照也算与 KVCM 的交互;心跳计时顺延
-                    backoff = 1.0
-                elif due_hb:
-                    send_heartbeat(files)
-                    last_hb = now
-                    backoff = 1.0
-            except BusinessReject as e:
-                STATS["errors"] += 1
-                STATS["business_rejects"] += 1
-                pending_snapshot = True
-                # reporter 丢失/实例不存在:重新注册
-                if e.code in ("INSTANCE_NOT_EXIST", "REPORTER_NOT_EXIST",
-                              "REPORTER_STALE", "EVENT_HOST_DOWN"):
-                    registered = False
-                elif e.code == "DUPLICATE_ENTITY":
-                    # 同名实例已存在:核对配置一致才继续;不一致=配置错误
-                    if verify_existing_instance_matches():
-                        registered = True
-                        pending_snapshot = True
-                        print("[kvcm-sidecar] 实例已存在且配置一致,继续上报",
-                              flush=True)
-                    else:
-                        STATS["config_errors"] += 1
-                        print("[kvcm-sidecar] FATAL: 已注册实例与当前配置不一致"
-                              "(model/dtype/group)——请统一 KVCM_* 配置,或更换 "
-                              "KVCM_INSTANCE 换新实例 ID", flush=True)
-                        if args.once:
-                            return 3
-                        time.sleep(60)
-                        continue
-                wait = 0.0
-                try:
-                    wait = float(e.retry_after_ms or 0) / 1000.0
-                except (TypeError, ValueError):
-                    wait = 0.0
-                if e.code == "NODE_NOT_REGISTERED":
-                    # reporter liveness 失活成墓碑:EVENT_NODE_REGISTER 是官方
-                    # 清墓碑信号(registerInstance/心跳都不清),补发后短间隔重试快照
-                    try:
-                        send_node_register()
-                        print("[kvcm-sidecar] reporter 失活,已发 NODE_REGISTER 清墓碑",
-                              flush=True)
-                        wait = max(wait, 1.0)
-                    except Exception as he:
-                        STATS["errors"] += 1
-                        print("[kvcm-sidecar] 复活 NODE_REGISTER 也失败(%s),退避重试" % he,
-                              flush=True)
-                        wait = max(wait, backoff)
-                        backoff = min(backoff * 2, 30)
+                    print("[kvcm-sidecar] 实例已存在且配置一致,继续上报",
+                          flush=True)
                 else:
+                    STATS["config_errors"] += 1
+                    print("[kvcm-sidecar] FATAL: 已注册实例与当前配置不一致"
+                          "(model/dtype/group)——请统一 KVCM_* 配置,或更换 "
+                          "KVCM_INSTANCE 换新实例 ID", flush=True)
+                    if args.once:
+                        return 3
+                    time.sleep(60)
+                    continue
+            wait = 0.0
+            try:
+                wait = float(e.retry_after_ms or 0) / 1000.0
+            except (TypeError, ValueError):
+                wait = 0.0
+            if e.code == "NODE_NOT_REGISTERED":
+                # reporter 失活成墓碑:EVENT_NODE_REGISTER 是官方清墓碑信号
+                # (registerInstance/心跳都不清),补发后短间隔重试快照
+                try:
+                    send_node_register()
+                    print("[kvcm-sidecar] reporter 失活,已发 NODE_REGISTER 清墓碑",
+                          flush=True)
+                    wait = max(wait, 1.0)
+                except Exception as he:
+                    STATS["errors"] += 1
+                    print("[kvcm-sidecar] NODE_REGISTER 也失败(%s),退避重试" % he,
+                          flush=True)
                     wait = max(wait, backoff)
-                print("[kvcm-sidecar] 业务拒绝(%s),%.1fs 后重试,待发清单保留"
-                      % (e.code, min(wait, 30)), flush=True)
-                time.sleep(min(wait, 30))
-                if e.code != "NODE_NOT_REGISTERED":
                     backoff = min(backoff * 2, 30)
-            except (urllib.error.HTTPError, urllib.error.URLError, OSError,
-                    json.JSONDecodeError) as e:
-                STATS["errors"] += 1
-                pending_snapshot = True
-                print("[kvcm-sidecar] 调用失败(%s),%.1fs 后重试" % (e, backoff),
-                      flush=True)
-                time.sleep(min(backoff, 30))
-                backoff = min(backoff * 2, 30)
             else:
-                backoff = 1.0
+                wait = max(wait, backoff)
+            print("[kvcm-sidecar] 业务拒绝(%s),%.1fs 后重试,待发清单保留"
+                  % (e.code, min(wait, 30)), flush=True)
+            time.sleep(min(wait, 30))
+            if e.code != "NODE_NOT_REGISTERED":
+                backoff = min(backoff * 2, 30)
+            if args.once:
+                if once_fail("业务拒绝"):
+                    return 1
+        except (urllib.error.HTTPError, urllib.error.URLError,
+                http.client.HTTPException, OSError,
+                json.JSONDecodeError) as e:
+            # HTTPException 覆盖 IncompleteRead 等响应截断 → 可重试,清单保留
+            STATS["errors"] += 1
+            pending_snapshot = True
+            print("[kvcm-sidecar] 调用失败(%s),%.1fs 后重试" % (e, backoff),
+                  flush=True)
+            time.sleep(min(backoff, 30))
+            backoff = min(backoff * 2, 30)
+            if args.once:
+                if once_fail("传输失败"):
+                    return 1
+        else:
+            backoff = 1.0
 
-        if args.once:
-            once_attempts += 1
-            if once_attempts >= 5:
-                print("[kvcm-sidecar] --once 连续 5 轮未成功(注册或快照失败)",
-                      flush=True)
-                return 1
         time.sleep(args.interval)
 
 
