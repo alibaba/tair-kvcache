@@ -145,13 +145,38 @@ def report_snapshot(files):
     return r
 
 
-def send_heartbeat():
-    """独立于目录变化的 reporter 心跳:liveness 不随快照刷新。"""
+def send_node_register():
+    """NODE_REGISTER:清除 liveness-cleanup 墓碑(proto:REGISTER is required to
+    clear a same-process HOST_DOWN or liveness-cleanup tombstone)。"""
     payload = {
         "instance_id": INSTANCE,
         "host_ip_port": HOST_IP_PORT,
         "storage_type": STORAGE_TYPE,
-        "events": [{"event_type": "EVENT_HEARTBEAT"}],
+        "events": [{
+            "event_type": "EVENT_NODE_REGISTER",
+            "node_register": {"mediums": ["ssd"]},
+        }],
+    }
+    r = _post(KVCM_META, "/api/reportEvent", payload, timeout=8)
+    STATS["events_sent"] += 1
+    return r
+
+
+def send_heartbeat(files):
+    """独立于目录变化的 reporter 心跳:liveness 不随快照刷新。
+
+    HeartbeatEventParams.system_status 为不透明观测数据,顺手携带清单概况。"""
+    payload = {
+        "instance_id": INSTANCE,
+        "host_ip_port": HOST_IP_PORT,
+        "storage_type": STORAGE_TYPE,
+        "events": [{
+            "event_type": "EVENT_HEARTBEAT",
+            "heartbeat": {"system_status": {
+                "files": str(len(files)),
+                "bytes": str(sum(s for _, s in files)),
+            }},
+        }],
     }
     r = _post(KVCM_META, "/api/reportEvent", payload, timeout=8)
     STATS["heartbeats"] += 1
@@ -340,7 +365,7 @@ def main():
                     last_hb = now   # 快照也算与 KVCM 的交互;心跳计时顺延
                     backoff = 1.0
                 elif due_hb:
-                    send_heartbeat()
+                    send_heartbeat(files)
                     last_hb = now
                     backoff = 1.0
             except BusinessReject as e:
@@ -351,12 +376,35 @@ def main():
                 if e.code in ("INSTANCE_NOT_EXIST", "REPORTER_NOT_EXIST",
                               "REPORTER_STALE", "EVENT_HOST_DOWN"):
                     registered = False
-                wait = (e.retry_after_ms or 0) / 1000.0
-                wait = max(wait, backoff)
+                elif e.code == "DUPLICATE_ENTITY":
+                    # 实例已存在(上次注册仍在):视为已注册,直接进快照
+                    registered = True
+                wait = 0.0
+                try:
+                    wait = float(e.retry_after_ms or 0) / 1000.0
+                except (TypeError, ValueError):
+                    wait = 0.0
+                if e.code == "NODE_NOT_REGISTERED":
+                    # reporter liveness 失活成墓碑:EVENT_NODE_REGISTER 是官方
+                    # 清墓碑信号(registerInstance/心跳都不清),补发后短间隔重试快照
+                    try:
+                        send_node_register()
+                        print("[kvcm-sidecar] reporter 失活,已发 NODE_REGISTER 清墓碑",
+                              flush=True)
+                        wait = max(wait, 1.0)
+                    except Exception as he:
+                        STATS["errors"] += 1
+                        print("[kvcm-sidecar] 复活 NODE_REGISTER 也失败(%s),退避重试" % he,
+                              flush=True)
+                        wait = max(wait, backoff)
+                        backoff = min(backoff * 2, 30)
+                else:
+                    wait = max(wait, backoff)
                 print("[kvcm-sidecar] 业务拒绝(%s),%.1fs 后重试,待发清单保留"
                       % (e.code, min(wait, 30)), flush=True)
                 time.sleep(min(wait, 30))
-                backoff = min(backoff * 2, 30)
+                if e.code != "NODE_NOT_REGISTERED":
+                    backoff = min(backoff * 2, 30)
             except (urllib.error.HTTPError, urllib.error.URLError, OSError,
                     json.JSONDecodeError) as e:
                 STATS["errors"] += 1
