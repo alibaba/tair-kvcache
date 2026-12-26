@@ -2,12 +2,11 @@
 
 #include <cassert>
 #include <charconv>
+#include <chrono>
 #include <memory>
 #include <string>
 #include <utility>
 
-#include "async_simple/Promise.h"
-#include "async_simple/coro/FutureAwaiter.h"
 #include "src/master/common/logger.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/timestamp_util.h"
@@ -155,38 +154,26 @@ async_simple::coro::Lazy<CoroHttpService::HttpDispatchResult> DispatchAsyncReque
                                                                                    ServiceRequestExecutor &executor,
                                                                                    Request *request,
                                                                                    Response *response) {
-    using Result = CoroHttpService::HttpDispatchResult;
-    async_simple::Promise<Result> promise;
-    auto future = promise.getFuture();
     const auto deadline = std::chrono::system_clock::now() + std::chrono::seconds(30);
-    ServiceRequestExecutor::Request task;
-    task.run = [&handler, request, response, promise, deadline](ServiceRequestExecutor::CompletionToken token) mutable {
-        try {
+    return CoroHttpService::DispatchAsyncHttpRequest(
+        executor,
+        [&handler, request, response, deadline](CoroHttpService::AsyncDispatchDone done) {
             handler.Handle(
-                *request, *response, deadline, [request, response, promise, token](grpc::Status status) mutable {
+                *request, *response, deadline, [request, response, done = std::move(done)](grpc::Status status) {
                     if (!status.ok()) {
                         auto *error = InitResponseStatus(request->trace_id(), response->mutable_header());
                         error->set_code(proto::meta::IO_ERROR);
                         error->set_message(status.error_message());
                     }
-                    promise.setValue(Result{std::nullopt, false, token});
+                    done(std::nullopt, false);
                 });
-        } catch (...) {
-            promise.setValue(Result{std::nullopt, true, token});
-        }
-    };
-    task.on_discard = [request, response, promise](ServiceRequestExecutor::CompletionToken token) mutable {
-        InitResponseStatus(request->trace_id(), response->mutable_header())->set_code(proto::meta::SERVICE_NOT_READY);
-        promise.setValue(Result{std::nullopt, false, token});
-    };
-    const auto result = executor.TrySubmit(std::move(task));
-    if (result != ServiceRequestExecutor::SubmitResult::kAccepted) {
-        auto *status = InitResponseStatus(request->trace_id(), response->mutable_header());
-        status->set_code(result == ServiceRequestExecutor::SubmitResult::kFull ? proto::meta::SERVICE_BUSY
-                                                                               : proto::meta::SERVICE_NOT_READY);
-        co_return Result{};
-    }
-    co_return co_await std::move(future);
+        },
+        [request, response](ServiceRequestExecutor::SubmitResult reason, const char *) {
+            auto *status = InitResponseStatus(request->trace_id(), response->mutable_header());
+            status->set_code(reason == ServiceRequestExecutor::SubmitResult::kFull ? proto::meta::SERVICE_BUSY
+                                                                                   : proto::meta::SERVICE_NOT_READY);
+        },
+        Request::descriptor()->name().c_str());
 }
 } // namespace
 

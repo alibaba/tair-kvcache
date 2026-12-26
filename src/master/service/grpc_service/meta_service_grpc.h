@@ -11,6 +11,7 @@
 
 namespace kv_cache_manager {
 
+class AsyncGrpcDispatcher;
 class MetaServiceImpl;
 class KvMetaServiceGRpc;
 class ServiceRequestExecutor;
@@ -32,6 +33,9 @@ public:
     void Init();
     void SetHandler(std::shared_ptr<AsyncMetaHandler> handler) { handler_ = std::move(handler); }
     void SetFilter(std::shared_ptr<MetaRequestFilter> filter) { filter_ = std::move(filter); }
+    // With a shared dispatcher, the caller drives its lifecycle directly.
+    bool RegisterMethods(grpc::ServerBuilder &builder, AsyncGrpcDispatcher &dispatcher);
+
     // Register the services and prepare one CQ per poller before BuildAndStart.
     // The optional KVMeta service must outlive the registered calls.
     bool RegisterAsyncServices(grpc::ServerBuilder &builder,
@@ -91,11 +95,10 @@ private:
                                   proto::meta::GetHostCacheStateResponse *response);
 
 private:
-    class AsyncCalls;
     std::shared_ptr<MetaServiceImpl> meta_service_impl_;
     std::shared_ptr<AsyncMetaHandler> handler_;
     std::shared_ptr<MetaRequestFilter> filter_;
-    std::unique_ptr<AsyncCalls> async_calls_;
+    std::unique_ptr<AsyncGrpcDispatcher> owned_dispatcher_;
 };
 
 } // namespace kv_cache_manager

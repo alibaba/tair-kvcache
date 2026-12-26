@@ -11,8 +11,14 @@ The interface is in `src/master/service/process_extension.h`. An extension
 implements `Start(context)` and `Stop() noexcept`. The context contains the
 configuration filename and command-line overrides. Extension-specific parsing,
 dependencies and configuration semantics belong to the selected implementation,
-not to `ServerConfig` or the storage manager. An embedding application can also
-provide an extension to the `CommandLine` constructor.
+not to `ServerConfig` or the storage manager. An extension may also override
+`RegisterConfigSettings(ServerConfig &)` to register extension-owned keys before
+`ServerConfig::Parse`, and `CreateServiceExtensions()` to return one or more
+per-`Server` `ServiceExtension` instances (`src/master/service/service_extension.h`)
+that attach additional gRPC/HTTP services sharing the Server's primary ports,
+`AsyncGrpcDispatcher` completion-queue pollers, and `ServiceRequestExecutor`.
+An embedding application can also provide an extension to the `CommandLine`
+constructor, or attach a `ServiceExtension` directly via `Server::AddServiceExtension`.
 
 Two optional callbacks expose the Server's metrics registry to the extension:
 `OnServerReady(std::shared_ptr<MetricsRegistry>)` is called after successful

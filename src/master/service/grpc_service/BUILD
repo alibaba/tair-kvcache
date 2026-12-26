@@ -15,6 +15,21 @@ cc_library(
 )
 
 cc_library(
+    name = "async_grpc_dispatcher",
+    srcs = ["async_grpc_dispatcher.cc"],
+    hdrs = ["async_grpc_dispatcher.h"],
+    deps = [
+        "//src/master/common:logger",
+        "//src/master/common:request_context",
+        "//src/master/metrics:metrics_registry",
+        "//src/master/service:grpc_wrapper",
+        "//src/master/service:service_request_executor",
+        "//src/master/service/util:common",
+        "@com_google_protobuf//:protobuf",
+    ],
+)
+
+cc_library(
     name = "grpc_service",
     srcs = [
         "admin_service_grpc.cc",
@@ -29,7 +44,9 @@ cc_library(
         "meta_service_grpc.h",
     ],
     deps = [
+        ":async_grpc_dispatcher",
         "//src/master/common:request_context",
+        "//src/master/common:timestamp_util",
         "//src/master/config",
         "//src/master/manager:cache_manager",
         "//src/master/protocol/protobuf:service_cc_grpc",
@@ -40,6 +57,7 @@ cc_library(
         "//src/master/service:meta_request_handler",
         "//src/master/service:meta_service_metrics_base",
         "//src/master/service:service_request_executor",
+        "//src/master/service/util:common",
         "@com_google_protobuf//:protobuf",
     ],
 )

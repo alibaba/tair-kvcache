@@ -22,6 +22,11 @@ public:
             return false;
         }
         server_ = CreateServer(config);
+        for (auto &service_extension : extension_->CreateServiceExtensions()) {
+            if (service_extension) {
+                server_->AddServiceExtension(std::move(service_extension));
+            }
+        }
         if (!server_->Init(config)) {
             return false;
         }
@@ -66,8 +71,13 @@ CommandLine::~CommandLine() = default;
 int CommandLine::Run(int argc, const char *argv[]) {
     ServerConfig config;
     RegisterWorkerSettings(config);
-    return RunWorker(argc, argv, config, [this](const CommandArgs &args) {
-        return std::make_unique<MasterWorker>(extension_ ? std::move(extension_) : CreateProcessExtension(), args);
+    auto extension = extension_ ? std::move(extension_) : CreateProcessExtension();
+    if (extension) {
+        extension->RegisterConfigSettings(config);
+    }
+    auto pending = std::make_shared<std::unique_ptr<ProcessExtension>>(std::move(extension));
+    return RunWorker(argc, argv, config, [pending](const CommandArgs &args) {
+        return std::make_unique<MasterWorker>(std::move(*pending), args);
     });
 }
 } // namespace kv_cache_manager

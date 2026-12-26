@@ -36,6 +36,7 @@
 #include "src/master/service/command_line.h"
 #include "src/master/service/debug_service_impl.h"
 #include "src/master/service/grpc_service/admin_service_grpc.h"
+#include "src/master/service/grpc_service/async_grpc_dispatcher.h"
 #include "src/master/service/grpc_service/debug_service_grpc.h"
 #include "src/master/service/grpc_service/grpc_server_options.h"
 #include "src/master/service/grpc_service/kv_meta_service_grpc.h"
@@ -59,6 +60,16 @@ Server::~Server() {
     if (leader_elector_) {
         leader_elector_->Stop();
     }
+}
+
+void Server::AddServiceExtension(std::unique_ptr<ServiceExtension> extension) {
+    if (extension) {
+        service_extensions_.push_back(std::move(extension));
+    }
+}
+
+uint16_t Server::GetHttpListeningPort() const {
+    return meta_http_service_ ? meta_http_service_->ListeningPort() : 0;
 }
 
 bool Server::Init(const ServerConfig &config) {
@@ -189,6 +200,15 @@ bool Server::Init(const ServerConfig &config) {
 
     meta_impl_->DisableLeaderOnlyRequests();
     admin_impl_->DisableLeaderOnlyRequests();
+
+    const ServiceExtensionContext extension_context{
+        config_, metrics_registry_, metrics_reporter_, metrics_lifecycle_};
+    for (const auto &extension : service_extensions_) {
+        if (!extension->Init(extension_context)) {
+            KVCM_LOG_ERROR("service extension init failed");
+            return false;
+        }
+    }
 
     KVCM_LOG_INFO("server init success.");
     return true;
@@ -338,6 +358,12 @@ bool Server::Start() {
         KVCM_LOG_ERROR("init http server failed");
         return false;
     }
+    for (const auto &extension : service_extensions_) {
+        if (!extension->Start()) {
+            KVCM_LOG_ERROR("service extension start failed");
+            return false;
+        }
+    }
 
     if (!StartElection()) {
         KVCM_LOG_ERROR("leader_elector start failed");
@@ -405,7 +431,7 @@ bool Server::StartRpcServer() {
                             metrics_registry_,
                             metrics_reporter_,
                             optimizer_event_service_ ? optimizer_event_service_->MaxSubscribers() : 0);
-    builder.AddListeningPort(server_address, grpc::InsecureServerCredentials());
+    builder.AddListeningPort(server_address, grpc::InsecureServerCredentials(), &rpc_listening_port_);
     if (optimizer_event_service_) {
         builder.RegisterService(optimizer_event_service_.get());
     }
@@ -416,8 +442,27 @@ bool Server::StartRpcServer() {
         builder.RegisterService(debug_service_.get());
     }
     const uint32_t grpc_cq_thread_num = config_.ResolveServiceGrpcCqThreadNum(std::thread::hardware_concurrency());
-    if (!meta_service_->RegisterAsyncServices(builder, grpc_cq_thread_num, kv_meta_service_.get())) {
-        KVCM_LOG_ERROR("Failed to register asynchronous Meta RPC services");
+    grpc_dispatcher_ = std::make_shared<AsyncGrpcDispatcher>(request_executor_, metrics_registry_);
+    if (!grpc_dispatcher_->Prepare(builder, grpc_cq_thread_num)) {
+        KVCM_LOG_ERROR("Failed to prepare asynchronous gRPC completion queues");
+        return false;
+    }
+    if (!meta_service_->RegisterMethods(builder, *grpc_dispatcher_)) {
+        KVCM_LOG_ERROR("Failed to register asynchronous Meta RPC service");
+        return false;
+    }
+    if (kv_meta_service_ && !kv_meta_service_->RegisterMethods(builder, *grpc_dispatcher_)) {
+        KVCM_LOG_ERROR("Failed to register asynchronous KVMeta RPC service");
+        return false;
+    }
+    for (const auto &extension : service_extensions_) {
+        if (!extension->RegisterGrpcServices(builder, *grpc_dispatcher_, request_executor_)) {
+            KVCM_LOG_ERROR("Failed to register service extension gRPC services");
+            return false;
+        }
+    }
+    if (!grpc_dispatcher_->StartPollers()) {
+        KVCM_LOG_ERROR("Failed to start asynchronous gRPC CQ pollers");
         return false;
     }
     auto server = builder.BuildAndStart();
@@ -426,7 +471,7 @@ bool Server::StartRpcServer() {
         return false;
     }
     rpc_server_.reset(server.release());
-    meta_service_->StartAccepting();
+    grpc_dispatcher_->StartAccepting();
     const std::string thread_limit = max_threads == -1 ? "framework_default" : std::to_string(max_threads);
     KVCM_LOG_INFO("Server listening on %s success, grpc_max_threads=%s (configured=%d), "
                   "grpc_cq_thread_num=%u (configured=%u), grpc_memory_quota_bytes=%" PRIu64,
@@ -506,6 +551,15 @@ bool Server::StartHttpServer() {
 
     if (config_.IsEnableDebugService()) {
         debug_http_service_->RegisterHandler();
+    }
+
+    if (meta_http_service_) {
+        for (const auto &extension : service_extensions_) {
+            if (!extension->RegisterHttpHandlers(*meta_http_service_, *admin_http_service_, request_executor_)) {
+                KVCM_LOG_ERROR("service extension register HTTP handlers failed");
+                return false;
+            }
+        }
     }
 
     // wire up instance-removal callback: invalidate per-instance
@@ -834,7 +888,12 @@ void Server::Stop() {
     if (report_event_body_budget_thread_) {
         report_event_body_budget_thread_->Stop();
     }
-    if (meta_service_) {
+    for (auto it = service_extensions_.rbegin(); it != service_extensions_.rend(); ++it) {
+        (*it)->StopAccepting();
+    }
+    if (grpc_dispatcher_) {
+        grpc_dispatcher_->StopAccepting();
+    } else if (meta_service_) {
         meta_service_->StopAccepting();
     }
     if (optimizer_event_service_) {
@@ -858,7 +917,10 @@ void Server::Stop() {
     if (request_executor_) {
         request_executor_->Drain();
     }
-    if (meta_service_) {
+    if (grpc_dispatcher_) {
+        grpc_dispatcher_->WaitForCalls();
+        grpc_dispatcher_->ShutdownCompletionQueueAndJoin();
+    } else if (meta_service_) {
         meta_service_->WaitForCalls();
         meta_service_->ShutdownCompletionQueueAndJoin();
     }
@@ -879,6 +941,9 @@ void Server::Stop() {
     }
     if (request_executor_) {
         request_executor_->Join();
+    }
+    for (auto it = service_extensions_.rbegin(); it != service_extensions_.rend(); ++it) {
+        (*it)->Stop();
     }
     if (metrics_report_thread_) {
         metrics_report_thread_->Stop();
