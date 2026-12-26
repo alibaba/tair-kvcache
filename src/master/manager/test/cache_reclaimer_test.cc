@@ -5784,6 +5784,40 @@ TEST_F(CacheReclaimerTest, IndexRoundWaitsForLastDeleteAndBacksOffOnFailure) {
     EXPECT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
 }
 
+TEST_F(CacheReclaimerTest, IndexRoundRefreshesPartialDeletesAndDefersWithoutProgress) {
+    const auto group = SetUpGroupLruScenario({"a"});
+    group->quota_.set_capacity(-1);
+    cache_reclaimer_->sampling_size_per_task_ = 0;
+    SetGroupLruKeys("a", 2);
+    const auto budget = MakeEnabledIndexBudget();
+    group->set_cache_budget(budget);
+    const auto cache = BindIndexLru(0, budget);
+    ASSERT_EQ(EC_OK, cache->Insert("1", nullptr, &kNoopCacheItemHelper, kCacheMiB / 5));
+    ASSERT_EQ(EC_OK, cache->Insert("2", nullptr, &kNoopCacheItemHelper, 3 * kCacheMiB / 4));
+    budget->Refresh();
+    ASSERT_TRUE(budget->WriteStopped());
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    ASSERT_EQ(1u, SubmittedDelRequestCount());
+
+    // Only one key was removed. Usage is below the resume threshold but still above the reclaim threshold.
+    ASSERT_TRUE(cache->Erase("1"));
+    CompleteSubmittedDelete(0, {EC_PARTIAL_OK, "one delete failed"});
+    cache_reclaimer_->HandleDelRes();
+    EXPECT_EQ(cache->GetUsage(), budget->UsageBytes());
+    EXPECT_FALSE(budget->WriteStopped());
+    EXPECT_TRUE(budget->ShouldReclaim());
+
+    // A partial result alone does not guarantee any space was freed.
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    ASSERT_EQ(2u, SubmittedDelRequestCount());
+    CompleteSubmittedDelete(1, {EC_PARTIAL_OK, "no progress"});
+    cache_reclaimer_->HandleDelRes();
+    EXPECT_FALSE(budget->ShouldReclaim());
+    EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    budget->Refresh();
+    EXPECT_TRUE(budget->ShouldReclaim());
+}
+
 TEST_F(CacheReclaimerTest, IndexRoundLimitsGroupKeysAndDeleteRequestSize) {
     const auto group = SetUpGroupLruScenario({"a"});
     group->quota_.set_capacity(-1);

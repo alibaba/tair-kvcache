@@ -332,7 +332,7 @@ void CacheReclaimer::DisableCredit(DeleteHandler &handler, const char *reason) n
     if (reason) {
         // Unknown or timed-out futures keep their pending locations and hard
         // limits, but must not hold the index scheduler indefinitely.
-        FinishIndexDelete(handler, false);
+        FinishIndexDelete(handler, ErrorCode::EC_ERROR);
     }
     auto credited_it = credited_delete_bytes_by_group_.find(handler.ins_gr_);
     if (credited_it != credited_delete_bytes_by_group_.end()) {
@@ -2415,19 +2415,22 @@ std::shared_ptr<CacheReclaimer::GroupUsageData> CacheReclaimer::GetGroupUsageDat
     return data;
 }
 
-void CacheReclaimer::FinishIndexDelete(DeleteHandler &handler, bool success) noexcept {
+void CacheReclaimer::FinishIndexDelete(DeleteHandler &handler, ErrorCode status) noexcept {
     const auto budget = std::move(handler.index_budget_);
     if (!budget) {
         return;
     }
     const auto it = index_rounds_.find(budget);
     auto &round = it->second;
-    round.succeeded |= success;
+    round.succeeded |= status == ErrorCode::EC_OK;
+    round.partial |= status == ErrorCode::EC_PARTIAL_OK;
     if (--round.pending != 0) {
         return;
     }
     if (round.succeeded) {
         budget->Refresh();
+    } else if (round.partial) {
+        budget->RefreshAfterPartialReclaim(round.sample);
     } else {
         budget->DeferReclaim(round.sample);
     }
@@ -2505,7 +2508,7 @@ void CacheReclaimer::HandleDelRes() noexcept {
                 METRICS_(cache_reclaimer, delete_fail_count) += 1;
             }
             ReleaseDeleteHandlerState(*it);
-            FinishIndexDelete(*it, result_code == ErrorCode::EC_OK);
+            FinishIndexDelete(*it, result_code);
             it = delete_handlers_.erase_after(it_pre);
             continue;
         }

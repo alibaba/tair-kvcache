@@ -145,8 +145,15 @@ void GroupCacheBudget::Refresh() {
     RefreshLocked();
 }
 
-void GroupCacheBudget::RefreshLocked() {
+void GroupCacheBudget::RefreshAfterPartialReclaim(uint64_t sample) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    RefreshLocked(sample);
+}
+
+void GroupCacheBudget::RefreshLocked(uint64_t partial_sample) {
     const auto used = MeasureUsageLocked(/*sample=*/true);
+    // A partial result may free nothing. Back off only for the original sample, never a newer scan or resize.
+    const bool stalled = partial_sample != 0 && ReclaimSample() == partial_sample && used >= UsageBytes();
     usage_.store(used, std::memory_order_relaxed);
     if (!sizing_.enable_index_watermarks) {
         write_stopped_.store(false, std::memory_order_relaxed);
@@ -161,7 +168,7 @@ void GroupCacheBudget::RefreshLocked() {
     if (stop != stopped) {
         write_stopped_.store(stop, std::memory_order_relaxed);
     }
-    reclaim_sample_.store(used >= threshold ? ++sample_id_ : 0, std::memory_order_release);
+    reclaim_sample_.store(!stalled && used >= threshold ? ++sample_id_ : 0, std::memory_order_release);
 }
 
 GroupCacheBudget::UsageSample MetaCacheBudget::Bind(const std::shared_ptr<Cache> &cache) {

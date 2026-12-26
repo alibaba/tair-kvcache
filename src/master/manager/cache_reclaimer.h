@@ -652,9 +652,10 @@ private:
         std::uint64_t sample{0};
         std::size_t pending{0};
         bool succeeded{false};
+        bool partial{false};
     };
     std::unordered_map<std::shared_ptr<GroupCacheBudget>, IndexRound> index_rounds_;
-    void FinishIndexDelete(DeleteHandler &handler, bool success) noexcept;
+    void FinishIndexDelete(DeleteHandler &handler, ErrorCode status) noexcept;
 
     struct GroupStorageTypeKey {
         std::string instance_group;
