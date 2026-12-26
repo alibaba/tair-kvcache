@@ -288,13 +288,18 @@ Recover 保留未回填 key 的回源、写前补齐与 tombstone；并发读允
 
 为保证数据可靠性，写入分两阶段，同样由引擎驱动、两条链路配合：
 
-1. **申请写地址（StartWriteCache）**：引擎经 `ManagerClient::StartWrite`（元数据面）调用 KVCM `CacheManager::StartWriteCache`。KVCM 过滤掉已存在的 block，经 `DataStorageSelector` 选择存储后端，由 `WriteLocationManager` 生成写入地址，返回 `write_session_id` 与写入位置 URI，对应 `CacheLocation` 进入 `writing` 态。
+1. **申请写地址（StartWriteCache）**。引擎经 `ManagerClient::StartWrite`（元数据面）调用 `CacheManager::StartWriteCache`。KVCM 过滤已有 block，经 `DataStorageSelector` 选择存储后端并申请地址。`MetaSearcher` 将新位置登记为 `WRITING`，完成必要的分配确认后，`WriteLocationManager` 才登记会话，服务返回 `write_session_id` 和位置 URI。
 2. **写入数据（SaveKvCaches）**：引擎经 `ManagerClient::SaveKvCaches`（数据面 `TransferClient`）把 KVCache 数据写入返回的存储位置。此步**不经过 KVCM**。
 3. **确认（FinishWriteCache）**：引擎经 `ManagerClient::FinishWrite`（元数据面）回调 KVCM，`CacheManager` 依据 `success_block_mask` 将成功的 `CacheLocation` 置为 `serving` 并写入元数据索引；失败的 block 不会转正，保证只有真正写成功的数据可被后续读取命中。
 
-原有按 spec 串行分配的路径通过 `CreateBatch` 一次提交给存储后端；默认后端按原请求边界串行调用
-`Create`，PACE 合并同尺寸请求后使用共用线程池并发调用原 `Create`。返回顺序、key/spec 映射和
-上层失败回收流程不变；原有等大 spec 的单次 `Create` 路径保持原样。
+等大 spec 使用一次 `Create`，混合大小的 spec 通过 `CreateBatch` 按存储后端批量提交。默认实现按原请求边界串行调用 `Create`，PACE 合并同尺寸请求后使用共用线程池并发分配，返回顺序和 key/spec 映射保持不变。
+
+需要临时分配的后端可通过 `RequiresWriteAllocationConfirmation` 启用 `CreateForWrite` 和 `CreateBatchForWrite`。该机制只作用于 `StartWriteCache`，客户端接口不变。
+
+- 后端独立回收未确认的分配，按不可复用的分配身份拒绝过期确认。
+- KVCM 在 `WRITING` 可见前临时保护位置 ID，防止高水位回收误判。索引写入持久端后，KVCM 按存储后端批量调用 `ConfirmWriteAllocations`。异步写入还需回读持久端，核对状态和每个 URI。仅使用内存索引时无法接管回收责任，启用临时分配的请求会回滚。
+- 任何一批确认失败或结果未知，均不返回地址，所有已登记位置走删除流程。开启 GC 重放且后端支持幂等删除时，释放结果不明的位置保留 `DELETING`。
+- 跨主恢复要求接管者能读取同一持久索引，双后端模式还要求将位置恢复到 GC 扫描的热索引。失去会话的 `WRITING` 到达孤立写入宽限期后由周期 GC 处理，默认 24 小时，最短 1 小时。
 
 ### 4.4.1 端到端时序（读取与写入）
 

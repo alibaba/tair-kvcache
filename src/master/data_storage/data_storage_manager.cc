@@ -385,6 +385,15 @@ std::vector<std::pair<ErrorCode, DataStorageUri>> DataStorageManager::Create(Req
                                                                              const std::vector<std::string> &keys,
                                                                              size_t size_per_key,
                                                                              std::function<void()> cb) {
+    return CreateForWrite(request_context, unique_name, keys, size_per_key, std::move(cb), nullptr);
+}
+
+DataStorageCreateResult DataStorageManager::CreateForWrite(RequestContext *request_context,
+                                                           const std::string &unique_name,
+                                                           const std::vector<std::string> &keys,
+                                                           size_t size_per_key,
+                                                           std::function<void()> cb,
+                                                           WriteAllocation *pending) {
     SPAN_TRACER(request_context);
     std::shared_lock<std::shared_mutex> lock(rw_lock_);
     const std::string &trace_id = request_context->trace_id();
@@ -402,8 +411,13 @@ std::vector<std::pair<ErrorCode, DataStorageUri>> DataStorageManager::Create(Req
     }
     const auto dsmc = storage_backend->GetMetricsCollector();
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(dsmc, DataStorageCreate);
-    std::vector<std::pair<ErrorCode, DataStorageUri>> create_result =
-        storage_backend->Create(keys, size_per_key, trace_id, cb);
+    DataStorageCreateResult create_result;
+    if (pending && storage_backend->RequiresWriteAllocationConfirmation()) {
+        pending->backend = storage_backend;
+        create_result = storage_backend->CreateForWrite(keys, size_per_key, trace_id, std::move(cb));
+    } else {
+        create_result = storage_backend->Create(keys, size_per_key, trace_id, std::move(cb));
+    }
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(dsmc, DataStorageCreate);
     KVCM_METRICS_COLLECTOR_SET_METRICS(dsmc, data_storage, create_keys_qps, keys.size());
     if (request_context) {
@@ -421,6 +435,15 @@ DataStorageBatchCreateResult DataStorageManager::CreateBatch(RequestContext *req
                                                              const std::string &unique_name,
                                                              const std::vector<DataStorageCreateRequest> &requests,
                                                              std::function<void()> cb) {
+    return CreateBatchForWrite(request_context, unique_name, requests, std::move(cb), nullptr);
+}
+
+DataStorageBatchCreateResult DataStorageManager::CreateBatchForWrite(
+    RequestContext *request_context,
+    const std::string &unique_name,
+    const std::vector<DataStorageCreateRequest> &requests,
+    std::function<void()> cb,
+    WriteAllocation *pending) {
     SPAN_TRACER(request_context);
     size_t key_count = 0;
     for (const auto &request : requests) {
@@ -440,7 +463,12 @@ DataStorageBatchCreateResult DataStorageManager::CreateBatch(RequestContext *req
             const auto &storage_backend = iter->second;
             const auto dsmc = storage_backend->GetMetricsCollector();
             KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(dsmc, DataStorageCreate);
-            results = storage_backend->CreateBatch(requests, request_context->trace_id(), nullptr);
+            if (pending && storage_backend->RequiresWriteAllocationConfirmation()) {
+                pending->backend = storage_backend;
+                results = storage_backend->CreateBatchForWrite(requests, request_context->trace_id(), nullptr);
+            } else {
+                results = storage_backend->CreateBatch(requests, request_context->trace_id(), nullptr);
+            }
             KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(dsmc, DataStorageCreate);
             KVCM_METRICS_COLLECTOR_SET_METRICS(dsmc, data_storage, create_keys_qps, key_count);
             if (request_context) {
@@ -460,6 +488,27 @@ DataStorageBatchCreateResult DataStorageManager::CreateBatch(RequestContext *req
         cb();
     }
     return results;
+}
+
+ErrorCode DataStorageManager::ConfirmWriteAllocations(const WriteAllocation &allocation,
+                                                      const std::string &trace_id) const {
+    if (!allocation.backend || allocation.uris.empty()) {
+        return EC_BADARGS;
+    }
+    const auto &name = allocation.uris.front().GetHostName();
+    return WithRegisteredBackend(name, [&](const auto &current) {
+        try {
+            if (current != allocation.backend || !current->Writable()) {
+                return EC_IO_ERROR;
+            }
+            return current->ConfirmWriteAllocations(allocation.uris, trace_id);
+        } catch (...) {
+            KVCM_LOG_ERROR("Write allocation confirmation failed, storage [%s], trace_id [%s]",
+                           name.c_str(),
+                           trace_id.c_str());
+            return EC_IO_ERROR;
+        }
+    });
 }
 
 std::vector<ErrorCode> DataStorageManager::Delete(RequestContext *request_context,

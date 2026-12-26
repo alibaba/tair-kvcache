@@ -2133,6 +2133,7 @@ CacheManager::StartWriteCache(RequestContext *request_context,
     }
 
     std::vector<std::string> location_ids;
+    std::optional<WriteLocationManager::PendingLocations> protection;
     std::string write_session_id = StringUtil::GenerateRandomString(32);
     if (new_keys.empty()) {
         // if no new keys, delete this write_session_id as soon as possible
@@ -2149,6 +2150,7 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                 }
             }
         }
+        WriteAllocations pending;
         ec = GenWriteLocation(request_context,
                               instance_id,
                               new_keys,
@@ -2157,20 +2159,46 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                               new_locations,
                               target_storage_type,
                               excluded_storage_types,
-                              new_key_metas);
+                              new_key_metas,
+                              &pending);
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, GenWriteLocation);
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, StartWriteCacheInfo, "start write cache failed");
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, ManagerBatchAddLocation);
         std::vector<MetaSearcher::AddLocationResult> add_results;
-        ec = meta_searcher->BatchAddLocation(request_context, new_keys, new_locations, add_results);
+        std::function<void(const std::string &)> protect_writing;
+        if (!pending.empty()) {
+            protection.emplace(*write_location_manager_);
+            protect_writing = [&](const std::string &id) { protection->Protect(id); };
+        }
+        ec = meta_searcher->BatchAddProtectedLocation(
+            request_context, new_keys, new_locations, add_results, {}, protect_writing);
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, ManagerBatchAddLocation);
-        if (ec != EC_OK) {
-            RollbackAddLocations(request_context, instance_id, new_keys, new_locations, add_results);
-        } else {
+        if (ec == EC_OK) {
             location_ids.reserve(add_results.size());
             for (const auto &add_result : add_results) {
                 location_ids.push_back(add_result.location_id);
             }
+        }
+        if (ec == EC_OK && !pending.empty()) {
+            // Hand off cleanup from the provider to recoverable WRITING metadata before
+            // exposing a write session. A partial or unknown confirmation rolls back
+            // every location through the same idempotent delete pipeline.
+            auto storage = registry_manager_->data_storage_manager();
+            if (!storage || !operation_indexer ||
+                !operation_indexer->SyncWritingLocations(request_context, new_keys, location_ids, new_locations)) {
+                ec = EC_IO_ERROR;
+            } else {
+                for (const auto &allocation : pending) {
+                    ec = storage->ConfirmWriteAllocations(allocation, trace_id);
+                    if (ec != EC_OK) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (ec != EC_OK) {
+            RollbackAddLocations(request_context, instance_id, new_keys, new_locations, add_results);
+        } else {
             RecordWriteBytesForLocations(new_locations); // 记录写入量
         }
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, StartWriteCacheInfo, "start write cache failed");
@@ -3279,7 +3307,8 @@ CacheManager::CreateInSingleBatch(RequestContext *request_context,
                                   std::vector<DataStorageUri> &allocated_uris,
                                   std::vector<std::vector<std::pair<size_t, const LocationSpecInfo *>>> &key_to_uris,
                                   bool &is_create_success,
-                                  int64_t common_size) {
+                                  int64_t common_size,
+                                  DataStorageManager::WriteAllocation *pending) {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     std::vector<std::string> merged_block_keys;
@@ -3316,8 +3345,8 @@ CacheManager::CreateInSingleBatch(RequestContext *request_context,
         }
     }
 
-    std::vector<std::pair<ErrorCode, DataStorageUri>> results = data_storage_manager->Create(
-        request_context, unique_name, merged_block_keys, common_size, []() { /* do nothing */ });
+    auto results = data_storage_manager->CreateForWrite(
+        request_context, unique_name, merged_block_keys, common_size, []() { /* do nothing */ }, pending);
 
     for (size_t i = 0; i < results.size(); i++) {
         if (results[i].first == ErrorCode::EC_OK) {
@@ -3354,7 +3383,8 @@ ErrorCode CacheManager::CreateBySpec(RequestContext *request_context,
                                      const std::string &unique_name,
                                      std::vector<DataStorageUri> &allocated_uris,
                                      std::vector<std::vector<std::pair<size_t, const LocationSpecInfo *>>> &key_to_uris,
-                                     bool &is_create_success) {
+                                     bool &is_create_success,
+                                     DataStorageManager::WriteAllocation *pending) {
     // avoid use file across tp ranks
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
@@ -3400,7 +3430,8 @@ ErrorCode CacheManager::CreateBySpec(RequestContext *request_context,
         return EC_OK;
     }
 
-    const auto batch_results = data_storage_manager->CreateBatch(request_context, unique_name, requests, nullptr);
+    const auto batch_results =
+        data_storage_manager->CreateBatchForWrite(request_context, unique_name, requests, nullptr, pending);
     if (batch_results.size() != requests.size()) {
         is_create_success = false;
         PREFIX_LOG(WARN,
@@ -3448,7 +3479,8 @@ ErrorCode CacheManager::GenWriteLocationOnStorage(RequestContext *request_contex
                                                   const std::string &storage_name,
                                                   DataStorageType storage_type,
                                                   CacheLocationVector &out_locations,
-                                                  const std::vector<std::string_view> &cache_key_metas) {
+                                                  const std::vector<std::string_view> &cache_key_metas,
+                                                  WriteAllocations *pending) {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
 
@@ -3462,7 +3494,8 @@ ErrorCode CacheManager::GenWriteLocationOnStorage(RequestContext *request_contex
 
     const std::vector<LocationSpecInfo> &spec_infos = instance_info->location_spec_infos();
     const std::vector<uint32_t> spec_name_ids = ResolveSpecNameIds(spec_infos);
-    std::vector<DataStorageUri> allocated_uris;
+    DataStorageManager::WriteAllocation allocation;
+    auto &allocated_uris = allocation.uris;
     allocated_uris.reserve(spec_infos.size() * keys.size());
     std::vector<std::vector<std::pair<size_t, const LocationSpecInfo *>>> key_to_uris(keys.size());
     bool is_create_success = true;
@@ -3484,7 +3517,8 @@ ErrorCode CacheManager::GenWriteLocationOnStorage(RequestContext *request_contex
                                       allocated_uris,
                                       key_to_uris,
                                       is_create_success,
-                                      common_size);
+                                      common_size,
+                                      pending ? &allocation : nullptr);
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "CreateInSingleBatch failed");
     } else {
         auto ec = CreateBySpec(request_context,
@@ -3496,7 +3530,8 @@ ErrorCode CacheManager::GenWriteLocationOnStorage(RequestContext *request_contex
                                storage_name,
                                allocated_uris,
                                key_to_uris,
-                               is_create_success);
+                               is_create_success,
+                               pending ? &allocation : nullptr);
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "CreateBySpec failed");
     }
 
@@ -3539,6 +3574,9 @@ ErrorCode CacheManager::GenWriteLocationOnStorage(RequestContext *request_contex
         cache_location->set_spec_size(uris.size());
         out_locations.push_back(std::move(cache_location));
     }
+    if (pending && allocation.backend && !allocated_uris.empty()) {
+        pending->push_back(std::move(allocation));
+    }
     return EC_OK;
 }
 
@@ -3550,7 +3588,8 @@ ErrorCode CacheManager::GenWriteLocation(RequestContext *request_context,
                                          CacheLocationVector &new_locations,
                                          std::optional<DataStorageType> target_storage_type,
                                          const std::vector<DataStorageType> &excluded_storage_types,
-                                         const std::vector<std::string_view> &cache_key_metas) {
+                                         const std::vector<std::string_view> &cache_key_metas,
+                                         WriteAllocations *pending) {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
 
@@ -3680,7 +3719,8 @@ ErrorCode CacheManager::GenWriteLocation(RequestContext *request_context,
                                             storage_name,
                                             type_by_storage[storage_name],
                                             sub_locations,
-                                            sub_key_metas);
+                                            sub_key_metas,
+                                            pending);
         if (ec != EC_OK) {
             rollback_generated_locations(&sub_locations);
             RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "GenWriteLocationOnStorage failed");

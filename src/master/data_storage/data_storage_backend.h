@@ -258,6 +258,27 @@ public:
         }
         return results;
     }
+    // Opt in only when both allocation paths hold undisclosed allocations until confirmation.
+    // A provider must expire unconfirmed allocations independently of the allocating process.
+    // Confirm by immutable allocation identity, rejecting stale or expired owners. Only EC_OK
+    // authorizes client access to the entire batch. All other outcomes permit rollback.
+    virtual bool RequiresWriteAllocationConfirmation() const { return false; }
+    virtual DataStorageCreateResult CreateForWrite(const std::vector<std::string> &keys,
+                                                   size_t size_per_key,
+                                                   const std::string &trace_id,
+                                                   std::function<void()> cb) {
+        return Create(keys, size_per_key, trace_id, std::move(cb));
+    }
+    virtual DataStorageBatchCreateResult CreateBatchForWrite(const std::vector<DataStorageCreateRequest> &requests,
+                                                             const std::string &trace_id,
+                                                             std::function<void()> cb) {
+        return CreateBatch(requests, trace_id, std::move(cb));
+    }
+    virtual ErrorCode ConfirmWriteAllocations(const std::vector<DataStorageUri> & /*storage_uris*/,
+                                              const std::string & /*trace_id*/) {
+        return EC_OK;
+    }
+
     virtual std::vector<ErrorCode>
     Delete(const std::vector<DataStorageUri> &storage_uris, const std::string &trace_id, std::function<void()> cb) = 0;
     // Structured Delete overload supporting backpressure feedback and per-item outcomes.

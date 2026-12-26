@@ -28,11 +28,24 @@ void WriteLocationManager::SessionIdMap::Reset(size_t session_shard_count, size_
     location_shards_ = std::make_unique<LocationShard[]>(location_shard_count_);
 }
 
+WriteLocationManager::PendingLocations::~PendingLocations() {
+    owner_.session_id_map_.RemoveFromLocationIndex(ids_);
+}
+
+void WriteLocationManager::PendingLocations::Protect(const std::string &id) {
+    ids_.push_back(id);
+    owner_.session_id_map_.AddLocation(id);
+}
+
+void WriteLocationManager::SessionIdMap::AddLocation(const std::string &id) {
+    auto &shard = location_shards_[LocationShardIndex(id)];
+    std::lock_guard<std::mutex> lock(shard.mux);
+    ++shard.location_id_index[id];
+}
+
 void WriteLocationManager::SessionIdMap::AddToLocationIndex(const std::vector<std::string> &location_ids) {
     for (const auto &id : location_ids) {
-        auto &shard = location_shards_[LocationShardIndex(id)];
-        std::lock_guard<std::mutex> lock(shard.mux);
-        ++shard.location_id_index[id];
+        AddLocation(id);
     }
 }
 

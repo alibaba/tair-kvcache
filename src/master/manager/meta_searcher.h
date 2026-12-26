@@ -228,6 +228,12 @@ public:
                                const CacheLocationVector &locations,
                                std::vector<AddLocationResult> &out_results,
                                const LocationIdVector &metadata_source_ids = {});
+    ErrorCode BatchAddProtectedLocation(RequestContext *request_context,
+                                        const KeyVector &keys,
+                                        const CacheLocationVector &locations,
+                                        std::vector<AddLocationResult> &out_results,
+                                        const LocationIdVector &metadata_source_ids,
+                                        const std::function<void(const std::string &)> &protect_writing);
     struct AdoptReplicaTask {
         std::string src_location_id;
         std::string dst_location_id;

@@ -235,6 +235,10 @@ public:
 
     // Synchronously flush pending writes for the given keys to persistent storage.
     bool Sync(const KeyVector &keys) noexcept;
+    bool SyncWritingLocations(RequestContext *request_context,
+                              const KeyVector &keys,
+                              const LocationIdVector &ids,
+                              const CacheLocationVector &expected) noexcept;
     bool SyncDeletedLocations(RequestContext *request_context,
                               const KeyVector &keys,
                               const LocationIdsPerKey &location_ids) noexcept;

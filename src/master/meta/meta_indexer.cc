@@ -2706,6 +2706,58 @@ size_t MetaIndexer::GetMemUsage() const noexcept { return backend_manager_->GetM
 
 bool MetaIndexer::Sync(const KeyVector &keys) noexcept { return backend_manager_->Sync(keys); }
 
+bool MetaIndexer::SyncWritingLocations(RequestContext *request_context,
+                                       const KeyVector &keys,
+                                       const LocationIdVector &ids,
+                                       const CacheLocationVector &expected) noexcept {
+    if (keys.size() != ids.size() || keys.size() != expected.size() || !Sync(keys)) {
+        return false;
+    }
+    if (backend_manager_->HasSyncRemoteWrites() && !backend_manager_->IsMemoryPrimary()) {
+        return true;
+    }
+    // A queue barrier alone cannot prove that a best-effort backup was enqueued.
+    // Match the exact WRITING allocations before the backend drops its expiry lease.
+    KeyVector batch_keys;
+    std::string actual_uri;
+    std::string expected_uri;
+    for (const auto &batch : MakeBatches(keys)) {
+        FillBatchKeys(batch.global_indices, keys, batch_keys);
+        LocationIdsPerKey requested;
+        requested.reserve(batch_keys.size());
+        for (const auto index : batch.global_indices) {
+            requested.push_back({ids[index]});
+        }
+        ScopedBatchLock lock(*this, batch.shard_indices, nullptr, nullptr);
+        LocationsPerKey rows;
+        const auto results = backend_manager_->GetPersistedLocations(request_context, batch_keys, requested, rows);
+        if (results.size() != batch_keys.size() || rows.size() != batch_keys.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto index = batch.global_indices[i];
+            if (results[i].size() != 1 || results[i][0] != EC_OK || rows[i].size() != 1 || !rows[i][0] ||
+                !expected[index]) {
+                return false;
+            }
+            const auto &actual = *rows[i][0];
+            const auto &wanted = *expected[index];
+            // Recovery GC cannot age a row without a creation timestamp.
+            if (actual.id() != ids[index] || actual.status() != CLS_WRITING || actual.create_time() <= 0 ||
+                actual.type() != wanted.type() || actual.SpecCount() != wanted.SpecCount()) {
+                return false;
+            }
+            for (size_t j = 0; j < actual.SpecCount(); ++j) {
+                if (actual.SpecNameId(j) != wanted.SpecNameId(j) ||
+                    actual.SpecUriView(j, actual_uri) != wanted.SpecUriView(j, expected_uri)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 bool MetaIndexer::SyncDeletedLocations(RequestContext *request_context,
                                        const KeyVector &keys,
                                        const LocationIdsPerKey &location_ids) noexcept {

@@ -2441,6 +2441,24 @@ bool MetaStorageBackendManager::Sync(const KeyVector &keys) noexcept {
     return persistent_backend_->Sync(keys);
 }
 
+std::vector<std::vector<ErrorCode>> MetaStorageBackendManager::GetPersistedLocations(
+    RequestContext *request_context,
+    const KeyVector &keys,
+    const LocationIdsPerKey &ids,
+    LocationsPerKey &out) noexcept {
+    // In local-only mode even a successful read loses all ownership records on restart.
+    out.clear();
+    if (!persistent_backend_) {
+        return {};
+    }
+    const auto type = persistent_backend_->GetStorageType();
+    if (type != META_ASYNC_REDIS_BACKEND_TYPE_STR && type != META_REDIS_BACKEND_TYPE_STR &&
+        type != META_ROCKS_BACKEND_TYPE_STR) {
+        return {};
+    }
+    return persistent_backend_->GetLocationsForMaintenance(request_context, keys, ids, out);
+}
+
 bool MetaStorageBackendManager::SyncDeletedLocations(RequestContext *request_context,
                                                      const KeyVector &keys,
                                                      const LocationIdsPerKey &location_ids) noexcept {

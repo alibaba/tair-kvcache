@@ -3206,6 +3206,15 @@ ErrorCode MetaSearcher::BatchAddLocation(RequestContext *request_context,
                                          const CacheLocationVector &locations,
                                          std::vector<AddLocationResult> &out_results,
                                          const LocationIdVector &metadata_source_ids) {
+    return BatchAddProtectedLocation(request_context, keys, locations, out_results, metadata_source_ids, {});
+}
+
+ErrorCode MetaSearcher::BatchAddProtectedLocation(RequestContext *request_context,
+                                                  const KeyVector &keys,
+                                                  const CacheLocationVector &locations,
+                                                  std::vector<AddLocationResult> &out_results,
+                                                  const LocationIdVector &metadata_source_ids,
+                                                  const std::function<void(const std::string &)> &protect_writing) {
     out_results.assign(keys.size(), AddLocationResult{});
     if (keys.size() != locations.size() ||
         (!metadata_source_ids.empty() && metadata_source_ids.size() != keys.size())) {
@@ -3217,7 +3226,7 @@ ErrorCode MetaSearcher::BatchAddLocation(RequestContext *request_context,
     std::vector<std::pair<DataStorageType, std::uint64_t>> loc_sz(keys.size());
 
     const int64_t batch_create_time = TimestampUtil::GetCurrentTimeUs();
-    auto modifier = [&locations, &out_results, &keys, &loc_sz, batch_create_time](
+    auto modifier = [&locations, &out_results, &keys, &loc_sz, batch_create_time, &protect_writing](
                         const LocationIdVector &existing_location_ids,
                         ErrorCode get_ec,
                         size_t index,
@@ -3251,6 +3260,10 @@ ErrorCode MetaSearcher::BatchAddLocation(RequestContext *request_context,
         new_loc->set_id(location_id);
         new_loc->set_status(CLS_WRITING);
         new_loc->set_create_time(batch_create_time);
+        if (protect_writing) {
+            // Still under the key shard lock, before the reclaimer can observe this ID.
+            protect_writing(location_id);
+        }
         out_new_locations[location_id] = std::move(new_loc);
 
         // compute storage size for usage tracking
