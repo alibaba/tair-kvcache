@@ -6104,7 +6104,27 @@ TEST_F(CacheManagerTest, UnknownSpecLocationIsExcludedWithoutPruningOtherCandida
     const auto failed = cache_manager_->GetCheckStorageLocationsExistFunc()({&live});
     EXPECT_THAT(failed.unknown, testing::UnorderedElementsAre(&live));
     EXPECT_TRUE(failed.missing.empty());
+
+    EXPECT_CALL(*backend, ProbeLocationSpecs(testing::ElementsAre(live.spec_storage(), missing.spec_storage())))
+        .WillOnce(testing::Throw(EC_IO_ERROR));
+    const auto unavailable = cache_manager_->GetCheckStorageLocationsExistFunc()({&live, &missing});
+    EXPECT_THAT(unavailable.unknown, testing::UnorderedElementsAre(&live, &missing));
+    EXPECT_TRUE(unavailable.missing.empty());
     stores.erase("mixed");
+}
+
+TEST_F(CacheManagerTest, OnlyRegisteredLegacyBackendsCanRequestUriFallback) {
+    const auto storage = registry_manager_->data_storage_manager();
+    auto backend = std::make_shared<MockDataStorageBackend>(metrics_registry_);
+    storage->storage_map_["legacy_probe"] = backend;
+    CacheLocation loc(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, {{"tp0", "file://legacy_probe/a"}});
+    EXPECT_TRUE(storage->ProbeLocationSpecs("legacy_probe", {loc.spec_storage()}).empty());
+
+    // The backend can disappear between metadata validation and the probe.
+    EXPECT_CALL(*backend, Close()).WillOnce(testing::Return(EC_OK));
+    ASSERT_EQ(EC_OK, storage->UnRegisterStorage("legacy_probe"));
+    EXPECT_THAT(storage->ProbeLocationSpecs("legacy_probe", {loc.spec_storage()}),
+                testing::ElementsAre(LocationPresence::kUnknown));
 }
 
 TEST_F(CacheManagerTest, TestMightExistSpecsProbesOncePerLocation) {

@@ -665,7 +665,10 @@ DataStorageManager::ProbeLocationSpecs(std::string_view unique_name,
     std::shared_lock<std::shared_mutex> lock(rw_lock_);
     const auto iter = storage_map_.find(unique_name);
     // Installation may have replaced the backend since the caller grouped its locations.
-    if (iter == storage_map_.end() || !iter->second || !iter->second->SupportsMightExistSpecs()) {
+    if (iter == storage_map_.end() || !iter->second) {
+        return std::vector<LocationPresence>(storages.size(), LocationPresence::kUnknown);
+    }
+    if (!iter->second->SupportsMightExistSpecs()) {
         return {};
     }
     // Only lack of support permits a legacy URI fallback. An incomplete or failed
@@ -679,6 +682,8 @@ DataStorageManager::ProbeLocationSpecs(std::string_view unique_name,
             10, "Location probe size mismatch, expected[%zu] got[%zu]", storages.size(), result.size());
     } catch (const std::exception &e) {
         KVCM_INTERVAL_LOG_WARN(10, "Location probe failed: %s", e.what());
+    } catch (...) {
+        KVCM_INTERVAL_LOG_WARN(10, "Location probe failed with a non-standard exception");
     }
     return std::vector<LocationPresence>(storages.size(), LocationPresence::kUnknown);
 }
