@@ -42,6 +42,7 @@ cc_test(
     linkstatic = True,
     deps = [
         "//src/master/common:unittest",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/metrics:metrics_reporter",
         "//src/master/metrics:prometheus_exporter",
         "//src/master/service/util:service_call_guard",

@@ -15,10 +15,12 @@
 #include <utility>
 #include <vector>
 
+#include "src/master/common/cache/advanced_cache.h"
 #include "src/master/common/env_util.h"
-#include "src/master/common/memory_util.h"
 #include "src/master/common/request_context.h"
+#include "src/master/common/standard_uri.h"
 #include "src/master/common/unittest.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/meta/cache_location.h"
 #include "src/master/meta/common.h"
@@ -783,7 +785,7 @@ protected:
                             bool memory_primary,
                             std::unique_ptr<MetaLocalBackend> local = std::make_unique<MetaLocalBackend>()) {
         auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
-        // Keep 2 MiB per shard while avoiding the 85% system-memory clamp on smaller CI hosts.
+        // Keep 2 MiB per shard independently of the test host.
         config->SetStorageUri("local://?capacity=16&num_shard_bits=3");
         ASSERT_EQ(EC_OK, persistent->Init("maintenance_recover", config));
         ASSERT_EQ(EC_OK, persistent->Open());
@@ -827,6 +829,8 @@ TEST_F(MetaStorageBackendManagerTest, TestBackendMetrics) {
         MetaStorageBackendManager mgr;
         ASSERT_EQ(EC_OK, mgr.Init("test", config));
         ASSERT_EQ(EC_OK, mgr.Open());
+        size_t growth = 0;
+        EXPECT_FALSE(mgr.EstimateRecoveryGrowth(nullptr, {11}, {{{"target", MakeLocation("target", "uri")}}}, growth));
         const size_t initial_usage = mgr.GetMemUsage();
         EXPECT_EQ(0u, initial_usage);
         EXPECT_EQ(INT64_MAX, mgr.GetOldestAccessTime());
@@ -931,10 +935,12 @@ TEST_F(MetaStorageBackendManagerTest, TestBackendMetrics) {
 TEST_F(MetaStorageBackendManagerTest, TestCachedStorageDefaults) {
     auto config = std::make_shared<MetaStorageBackendConfig>(META_CACHED_BACKEND_TYPE_STR);
     const std::string uri = "redis://localhost:6379/?db=4&cluster_name=test";
-    const std::string options = "&timeout_ms=1000&retry_count=3&capacity=65536&num_shard_bits=15&sample_times=1024"
+    const std::string options = "&timeout_ms=1000&retry_count=3&capacity=auto&num_shard_bits=auto&sample_times=1024"
                                 "&persistent_type=async_redis&cache_type=local&async_queue_count=64"
                                 "&async_max_batch=204800&async_max_size=204800&async_enqueue_timeout_ms=10"
                                 "&async_wait_us=1000000";
+    const auto expected = ResolveMetaCacheSizing(StandardUri(uri + options), nullptr, ReadHostMemoryBytes());
+    ASSERT_TRUE(expected);
     for (const auto &storage_uri : {uri, uri + options}) {
         SCOPED_TRACE(storage_uri);
         config->SetStorageUri(storage_uri);
@@ -942,13 +948,8 @@ TEST_F(MetaStorageBackendManagerTest, TestCachedStorageDefaults) {
         ASSERT_EQ(EC_OK, mgr.Init("test", config));
         auto *local = dynamic_cast<MetaLocalBackend *>(mgr.cache_backend_.get());
         ASSERT_NE(nullptr, local);
-        size_t expected_capacity = 64ULL << 30;
-        uint64_t total_memory_bytes = 0;
-        if (ReadSystemTotalMemoryBytes(kProcMemInfoPath, total_memory_bytes)) {
-            expected_capacity = MetaLocalBackend::ClampCapacityBytes(expected_capacity, total_memory_bytes);
-        }
-        EXPECT_EQ(expected_capacity, local->cache_->GetCapacity());
-        EXPECT_EQ((1u << 15) - 1, local->shard_mask_);
+        EXPECT_EQ(expected->EffectiveCapacityBytes(), local->cache_->GetCapacity());
+        EXPECT_EQ((1u << expected->shard_bits) - 1, local->shard_mask_);
         EXPECT_EQ(1024, local->sample_times_);
         auto *redis = dynamic_cast<MetaAsyncRedisBackend *>(mgr.persistent_backend_.get());
         ASSERT_NE(nullptr, redis);
@@ -1131,6 +1132,123 @@ TEST_F(MetaStorageBackendManagerTest, TestMemoryPrimaryBacksUpOnlySuccessfulLoca
             return gate;
         }));
     EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_NOSPC, EC_OK}), mgr.Put(nullptr, batch));
+}
+
+TEST_F(MetaStorageBackendManagerTest, OnlyBackfilledReporterIdentitiesQualifyForSnapshotRecovery) {
+    MetaStorageBackendManager mgr;
+    InitMemoryPrimary(mgr);
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2;
+    const std::string host = "192.0.2.10:8080";
+    const auto id = "kvs#event_report_l2#mem#" + host;
+    auto location = std::make_shared<CacheLocation>(*MakeLocation(id, "event_report://" + host + "/mem"));
+    location->set_type(type);
+    const CacheLocationMapVector locations{{{id, location}}};
+    int64_t skipped = 0;
+    bool success = false;
+    EXPECT_EQ(0, mgr.BackfillKeysToCache({1}, locations, {{}}, {EC_NOENT}, 16, 0, skipped, success));
+    EXPECT_FALSE(mgr.RecoveredReporter(type, host));
+    EXPECT_EQ(1, mgr.BackfillKeysToCache({1}, locations, {{}}, {EC_OK}, 16, 0, skipped, success));
+    ASSERT_TRUE(success);
+    EXPECT_TRUE(mgr.RecoveredReporter(type, host));
+    EXPECT_FALSE(mgr.RecoveredReporter(type, "192.0.2.11:8080"));
+    EXPECT_FALSE(mgr.RecoveredReporter(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, host));
+}
+
+TEST_F(MetaStorageBackendManagerTest, RecoveryGrowthUsesOnlyMatchingLocalLocationsWithoutTouchingThem) {
+    MetaStorageBackendManager mgr;
+    auto *backup = InitMemoryPrimary(mgr);
+    const auto previous = std::make_shared<CacheLocation>(*MakeLocation("target", "short"));
+    previous->set_cache_key_meta(std::string(2048, 'm'));
+    const CacheLocationMap initial{{"target", previous}};
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, backup->MetaLocalBackend::Put(nullptr, {7}, {initial}, {{}}));
+
+    size_t growth = 0;
+    ASSERT_TRUE(mgr.EstimateRecoveryGrowth(nullptr, {7}, {initial}, growth));
+    EXPECT_GT(growth, previous->EstimateMemUsage());
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, mgr.cache_backend_->Put(nullptr, {7}, {initial}, {{}}));
+    const auto oldest = mgr.cache_backend_->GetOldestAccessTime();
+    const auto usage = mgr.cache_backend_->GetMemUsage();
+
+    const auto incoming = MakeLocation("target", std::string(512, 'x'));
+    CacheLocation replacement(*incoming);
+    replacement.set_cache_key_meta(previous->cache_key_meta());
+    ASSERT_TRUE(mgr.EstimateRecoveryGrowth(nullptr, {7}, {{{"target", incoming}}}, growth));
+    EXPECT_GT(growth, 0u);
+    EXPECT_EQ(replacement.EstimateMemUsage() - previous->EstimateMemUsage(), growth);
+    const CacheLocationMap other{{"other", MakeLocation("other", "uri")}};
+    ASSERT_TRUE(mgr.EstimateRecoveryGrowth(nullptr, {7}, {other}, growth));
+    EXPECT_GT(growth, 0u);
+    auto both = other;
+    both.emplace("target", incoming);
+    ASSERT_TRUE(mgr.EstimateRecoveryGrowth(nullptr, {7}, {both}, growth));
+    EXPECT_EQ(oldest, mgr.cache_backend_->GetOldestAccessTime());
+    EXPECT_EQ(usage, mgr.cache_backend_->GetMemUsage());
+}
+
+TEST_F(MetaStorageBackendManagerTest, RecoveryGrowthBatchesColdReadsWithoutFillingTheCache) {
+    MetaStorageBackendManager mgr;
+    auto persistent = std::make_unique<DeferredRecoverPersistentBackend>();
+    auto *backup = persistent.get();
+    ASSERT_NO_FATAL_FAILURE(InitRecoveringPair(mgr, std::move(persistent), true));
+
+    // 1 is hot, 2 has a cold sibling and properties, 3 is new, 4 has a pending delete.
+    auto seed = MakeBatch({1, 2, 4});
+    seed.batch_locations[1]["sibling"] = MakeLocation("sibling", std::string(4096, 's'));
+    seed.batch_properties[1]["p0"] = std::string(8192, 'p');
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK}),
+              backup->Put(nullptr, seed.batch_keys, seed.batch_locations, seed.batch_properties));
+    auto &cache = *mgr.cache_backend_;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, cache.Put(nullptr, {1}, {seed.batch_locations[0]}, {{}}));
+    mgr.deleted_keys_.insert(4);
+    const auto usage = cache.GetMemUsage();
+    const auto oldest = cache.GetOldestAccessTime();
+
+    auto patch = MakeBatch({1, 2, 3, 4});
+    patch.batch_properties.clear();
+    patch.batch_locations[0]["loc_1"] = MakeLocation("loc_1", std::string(1024, 'h'));
+    size_t growth = 0;
+    ASSERT_TRUE(mgr.EstimateRecoveryGrowth(nullptr, patch.batch_keys, patch.batch_locations, growth));
+    EXPECT_EQ((std::vector<KeyTypeVec>{{2, 3}}), backup->full_get_keys);
+    EXPECT_EQ(usage, cache.GetMemUsage());
+    EXPECT_EQ(oldest, cache.GetOldestAccessTime());
+    EXPECT_TRUE(backup->writes.empty());
+
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK, EC_OK}), mgr.Upsert(nullptr, patch));
+    EXPECT_GT(cache.GetMemUsage(), usage);
+    EXPECT_LE(cache.GetMemUsage() - usage, growth);
+    CacheLocationMapVector locations;
+    PropertyMapVector properties;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), cache.Get(nullptr, {2, 4}, locations, properties));
+    EXPECT_EQ(1u, locations[0].count("sibling"));
+    EXPECT_EQ(seed.batch_properties[1].at("p0"), properties[0].at("p0"));
+    EXPECT_EQ(0u, properties[1].count("p0"));
+}
+
+TEST_F(MetaStorageBackendManagerTest, RecoveryGrowthCoversColdFillPeakAndRejectsReadFailures) {
+    MetaStorageBackendManager mgr;
+    auto persistent = std::make_unique<PartialFillFailureBackend>();
+    auto *backup = persistent.get();
+    ASSERT_NO_FATAL_FAILURE(InitRecoveringPair(mgr, std::move(persistent), true));
+    const CacheLocationMap old{{"target", MakeLocation("target", std::string(16384, 'x'))}};
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, backup->Put(nullptr, {7}, {old}, {{}}));
+    const CacheLocationMap incoming{{"target", MakeLocation("target", "short")}};
+
+    size_t growth = 0;
+    backup->failed_key = 7;
+    EXPECT_FALSE(mgr.EstimateRecoveryGrowth(nullptr, {7}, {incoming}, growth));
+    backup->failed_key = 0;
+    ASSERT_TRUE(mgr.EstimateRecoveryGrowth(nullptr, {7}, {incoming}, growth));
+    EXPECT_EQ(0u, mgr.cache_backend_->GetMemUsage());
+
+    // Upsert must install the entire old value before it can replace the target.
+    ASSERT_TRUE(mgr.EnsureKeyInCache(nullptr, {7}));
+    const size_t peak = mgr.cache_backend_->GetMemUsage();
+    EXPECT_LE(peak, growth);
+    auto patch = MakeBatch({7});
+    patch.batch_locations = {incoming};
+    patch.batch_properties.clear();
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, mgr.Upsert(nullptr, patch));
+    EXPECT_LT(mgr.cache_backend_->GetMemUsage(), peak);
 }
 
 TEST_F(MetaStorageBackendManagerTest, TestMemoryPrimaryMaintenanceUsesLocalAndDoesNotTouchAccessTime) {
@@ -1422,6 +1540,36 @@ TEST_F(MetaStorageBackendManagerTest, TestSingleTaskReclaimSamplingTracksActualS
     mgr.cache_backend_.reset();
     mgr.persistent_backend_ = std::make_unique<MetaLocalBackend>();
     EXPECT_TRUE(mgr.PreferSingleTaskReclaimSampling());
+}
+
+TEST_F(MetaStorageBackendManagerTest, ReclaimScopeDeterminesSamplingSourceDuringBackfill) {
+    MetaStorageBackendManager mgr;
+    mgr.persistent_backend_ = std::make_unique<RecordingReclaimBackend>(11);
+    mgr.cache_backend_ = std::make_unique<RecordingReclaimBackend>(22);
+    MetaCacheSizing sizing{1, 0};
+    sizing.enable_index_watermarks = true;
+    auto group = std::make_shared<GroupCacheBudget>(sizing);
+    mgr.cache_budget_ = std::make_shared<MetaCacheBudget>(group);
+    auto cache = NewLRUCache(kCacheMiB, 0);
+    ASSERT_EQ(EC_OK, cache->Insert("held", nullptr, &kNoopCacheItemHelper, 700000));
+    mgr.cache_budget_->Bind(cache);
+    group->Refresh();
+    ASSERT_TRUE(group->ShouldReclaim());
+    ASSERT_FALSE(group->WriteStopped());
+    EXPECT_FALSE(mgr.PreferSingleTaskReclaimSampling());
+    EXPECT_TRUE(mgr.PreferSingleTaskReclaimSampling(/*index_only=*/true));
+    ReclaimCandidateVector candidates;
+    ASSERT_EQ(EC_OK, mgr.SampleReclaimCandidates(nullptr, 1, candidates));
+    ASSERT_EQ(1u, candidates.size());
+    EXPECT_EQ(11, candidates.front().key);
+    ASSERT_EQ(EC_OK, mgr.SampleReclaimCandidates(nullptr, 1, candidates, true, /*index_only=*/true));
+    ASSERT_EQ(1u, candidates.size());
+    EXPECT_EQ(22, candidates.front().key);
+    cache->Erase("held");
+    group->Refresh();
+    ASSERT_EQ(EC_OK, mgr.SampleReclaimCandidates(nullptr, 1, candidates));
+    ASSERT_EQ(1u, candidates.size());
+    EXPECT_EQ(11, candidates.front().key);
 }
 
 TEST_F(MetaStorageBackendManagerTest, TestSampleReclaimCandidatesUsesHotCacheTimeDuringRecovery) {
@@ -1890,6 +2038,29 @@ protected:
     MetaStorageBackendManager mgr_;
     ShardedRecoverBackend *backend_ = nullptr;
 };
+
+TEST_F(ShardedRecoverTest, GroupPressurePausesRecoveryWithoutDroppingKeys) {
+    backend_->page_ = [](int32_t shard, const std::string &, std::string &, KeyTypeVec &keys) {
+        keys.push_back(shard + 5);
+        return EC_OK;
+    };
+    MetaCacheSizing sizing{1, 0};
+    sizing.enable_index_watermarks = true;
+    auto group = std::make_shared<GroupCacheBudget>(sizing);
+    mgr_.cache_budget_ = std::make_shared<MetaCacheBudget>(group);
+    auto cache = NewLRUCache(kCacheMiB, 0);
+    ASSERT_EQ(EC_OK, cache->Insert("held", nullptr, &kNoopCacheItemHelper, 950000));
+    mgr_.cache_budget_->Bind(cache);
+    group->Refresh();
+    ASSERT_TRUE(mgr_.cache_budget_->WriteStopped());
+    auto result = std::async(std::launch::async, [this] { return mgr_.recoverer_->TEST_RunSync(); });
+    EXPECT_EQ(std::future_status::timeout, result.wait_for(std::chrono::milliseconds(150)));
+    EXPECT_EQ(0, mgr_.recoverer_->backfilled_keys_.load());
+    cache->Erase("held");
+    group->Refresh();
+    ASSERT_TRUE(result.get());
+    CheckCached({1, 2, 3, 4, 5, 6, 7, 8});
+}
 
 TEST_F(ShardedRecoverTest, ParallelScanAndRead) {
     std::mutex mutex;

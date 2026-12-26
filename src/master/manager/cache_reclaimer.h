@@ -58,9 +58,11 @@ private:                                                                        
 class CacheReclaimStrategy;
 class CacheLocation;
 class EventManager;
+class GroupCacheBudget;
 class InstanceGroup;
 class InstanceGroupQuota;
 class InstanceInfo;
+class MetaIndexer;
 class MetaIndexerManager;
 class MetaSearcherManager;
 class MigrationManager;
@@ -332,6 +334,8 @@ public:
 private:
     static constexpr double kEpsilon = 1e-9;
     static constexpr std::size_t kSizeLimit = 1 << 16;
+    static constexpr std::size_t kIndexRoundKeys = 10000;
+    static constexpr std::size_t kIndexRequestKeys = 1000;
     // timeout for key sampling worker futures to prevent indefinite blocking
     static constexpr std::uint32_t kFutureTimeoutMs = 60000;
     static const std::string kTraceIDPrefix;
@@ -624,6 +628,7 @@ private:
         std::future<PlanExecuteResult> fut_;
         std::shared_ptr<std::atomic<bool>> ready_;
         std::shared_ptr<DeleteReservation> reservation_;
+        std::shared_ptr<GroupCacheBudget> index_budget_;
 
         DeleteHandler(std::shared_ptr<RequestContext> req_ctx,
                       std::string ins_id,
@@ -640,6 +645,17 @@ private:
                       std::shared_ptr<std::atomic<bool>> ready = nullptr);
     };
     std::forward_list<DeleteHandler> delete_handlers_;
+
+    // Owned by the cron thread. Budget identity separates a recreated group
+    // from outstanding deletes submitted under its previous name.
+    struct IndexRound {
+        std::uint64_t sample{0};
+        std::size_t pending{0};
+        bool succeeded{false};
+        bool partial{false};
+    };
+    std::unordered_map<std::shared_ptr<GroupCacheBudget>, IndexRound> index_rounds_;
+    void FinishIndexDelete(DeleteHandler &handler, ErrorCode status) noexcept;
 
     struct GroupStorageTypeKey {
         std::string instance_group;
@@ -670,6 +686,9 @@ private:
         WaterLevelExceed();
         ~WaterLevelExceed() = default;
 
+        bool index_water_level_exceed{false};
+        std::size_t SamplingWeight(const InstanceInfo &instance, const MetaIndexer &indexer) const noexcept;
+
         [[nodiscard]] bool GetGeneralWaterLevelExceed() const noexcept;
         [[nodiscard]] bool GetGroupBytesWaterLevelExceed() const noexcept;
         [[nodiscard]] bool GetGroupKeysWaterLevelExceed() const noexcept;
@@ -682,9 +701,6 @@ private:
         [[nodiscard]] bool CheckStorageTypeWaterLevelExceed() const noexcept; // any single storage type exceed
 
     private:
-        // Group byte usage and key count are independent trigger
-        // dimensions. GetGeneralWaterLevelExceed() remains as the
-        // compatibility view of their logical OR.
         bool group_bytes_water_level_exceed_;
         bool group_keys_water_level_exceed_;
 
@@ -840,6 +856,7 @@ private:
      * @param instance_group_quota Quota info for the instance group
      * @param reclaim_strategy Strategy to use for reclamation decisions
      * @param instance_infos Vector of instance information
+     * @param index_budget Optional local index watermark for this group
      * @return shared pointer to the result WaterLevelExceed data
      */
     [[nodiscard]] std::shared_ptr<WaterLevelExceed>
@@ -847,7 +864,8 @@ private:
                         const std::string &instance_group_name,
                         const InstanceGroupQuota &instance_group_quota,
                         const std::shared_ptr<CacheReclaimStrategy> &reclaim_strategy,
-                        const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos) noexcept;
+                        const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos,
+                        const std::shared_ptr<GroupCacheBudget> &index_budget = nullptr) noexcept;
 
     /**
      * @brief Determine if a reclamation should be triggered for an
@@ -856,12 +874,19 @@ private:
      * A reclamation is triggered based on multiple criteria:
      * 1. Group total used percentage exceeds quota threshold
      * 2. Group total used percentage of key count exceeds threshold
-     * 3. A storage type used percentage exceeds it's quota threshold
+     * 3. A storage type used percentage exceeds its quota threshold
+     * 4. Sampled group index usage reaches the memory reclaim watermark
      *
      * @param water_level_exceed shared pointer to WaterLevelExceed
      * @return true for trigger and verse visa
      */
     static bool IsTriggerReclaiming(const std::shared_ptr<WaterLevelExceed> &water_level_exceed);
+
+    enum class ReclaimAttempt {
+        Deferred,
+        EmptyIndexSample,
+        Submitted
+    };
 
     /**
      * @brief Reclaim cache entries using LRU (Least Recently Used)
@@ -877,25 +902,30 @@ private:
      * @param water_level_exceed the detailed trigger result
      * @param delay_before_delete_ms delay milliseconds for executor
      */
-    bool ReclaimByLRU(const std::shared_ptr<RequestContext> &request_context,
-                      const std::shared_ptr<const InstanceInfo> &instance_info,
-                      const WaterLevelExceed &water_level_exceed,
-                      std::int32_t delay_before_delete_ms) noexcept;
-
-    bool ReclaimByLRUWithBudget(const std::shared_ptr<RequestContext> &request_context,
+    ReclaimAttempt ReclaimByLRU(const std::shared_ptr<RequestContext> &request_context,
                                 const std::shared_ptr<const InstanceInfo> &instance_info,
                                 const WaterLevelExceed &water_level_exceed,
-                                std::int32_t delay_before_delete_ms,
-                                std::size_t sampling_size,
-                                std::size_t batching_size) noexcept;
+                                std::int32_t delay_before_delete_ms) noexcept;
 
-    bool ReclaimByLRUImpl(const std::shared_ptr<RequestContext> &request_context,
-                          const std::shared_ptr<const InstanceInfo> &instance_info,
-                          const WaterLevelExceed &water_level_exceed,
-                          std::int32_t delay_before_delete_ms,
-                          bool use_fair_budget,
-                          std::size_t sampling_size,
-                          std::size_t batching_size) noexcept;
+    ReclaimAttempt SubmitLruBatch(const std::shared_ptr<RequestContext> &request_context,
+                                  const std::shared_ptr<const InstanceInfo> &instance_info,
+                                  const WaterLevelExceed &water_level_exceed,
+                                  CacheLocationDelRequest &request) noexcept;
+
+    ReclaimAttempt ReclaimByLRUWithBudget(const std::shared_ptr<RequestContext> &request_context,
+                                          const std::shared_ptr<const InstanceInfo> &instance_info,
+                                          const WaterLevelExceed &water_level_exceed,
+                                          std::int32_t delay_before_delete_ms,
+                                          std::size_t sampling_size,
+                                          std::size_t batching_size) noexcept;
+
+    ReclaimAttempt ReclaimByLRUImpl(const std::shared_ptr<RequestContext> &request_context,
+                                    const std::shared_ptr<const InstanceInfo> &instance_info,
+                                    const WaterLevelExceed &water_level_exceed,
+                                    std::int32_t delay_before_delete_ms,
+                                    bool use_fair_budget,
+                                    std::size_t sampling_size,
+                                    std::size_t batching_size) noexcept;
 
     /**
      * @brief Reclaim cache entries using LFU (Least Frequently Used)
@@ -909,10 +939,10 @@ private:
      * @param water_level_exceed the detailed trigger result
      * @param delay_before_delete_ms delay milliseconds for executor
      */
-    bool ReclaimByLFU(const std::shared_ptr<RequestContext> &request_context,
-                      const std::shared_ptr<const InstanceInfo> &instance_info,
-                      const WaterLevelExceed &water_level_exceed,
-                      std::int32_t delay_before_delete_ms) noexcept;
+    ReclaimAttempt ReclaimByLFU(const std::shared_ptr<RequestContext> &request_context,
+                                const std::shared_ptr<const InstanceInfo> &instance_info,
+                                const WaterLevelExceed &water_level_exceed,
+                                std::int32_t delay_before_delete_ms) noexcept;
 
     /**
      * @brief Reclaim cache entries using TTL (Time To Live) strategy
@@ -925,14 +955,15 @@ private:
      * @param water_level_exceed the detailed trigger result
      * @param delay_before_delete_ms delay milliseconds for executor
      */
-    bool ReclaimByTTL(const std::shared_ptr<RequestContext> &request_context,
-                      const std::shared_ptr<const InstanceInfo> &instance_info,
-                      const WaterLevelExceed &water_level_exceed,
-                      std::int32_t delay_before_delete_ms) noexcept;
+    ReclaimAttempt ReclaimByTTL(const std::shared_ptr<RequestContext> &request_context,
+                                const std::shared_ptr<const InstanceInfo> &instance_info,
+                                const WaterLevelExceed &water_level_exceed,
+                                std::int32_t delay_before_delete_ms) noexcept;
 
     struct ReclaimResult {
         bool water_level_exceeded{false};
         bool made_progress{false};
+        bool empty_index_sample{false};
     };
 
     ReclaimResult TryReclaimOnGroup(const std::shared_ptr<RequestContext> &request_context,
@@ -944,18 +975,19 @@ private:
                             const InstanceGroupQuota &quota,
                             const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos) noexcept;
 
-    ReclaimResult
-    TryReclaimOnGroupFair(const std::shared_ptr<RequestContext> &request_context,
-                          const std::shared_ptr<const InstanceGroup> &instance_group,
-                          const InstanceGroupQuota &quota,
-                          const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos) noexcept;
+    ReclaimResult TryReclaimOnGroupFair(const std::shared_ptr<RequestContext> &request_context,
+                                        const std::shared_ptr<const InstanceGroup> &instance_group,
+                                        const InstanceGroupQuota &quota,
+                                        const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos,
+                                        const std::shared_ptr<GroupCacheBudget> &index_budget) noexcept;
 
     [[nodiscard]] bool BuildFairReclaimPlan(const RequestContext *request_context,
                                             const WaterLevelExceed &water_level_exceed,
                                             const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos,
                                             std::size_t configured_sampling_size,
                                             std::size_t configured_batch_size,
-                                            FairReclaimPlan &out_plan) const noexcept;
+                                            FairReclaimPlan &out_plan,
+                                            bool equal_weights = false) const noexcept;
 
     [[nodiscard]] static bool AllocateFairBudget(std::size_t total_budget,
                                                  const std::vector<std::uint64_t> &weights,
@@ -972,7 +1004,8 @@ private:
     ReclaimResult TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &request_context,
                                        const std::shared_ptr<const InstanceGroup> &instance_group,
                                        const InstanceGroupQuota &quota,
-                                       const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos) noexcept;
+                                       const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos,
+                                       const std::shared_ptr<GroupCacheBudget> &index_budget) noexcept;
 
     bool BuildGroupLruPlan(const RequestContext *request_context,
                            const std::string &instance_group,
@@ -1023,7 +1056,8 @@ private:
                                const std::shared_ptr<const InstanceInfo> &instance_info,
                                std::size_t total_sampling_size,
                                bool bounded_waves,
-                               ReclaimCandidateVector &out_candidates) noexcept;
+                               ReclaimCandidateVector &out_candidates,
+                               bool index_only = false) noexcept;
 
     bool MakeBatchByLRU(const RequestContext *request_context,
                         const std::shared_ptr<const InstanceInfo> &instance_info,
@@ -1072,6 +1106,7 @@ private:
                          bool eligibility_only,
                          bool maintenance_read,
                          CacheLocationDelRequest *output = nullptr,
+                         bool *out_no_candidates = nullptr,
                          std::size_t *out_quota_deferred_keys = nullptr,
                          CacheLocationMapVector *out_loc_maps = nullptr,
                          const CacheLocationMapVector *prefetched_loc_maps = nullptr) noexcept;

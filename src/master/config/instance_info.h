@@ -3,12 +3,15 @@
 #include <algorithm>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/master/common/jsonizable.h"
 #include "src/master/config/model_deployment.h"
 
 namespace kv_cache_manager {
+
+class MetaCacheBudget;
 
 class LocationSpecInfo : public Jsonizable {
 public:
@@ -156,6 +159,16 @@ public:
     int32_t default_query_type() const { return default_query_type_; }
     State state() const { return state_; }
     const std::string &idle_removal_id() const { return idle_removal_id_; }
+    const std::shared_ptr<MetaCacheBudget> &cache_budget() const { return cache_budget_; }
+    bool has_index_binding() const { return cache_budget_ || nonlocal_index_bound_; }
+    void set_cache_budget(std::shared_ptr<MetaCacheBudget> budget) {
+        cache_budget_ = std::move(budget);
+        nonlocal_index_bound_ = false;
+    }
+    void BindNonLocalIndex() {
+        cache_budget_.reset();
+        nonlocal_index_bound_ = true;
+    }
     void set_quota_group_name(const std::string &quota_group_name) { quota_group_name_ = quota_group_name; }
     void set_instance_group_name(const std::string &instance_group_name) { instance_group_name_ = instance_group_name; }
     void set_instance_id(const std::string &instance_id) { instance_id_ = instance_id; }
@@ -215,6 +228,10 @@ private:
     int32_t default_query_type_{0};
     State state_{State::kServing};
     std::string idle_removal_id_;
+    // Shared with a pending removal. Rebuilt from the group at recovery, never serialized.
+    std::shared_ptr<MetaCacheBudget> cache_budget_;
+    // A non-local index has no LRU budget but still blocks backend changes until released.
+    bool nonlocal_index_bound_{false};
 };
 
 using InstanceInfoConstPtr = std::shared_ptr<const InstanceInfo>;

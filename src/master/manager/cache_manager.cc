@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <string>
@@ -28,12 +29,14 @@
 #include "src/master/common/env_util.h"
 #include "src/master/common/jsonizable.h"
 #include "src/master/common/logger.h"
+#include "src/master/common/loop_thread.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/standard_uri.h"
 #include "src/master/common/string_util.h"
 #include "src/master/config/instance_group.h"
 #include "src/master/config/instance_info.h"
 #include "src/master/config/kv_meta_instance.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/data_storage/data_storage_uri.h"
 #include "src/master/data_storage/event_report_backend.h"
@@ -479,7 +482,8 @@ public:
 
     ~DeltaMutationGuard() {
         if (lease_) {
-            backend_->EndDeltaMutation(reporter_key_, lease_->lifecycle_generation, lease_->snapshot_version);
+            backend_->EndDeltaMutation(
+                reporter_key_, lease_->lifecycle_generation, lease_->snapshot_version, location_delta);
         }
     }
 
@@ -508,6 +512,9 @@ public:
         out_lease = &*lease_;
         return EC_OK;
     }
+
+    // Both metadata batches update this request-local count before the lease is released.
+    int64_t location_delta = 0;
 
     void AdoptLifecycleGeneration(uint64_t lifecycle_generation) {
         if (lease_) {
@@ -775,6 +782,7 @@ CacheManager::CacheManager(std::shared_ptr<MetricsRegistry> metrics_registry,
 
 CacheManager::~CacheManager() {
     JoinIdleInstanceReclaim();
+    index_budget_monitor_.reset();
     if (schedule_plan_executor_) {
         schedule_plan_executor_->Deletes().SetPaused(true);
     }
@@ -934,6 +942,25 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
         KVCM_LOG_ERROR("CacheManager init failed");
         return false;
     }
+    // Sampling must continue while reclaim is paused, stalled on storage or running back-to-back batches.
+    constexpr int64_t kSampleIntervalUs = std::chrono::microseconds(std::chrono::seconds(5)).count();
+    index_budget_monitor_ = LoopThread::CreateLoopThread(
+        [registry = registry_manager_]() {
+            if (!registry) {
+                return;
+            }
+            auto [ec, groups] = registry->ListInstanceGroup(nullptr);
+            if (ec != EC_OK) {
+                return;
+            }
+            for (const auto &group : groups) {
+                if (group && group->cache_budget()) {
+                    group->cache_budget()->Refresh();
+                }
+            }
+        },
+        kSampleIntervalUs,
+        "index_budget");
     reclaimer_task_supervisor_ = std::make_unique<ReclaimerTaskSupervisor>(schedule_plan_executor_);
     reclaimer_task_supervisor_->Start();
     write_location_manager_->Start();
@@ -1092,6 +1119,13 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
         }
     }
 
+    // A failed registration can leave a durable record without an indexer. Verify that
+    // cleanup can open its backend before a deletion marker would block group repairs.
+    if (!meta_indexer_manager_->GetMetaIndexer(instance_id) &&
+        registry_manager_->GetInstanceInfo(request_context, instance_id)) {
+        const auto prepare = meta_searcher_manager_->CreateRegisteredIndexer(request_context, instance_id, false);
+        RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, prepare, "remove instance failed: prepare index for cleanup");
+    }
     auto ec = registry_manager_->BeginRemoveInstance(request_context, instance_id);
     if (ec != EC_OK) {
         // A failed registry write may already have persisted the deletion
@@ -1124,14 +1158,7 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
 
     auto meta_indexer = meta_indexer_manager_->ExtractMetaIndexer(instance_id);
     if (!meta_indexer) {
-        const auto pending = registry_manager_->GetRemovingInstanceInfo(instance_id);
-        const auto group = registry_manager_->GetInstanceGroupConfig(pending->instance_group_name());
-        const auto cache_config = group ? group->cache_config() : nullptr;
-        if (!cache_config) {
-            RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_ERROR, "remove instance failed: cache config unavailable");
-        }
-        ec = meta_indexer_manager_->CreateMetaIndexer(
-            instance_id, cache_config->meta_indexer_config(), group->revisit_interval_buckets(), pending);
+        ec = meta_searcher_manager_->CreateRegisteredIndexer(request_context, instance_id, /*removing=*/true);
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "remove instance failed: create meta indexer");
         meta_indexer = meta_indexer_manager_->ExtractMetaIndexer(instance_id);
     }
@@ -3557,6 +3584,12 @@ ErrorCode CacheManager::GenWriteLocation(RequestContext *request_context,
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_INSTANCE_NOT_EXIST, "instance not found");
     }
 
+    // Filtering has removed pure hits. Check once for the remaining batch, including explicit tiered targets.
+    if (RegistryManager::IndexWriteStopped(*instance_info)) {
+        request_context->error_tracer()->AddErrorMsg("instance group index memory reached the stop-write watermark");
+        return EC_OUT_OF_LIMIT;
+    }
+
     // 按目标 storage 对 keys 分组：Mark 命中且目标 storage 存在 -> 路由到冷层；未命中 -> 默认 storage。
     // FilterWriteCache 已验证 target；若 backend 在两阶段之间消失，拒绝本次写并由重试重新过滤，
     // 不能 fallback 默认层，否则可能重复写一个原本已满足普通写条件的 block。
@@ -4064,6 +4097,7 @@ private:
     };
     struct DeltaSpecMutation {
         bool is_add = false;
+        int event_index = 0;
         LocationSpec spec;
         std::string_view delete_spec_name;
         std::uint64_t size = 0;
@@ -4171,6 +4205,7 @@ private:
             response_status_.set_message("instance info not found for instance: " + instance_id_);
             return EC_INSTANCE_NOT_EXIST;
         }
+        index_write_stopped_ = RegistryManager::IndexWriteStopped(*instance_info_);
         spec_name_ids_.reserve(std::min(kMaxCachedSpecNames, instance_info_->location_spec_infos().size()));
         for (const LocationSpecInfo &spec_info : instance_info_->location_spec_infos()) {
             uint32_t name_id = 0;
@@ -4484,7 +4519,21 @@ private:
         return {location_index, event_mutation_index};
     }
 
+    int StoppedRetryRoot(int event) {
+        int root = event;
+        while (stopped_retry_parents_[root] != root) {
+            root = stopped_retry_parents_[root];
+        }
+        while (event != root) {
+            const int next = stopped_retry_parents_[event];
+            stopped_retry_parents_[event] = root;
+            event = next;
+        }
+        return root;
+    }
+
     void ApplyDeltaSpec(DeltaLocationMutation &location,
+                        int event_index,
                         bool is_add,
                         LocationSpec spec,
                         std::string_view delete_spec_name,
@@ -4498,11 +4547,21 @@ private:
             if (mutation.SpecName() != target_name) {
                 continue;
             }
+            if (index_write_stopped_) {
+                // A retry replays a whole event. Join only events sharing a spec, including
+                // transitive overlaps through multi-spec events. The newest event is a root.
+                if (stopped_retry_parents_.empty()) {
+                    stopped_retry_parents_.resize(event_count_);
+                    std::iota(stopped_retry_parents_.begin(), stopped_retry_parents_.end(), 0);
+                }
+                stopped_retry_parents_[StoppedRetryRoot(mutation.event_index)] = event_index;
+            }
             // An ADD without checksum retains an earlier ADD's checksum in this batch.
             if (is_add && mutation.is_add && mutation.spec.has_checksum() && !spec.has_checksum()) {
                 spec.set_checksum(mutation.spec.checksum());
             }
             mutation.is_add = is_add;
+            mutation.event_index = event_index;
             mutation.spec = std::move(spec);
             mutation.delete_spec_name = delete_spec_name;
             mutation.size = size;
@@ -4510,7 +4569,7 @@ private:
         }
         const size_t mutation_index = delta_spec_mutations_.size();
         delta_spec_mutations_.push_back(
-            DeltaSpecMutation{is_add, std::move(spec), delete_spec_name, size, kInvalidDeltaIndex});
+            DeltaSpecMutation{is_add, event_index, std::move(spec), delete_spec_name, size, kInvalidDeltaIndex});
         if (location.first_spec == kInvalidDeltaIndex) {
             location.first_spec = mutation_index;
         } else {
@@ -4520,7 +4579,9 @@ private:
         ++location.spec_count;
     }
 
-    bool BuildSnapshotTask(const ValidatedSnapshotBlock &block, MetaSearcher::ReplaceLocationSpecsTask &task) {
+    bool BuildSnapshotTask(const ValidatedSnapshotBlock &block,
+                           const std::string &version,
+                           MetaSearcher::ReplaceLocationSpecsTask &task) {
         task = {{}, requested_type_, CacheLocationStatus::CLS_SERVING, {}};
         const RequestMediumState &state = GetMediumStateWithLocationId(*block.medium);
         task.borrowed_interned_location_id = &state.location_id;
@@ -4533,13 +4594,13 @@ private:
             std::string versioned_uri;
             if (info.insertion_offset != kLegacySnapshotUri) {
                 if (!SnapshotUriUtils::AddPrevalidatedSnapshotVersionToCanonicalUri(
-                        source.uri(), info, request_snapshot_version_, versioned_uri)) {
+                        source.uri(), info, version, versioned_uri)) {
                     return false;
                 }
             } else {
                 const DataStorageUri uri(source.uri());
                 versioned_uri =
-                    uri.ToUriStringWithExtraParam(SnapshotUriUtils::kSnapshotVersionParam, request_snapshot_version_);
+                    uri.ToUriStringWithExtraParam(SnapshotUriUtils::kSnapshotVersionParam, version);
                 if (versioned_uri.empty()) {
                     return false;
                 }
@@ -4641,6 +4702,13 @@ private:
         const size_t location_mutation_index = indices.first;
         const size_t event_mutation_index = indices.second;
         DeltaLocationMutation &location_mutation = delta_locations_[location_mutation_index];
+        if (index_write_stopped_) {
+            // Fold names only. A rejected ADD must not register the reporter or create a generation.
+            for (size_t n = 0; n < specs.Size(); ++n) {
+                ApplyDeltaSpec(location_mutation, i, true, LocationSpec(specs.At(n).name_id, {}), {}, 0);
+            }
+            return;
+        }
         const ErrorCode ensure_node_ec = EnsureNodeMedium(params.medium(), medium_state);
         if (ensure_node_ec != EC_OK) {
             per_item_ec_[i] = ensure_node_ec;
@@ -4680,7 +4748,7 @@ private:
             if (!spec.checksum.empty()) {
                 versioned_spec.set_checksum(spec.checksum);
             }
-            ApplyDeltaSpec(location_mutation, true, std::move(versioned_spec), std::string_view{}, spec.size);
+            ApplyDeltaSpec(location_mutation, i, true, std::move(versioned_spec), std::string_view{}, spec.size);
         }
         if (event_mutation_index == kInvalidDeltaIndex) {
             location_mutation.first_event_materialized = true;
@@ -4738,7 +4806,7 @@ private:
             request_created_generation_ = true;
         }
         for (const std::string &spec_name : params.spec_names()) {
-            ApplyDeltaSpec(location_mutation, false, LocationSpec(), spec_name, 0);
+            ApplyDeltaSpec(location_mutation, i, false, LocationSpec(), spec_name, 0);
         }
         if (event_mutation_index == kInvalidDeltaIndex) {
             location_mutation.first_event_materialized = true;
@@ -4746,6 +4814,62 @@ private:
             delta_event_mutations_[event_mutation_index].materialized = true;
         }
         return;
+    }
+
+    ErrorCode CheckRecoverySnapshot() {
+        const auto indexer = manager_.meta_indexer_manager_->GetMetaIndexer(instance_id_);
+        if (!indexer || !indexer->RecoveredReporter(requested_type_, host_ip_port_)) {
+            snapshot_hint_ = "Group index writes paused. Cannot verify prior locations for this reporter. "
+                             "Retry the full snapshot after index usage reaches the resume watermark.";
+            return EC_OUT_OF_LIMIT;
+        }
+        auto &group = instance_info_->cache_budget()->Group();
+        recovery_lock_ = group.TryLockSnapshotRecovery();
+        if (!recovery_lock_.owns_lock()) {
+            snapshot_hint_ = "Another reporter is recovering this group. Retry the complete snapshot later.";
+            return EC_SNAPSHOT_IN_PROGRESS;
+        }
+        // Bound the cold-record reads without materializing a second snapshot. The real token is
+        // allocated only after admission, so rejected requests cannot invalidate pending cleanup.
+        const std::string version(SnapshotUriUtils::kSnapshotVersionHexLength, '0');
+        const size_t available = group.SnapshotGrowthLimit();
+        const size_t batch_size = indexer->GetRecoveryBatchKeySize();
+        size_t growth = 0;
+        KeyVector keys;
+        CacheLocationMapVector locations;
+        for (size_t i = 0; i < snapshot_keys_.size(); ++i) {
+            keys.push_back(snapshot_keys_[i]);
+            locations.emplace_back();
+            for (size_t j = snapshot_block_offsets_[i]; j < snapshot_block_offsets_[i + 1]; ++j) {
+                MetaSearcher::ReplaceLocationSpecsTask task;
+                if (!BuildSnapshotTask(snapshot_blocks_[j], version, task)) {
+                    return EC_BADARGS;
+                }
+                auto location = std::make_shared<CacheLocation>();
+                location->set_id(*task.ResolvedInternedLocationId(), task.location_id_retained);
+                location->set_type(task.type);
+                location->set_location_specs(std::move(task.specs));
+                locations.back().emplace(task.ResolvedLocationId(), std::move(location));
+            }
+            if (keys.size() < batch_size && i + 1 < snapshot_keys_.size()) {
+                continue;
+            }
+            size_t bytes = 0;
+            if (!indexer->EstimateRecoveryGrowth(&request_context_, keys, locations, bytes)) {
+                snapshot_hint_ = "Group index writes paused. Cannot verify recovery growth. "
+                                 "Retry the complete snapshot later.";
+                return EC_ERROR;
+            }
+            if (bytes > available - growth) {
+                snapshot_hint_ = "Group index writes paused. Estimated snapshot growth exceeds the recovery budget. "
+                                 "Report removals with DELETE or wait for reclamation before retrying.";
+                return EC_OUT_OF_LIMIT;
+            }
+            growth += bytes;
+            keys.clear();
+            locations.clear();
+        }
+        return EC_OK;
     }
 
     void PrepareSnapshot(int i) {
@@ -4863,11 +4987,31 @@ private:
         snapshot_batches_ = meta_searcher_->GetWriteBatches(snapshot_keys_);
 
         uint64_t retry_after_ms = 0;
-        const ErrorCode begin_ec = event_backend_->BeginSnapshot(
-            reporter_key_, request_snapshot_version_, retry_after_ms, &mutation_lifecycle_generation_);
+        auto begin = [&](uint64_t generation) {
+            return event_backend_->BeginSnapshot(reporter_key_,
+                                                 request_snapshot_version_,
+                                                 retry_after_ms,
+                                                 &mutation_lifecycle_generation_,
+                                                 snapshot_blocks_.size(),
+                                                 index_write_stopped_,
+                                                 generation);
+        };
+        ErrorCode begin_ec = begin(0);
+        if (begin_ec == EC_OUT_OF_LIMIT) {
+            const auto generation = event_backend_->SnapshotRecoveryGeneration(reporter_key_);
+            if (generation != 0) {
+                begin_ec = CheckRecoverySnapshot();
+                if (begin_ec == EC_OK) {
+                    begin_ec = begin(generation);
+                }
+            }
+        }
         if (begin_ec != EC_OK) {
             per_item_ec_[i] = begin_ec;
-            if (begin_ec == EC_SNAPSHOT_RATE_LIMITED) {
+            if (begin_ec == EC_OUT_OF_LIMIT && !snapshot_hint_) {
+                snapshot_hint_ = "Group index writes paused. The snapshot must reduce this reporter's location count. "
+                                 "Report removals with DELETE or retry after writes resume.";
+            } else if (begin_ec == EC_SNAPSHOT_RATE_LIMITED) {
                 response_.set_retry_after_ms(retry_after_ms);
             }
             return;
@@ -4935,7 +5079,7 @@ private:
                       });
         }
 
-        if (has_materialized_delta_add_) {
+        if (has_materialized_delta_add_ && !index_write_stopped_) {
             add_keys_aggr_.reserve(delta_locations_.size());
             merge_tasks_.reserve(delta_locations_.size());
             merge_task_offsets_.reserve(delta_locations_.size() + 1);
@@ -4973,6 +5117,10 @@ private:
                      mutation_index = delta_spec_mutations_[mutation_index].next) {
                     DeltaSpecMutation &mutation = delta_spec_mutations_[mutation_index];
                     if (mutation.is_add) {
+                        if (index_write_stopped_) {
+                            per_item_ec_[mutation.event_index] = EC_OUT_OF_LIMIT;
+                            continue;
+                        }
                         if (mutation.size > std::numeric_limits<std::uint64_t>::max() - add_task_total_size) {
                             add_task_size_overflow = true;
                         } else {
@@ -5154,9 +5302,13 @@ private:
         if (!add_keys_aggr_.empty()) {
             std::vector<ErrorCode> per_key_ec;
             const ErrorCode batch_ec = meta_searcher_->BatchMergeLocationSpecsFlat(
-                &request_context_, add_keys_aggr_, merge_task_offsets_, merge_tasks_, per_key_ec, [this] {
-                    return AcquireWriteLease();
-                });
+                &request_context_,
+                add_keys_aggr_,
+                merge_task_offsets_,
+                merge_tasks_,
+                per_key_ec,
+                [this] { return AcquireWriteLease(); },
+                &delta_mutations_->location_delta);
             if (batch_ec != EC_OK) {
                 KVCM_LOG_DEBUG("ReportEvent ADD batch returned ec [%d]; preserving per-key errors", batch_ec);
             }
@@ -5187,7 +5339,8 @@ private:
                 per_location_ec,
                 &missing_delete_targets,
                 [this] { return AcquireWriteLease(); },
-                &create_age_stats);
+                &create_age_stats,
+                &delta_mutations_->location_delta);
             if (batch_ec != EC_OK && batch_ec != EC_NOENT) {
                 KVCM_LOG_DEBUG("ReportEvent DELETE batch returned ec [%d]; preserving per-location errors", batch_ec);
             }
@@ -5261,7 +5414,7 @@ private:
                         continue;
                     }
                     MetaSearcher::ReplaceLocationSpecsTask task;
-                    if (!BuildSnapshotTask(block, task)) {
+                    if (!BuildSnapshotTask(block, request_snapshot_version_, task)) {
                         per_item_ec_[event_index] = EC_BADARGS;
                         break;
                     }
@@ -5303,7 +5456,7 @@ private:
                          block_index < snapshot_block_offsets_[global_index + 1];
                          ++block_index) {
                         MetaSearcher::ReplaceLocationSpecsTask task;
-                        if (!BuildSnapshotTask(snapshot_blocks_[block_index], task)) {
+                        if (!BuildSnapshotTask(snapshot_blocks_[block_index], request_snapshot_version_, task)) {
                             per_item_ec_[event_index] = EC_BADARGS;
                             task_build_failed = true;
                             break;
@@ -5480,6 +5633,22 @@ private:
     }
 
     void PropagateDeltaFailures() {
+        if (index_write_stopped_) {
+            // Independent DELETEs keep their actual outcome. Only folded events need
+            // a shared retry result, even when some deletes have already succeeded.
+            for (size_t i = 0; i < stopped_retry_parents_.size(); ++i) {
+                ErrorCode &failure = per_item_ec_[StoppedRetryRoot(static_cast<int>(i))];
+                if (failure == EC_OK) {
+                    failure = per_item_ec_[i];
+                }
+            }
+            for (size_t i = 0; i < stopped_retry_parents_.size(); ++i) {
+                if (per_item_ec_[i] == EC_OK) {
+                    per_item_ec_[i] = per_item_ec_[stopped_retry_parents_[i]];
+                }
+            }
+            return;
+        }
         for (const DeltaLocationMutation &location : delta_locations_) {
             ErrorCode group_failure = location.first_event_index != kInvalidDeltaEventIndex
                                           ? per_item_ec_[location.first_event_index]
@@ -5524,6 +5693,8 @@ private:
             return proto::meta::SNAPSHOT_RATE_LIMITED;
         case EC_SNAPSHOT_REQUIRED:
             return proto::meta::SNAPSHOT_REQUIRED;
+        case EC_OUT_OF_LIMIT:
+            return proto::meta::REACH_MAX_ENTITY_CAPACITY;
         default:
             return proto::meta::INTERNAL_ERROR;
         }
@@ -5583,7 +5754,19 @@ private:
                 response_.add_item_results(MapError(ec));
             }
             response_status_.set_code(MapError(first_failure));
-            response_status_.set_message("ReportEvent partially failed; see item_results");
+            std::string message = "ReportEvent partially failed; see item_results";
+            if (snapshot_hint_) {
+                message.append(". ").append(snapshot_hint_);
+            } else if (index_write_stopped_ &&
+                       std::find(per_item_ec_.begin(), per_item_ec_.end(), EC_OUT_OF_LIMIT) != per_item_ec_.end()) {
+                message.append(". Group index writes paused at the stop watermark. Report removals with DELETE "
+                               "or wait for index usage to reach the resume watermark before retrying.");
+            }
+            if (std::find(per_item_ec_.begin(), per_item_ec_.end(), EC_NOSPC) != per_item_ec_.end()) {
+                message.append(". Index capacity exhausted. Check the key limit and local shard capacity "
+                               "before retrying.");
+            }
+            response_status_.set_message(std::move(message));
             return EC_PARTIAL_OK;
         }
         response_status_.set_code(proto::meta::OK);
@@ -5608,6 +5791,9 @@ private:
     ReporterSnapshotKey reporter_key_;
     bool request_created_generation_ = false;
     bool event_report_gc_cleanup_ = false;
+    bool index_write_stopped_ = false;
+    const char *snapshot_hint_ = nullptr;
+    std::unique_lock<std::mutex> recovery_lock_;
     std::shared_ptr<MetaSearcher> meta_searcher_;
     std::shared_ptr<const InstanceInfo> instance_info_;
     std::unordered_map<std::string_view, uint32_t> spec_name_ids_;
@@ -5633,6 +5819,7 @@ private:
     std::vector<DeltaLocationMutation> delta_locations_;
     std::vector<DeltaSpecMutation> delta_spec_mutations_;
     std::vector<DeltaEventMutation> delta_event_mutations_;
+    std::vector<int> stopped_retry_parents_;
     bool has_materialized_delta_add_ = false;
     bool has_materialized_delta_delete_ = false;
     size_t delta_slot_mask_ = 0;
@@ -5845,10 +6032,11 @@ ErrorCode CacheManager::TryCreateMetaSearcher(RequestContext *request_context, c
     const std::string &trace_id = request_context->trace_id();
     const auto check_loc_data_exist = GetCheckLocDataExistFunc(instance_id);
     const auto submit_del_req = GetSubmitDelReqFunc(instance_id);
+    ErrorCode failure = EC_ERROR;
     auto meta_searcher = meta_searcher_manager_->TryCreateMetaSearcher(
-        request_context, instance_id, check_loc_data_exist, submit_del_req);
+        request_context, instance_id, check_loc_data_exist, submit_del_req, &failure);
     if (!meta_searcher) {
-        RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_ERROR, "create meta searcher failed");
+        RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, failure, "create meta searcher failed");
     }
     PREFIX_LOG(INFO, "create meta searcher success");
     return EC_OK;

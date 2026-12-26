@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/master/common/cache/advanced_cache.h"
 #include "src/master/common/error_code.h"
 #include "src/master/common/logger.h"
 #include "src/master/common/string_util.h"
@@ -31,6 +32,7 @@
 #include "src/master/config/instance_group_quota.h"
 #include "src/master/config/instance_info.h"
 #include "src/master/config/kv_meta_instance.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/meta_indexer_config.h"
 #include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/config/migration_strategy.h"
@@ -421,7 +423,8 @@ ErrorCode MetaIndexer_SampleReclaimCandidates_stub(void *obj,
                                                    RequestContext *rc,
                                                    const std::int64_t c,
                                                    ReclaimCandidateVector &out_candidates,
-                                                   bool /*require_read_success*/) noexcept {
+                                                   bool /*require_read_success*/,
+                                                   bool /*index_only*/) noexcept {
     ++sample_reclaim_call_counter;
     ErrorCode result = sample_reclaim_result;
     std::chrono::milliseconds delay = mi_sample_reclaim_delay;
@@ -525,6 +528,7 @@ struct GroupLruTestBackend {
     std::map<std::int64_t, CacheLocationMap> locations;
     std::size_t cursor{0};
     std::size_t sampling_calls{0};
+    bool last_index_only{false};
     std::size_t fail_sampling_call{0};
     ErrorCode property_error{ErrorCode::EC_OK};
     ErrorCode location_error{ErrorCode::EC_OK};
@@ -550,9 +554,10 @@ ErrorCode GroupLruSample_stub(void *obj,
                               RequestContext *request_context,
                               std::int64_t count,
                               ReclaimCandidateVector &candidates,
-                              bool require_read_success) noexcept {
+                              bool require_read_success,
+                              bool index_only) noexcept {
     if (!require_read_success) {
-        return MetaIndexer_SampleReclaimCandidates_stub(obj, request_context, count, candidates, false);
+        return MetaIndexer_SampleReclaimCandidates_stub(obj, request_context, count, candidates, false, index_only);
     }
     std::chrono::milliseconds delay{0};
     std::function<void()> sampling_hook;
@@ -564,6 +569,7 @@ ErrorCode GroupLruSample_stub(void *obj,
         delay = backend.sampling_delay;
         sampling_hook = backend.sampling_hook;
         ++backend.sampling_calls;
+        backend.last_index_only = index_only;
         if (backend.sampling_calls == backend.fail_sampling_call) {
             ec = ErrorCode::EC_ERROR;
         }
@@ -1127,6 +1133,22 @@ public:
         instance_groups = {group};
         rm_->instance_group_configs_[group->name()] = group;
         return group;
+    }
+
+    std::shared_ptr<GroupCacheBudget> MakeEnabledIndexBudget() {
+        MetaCacheSizing sizing{1, 0};
+        sizing.enable_index_watermarks = true;
+        return std::make_shared<GroupCacheBudget>(sizing);
+    }
+
+    std::shared_ptr<Cache> BindIndexLru(std::size_t i, const std::shared_ptr<GroupCacheBudget> &group) {
+        auto info = std::make_shared<InstanceInfo>(*instance_infos.at(i));
+        auto budget = std::make_shared<MetaCacheBudget>(group);
+        auto cache = NewLRUCache(group->CapacityBytes(), 0);
+        budget->Bind(cache);
+        info->set_cache_budget(budget);
+        instance_infos[i] = info;
+        return cache;
     }
 
     void SetGroupLruKeys(const std::string &id, std::int64_t count, std::int64_t rejected = 0) {
@@ -5650,6 +5672,459 @@ TEST_F(CacheReclaimerTest, TestGroupLruAgeMetricsResetWhenAcceptedBatchHasNoVali
     EXPECT_EQ(4, GroupLruSubmittedBlocks().size());
 }
 
+TEST_F(CacheReclaimerTest, DisabledIndexWatermarksKeepUsageAndOrdinaryQuotaReclaim) {
+    const auto group = SetUpGroupLruScenario({"a"});
+    const auto ssd = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD;
+    group->quota_.set_capacity(-1);
+    group->quota_.set_quota_config({QuotaConfig(100, ssd)});
+    group->cache_config_->reclaim_strategy_->trigger_strategy_.set_used_percentage(0.8);
+    const auto indexer = AddMetaIndexerForInstance("a", 0, 1);
+    auto &data = group_lru_test_backends.at("a");
+    data.keys = {1};
+    data.locations[1] = {{"loc", MakeCacheLocation("loc", CLS_SERVING, ssd, "pace://ssd/1?size=1")}};
+    cache_reclaimer_->sampling_size_per_task_ = 0;
+
+    const MetaCacheSizing defaults{1, 0};
+    const auto budget = std::make_shared<GroupCacheBudget>(defaults);
+    group->set_cache_budget(budget);
+    const auto cache = BindIndexLru(0, budget);
+    const auto charge = 95 * kCacheMiB / 100;
+    ASSERT_EQ(EC_OK, cache->Insert("index", nullptr, &kNoopCacheItemHelper, charge));
+    budget->Refresh();
+    EXPECT_GE(cache->GetUsage(), charge);
+    EXPECT_EQ(cache->GetUsage(), budget->UsageBytes());
+    EXPECT_FALSE(budget->WriteStopped());
+    EXPECT_FALSE(budget->ShouldReclaim());
+    EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).water_level_exceeded);
+    EXPECT_EQ(0u, data.sampling_calls);
+
+    indexer->SetStorageUsageByType(ssd, 80);
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_FALSE(data.last_index_only);
+    budget->Refresh();
+    EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    ASSERT_EQ(1u, SubmittedDelRequestCount());
+    indexer->SetStorageUsageByType(ssd, 79);
+    CompleteSubmittedDelete(0, {EC_OK, ""});
+    cache_reclaimer_->HandleDelRes();
+
+    // Disabling during an index round must survive its final completion callback.
+    auto enabled = defaults;
+    enabled.enable_index_watermarks = true;
+    budget->Update(enabled);
+    ASSERT_TRUE(budget->WriteStopped());
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_TRUE(data.last_index_only);
+    budget->Update(defaults);
+    CompleteSubmittedDelete(1, {EC_OK, ""});
+    cache_reclaimer_->HandleDelRes();
+    EXPECT_FALSE(budget->WriteStopped());
+    EXPECT_FALSE(budget->ShouldReclaim());
+    EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ(2u, SubmittedDelRequestCount());
+}
+
+TEST_F(CacheReclaimerTest, IndexRoundWaitsForLastDeleteAndBacksOffOnFailure) {
+    const auto group = SetUpGroupLruScenario();
+    group->quota_.set_capacity(-1);
+    // Persistent counters have not recovered yet, but both local indexes contain data.
+    AddMetaIndexerForInstance("a", 0, 0);
+    AddMetaIndexerForInstance("b", 0, 0);
+    cache_reclaimer_->sampling_size_per_task_ = 0;
+    SetGroupLruKeys("a", 2);
+    SetGroupLruKeys("b", 2);
+    group_lru_test_backends.at("a").times[1] = "3";
+    const auto budget = MakeEnabledIndexBudget();
+    group->set_cache_budget(budget);
+    auto a = BindIndexLru(0, budget);
+    auto b = BindIndexLru(1, budget);
+    const auto charge = CapacityBytes(kCacheMiB, budget->Sizing().reclaim_ratio) / 64 + 1;
+    const auto populate = [&](const std::shared_ptr<Cache> &cache) {
+        for (int i = 1; i <= 32; ++i) {
+            ASSERT_EQ(EC_OK, cache->Insert(std::to_string(i), nullptr, &kNoopCacheItemHelper, charge));
+        }
+    };
+    populate(a);
+    budget->Refresh();
+    EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).water_level_exceeded);
+
+    // Both LRUs are below 60% individually. Together they are just over it.
+    populate(b);
+    budget->Refresh();
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    const auto submitted = GroupLruSubmittedBlocks();
+    ASSERT_EQ(4u, submitted.size());
+    EXPECT_EQ("b", submitted.front().first);
+    EXPECT_EQ(1, submitted.front().second);
+    const auto first_round = SubmittedDelRequestCount();
+    ASSERT_GT(first_round, 1u);
+    const auto reads = group_lru_read_keys.size();
+    for (std::size_t i = 1; i < first_round; ++i) {
+        CompleteSubmittedDelete(i, {EC_OK, ""});
+    }
+    cache_reclaimer_->HandleDelRes();
+    budget->Refresh(); // A concurrent periodic scan cannot start another round.
+    ASSERT_TRUE(budget->ShouldReclaim());
+    EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ(reads, group_lru_read_keys.size());
+
+    // Mock deletes do not reduce usage. Continue without waiting for the next periodic scan.
+    CompleteSubmittedDelete(0, {EC_OK, ""});
+    cache_reclaimer_->HandleDelRes();
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    const auto second_round = SubmittedDelRequestCount();
+    ASSERT_GT(second_round, first_round);
+    for (std::size_t i = first_round; i < second_round; ++i) {
+        CompleteSubmittedDelete(i, {EC_ERROR, "failed"});
+    }
+    cache_reclaimer_->HandleDelRes();
+    EXPECT_FALSE(budget->ShouldReclaim());
+    EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    budget->Refresh();
+    EXPECT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+}
+
+TEST_F(CacheReclaimerTest, IndexRoundRefreshesPartialDeletesAndDefersWithoutProgress) {
+    const auto group = SetUpGroupLruScenario({"a"});
+    group->quota_.set_capacity(-1);
+    cache_reclaimer_->sampling_size_per_task_ = 0;
+    SetGroupLruKeys("a", 2);
+    const auto budget = MakeEnabledIndexBudget();
+    group->set_cache_budget(budget);
+    const auto cache = BindIndexLru(0, budget);
+    ASSERT_EQ(EC_OK, cache->Insert("1", nullptr, &kNoopCacheItemHelper, kCacheMiB / 5));
+    ASSERT_EQ(EC_OK, cache->Insert("2", nullptr, &kNoopCacheItemHelper, 3 * kCacheMiB / 4));
+    budget->Refresh();
+    ASSERT_TRUE(budget->WriteStopped());
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    ASSERT_EQ(1u, SubmittedDelRequestCount());
+
+    // Only one key was removed. Usage is below the resume threshold but still above the reclaim threshold.
+    ASSERT_TRUE(cache->Erase("1"));
+    CompleteSubmittedDelete(0, {EC_PARTIAL_OK, "one delete failed"});
+    cache_reclaimer_->HandleDelRes();
+    EXPECT_EQ(cache->GetUsage(), budget->UsageBytes());
+    EXPECT_FALSE(budget->WriteStopped());
+    EXPECT_TRUE(budget->ShouldReclaim());
+
+    // A partial result alone does not guarantee any space was freed.
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    ASSERT_EQ(2u, SubmittedDelRequestCount());
+    CompleteSubmittedDelete(1, {EC_PARTIAL_OK, "no progress"});
+    cache_reclaimer_->HandleDelRes();
+    EXPECT_FALSE(budget->ShouldReclaim());
+    EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    budget->Refresh();
+    EXPECT_TRUE(budget->ShouldReclaim());
+}
+
+TEST_F(CacheReclaimerTest, IndexRoundLimitsGroupKeysAndDeleteRequestSize) {
+    const auto group = SetUpGroupLruScenario({"a"});
+    group->quota_.set_capacity(-1);
+    cache_reclaimer_->sampling_size_per_task_ = 0;
+    cache_reclaimer_->batching_size_ = 2000;
+    SetGroupLruKeys("a", 10001);
+    const auto budget = MakeEnabledIndexBudget();
+    group->set_cache_budget(budget);
+    const auto cache = BindIndexLru(0, budget);
+    ASSERT_EQ(EC_OK, cache->Insert("index", nullptr, &kNoopCacheItemHelper, 3 * kCacheMiB / 4));
+    budget->Refresh();
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    const auto requests = SubmittedDelRequestsSnapshot();
+    ASSERT_EQ(10u, requests.size());
+    for (const auto &request : requests) {
+        EXPECT_EQ(1000u, request.block_keys.size());
+    }
+}
+
+TEST_F(CacheReclaimerTest, IndexWatermarkKeepsIndexerSamplingWeightsAndBatchBudget) {
+    const auto group = SetUpGroupLruScenario();
+    group->quota_.set_capacity(-1);
+    AddMetaIndexerForInstance("a", 0, 90);
+    AddMetaIndexerForInstance("b", 0, 10);
+    const auto budget = MakeEnabledIndexBudget();
+    group->set_cache_budget(budget);
+    const auto a = BindIndexLru(0, budget);
+    const auto b = BindIndexLru(1, budget);
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_EQ(EC_OK, (i ? b : a)->Insert(std::to_string(i), nullptr, &kNoopCacheItemHelper, 75 * kCacheMiB / 1000));
+    }
+    budget->Refresh();
+    ASSERT_FALSE(budget->WriteStopped());
+    const auto scope = cache_reclaimer_->GetWaterLevelExceed(request_context_.get(),
+                                                             group->name(),
+                                                             group->quota(),
+                                                             group->cache_config()->reclaim_strategy(),
+                                                             instance_infos,
+                                                             budget);
+    ASSERT_NE(nullptr, scope);
+    ASSERT_TRUE(scope->index_water_level_exceed);
+    EXPECT_FALSE(scope->GetGroupKeysWaterLevelExceed());
+    CacheReclaimer::GroupLruPlan lru;
+    ASSERT_TRUE(cache_reclaimer_->BuildGroupLruPlan(
+        request_context_.get(), group->name(), *scope, instance_infos, 100, 10, lru));
+    ASSERT_EQ(2, lru.items.size());
+    EXPECT_EQ("a", lru.items[0].instance_info->instance_id());
+    EXPECT_EQ(70u, lru.items[0].sampling_size);
+    EXPECT_EQ(30u, lru.items[1].sampling_size);
+    EXPECT_EQ(10u, lru.theoretical_batch_size);
+
+    CacheReclaimer::FairReclaimPlan fair;
+    ASSERT_TRUE(cache_reclaimer_->BuildFairReclaimPlan(request_context_.get(), *scope, instance_infos, 100, 10, fair));
+    ASSERT_EQ(2, fair.items.size());
+    EXPECT_EQ("a", fair.items[0].instance_id);
+    EXPECT_EQ(90u, fair.items[0].weight);
+    EXPECT_EQ(10u, fair.items[1].weight);
+    EXPECT_EQ(10u, fair.group_batch_size);
+    EXPECT_EQ(9u, fair.items[0].batch_size);
+    EXPECT_EQ(1u, fair.items[1].batch_size);
+    ASSERT_TRUE(cache_reclaimer_->BuildFairReclaimPlan(
+        request_context_.get(), *scope, instance_infos, 100, 10, fair, /*equal_weights=*/true));
+    ASSERT_EQ(2u, fair.items.size());
+    EXPECT_EQ(5u, fair.items[0].batch_size);
+    EXPECT_EQ(5u, fair.items[1].batch_size);
+
+    // The ordinary storage round still uses its own quota and per-instance budget.
+    group->quota_.set_capacity(100);
+    AddMetaIndexerForInstance("a", 90, 90);
+    AddMetaIndexerForInstance("b", 10, 10);
+    const auto storage = cache_reclaimer_->GetWaterLevelExceed(request_context_.get(),
+                                                               group->name(),
+                                                               group->quota(),
+                                                               group->cache_config()->reclaim_strategy(),
+                                                               instance_infos,
+                                                               nullptr);
+    ASSERT_NE(nullptr, storage);
+    EXPECT_TRUE(storage->GetGroupBytesWaterLevelExceed());
+    EXPECT_FALSE(storage->index_water_level_exceed);
+    ASSERT_TRUE(cache_reclaimer_->BuildGroupLruPlan(
+        request_context_.get(), group->name(), *storage, instance_infos, 100, 10, lru));
+    EXPECT_EQ(20u, lru.theoretical_batch_size);
+}
+
+TEST_F(CacheReclaimerTest, IndexWatermarkPreemptsSsdQuotaUntilIndexUsageDropsBelowThreshold) {
+    const auto group = SetUpGroupLruScenario({"a"});
+    const auto dram = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
+    const auto ssd = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD;
+    group->quota_.set_capacity(-1);
+    group->quota_.set_quota_config({QuotaConfig(100, ssd)});
+    group->cache_config_->reclaim_strategy_->trigger_strategy_.set_used_percentage(0.8);
+    const auto indexer = AddMetaIndexerForInstance("a", 0, 1);
+    indexer->SetStorageUsageByType(ssd, 95);
+    indexer->SetStorageUsageByType(dram, 1);
+    // The SSD quota is exceeded, but only a DRAM location is available locally.
+    auto &data = group_lru_test_backends.at("a");
+    data.keys = {1};
+    data.locations[1] = {{"loc", MakeCacheLocation("loc", CLS_SERVING, dram, "pace://dram/1?size=1")}};
+
+    const auto budget = MakeEnabledIndexBudget();
+    group->set_cache_budget(budget);
+    const auto cache = BindIndexLru(0, budget);
+    cache_reclaimer_->sampling_size_per_task_ = 0;
+    ASSERT_EQ(EC_OK, cache->Insert("base", nullptr, &kNoopCacheItemHelper, 3 * kCacheMiB / 4));
+    budget->Refresh();
+    ASSERT_TRUE(budget->ShouldReclaim());
+    ASSERT_FALSE(budget->WriteStopped());
+    // Rejected submission is backpressure, not a lack of eligible local victims.
+    spe_submit_accepted = false;
+    EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_TRUE(data.last_index_only);
+    EXPECT_TRUE(budget->ShouldReclaim());
+    ASSERT_EQ(1u, SubmittedDelRequestCount());
+    ClearSubmittedDelRequests();
+    spe_submit_accepted = true;
+
+    ASSERT_EQ(EC_OK, cache->Insert("one", nullptr, &kNoopCacheItemHelper, kCacheMiB / 10));
+    ASSERT_EQ(EC_OK, cache->Insert("two", nullptr, &kNoopCacheItemHelper, kCacheMiB / 10));
+    budget->Refresh();
+    ASSERT_TRUE(budget->WriteStopped());
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"a", 1}}), GroupLruSubmittedBlocks());
+    EXPECT_TRUE(data.last_index_only);
+    ASSERT_TRUE(budget->ShouldReclaim());
+
+    cache->Erase("two");
+    budget->Refresh();
+    ASSERT_TRUE(budget->WriteStopped()); // 85% is still above the resume watermark.
+    EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    cache->Erase("one");
+    CompleteSubmittedDelete(0, {EC_OK, ""});
+    cache_reclaimer_->HandleDelRes();
+    ASSERT_FALSE(budget->WriteStopped());
+    ASSERT_TRUE(budget->ShouldReclaim()); // 75% resumes writes but still needs index reclamation.
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_TRUE(data.last_index_only);
+
+    cache->Erase("base");
+    CompleteSubmittedDelete(1, {EC_OK, ""});
+    cache_reclaimer_->HandleDelRes();
+    ASSERT_FALSE(budget->ShouldReclaim());
+    // Only the ordinary storage quota remains.
+    data.keys = {2};
+    data.locations[2] = {{"loc", MakeCacheLocation("loc", CLS_SERVING, ssd, "pace://ssd/2?size=1")}};
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_FALSE(data.last_index_only);
+    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"a", 1}, {"a", 1}, {"a", 2}}),
+              GroupLruSubmittedBlocks());
+}
+
+TEST_F(CacheReclaimerTest, ReportOnlyIndexIsSampledOncePerRefreshEvenBeforeWriteStop) {
+    const auto group = SetUpGroupLruScenario({"a"});
+    group->quota_.set_capacity(-1);
+    cache_reclaimer_->sampling_size_per_task_ = 0;
+    auto &data = group_lru_test_backends.at("a");
+    data.keys = {1};
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2;
+    data.locations[1] = {{"rep", MakeCacheLocation("rep", CLS_SERVING, type, "event_report://rep/host?size=1")}};
+    const auto budget = MakeEnabledIndexBudget();
+    group->set_cache_budget(budget);
+    const auto cache = BindIndexLru(0, budget);
+    ASSERT_EQ(EC_OK, cache->Insert("index", nullptr, &kNoopCacheItemHelper, 7 * kCacheMiB / 10));
+    for (std::size_t scan = 1; scan <= 2; ++scan) {
+        budget->Refresh();
+        ASSERT_FALSE(budget->WriteStopped());
+        // Another group can keep the cron loop running without an idle delay.
+        for (int turn = 0; turn < 5; ++turn) {
+            EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+        }
+        EXPECT_EQ(scan, data.sampling_calls);
+        EXPECT_FALSE(budget->ShouldReclaim());
+        EXPECT_FALSE(HasSubmittedDelRequests());
+    }
+}
+
+TEST_F(CacheReclaimerTest, StoppedIndexWithOnlyReportedLocationsFallsBackToPersistentSsdQuota) {
+    const auto group = SetUpGroupLruScenario({"a"});
+    const auto ssd = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL_SSD;
+    group->quota_.set_capacity(-1);
+    group->quota_.set_quota_config({QuotaConfig(100, ssd)});
+    const auto indexer = AddMetaIndexerForInstance("a", 0, 2);
+    const auto budget = MakeEnabledIndexBudget();
+    group->set_cache_budget(budget);
+    const auto cache = BindIndexLru(0, budget);
+    ASSERT_EQ(EC_OK, cache->Insert("index", nullptr, &kNoopCacheItemHelper, 95 * kCacheMiB / 100));
+    budget->Refresh();
+    ASSERT_TRUE(budget->WriteStopped());
+
+    // Use independent stores so only sampling the persistent layer can find key 2.
+    stub_.reset(ADDR(MetaIndexer, SampleReclaimCandidates));
+    stub_.reset(ADDR(MetaIndexer, GetLocationMapsForMaintenance));
+    cache_reclaimer_->sampling_size_per_task_ = 0;
+    auto local = std::make_unique<MetaLocalBackend>();
+    auto persistent = std::make_unique<MetaLocalBackend>();
+    auto config = std::make_shared<MetaStorageBackendConfig>();
+    config->SetStorageUri("local://?capacity=1&num_shard_bits=0&sample_times=1");
+    for (auto *backend : {local.get(), persistent.get()}) {
+        ASSERT_EQ(EC_OK, backend->Init("a", config));
+        ASSERT_EQ(EC_OK, backend->Open());
+    }
+    const auto reported = MakeCacheLocation("reporter",
+                                            CLS_SERVING,
+                                            DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+                                            "event_report://reporter/hbm?size=1");
+    const auto cold = MakeCacheLocation("ssd", CLS_SERVING, ssd, "pace://ssd/2?size=1");
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              local->Put(nullptr, {1}, {{{"reporter", reported}}}, PropertyMapVector(1)));
+    // The legacy and proportional policies fetch persistent locations via MetaSearcher.
+    batch_get_loc_out_maps = {{{"ssd", cold}, {"reporter", reported}}};
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              persistent->Put(nullptr, {2}, batch_get_loc_out_maps, PropertyMapVector(1)));
+    indexer->backend_manager_ = std::make_unique<MetaStorageBackendManager>();
+    indexer->backend_manager_->cache_backend_ = std::move(local);
+    indexer->backend_manager_->persistent_backend_ = std::move(persistent);
+    indexer->backend_manager_->recover_state_.store(MetaStorageBackendManager::RecoverState::kRecover);
+
+    for (const auto policy : {InstanceReclaimBudgetPolicy::GROUP_LRU,
+                              InstanceReclaimBudgetPolicy::USAGE_PROPORTIONAL,
+                              InstanceReclaimBudgetPolicy::FIXED_PER_INSTANCE}) {
+        SCOPED_TRACE(static_cast<int>(policy));
+        group->cache_config_->reclaim_strategy_->set_instance_reclaim_budget_policy(policy);
+        const auto before = SubmittedDelRequestCount();
+        indexer->SetStorageUsageByType(ssd, 50);
+        budget->Refresh();
+        const auto idle = cache_reclaimer_->TryReclaimOnGroup(request_context_, group);
+        EXPECT_TRUE(idle.water_level_exceeded);
+        EXPECT_FALSE(idle.made_progress);
+        ASSERT_EQ(before, SubmittedDelRequestCount());
+        ASSERT_FALSE(budget->ShouldReclaim());
+        const auto touched = cache_reclaimer_->get_cache_reclaimer_maintenance_touch_key_count_metrics();
+        EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+        EXPECT_EQ(touched, cache_reclaimer_->get_cache_reclaimer_maintenance_touch_key_count_metrics());
+
+        // An empty sample defers the index only. Quota work can start before the next refresh.
+        indexer->SetStorageUsageByType(ssd, 95);
+        ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+        EXPECT_EQ(touched, cache_reclaimer_->get_cache_reclaimer_maintenance_touch_key_count_metrics());
+        CompleteSubmittedDelete(before, {EC_OK, ""});
+        cache_reclaimer_->HandleDelRes();
+
+        // Refresh re-arms the index. A second empty sample falls back in the very same round.
+        budget->Refresh();
+        ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+        EXPECT_GT(cache_reclaimer_->get_cache_reclaimer_maintenance_touch_key_count_metrics(), touched);
+        const auto requests = SubmittedDelRequestsSnapshot();
+        ASSERT_EQ(before + 2, requests.size());
+        for (auto i = before; i < requests.size(); ++i) {
+            EXPECT_EQ((KeyVector{2}), requests[i].block_keys);
+            EXPECT_EQ((std::vector<std::vector<std::string>>{{"ssd"}}), requests[i].location_ids);
+        }
+        EXPECT_FALSE(budget->ShouldReclaim());
+        EXPECT_TRUE(budget->WriteStopped());
+        CompleteSubmittedDelete(before + 1, {EC_OK, ""});
+        cache_reclaimer_->HandleDelRes();
+    }
+}
+
+TEST_F(CacheReclaimerTest, IndexWatermarkRecheckedBeforeSubmittingGroupLruBatch) {
+    const auto group = SetUpGroupLruScenario();
+    group->quota_.set_capacity(-1);
+    cache_reclaimer_->sampling_size_per_task_ = 0;
+    const auto budget = MakeEnabledIndexBudget();
+    group->set_cache_budget(budget);
+    auto cache = BindIndexLru(0, budget);
+    ASSERT_EQ(EC_OK, cache->Insert("index", nullptr, &kNoopCacheItemHelper, 3 * kCacheMiB / 4));
+    budget->Refresh();
+    group_lru_location_read_hook = [cache, budget] {
+        cache->Erase("index");
+        budget->Refresh();
+    };
+    const auto result = cache_reclaimer_->TryReclaimOnGroup(request_context_, group);
+    EXPECT_TRUE(result.water_level_exceeded);
+    EXPECT_FALSE(result.made_progress);
+    EXPECT_FALSE(HasSubmittedDelRequests());
+    // The original storage trigger remains independent of the index watermark.
+    group->quota_.set_capacity(100);
+    EXPECT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+}
+
+TEST_F(CacheReclaimerTest, IndexWatermarkHonorsProportionalAndFixedInstancePolicies) {
+    const auto group = SetUpFairRotationScenario();
+    cache_reclaimer_->sampling_size_per_task_ = 0;
+    group->quota_.set_capacity(-1);
+    const auto budget = MakeEnabledIndexBudget();
+    group->set_cache_budget(budget);
+    // The empty LRU must not take all the sampling slots from the one still being restored.
+    max_key_count = 1000000;
+    AddMetaIndexerForInstance("large", 600, 10000);
+    const auto empty = BindIndexLru(0, budget);
+    const auto cache = BindIndexLru(1, budget);
+    AddMetaIndexerForInstance("medium", 300, 0);
+    AddMetaIndexerForInstance("small", 100, 0);
+    ASSERT_EQ(EC_OK, cache->Insert("index", nullptr, &kNoopCacheItemHelper, 95 * kCacheMiB / 100));
+    for (const auto policy :
+         {InstanceReclaimBudgetPolicy::USAGE_PROPORTIONAL, InstanceReclaimBudgetPolicy::FIXED_PER_INSTANCE}) {
+        group->cache_config_->reclaim_strategy_->set_instance_reclaim_budget_policy(policy);
+        budget->Refresh();
+        ASSERT_TRUE(budget->WriteStopped());
+        const auto before = SubmittedDelRequestCount();
+        EXPECT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+        ASSERT_EQ(before + 1, SubmittedDelRequestCount());
+        EXPECT_EQ("medium", SubmittedDelRequestsSnapshot().back().instance_id);
+        CompleteSubmittedDelete(before, {EC_OK, ""});
+        cache_reclaimer_->HandleDelRes();
+    }
+}
+
 TEST_F(CacheReclaimerTest, CapacityChangeTakesEffectOnNextGroupRound) {
     const auto group = SetUpGroupLruScenario();
     const auto type = DataStorageType::DATA_STORAGE_TYPE_NFS;
@@ -6177,7 +6652,9 @@ TEST_F(CacheReclaimerTest, TestGroupLruReusesKeepBothColdReplicaProtection) {
     };
     // Exercise the eviction path only; migration scheduling has separate coverage.
     EXPECT_TRUE(
-        cache_reclaimer_->TryReclaimOnGroupLru(request_context_, group, group->quota(), instance_infos).made_progress);
+        cache_reclaimer_
+            ->TryReclaimOnGroupLru(request_context_, group, group->quota(), instance_infos, group->cache_budget())
+            .made_progress);
     const auto requests = SubmittedDelRequestsSnapshot();
     ASSERT_FALSE(requests.empty());
     ASSERT_EQ(1, requests[0].block_keys.front());

@@ -4,8 +4,9 @@ from enum import Enum
 import json
 import logging
 import os
+import re
 import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote_plus, urlsplit
 
 from .common.http_helper import http_post
 from .instance_group.util import (
@@ -108,9 +109,8 @@ REDIS_URI_DEFAULTS = (
     ("retry_count", "3"),
 )
 
+# Leave omitted capacity and num_shard_bits to the Master, as for local storage.
 CACHED_META_STORAGE_URI_DEFAULTS = (
-    ("capacity", "65536"),
-    ("num_shard_bits", "15"),
     ("sample_times", "1024"),
 )
 
@@ -361,6 +361,48 @@ def _parse_storage_uri(config):
     return query
 
 
+def _validate_cache_sizing(uri):
+    # StandardUri reads raw query text. parse_qs would silently decode names or
+    # numbers that the Master would either reject or treat as absent.
+    query = {}
+    for item in uri.partition("?")[2].split("&"):
+        raw_name, _, raw_value = item.partition("=")
+        name = unquote_plus(raw_name)
+        if name == "max_total_capacity_ratio":
+            raise BootstrapError("max_total_capacity_ratio must be set in the Master startup configuration")
+        if name not in ("capacity", "num_shard_bits", "capacity_ratio",
+                        "enable_index_watermarks", "reclaim_ratio", "stop_write_ratio", "resume_write_ratio"):
+            continue
+        if raw_name != name:
+            raise BootstrapError("storage URI query parameter {} must be an unescaped key".format(name))
+        query.setdefault(name, []).append(raw_value)
+
+    if _single_query_value(query, "enable_index_watermarks") not in (None, "true", "false"):
+        raise BootstrapError("storage URI query parameter enable_index_watermarks must be true or false")
+    ratios = {"capacity_ratio": 0.75, "reclaim_ratio": 0.60, "stop_write_ratio": 0.90, "resume_write_ratio": 0.80}
+    for name in ratios:
+        raw = _single_query_value(query, name)
+        if raw is None:
+            continue
+        if not re.fullmatch(r"[01](?:\.[0-9]{1,6})?", raw) or not 0 < float(raw) <= 1:
+            raise BootstrapError(
+                "storage URI query parameter {} must be a decimal in (0, 1] with at most 6 decimal places".format(name))
+        ratios[name] = float(raw)
+    if not ratios["reclaim_ratio"] <= ratios["resume_write_ratio"] < ratios["stop_write_ratio"]:
+        raise BootstrapError("expected reclaim_ratio <= resume_write_ratio < stop_write_ratio")
+    for name, maximum in (("capacity", LOCAL_SIZE_T_MAX // (1024 * 1024)),
+                          ("num_shard_bits", CACHE_SHARD_BITS_UPPER_BOUND - 1)):
+        raw = _single_query_value(query, name)
+        if raw is None or raw == "auto":
+            continue
+        if not all("0" <= char <= "9" for char in raw):
+            raise BootstrapError("storage URI query parameter {} must be an integer or auto".format(name))
+        if _positive_query_int(query, name, allow_zero=name == "num_shard_bits") > maximum:
+            if name == "capacity":
+                raise BootstrapError("storage URI query parameter capacity is too large")
+            raise BootstrapError("storage URI query parameter num_shard_bits must be less than 20")
+
+
 def _validate_local_storage_uri(uri):
     try:
         parsed = urlsplit(uri)
@@ -377,19 +419,12 @@ def _validate_local_storage_uri(uri):
     query = {}
     for item in parsed.query.split("&"):
         name, _, raw_value = item.partition("=")
-        if name in ("capacity", "num_shard_bits", "sample_times"):
+        if name == "sample_times":
             query.setdefault(name, []).append(raw_value)
-    for name in ("capacity", "num_shard_bits", "sample_times"):
-        raw_value = _single_query_value(query, name)
-        if raw_value is not None and not all('0' <= char <= '9' for char in raw_value):
-            raise BootstrapError("storage URI query parameter {} must be an integer".format(name))
-    capacity = _positive_query_int(query, "capacity")
-    num_shard_bits = _positive_query_int(query, "num_shard_bits", allow_zero=True)
+    raw_value = _single_query_value(query, "sample_times")
+    if raw_value is not None and not all('0' <= char <= '9' for char in raw_value):
+        raise BootstrapError("storage URI query parameter sample_times must be an integer")
     sample_times = _positive_query_int(query, "sample_times")
-    if capacity is not None and capacity > LOCAL_SIZE_T_MAX // (1024 * 1024):
-        raise BootstrapError("storage URI query parameter capacity is too large")
-    if num_shard_bits is not None and num_shard_bits >= CACHE_SHARD_BITS_UPPER_BOUND:
-        raise BootstrapError("storage URI query parameter num_shard_bits must be less than 20")
     if sample_times is not None and sample_times > LOCAL_SIZE_T_MAX:
         raise BootstrapError("storage URI query parameter sample_times is too large")
 
@@ -409,6 +444,8 @@ def _parse_meta_storage_backend_config(raw_value):
             _validate_local_storage_uri(storage_uri)
     elif storage_type not in ("redis", "cached") or not storage_uri:
         raise BootstrapError(usage)
+    if storage_type in ("local", "cached"):
+        _validate_cache_sizing(storage_uri)
     return (storage_type, storage_uri, parsed_data["memory_primary"],
             parsed_data["force_deleting_async_enqueue"])
 
@@ -421,10 +458,8 @@ def _validate_passthrough_query(query, meta_storage_type):
     queue_count = _positive_query_int(query, "async_queue_count")
     if queue_count is not None and queue_count > 2048:
         raise BootstrapError("storage URI query parameter async_queue_count must not exceed 2048")
-    num_shard_bits = _positive_query_int(query, "num_shard_bits", allow_zero=True)
-    if (meta_storage_type == "cached" and num_shard_bits is not None
-            and num_shard_bits >= CACHE_SHARD_BITS_UPPER_BOUND):
-        raise BootstrapError("storage URI query parameter num_shard_bits must be less than 20")
+    if meta_storage_type != "cached":
+        _positive_query_int(query, "num_shard_bits", allow_zero=True)
 
 
 def _apply_meta_storage_uri_defaults(config, query):
@@ -884,6 +919,20 @@ def _meta_indexer_view(group):
     }
 
 
+def _restart_sensitive_indexer_view(group):
+    view = _meta_indexer_view(group)
+    if view["meta_storage_type"] in ("local", "cached"):
+        # Group limits take effect on existing indexes. Keep the endpoint, shard
+        # geometry and all other options verbatim when deciding on a rebuild.
+        uri = view["meta_storage_uri"] or "local://"
+        base, _, query = uri.partition("?")
+        live = {"capacity", "capacity_ratio", "enable_index_watermarks",
+                "reclaim_ratio", "stop_write_ratio", "resume_write_ratio"}
+        options = [item for item in query.split("&") if item and item.partition("=")[0] not in live]
+        view["meta_storage_uri"] = (base, options)
+    return view
+
+
 def _managed_group_view(group, config):
     cache_config = group.get("cache_config", {})
     legacy = cache_config.get("meta_indexer_config", {}).get("meta_cache_policy_config", {})
@@ -968,9 +1017,7 @@ def ensure_instance_group(client, config):
                 continue
 
         updated = _apply_managed_group_fields(current, config)
-        meta_indexer_changed = _meta_indexer_view(current) != _meta_indexer_view(updated)
-        if meta_indexer_changed:
-            # UpdateInstanceGroup does not reconfigure an already-created MetaIndexer.
+        if _restart_sensitive_indexer_view(current) != _restart_sensitive_indexer_view(updated):
             # Check before updating so a failed instance query cannot leave the Group
             # updated without preserving the required restart decision.
             restart_required = (

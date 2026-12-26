@@ -203,14 +203,15 @@ public:
     ErrorCode SampleReclaimCandidates(RequestContext *request_context,
                                       int64_t count,
                                       ReclaimCandidateVector &out_candidates,
-                                      bool require_read_success) const noexcept;
+                                      bool require_read_success,
+                                      bool index_only = false) const noexcept;
     ErrorCode SamplePersistentReclaimCandidates(RequestContext *request_context,
                                                 int64_t count,
                                                 ReclaimCandidateVector &out_candidates,
                                                 bool require_read_success = false) const noexcept;
-    // A complete local sampling source does not need parallel I/O fragments.
-    bool PreferSingleTaskReclaimSampling() const noexcept;
-    size_t TouchKeysForMaintenance(const KeyVector &keys) const noexcept;
+    // Local sampling does not need parallel I/O fragments.
+    bool PreferSingleTaskReclaimSampling(bool index_only = false) const noexcept;
+    size_t TouchKeysForMaintenance(const KeyVector &keys, bool index_only = false) const noexcept;
 
     // Reuses the same bounded executor for CPU-only query projection/reduction.
     // Directly constructed test/indexer instances without an executor retain
@@ -229,6 +230,14 @@ public:
     // Local container occupancy for monitoring, independent of the persisted logical count.
     size_t GetMaxKeyCount() const noexcept;
     size_t GetMemUsage() const noexcept;
+    bool RecoveredReporter(DataStorageType type, const std::string &host) const;
+    // Bound full-record reads before admitting a recovery snapshot.
+    size_t GetRecoveryBatchKeySize() const noexcept;
+    // Includes any full records a snapshot would backfill, without changing the local cache.
+    bool EstimateRecoveryGrowth(RequestContext *request_context,
+                                const KeyVector &keys,
+                                const CacheLocationMapVector &locations,
+                                size_t &growth) const noexcept;
     // Logical location count, maintained with the same consistency boundary as key_count.
     size_t GetLocationCount() const noexcept;
     int64_t GetOldestAccessTime() const noexcept;

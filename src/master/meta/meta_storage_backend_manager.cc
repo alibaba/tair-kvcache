@@ -4,6 +4,7 @@
 #include <cassert>
 #include <climits>
 #include <exception>
+#include <limits>
 #include <string_view>
 #include <typeinfo>
 #include <unordered_set>
@@ -16,7 +17,9 @@
 #include "src/master/common/request_context.h"
 #include "src/master/common/standard_uri.h"
 #include "src/master/common/timestamp_util.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/meta_storage_backend_config.h"
+#include "src/master/data_storage/snapshot_uri_utils.h"
 #include "src/master/meta/common.h"
 #include "src/master/meta/meta_local_backend.h"
 #include "src/master/meta/meta_storage_backend_factory.h"
@@ -162,6 +165,7 @@ ErrorCode MetaStorageBackendManager::Init(const std::string &instance_id,
         }
         auto cache_config = std::make_shared<MetaStorageBackendConfig>(cache_type);
         cache_config->SetStorageUri(storage_uri);
+        cache_config->SetCacheBudget(config->GetCacheBudget());
         std::unique_ptr<MetaCacheBaseBackend> cache_backend = std::move(injected_local);
         if (cache_backend) {
             const ErrorCode cache_init_ec = cache_backend->Init(instance_id, cache_config);
@@ -182,6 +186,7 @@ ErrorCode MetaStorageBackendManager::Init(const std::string &instance_id,
         instance_id_ = instance_id;
         persistent_backend_ = std::move(persistent_backend);
         cache_backend_ = std::move(cache_backend);
+        cache_budget_ = config->GetCacheBudget();
         if (persistent_type == META_REDIS_BACKEND_TYPE_STR || persistent_type == META_ASYNC_REDIS_BACKEND_TYPE_STR) {
             recover_pool_cap_ = GetRedisClientMaxPoolSize(uri);
         }
@@ -248,6 +253,7 @@ ErrorCode MetaStorageBackendManager::Open() noexcept {
         }
         return ec;
     }
+    recovered_reporters_.clear();
     recover_state_.store(RecoverState::kRecover, std::memory_order_release);
     try {
         recoverer_ = CreateRecoverer();
@@ -323,7 +329,12 @@ std::unique_ptr<MetaAsyncRecoverer> MetaStorageBackendManager::CreateRecoverer()
                                    success);
     };
     return std::make_unique<MetaAsyncRecoverer>(
-        instance_id_, *persistent_backend_, recover_pool_cap_, backfill, [this] { OnRecoverComplete(); });
+        instance_id_,
+        *persistent_backend_,
+        recover_pool_cap_,
+        backfill,
+        [this] { OnRecoverComplete(); },
+        [this] { return cache_budget_ && cache_budget_->WriteStopped(); });
 }
 
 void MetaStorageBackendManager::OnRecoverComplete() noexcept {
@@ -449,6 +460,7 @@ bool MetaStorageBackendManager::EnsureKeyInCache(RequestContext *request_context
         }
         return false;
     }
+    RecordRecoveredReporters(locations, put_results);
     for (size_t i = 0; i < missing_keys.size(); ++i) {
         if (get_results[i] == EC_NOENT) {
             // The key is genuinely new. The following Upsert can safely
@@ -575,6 +587,7 @@ int64_t MetaStorageBackendManager::BackfillKeysToCache(const KeyTypeVec &keys,
             "backfill PutIfAbsent results[%lu] mismatch keys[%lu], skip accounting", put_results.size(), keys.size());
         return 0;
     }
+    RecordRecoveredReporters(locations, put_results);
     int64_t backfilled_count = 0;
     bool write_complete = true;
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -2330,10 +2343,10 @@ ErrorCode MetaStorageBackendManager::SampleReclaimKeys(RequestContext *request_c
     return persistent_backend_->SampleReclaimKeys(request_context, count, out_keys);
 }
 
-bool MetaStorageBackendManager::PreferSingleTaskReclaimSampling() const noexcept {
+bool MetaStorageBackendManager::PreferSingleTaskReclaimSampling(bool index_only) const noexcept {
     auto *source = persistent_backend_.get();
     if (cache_backend_) {
-        if (recover_state_.load(std::memory_order_acquire) != RecoverState::kRunning) {
+        if (!index_only && recover_state_.load(std::memory_order_acquire) != RecoverState::kRunning) {
             return false;
         }
         source = cache_backend_.get();
@@ -2341,8 +2354,8 @@ bool MetaStorageBackendManager::PreferSingleTaskReclaimSampling() const noexcept
     return source && source->GetStorageType() == META_LOCAL_BACKEND_TYPE_STR;
 }
 
-size_t MetaStorageBackendManager::TouchKeysForMaintenance(const KeyTypeVec &keys) noexcept {
-    if (keys.empty() || !PreferSingleTaskReclaimSampling()) {
+size_t MetaStorageBackendManager::TouchKeysForMaintenance(const KeyTypeVec &keys, bool index_only) noexcept {
+    if (keys.empty() || !PreferSingleTaskReclaimSampling(index_only)) {
         return 0;
     }
     auto *source = cache_backend_ ? cache_backend_.get() : persistent_backend_.get();
@@ -2352,12 +2365,15 @@ size_t MetaStorageBackendManager::TouchKeysForMaintenance(const KeyTypeVec &keys
 ErrorCode MetaStorageBackendManager::SampleReclaimCandidates(RequestContext *request_context,
                                                              const int64_t count,
                                                              ReclaimCandidateVector &out_candidates,
-                                                             bool require_read_success) noexcept {
+                                                             bool require_read_success,
+                                                             bool index_only) noexcept {
     out_candidates.clear();
     if (count <= 0) {
         return EC_OK;
     }
-    if (recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning) {
+    // The selected round determines the source. A storage quota may target
+    // keys that have not been restored yet, even above the index watermark.
+    if (index_only || recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning) {
         if (cache_backend_) {
             return cache_backend_->SampleReclaimCandidates(
                 request_context, count, out_candidates, require_read_success);
@@ -2478,6 +2494,94 @@ MetaStorageBackend::AsyncWriteStats MetaStorageBackendManager::GetAsyncWriteStat
         return {};
     }
     return persistent_backend_->GetAsyncWriteStats();
+}
+
+void MetaStorageBackendManager::RecordRecoveredReporters(const CacheLocationMapVector &locations,
+                                                          const std::vector<ErrorCode> &results) {
+    // Use string views while deduplicating a batch. Copy only the distinct reporter identities.
+    std::set<std::pair<DataStorageType, std::string_view>> batch;
+    for (size_t i = 0; i < locations.size(); ++i) {
+        if (results[i] != EC_OK) {
+            continue;
+        }
+        for (const auto &[id, location] : locations[i]) {
+            if (!location || !IsEventReportStorageType(location->type())) {
+                continue;
+            }
+            std::string_view type, medium, host;
+            if (SnapshotUriUtils::ParseEventReportLocationIdView(id, type, medium, host)) {
+                batch.emplace(location->type(), host);
+            }
+        }
+    }
+    if (!batch.empty()) {
+        std::lock_guard<std::mutex> lock(recovered_reporters_mutex_);
+        for (const auto &[type, host] : batch) {
+            recovered_reporters_.emplace(type, host);
+        }
+    }
+}
+
+bool MetaStorageBackendManager::RecoveredReporter(DataStorageType type, const std::string &host) const {
+    std::lock_guard<std::mutex> lock(recovered_reporters_mutex_);
+    return recovered_reporters_.count({type, host}) != 0;
+}
+
+bool MetaStorageBackendManager::EstimateRecoveryGrowth(RequestContext *request_context,
+                                                       const KeyVector &keys,
+                                                       const CacheLocationMapVector &locations,
+                                                       size_t &growth) const noexcept {
+    const auto *local = dynamic_cast<const MetaLocalBackend *>(cache_backend_.get());
+    if (!local || locations.size() != keys.size()) {
+        return false;
+    }
+    const bool recovering = GetRecoverState() == RecoverState::kRecover;
+    KeyTypeVec missing_keys;
+    std::vector<size_t> missing_indices;
+    std::vector<size_t> estimates(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        bool resident = false;
+        if (!local->EstimateRecoveryGrowth(keys[i], locations[i], estimates[i], resident)) {
+            return false;
+        }
+        if (recovering && !resident) {
+            missing_keys.push_back(keys[i]);
+            missing_indices.push_back(i);
+        }
+    }
+    // Mirror EnsureKeyInCache without populating the LRU during admission. Deleted keys
+    // and genuine misses keep the new-entry estimate even if a queued delete is pending.
+    FilterRecoverFallbackKeys(missing_keys, missing_indices);
+    if (!missing_keys.empty()) {
+        if (!persistent_backend_) {
+            return false;
+        }
+        CacheLocationMapVector stored;
+        PropertyMapVector properties;
+        const auto results = persistent_backend_->Get(request_context, missing_keys, stored, properties);
+        if (results.size() != missing_keys.size() || stored.size() != missing_keys.size() ||
+            properties.size() != missing_keys.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < missing_keys.size(); ++i) {
+            if (results[i] == EC_NOENT) {
+                continue;
+            }
+            if (results[i] != EC_OK) {
+                return false;
+            }
+            const size_t index = missing_indices[i];
+            estimates[index] = MetaLocalBackend::EstimateColdRecoveryGrowth(stored[i], properties[i], locations[index]);
+        }
+    }
+    growth = 0;
+    for (const size_t bytes : estimates) {
+        if (bytes > std::numeric_limits<size_t>::max() - growth) {
+            return false;
+        }
+        growth += bytes;
+    }
+    return true;
 }
 
 size_t MetaStorageBackendManager::GetMemUsage() const noexcept {

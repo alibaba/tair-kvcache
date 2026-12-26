@@ -10,6 +10,7 @@ namespace kv_cache_manager {
 InstanceGroup::~InstanceGroup() = default;
 
 bool InstanceGroup::FromRapidValue(const rapidjson::Value &rapid_value) {
+    cache_budget_.reset();
     KVCM_JSON_GET_MACRO(rapid_value, "name", name_);
     KVCM_JSON_GET_MACRO(rapid_value, "storage_candidates", storage_candidates_);
     KVCM_JSON_GET_MACRO(rapid_value, "global_quota_group_name", global_quota_group_name_);

@@ -116,6 +116,24 @@ bool HasUniqueEventReportOwnerPerType(const std::shared_ptr<kv_cache_manager::Re
 namespace kv_cache_manager {
 
 namespace {
+void FillCacheSizing(const MetaCacheSizing &sizing,
+                     double max_total_ratio,
+                     bool effective,
+                     proto::admin::CacheSizing *out) {
+    out->set_capacity_auto(sizing.capacity_auto);
+    out->set_num_shard_bits_auto(sizing.num_shard_bits_auto);
+    if (effective || !sizing.capacity_auto) {
+        out->set_capacity_mib(sizing.capacity_mib);
+    }
+    if (effective || !sizing.num_shard_bits_auto) {
+        out->set_num_shard_bits(sizing.shard_bits);
+    }
+    if (sizing.capacity_auto) {
+        out->set_capacity_ratio(sizing.capacity_ratio);
+    }
+    out->set_max_total_capacity_ratio(max_total_ratio);
+}
+
 void FillRuntimeQuota(const EffectiveGroupQuota &quota, proto::admin::InstanceGroup *group) {
     auto *runtime = group->mutable_runtime_quota();
     runtime->set_total_bytes_limit_enabled(quota.configured_capacity != -1);
@@ -471,6 +489,12 @@ void AdminServiceImpl::GetInstanceGroup(RequestContext *request_context,
         ProtoConvert::InstanceGroupToProto(*instance_group_res, instance_group_config);
         const auto storage_manager = registry_manager_->data_storage_manager();
         FillRuntimeQuota(ResolveEffectiveQuota(*instance_group_res, storage_manager.get()), instance_group_config);
+        if (const auto sizing = registry_manager_->GetGroupCacheSizing(*instance_group_res)) {
+            FillCacheSizing(*sizing,
+                            registry_manager_->GetMaxTotalCapacityRatio(),
+                            /*effective=*/false,
+                            response->mutable_cache_sizing());
+        }
         status->set_code(proto::admin::OK);
         request_context->set_status_code(status->code());
         status->set_message("Instance group retrieved successfully");
@@ -778,6 +802,12 @@ void AdminServiceImpl::GetInstanceInfo(RequestContext *request_context,
         return;
     } else {
         ProtoConvert::InstanceInfoToProto(*get_instance_info_res, response->mutable_instance_info());
+        if (const auto sizing = registry_manager_->GetInstanceCacheSizing(*get_instance_info_res)) {
+            FillCacheSizing(*sizing,
+                            registry_manager_->GetMaxTotalCapacityRatio(),
+                            /*effective=*/true,
+                            response->mutable_cache_sizing());
+        }
         status->set_code(proto::admin::OK);
         request_context->set_status_code(status->code());
         KVCM_LOG_INFO("[traceId: %s] GetInstanceInfo succeeded", request->trace_id().c_str());

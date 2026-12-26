@@ -102,6 +102,8 @@ cc_library(
         "meta_storage_backend_manager.h",
     ],
     deps = [
+        "//src/master/config:meta_cache_sizing",
+        "//src/master/data_storage:snapshot_uri_utils",
         ":cache_location",
         ":common",
         ":meta_async_recoverer",
@@ -181,6 +183,7 @@ cc_library(
         "common.h",
     ],
     deps = [
+        "//src/master/config:meta_cache_sizing",
     ],
 )
 
@@ -240,9 +243,9 @@ cc_library(
         ":meta_cache_base_backend",
         ":utils",
         "//src/master/common:lru_cache",
-        "//src/master/common:memory_util",
         "//src/master/common:standard_uri",
         "//src/master/common:string_util",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/metrics:revisit_interval_histogram",
     ],
 )

@@ -41,6 +41,9 @@ public:
     using GroupUsageRatioMap = std::map<std::string, double>;
     struct GroupQuotaMetric {
         EffectiveGroupQuota quota;
+        size_t index_capacity_bytes = 0;
+        size_t index_usage_bytes = 0;
+        bool index_write_stopped = false;
         std::map<DataStorageType, uint64_t> usage;
     };
     using GroupQuotaMetricMap = std::map<std::string, GroupQuotaMetric>;

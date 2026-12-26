@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <memory>
 
+#include "src/master/common/env_util.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/unittest.h"
 #include "src/master/config/instance_group.h"
@@ -120,7 +121,51 @@ TEST_F(StartupConfigLoaderTest, TestStartupConfigJsonize) {
     ASSERT_EQ(nfs_spec1->key_count_per_file(), nfs_spec2->key_count_per_file());
 }
 
+TEST_F(StartupConfigLoaderTest, EnvironmentBootstrapSkipsOnlyImplicitResources) {
+    ScopedEnv group("KVCM_INSTANCE_GROUP", R"({"name":"example","meta_storage_backend_config":"local"})");
+    ScopedEnv lower("KVCM_L1P5_STORAGE", nullptr);
+    ScopedEnv upper("KVCM_L2P_STORAGE", nullptr);
+    ScopedEnv pace("KVCM_PACE_STORAGE", nullptr);
+    RequestContext context("startup");
+    for (const auto *name : {"KVCM_L1P5_STORAGE", "KVCM_L2P_STORAGE", "KVCM_PACE_STORAGE"}) {
+        SCOPED_TRACE(name);
+        ScopedEnv storage(name, R"({"unique_name":"storage"})");
+        RegistryManager registry("local://", std::make_shared<MetricsRegistry>());
+        ASSERT_TRUE(registry.Init());
+        ASSERT_EQ(EC_OK, registry.DoRecover({}, ""));
+        EXPECT_TRUE(registry.ListStorage(&context).second.empty());
+        EXPECT_TRUE(registry.ListInstanceGroup(&context).second.empty());
+    }
+
+    ScopedEnv storage("KVCM_L2P_STORAGE", R"({"unique_name":"storage"})");
+    RegistryManager registry("local://", std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(registry.Init());
+    ASSERT_EQ(EC_OK, registry.DoRecover({}, GetPrivateTestDataPath() + "test_startup_config_load.json"));
+    const auto existing = registry.GetInstanceGroupConfig("default");
+    ASSERT_TRUE(existing);
+    ASSERT_TRUE(existing->cache_budget());
+    ASSERT_EQ(EC_OK, registry.DoCleanup());
+    ASSERT_EQ(EC_OK, registry.DoRecover({}, ""));
+    const auto restored = registry.GetInstanceGroupConfig("default");
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(existing->ToJsonString(), restored->ToJsonString());
+    EXPECT_TRUE(restored->cache_budget());
+    EXPECT_EQ(1u, registry.ListStorage(&context).second.size());
+}
+
+TEST_F(StartupConfigLoaderTest, GroupAloneDoesNotDisableImplicitResources) {
+    ScopedEnv group("KVCM_INSTANCE_GROUP", R"({"name":"example"})");
+    ScopedEnv lower("KVCM_L1P5_STORAGE", nullptr);
+    ScopedEnv upper("KVCM_L2P_STORAGE", " \t\n");
+    ScopedEnv pace("KVCM_PACE_STORAGE", "");
+    RegistryManager registry("local://", std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(registry.Init());
+    ASSERT_EQ(EC_OK, registry.DoRecover({}, ""));
+    EXPECT_TRUE(registry.GetInstanceGroupConfig("default"));
+}
+
 TEST_F(StartupConfigLoaderTest, TestLoad) {
+    ScopedEnv group("KVCM_INSTANCE_GROUP", "");
     {
         std::shared_ptr<RegistryManager> registry_manager(
             new RegistryManager("local://fake", std::make_shared<MetricsRegistry>()));

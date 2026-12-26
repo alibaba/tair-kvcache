@@ -33,9 +33,9 @@
 
 namespace kv_cache_manager {
 
+class LoopThread;
 class RegistryManager;
 class InstanceGroup;
-class LoopThread;
 class MetaSearcherManager;
 class MetaIndexerManager;
 class MetaIndexer;
@@ -583,6 +583,7 @@ private:
     std::shared_ptr<CacheGarbageCollector> cache_garbage_collector_;
     // 无需清理 - 仅需要暂停
     std::shared_ptr<CacheReclaimer> cache_reclaimer_;
+    std::shared_ptr<LoopThread> index_budget_monitor_;
     // 无需清理 - 随 leader 生命周期 Start/Stop；活跃任务在切主时由 Reclaimer 孤儿检测兜底
     std::shared_ptr<MigrationManager> migration_manager_;
     // 需要清理 - 声明在 migration_manager_ 之后，反向析构时先于其依赖销毁；

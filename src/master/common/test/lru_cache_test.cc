@@ -240,6 +240,65 @@ TEST_F(LRUCacheTest, BatchLookupAndReleasePreserveReferencesAndLruOrder) {
     ValidateLRUList({"b", "a", "c"}, 0, 3);
 }
 
+TEST_F(LRUCacheTest, CanSampleUsageWhileReplacingAnEntryUnderTheShardLock) {
+    NewCache(100);
+    Insert("a", Cache::Priority::LOW, 20);
+    // Tail changes run under mutex_. Only check the final charge after the replacement completes.
+    size_t samples = 0;
+    cache_->SetTailChangeCallback(0, [&](uint32_t, Cache::ObjectPtr) {
+        EXPECT_LE(cache_->SampleUsage(), 20u + 30u);
+        ++samples;
+    });
+    samples = 0; // Ignore the initial notification.
+    Insert("a", Cache::Priority::LOW, 30);
+    cache_->SetTailChangeCallback(0, nullptr);
+    EXPECT_GT(samples, 0u);
+    EXPECT_EQ(30u, cache_->SampleUsage());
+    Erase("a");
+    EXPECT_EQ(0u, cache_->SampleUsage());
+}
+
+TEST_F(LRUCacheTest, SampledUsageIncludesEvictionsEvenWhenAdmissionFails) {
+    NewCache(10);
+    cache_->SetStrictCapacityLimit(true);
+    Insert("a", Cache::Priority::LOW, 5);
+    LRUHandle *handle = nullptr;
+    EXPECT_EQ(EC_NOSPC,
+              cache_->Insert("b", 0, nullptr, &kNoopCacheItemHelper, 11, &handle, Cache::Priority::LOW));
+    EXPECT_EQ(0u, cache_->SampleUsage());
+
+    ASSERT_EQ(EC_OK,
+              cache_->InsertIfAbsent("a", 0, nullptr, &kNoopCacheItemHelper, 5, nullptr, Cache::Priority::LOW));
+    EXPECT_EQ(5u, cache_->SampleUsage());
+    EXPECT_EQ(nullptr, cache_->CreateStandalone("b", 0, nullptr, &kNoopCacheItemHelper, 11, false));
+    EXPECT_EQ(0u, cache_->SampleUsage());
+}
+
+TEST_F(LRUCacheTest, SampledUsageTracksPinnedAndEvictableCharges) {
+    NewCache(100);
+    auto *standalone = cache_->CreateStandalone("standalone", 0, nullptr, &kNoopCacheItemHelper, 10, false);
+    ASSERT_NE(nullptr, standalone);
+    EXPECT_EQ(10u, cache_->SampleUsage());
+    EXPECT_TRUE(cache_->Release(standalone, true, false));
+    EXPECT_EQ(0u, cache_->SampleUsage());
+
+    LRUHandle *handle = nullptr;
+    ASSERT_EQ(EC_OK, cache_->Insert("pinned", 0, nullptr, &kNoopCacheItemHelper, 10, &handle, Cache::Priority::LOW));
+    ASSERT_NE(nullptr, handle);
+    cache_->AdjustCharge(handle, 5);
+    EXPECT_EQ(15u, cache_->SampleUsage());
+    cache_->AdjustCharge(handle, -3);
+    EXPECT_EQ(12u, cache_->SampleUsage());
+    Insert("a", Cache::Priority::LOW, 30);
+    Insert("b", Cache::Priority::LOW, 20);
+    cache_->SetCapacity(40);
+    EXPECT_EQ(32u, cache_->SampleUsage());
+    cache_->EraseUnRefEntries();
+    EXPECT_EQ(12u, cache_->SampleUsage());
+    EXPECT_TRUE(cache_->Release(handle, true, true));
+    EXPECT_EQ(0u, cache_->SampleUsage());
+}
+
 TEST_F(LRUCacheTest, BatchReleaseFreesEntryErasedWhilePinned) {
     NewCache(5);
     Insert("a");
@@ -253,7 +312,9 @@ TEST_F(LRUCacheTest, BatchReleaseFreesEntryErasedWhilePinned) {
     ASSERT_NE(nullptr, handles[0]);
     ASSERT_NE(nullptr, handles[1]);
     cache_->Erase("a", 0);
+    EXPECT_EQ(2u, cache_->SampleUsage());
     cache_->ReleaseBatch(handles, indices, 2);
+    EXPECT_EQ(1u, cache_->SampleUsage());
 
     EXPECT_FALSE(Lookup("a"));
     EXPECT_TRUE(Lookup("b"));
@@ -270,12 +331,14 @@ TEST_F(LRUCacheTest, ApplyToEntryNoTouchKeepsUnpinnedPoolChargeConsistent) {
     ASSERT_TRUE(cache_->ApplyToEntryNoTouch(
         "a", 0, [](Cache::ObjectPtr, size_t, const Cache::CacheItemHelper *) { return -10; }));
     EXPECT_EQ(10u, cache_->GetUsage());
+    EXPECT_EQ(10u, cache_->SampleUsage());
     EXPECT_EQ(0u, cache_->GetPinnedUsage());
     ValidateLRUList({"a"}, 1, 0, 0);
 
     ASSERT_TRUE(cache_->ApplyToEntryNoTouch(
         "a", 0, [](Cache::ObjectPtr, size_t, const Cache::CacheItemHelper *) { return 20; }));
     EXPECT_EQ(30u, cache_->GetUsage());
+    EXPECT_EQ(30u, cache_->SampleUsage());
     EXPECT_EQ(0u, cache_->GetPinnedUsage());
     ValidateLRUList({"a"}, 1, 0, 0);
 
@@ -285,6 +348,94 @@ TEST_F(LRUCacheTest, ApplyToEntryNoTouchKeepsUnpinnedPoolChargeConsistent) {
     EXPECT_EQ(60u, cache_->GetUsage());
     EXPECT_EQ(0u, cache_->GetPinnedUsage());
     ValidateLRUList({"a", "b"}, 1, 1, 0);
+}
+
+TEST(LRUCacheResizeTest, SharesFreeBytesAcrossLoadedAndEmptyShards) {
+    LRUCacheOptions opts(200, 1, true, true, 0.0);
+    opts.metadata_charge_policy = kDontChargeCacheMetadata;
+    LRUCache cache(opts);
+    const std::string hot = "hot";
+    const auto cold = FindKeyOnDifferentShard(cache, hot);
+    ASSERT_FALSE(cold.empty());
+    ASSERT_EQ(EC_OK, cache.Insert(hot, nullptr, &kNoopCacheItemHelper, 80));
+    cache.SetCapacityWithoutEviction(100);
+    EXPECT_EQ(100u, cache.GetCapacity());
+    EXPECT_EQ(80u, cache.GetUsage());
+    EXPECT_TRUE(cache.Exists(hot));
+    EXPECT_EQ(10u, cache.GetAvailableCapacity(hot));
+    EXPECT_EQ(10u, cache.GetAvailableCapacity(cold));
+
+    // The previously empty shard can use its entire share. Recompute from live usage on growth.
+    ASSERT_EQ(EC_OK, cache.Insert(cold, nullptr, &kNoopCacheItemHelper, 10));
+    ASSERT_TRUE(cache.Exists(cold));
+    EXPECT_EQ(0u, cache.GetAvailableCapacity(cold));
+    cache.SetCapacityWithoutEviction(151);
+    const auto hot_free = cache.GetAvailableCapacity(hot);
+    const auto cold_free = cache.GetAvailableCapacity(cold);
+    EXPECT_EQ(61u, hot_free + cold_free);
+    EXPECT_GE(hot_free, 30u);
+    EXPECT_GE(cold_free, 30u);
+
+    cache.SetCapacityWithoutEviction(90);
+    EXPECT_EQ(0u, cache.GetAvailableCapacity(hot));
+    EXPECT_EQ(0u, cache.GetAvailableCapacity(cold));
+    Cache::Handle *handle = nullptr;
+    EXPECT_EQ(EC_NOSPC, cache.Insert("new", nullptr, &kNoopCacheItemHelper, 1, &handle));
+    EXPECT_EQ(nullptr, handle);
+    EXPECT_TRUE(cache.Exists(hot));
+    EXPECT_TRUE(cache.Exists(cold));
+    EXPECT_EQ(90u, cache.GetUsage());
+    EXPECT_EQ(90u, cache.SampleUsage());
+
+    // With no spare bytes an empty shard receives zero until the next resize.
+    ASSERT_TRUE(cache.Erase(cold));
+    cache.SetCapacityWithoutEviction(80);
+    EXPECT_EQ(0u, cache.GetAvailableCapacity(cold));
+    cache.SetCapacityWithoutEviction(100);
+    ASSERT_EQ(EC_OK, cache.Insert(cold, nullptr, &kNoopCacheItemHelper, 10, &handle));
+    ASSERT_NE(nullptr, handle);
+    cache.Release(handle);
+    EXPECT_TRUE(cache.Exists(hot));
+}
+
+TEST(LRUCacheResizeTest, InFlightGrowthCanExceedTheValidatedLimitWithoutEviction) {
+    LRUCacheOptions opts(200, 1, true, true, 0.0);
+    opts.metadata_charge_policy = kDontChargeCacheMetadata;
+    LRUCache cache(opts);
+    const std::string hot = "hot";
+    const auto cold = FindKeyOnDifferentShard(cache, hot);
+    ASSERT_FALSE(cold.empty());
+    Cache::Handle *handle = nullptr;
+    ASSERT_EQ(EC_OK, cache.Insert(hot, nullptr, &kNoopCacheItemHelper, 60, &handle));
+    ASSERT_NE(nullptr, handle);
+    ASSERT_EQ(EC_OK, cache.Insert(cold, nullptr, &kNoopCacheItemHelper, 40));
+    ASSERT_EQ(100u, cache.GetUsage());
+    cache.AdjustCharge(handle, 60);
+    cache.SetCapacityWithoutEviction(100);
+    cache.Release(handle);
+    EXPECT_EQ(100u, cache.GetCapacity());
+    EXPECT_EQ(160u, cache.GetUsage());
+    EXPECT_EQ(0u, cache.GetAvailableCapacity(hot));
+    EXPECT_EQ(0u, cache.GetAvailableCapacity(cold));
+    EXPECT_TRUE(cache.Erase(hot));
+    EXPECT_TRUE(cache.Erase(cold));
+    EXPECT_EQ(75u, cache.GetAvailableCapacity(hot));
+    EXPECT_EQ(25u, cache.GetAvailableCapacity(cold));
+}
+
+TEST(LRUCacheBatchTest, ExpandingNoEvictCachePreservesAnOverfullShard) {
+    auto cache = NewLRUCache(4096, 0, true, true);
+    Cache::Handle *handle = nullptr;
+    ASSERT_EQ(EC_OK, cache->Insert("active", nullptr, &kNoopCacheItemHelper, 128, &handle));
+    ASSERT_NE(nullptr, handle);
+    cache->AdjustCharge(handle, 8192);
+    cache->Release(handle);
+    const auto used = cache->GetUsage();
+    ASSERT_GT(used, 8192u);
+    cache->SetCapacity(8192);
+    EXPECT_EQ(used, cache->GetUsage());
+    cache->SetCapacity(4096);
+    EXPECT_EQ(0u, cache->GetUsage());
 }
 
 TEST(LRUCacheBatchTest, SmallBatchScratchScalesWithActiveShards) {

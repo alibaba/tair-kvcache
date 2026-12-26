@@ -418,6 +418,14 @@ ADD A -> DELETE A -> ADD A(new URI)
 
 最终保存最后一次 ADD 的 URI。被折叠的事件共享最终 metadata 写入结果。
 
+组索引停写期间，Master 先按上述规则合并合法增量，再执行最终的 DELETE，拒绝最终的 ADD。
+同一位置的两条独立事件 `ADD A` 和 `DELETE B` 分别返回 `REACH_MAX_ENTITY_CAPACITY` 和实际删除结果。
+`ADD A → DELETE A` 共享删除结果，`DELETE A → ADD A` 都返回超限并保留原值。
+
+`item_results` 按原始事件返回。若一条事件包含多个 spec，共用 spec 的事件可能需要一起重试。
+例如 `ADD [A, B] → DELETE A` 中，B 被拒绝时仍会执行删除 A，但两条事件都返回失败。
+调用方应按原顺序重试这两条事件，避免单独重试 ADD 使 A 重新出现。
+
 不同请求之间没有为相同逻辑 spec 提供全局事件序号。调用方必须保证同一 reporter 的相同
 `block_key + medium + spec.name` 按正确顺序送达；并发更新不同 spec name 可以安全 merge。
 
@@ -568,10 +576,16 @@ REGISTER 成功后重试该 ADD。
 | `INVALID_ARGUMENT` | 请求形状或某事件参数非法 | 不盲重试；修正失败项 |
 | `INSTANCE_NOT_EXIST` | instance、MetaSearcher 或指定 storage type backend 不存在 | 检查 Instance/InstanceGroup/storage 配置 |
 | `NODE_NOT_REGISTERED` | 同一进程内 reporter 已被 HOST_DOWN/grace cleanup tombstone | 确认节点确实重新上线后先单独 REGISTER，成功后再按原顺序重试失败的 mutation |
-| `SNAPSHOT_IN_PROGRESS` | 同 reporter 已有 snapshot、snapshot 未能及时排空已准入 delta，或 delta 未能及时等到 snapshot 完成 | 按失败事件类型退避重试：SNAPSHOT 重发完整全量，ADD/DELETE 幂等重试失败项 |
+| `REACH_MAX_ENTITY_CAPACITY` | 组索引停写，新增或快照未通过容量检查 | 按实际移除情况上报 DELETE，或等索引用量降到恢复水位后再重试。快照重试必须包含完整现状 |
+| `SNAPSHOT_IN_PROGRESS` | 同组正在处理另一个恢复快照、同 reporter 已有 snapshot、snapshot 未能及时排空已准入 delta，或 delta 未能及时等到 snapshot 完成 | 按失败事件类型退避重试：SNAPSHOT 重发完整全量，ADD/DELETE 幂等重试失败项 |
 | `SNAPSHOT_RATE_LIMITED` | 距上次成功 snapshot 太近 | 按 `retry_after_ms` 重试完整 snapshot |
 | `SNAPSHOT_REQUIRED` | 等待期间 reporter 被注销/关闭等状态变化 | 重新 REGISTER；realtime-only 可直接重试增量 |
 | `INTERNAL_ERROR` | metadata replace、commit 等内部失败 | 保留实时链路；完整重试 snapshot 或幂等重试增量 |
+
+停写期间，`header.status.message` 提示快照未缩量、没有可核实的回填记录或预计新增索引超过恢复预算。
+恢复期间若无法读取待回填记录以核实预算，返回 `INTERNAL_ERROR`，可稍后重试完整快照。
+错误码及 `item_results` 仍用于程序判断。不要通过截断全量快照或发送虚假删除来绕过停写。
+已回填历史索引的 reporter 在重启后可申请一次受预算保护的全量校准，详见[索引停写时的上报规则](../design/report_event_snapshot_uri_version.md#51-索引停写时的上报规则)。
 
 ## 11. 查询行为
 

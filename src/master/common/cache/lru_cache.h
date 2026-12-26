@@ -8,6 +8,7 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -349,11 +350,9 @@ public: // Function definitions expected as parameter to ShardedCache
     void AdjustCharge(LRUHandle *handle, ssize_t delta);
     size_t GetAvailableCapacity() const;
 
-    // Although in some platforms the update of size_t is atomic, to make sure
-    // GetUsage() and GetPinnedUsage() work correctly under any platform, we'll
-    // protect them with mutex_.
-
+    // Capacity checks wait for the shard lock. Sampling may see an in-progress replacement.
     size_t GetUsage() const;
+    size_t SampleUsage() const { return usage_.load(std::memory_order_relaxed); }
     size_t GetPinnedUsage() const;
     size_t GetOccupancyCount() const;
     size_t GetTableAddressCount() const;
@@ -409,6 +408,18 @@ public: // other function definitions
 
 private:
     friend class LRUCache;
+
+    // All writers hold mutex_, so relaxed loads and stores suffice without atomic read-modify-write.
+    void AddUsageLocked(size_t charge) { usage_.store(SampleUsage() + charge, std::memory_order_relaxed); }
+    void SubtractUsageLocked(size_t charge) {
+        const size_t used = SampleUsage();
+        assert(used >= charge);
+        usage_.store(used - charge, std::memory_order_relaxed);
+    }
+
+    // Requires mutex_. Does not remove entries or invoke callbacks.
+    void SetCapacityUnsafe(size_t capacity);
+
     // Insert an item into the hash table and, if handle is null, insert into
     // the LRU list. Older items are evicted as necessary. Frees `item` on
     // non-OK status.
@@ -504,7 +515,7 @@ private:
     LRUHandleTable table_;
 
     // Memory size for entries residing in the cache.
-    size_t usage_;
+    std::atomic<size_t> usage_;
 
     // Memory size for entries residing only in the LRU list.
     size_t lru_usage_;
@@ -533,6 +544,8 @@ class LRUCache
     : public ShardedCache<LRUCacheShard> {
 public:
     explicit LRUCache(const LRUCacheOptions &opts);
+    size_t SampleUsage() const override { return SumOverShards2(&LRUCacheShard::SampleUsage); }
+    void SetCapacityWithoutEviction(size_t capacity) override;
     const char *Name() const override { return "LRUCache"; }
     ObjectPtr Value(Handle *handle) override;
     size_t GetCharge(Handle *handle) const override;

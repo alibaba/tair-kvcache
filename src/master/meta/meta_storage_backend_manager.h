@@ -4,7 +4,9 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -18,6 +20,7 @@
 namespace kv_cache_manager {
 
 class MetaStorageBackendConfig;
+class MetaCacheBudget;
 class RequestContext;
 struct SingleLocationRmwScratch;
 
@@ -201,16 +204,16 @@ public:
     ErrorCode SampleReclaimCandidates(RequestContext *request_context,
                                       int64_t count,
                                       ReclaimCandidateVector &out_candidates,
-                                      bool require_read_success = false) noexcept;
+                                      bool require_read_success = false,
+                                      bool index_only = false) noexcept;
     ErrorCode SamplePersistentReclaimCandidates(RequestContext *request_context,
                                                 int64_t count,
                                                 ReclaimCandidateVector &out_candidates,
                                                 bool require_read_success = false) noexcept;
-    // Follow the same source selection as SampleReclaimCandidates: cached
-    // metadata is complete only after recovery, not merely when configured.
-    bool PreferSingleTaskReclaimSampling() const noexcept;
-    // Apply the maintenance yield only to a complete Local reclaim source.
-    size_t TouchKeysForMaintenance(const KeyTypeVec &keys) noexcept;
+    // During recovery only index reclamation samples the incomplete local cache.
+    bool PreferSingleTaskReclaimSampling(bool index_only = false) const noexcept;
+    // Apply the maintenance yield only to the local sampling source.
+    size_t TouchKeysForMaintenance(const KeyTypeVec &keys, bool index_only = false) noexcept;
 
     ErrorCode PutMetaData(const FieldMap &field_maps) noexcept;
     ErrorCode GetMetaData(FieldMap &field_maps) noexcept;
@@ -249,6 +252,11 @@ public:
     MetaStorageBackend::AsyncWriteStats GetAsyncWriteStats() noexcept;
 
     size_t GetMemUsage() const noexcept;
+    bool RecoveredReporter(DataStorageType type, const std::string &host) const;
+    bool EstimateRecoveryGrowth(RequestContext *request_context,
+                                const KeyVector &keys,
+                                const CacheLocationMapVector &locations,
+                                size_t &growth) const noexcept;
     // Current local view, including partial recovery; never queries persistent key counts.
     int64_t GetOldestAccessTime() const noexcept;
 
@@ -301,6 +309,10 @@ private:
     int32_t MaybeReclaimEmptyKeys(RequestContext *request_context,
                                   const KeyVector &keys,
                                   const std::vector<ErrorCode> &delete_results) noexcept;
+    void RecordRecoveredReporters(const CacheLocationMapVector &locations, const std::vector<ErrorCode> &results);
+    // Per instance, one entry per reporter, independent of key count. No live ADD grants recovery.
+    mutable std::mutex recovered_reporters_mutex_;
+    std::set<std::pair<DataStorageType, std::string>> recovered_reporters_;
     std::string instance_id_;
     std::unique_ptr<MetaStorageBackend> persistent_backend_;
     std::unique_ptr<MetaCacheBaseBackend> cache_backend_;
@@ -308,6 +320,7 @@ private:
     bool force_deleting_async_enqueue_ = true;
 
     std::atomic<RecoverState> recover_state_{RecoverState::kRecover};
+    std::shared_ptr<MetaCacheBudget> cache_budget_;
     int32_t recover_pool_cap_ = INT32_MAX;
     std::unique_ptr<MetaAsyncRecoverer> recoverer_;
     mutable std::mutex lifecycle_mutex_;

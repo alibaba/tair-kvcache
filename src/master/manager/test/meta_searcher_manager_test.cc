@@ -98,16 +98,26 @@ public:
         auto instance_info = std::make_shared<InstanceInfo>(
             "test_quota_group", "test_group", "test_instance", 64, location_spec_infos, ModelDeployment());
         registry_manager_->instance_infos_["test_instance"] = instance_info;
-        auto instance_group = std::make_shared<InstanceGroup>();
-        registry_manager_->instance_group_configs_["test_group"] = instance_group;
-        auto meta_indexer_config = std::make_shared<MetaIndexerConfig>();
-        instance_group->cache_config_ = std::make_shared<CacheConfig>();
-        instance_group->cache_config_->meta_indexer_config_ = meta_indexer_config;
-        auto backend_config = std::make_shared<MetaStorageBackendConfig>();
-        backend_config->storage_type_ = META_LOCAL_BACKEND_TYPE_STR;
-        meta_indexer_config->meta_storage_backend_config_ = backend_config;
+        ASSERT_TRUE(registry_manager_->Init());
+        const auto instance_group = MakeLocalGroup("local://?capacity=16");
+        RequestContext context("create-group");
+        ASSERT_EQ(EC_OK, registry_manager_->CreateInstanceGroup(&context, instance_group));
         meta_searcher_manager_ =
             std::make_unique<MetaSearcherManager>(registry_manager_, std::make_shared<MetaIndexerManager>());
+    }
+
+    static InstanceGroup MakeLocalGroup(const std::string &uri) {
+        auto backend = std::make_shared<MetaStorageBackendConfig>();
+        backend->SetStorageType(META_LOCAL_BACKEND_TYPE_STR);
+        backend->SetStorageUri(uri);
+        auto index = std::make_shared<MetaIndexerConfig>();
+        index->SetMetaStorageBackendConfig(backend);
+        auto cache = std::make_shared<CacheConfig>();
+        cache->set_meta_indexer_config(index);
+        InstanceGroup group;
+        group.set_name("test_group");
+        group.set_cache_config(cache);
+        return group;
     }
 
     void TearDown() override {}
@@ -163,7 +173,35 @@ TEST_F(MetaSearcherManagerTest, TestDoCleanup) {
     ASSERT_EQ(retrieved_searcher, new_searcher);
 }
 
+TEST_F(MetaSearcherManagerTest, FirstIndexerUsesGroupConfigAtCreation) {
+    RequestContext context("update-before-index-creation");
+    ASSERT_EQ(EC_OK,
+              registry_manager_->RegisterInstance(
+                  &context, "test_group", "fresh", 64, {LocationSpecInfo("tp0", 512)}, ModelDeployment(), {}, 0));
+    const auto group = registry_manager_->GetInstanceGroupConfig("test_group");
+    ASSERT_TRUE(group);
+    const std::string uri = "local://?capacity=32&sample_times=128";
+    auto updated = MakeLocalGroup(uri);
+    updated.set_version(group->version() + 1);
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(&context, updated, group->version()));
+
+    const auto indexers = UseControlledIndexerManager();
+    ASSERT_TRUE(CreateSearcher("fresh"));
+    const auto indexer = indexers->GetMetaIndexer("fresh");
+    ASSERT_TRUE(indexer);
+    EXPECT_EQ(uri, indexer->GetStorageBackendConfig().second);
+    const auto backend =
+        registry_manager_->GetCacheConfig("test_group")->meta_indexer_config()->GetMetaStorageBackendConfig();
+    EXPECT_FALSE(backend->GetCacheBudget());
+    const auto instance = registry_manager_->GetInstanceInfo(&context, "fresh");
+    ASSERT_TRUE(instance);
+    EXPECT_TRUE(registry_manager_->GetInstanceCacheSizing(*instance));
+}
+
 TEST_F(MetaSearcherManagerTest, DifferentInstancesInitializeConcurrentlyAndReadersStayAvailable) {
+    const auto backend =
+        registry_manager_->GetCacheConfig("test_group")->meta_indexer_config()->GetMetaStorageBackendConfig();
+    backend->SetStorageUri("local://?capacity_ratio=0.4");
     auto indexers = UseControlledIndexerManager();
     SearcherInitializationGate gate;
     indexers->initialize = [&](const std::string &) {

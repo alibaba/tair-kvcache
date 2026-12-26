@@ -480,6 +480,7 @@ ErrorCode EventReportBackend::UnregisterNodeForHostDown(const std::string &insta
         std::unique_lock<std::mutex> state_lock(lifecycle_fence->state_mutex);
         lifecycle_fence->generation = out_generation;
         lifecycle_fence->registered = false;
+        lifecycle_fence->recovery_allowed = false;
         ReleaseSnapshotVersionToken(reporter_key, lifecycle_fence->snapshot_state.committed);
         ReleaseSnapshotVersionToken(reporter_key, lifecycle_fence->snapshot_state.in_flight);
         lifecycle_fence->snapshot_state = {};
@@ -521,6 +522,7 @@ ErrorCode EventReportBackend::UnregisterNodeLocked(const std::string &instance_i
     std::unique_lock<std::mutex> state_lock(lifecycle_fence.state_mutex);
     lifecycle_fence.generation = node_generation_[instance_id][host_ip_port];
     lifecycle_fence.registered = false;
+    lifecycle_fence.recovery_allowed = false;
     const ReporterSnapshotKey reporter_key{instance_id, host_ip_port};
     ReleaseSnapshotVersionToken(reporter_key, lifecycle_fence.snapshot_state.committed);
     ReleaseSnapshotVersionToken(reporter_key, lifecycle_fence.snapshot_state.in_flight);
@@ -1066,7 +1068,8 @@ ErrorCode EventReportBackend::BeginDeltaMutation(const ReporterSnapshotKey &repo
 
 void EventReportBackend::EndDeltaMutation(const ReporterSnapshotKey &reporter_key,
                                           uint64_t lifecycle_generation,
-                                          const std::string &expected_snapshot_version) {
+                                          const std::string &expected_snapshot_version,
+                                          int64_t location_delta) {
     const auto lifecycle_fence = FindLifecycleFence(reporter_key);
     if (!lifecycle_fence) {
         KVCM_LOG_DEBUG("EventReportBackend: delta mutation lease ended after reporter lifecycle changed, "
@@ -1102,7 +1105,12 @@ void EventReportBackend::EndDeltaMutation(const ReporterSnapshotKey &reporter_ke
                        reporter_key.host_ip_port.c_str());
         return;
     }
+    // Concurrent ADD and DELETE leases may finish in the opposite order to their writes.
+    state.estimated_locations += location_delta;
     --state.active_delta_mutations;
+    if (state.active_delta_mutations == 0 && state.estimated_locations < 0) {
+        state.estimated_locations = 0;
+    }
     const bool notify_snapshot = state.active_delta_mutations == 0 && !state.in_flight.empty();
     lock.unlock();
     if (notify_snapshot) {
@@ -1110,10 +1118,22 @@ void EventReportBackend::EndDeltaMutation(const ReporterSnapshotKey &reporter_ke
     }
 }
 
+uint64_t EventReportBackend::SnapshotRecoveryGeneration(const ReporterSnapshotKey &reporter_key) const {
+    const auto fence = FindLifecycleFence(reporter_key);
+    if (!fence) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(fence->state_mutex);
+    return fence->registered && fence->recovery_allowed ? fence->generation : 0;
+}
+
 ErrorCode EventReportBackend::BeginSnapshot(const ReporterSnapshotKey &reporter_key,
                                             std::string &out_candidate_version,
                                             uint64_t &out_retry_after_ms,
-                                            uint64_t *out_lifecycle_generation) {
+                                            uint64_t *out_lifecycle_generation,
+                                            size_t location_count,
+                                            bool require_shrink,
+                                            uint64_t recovery_generation) {
     out_candidate_version.clear();
     out_retry_after_ms = 0;
     if (reporter_key.instance_id.empty() || reporter_key.host_ip_port.empty()) {
@@ -1143,6 +1163,21 @@ ErrorCode EventReportBackend::BeginSnapshot(const ReporterSnapshotKey &reporter_
         if (elapsed_ms < snapshot_min_interval_ms_) {
             out_retry_after_ms = static_cast<uint64_t>(snapshot_min_interval_ms_ - elapsed_ms);
             return EC_SNAPSHOT_RATE_LIMITED;
+        }
+    }
+    // Refuse before changing the attempt epoch: a rejected report must not
+    // cancel cleanup of the committed version or weaken its visibility fence.
+    if (require_shrink && location_count != 0) {
+        if (state.active_delta_mutations != 0) {
+            return EC_SNAPSHOT_IN_PROGRESS;
+        }
+        if (location_count >= static_cast<size_t>(state.estimated_locations)) {
+            if (!lifecycle_fence->recovery_allowed || recovery_generation == 0 ||
+                recovery_generation != admitted_lifecycle_generation) {
+                return EC_OUT_OF_LIMIT;
+            }
+            // Consume on admission, not commit. A failed write may already have changed some keys.
+            lifecycle_fence->recovery_allowed = false;
         }
     }
     out_candidate_version = ReserveSnapshotVersionToken(reporter_key);
@@ -1197,6 +1232,7 @@ ErrorCode EventReportBackend::BeginSnapshot(const ReporterSnapshotKey &reporter_
         out_candidate_version.clear();
         return EC_SNAPSHOT_REQUIRED;
     }
+    state.candidate_locations = location_count;
     if (out_lifecycle_generation) {
         *out_lifecycle_generation = admitted_lifecycle_generation;
     }
@@ -1552,6 +1588,8 @@ bool EventReportBackend::CommitSnapshotVersion(const ReporterSnapshotKey &report
     }
     ReleaseSnapshotVersionToken(reporter_key, state.committed);
     state.committed = version;
+    lifecycle_fence->recovery_allowed = false;
+    state.estimated_locations = state.candidate_locations;
     state.in_flight.clear();
     state.last_commit_ms = NowMillis();
     state.strict_query_visibility = true;

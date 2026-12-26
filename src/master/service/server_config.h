@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/manager/delete_limits.h"
 #include "src/master/metrics/metrics_registry.h"
 
@@ -58,6 +59,7 @@ public:
     const std::string &startup_config() { return startup_config_; }
     int32_t GetSchedulePlanExecutorThreadCount() { return schedule_plan_executor_thread_count_; }
     uint32_t GetSchedulePlanMigrationWorkerBudget() const { return schedule_plan_migration_worker_budget_; }
+    double GetMaxTotalCapacityRatio() const { return max_total_capacity_ratio_; }
     uint32_t GetMetaQueryWorkerCount() const { return meta_query_worker_count_; }
     uint32_t GetMetaQueryParallelThreshold() const { return meta_query_parallel_threshold_; }
     uint32_t GetMetaQueryChunkSize() const { return meta_query_chunk_size_; }
@@ -169,6 +171,7 @@ private:
     std::string startup_config_;
     int32_t schedule_plan_executor_thread_count_ = 0;
     uint32_t schedule_plan_migration_worker_budget_ = 0;
+    double max_total_capacity_ratio_ = kDefaultMaxTotalCapacityRatio;
     uint32_t meta_query_worker_count_ = 0;
     uint32_t meta_query_parallel_threshold_ = 0;
     uint32_t meta_query_chunk_size_ = 0;

@@ -86,7 +86,7 @@ function install_kvcm_ops() {
         echo "kvcm_ops and its dependencies are already installed"
         return 0
     fi
-    # Older CLI wheels also use version 0.1.0 but do not contain bootstrap.
+    # Repair missing dependencies or older installations without a bootstrap module.
     "$PYTHON_BIN" -m pip install --force-reinstall "$KVCM_OPS_WHEEL_PATH"
 }
 
@@ -292,7 +292,23 @@ function wait_for_bootstrap_retry() {
 
 function run_bootstrap_command() {
     local bootstrap_status=0
-    "$PYTHON_BIN" -m kvcm_ops bootstrap --host "$ADMIN_URL" &
+    if [ -f "$KVCM_OPS_WHEEL_PATH" ]; then
+        # Installed releases can share a version. Load this server's bootstrap ahead of cwd and site-packages.
+        "$PYTHON_BIN" - "$KVCM_OPS_WHEEL_PATH" --host "$ADMIN_URL" <<'PYTHON' &
+import sys
+
+wheel = sys.argv[1]
+sys.path.insert(0, wheel)
+from kvcm_ops.kvcm import bootstrap
+
+if not bootstrap.__file__.startswith(wheel + "/"):
+    sys.exit("Failed to load kvcm_ops bootstrap from " + wheel)
+sys.exit(bootstrap.main(sys.argv[2:]))
+PYTHON
+    else
+        # Offline images may ship only a preinstalled CLI.
+        "$PYTHON_BIN" -m kvcm_ops bootstrap --host "$ADMIN_URL" &
+    fi
     bootstrap_pid=$!
     wait_for_pid "$bootstrap_pid" || bootstrap_status=$?
     bootstrap_pid=""

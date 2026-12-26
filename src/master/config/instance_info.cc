@@ -21,6 +21,7 @@ bool InstanceInfo::FromRapidValue(const rapidjson::Value &rapid_value) {
     }
     state_ = state == "serving" ? State::kServing : State::kDeleting;
     KVCM_JSON_GET_DEFAULT_MACRO(rapid_value, "idle_removal_id", idle_removal_id_, std::string());
+    set_cache_budget(nullptr);
     SortLocationSpecGroups();
     return true;
 }

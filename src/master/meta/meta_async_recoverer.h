@@ -32,7 +32,8 @@ public:
                        MetaStorageBackend &source,
                        int32_t pool_cap,
                        Backfill backfill,
-                       std::function<void()> on_complete);
+                       std::function<void()> on_complete,
+                       std::function<bool()> pause_backfill = {});
     ~MetaAsyncRecoverer();
 
     // Start reports thread creation success.
@@ -82,6 +83,7 @@ private:
     const bool arena_rotation_enabled_;
     const Backfill backfill_;
     const std::function<void()> on_complete_;
+    const std::function<bool()> pause_backfill_;
 
     // Serialize Start/RunSync and joins. Cancellation never waits for a join while holding mutex_.
     std::mutex join_mutex_;

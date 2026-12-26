@@ -113,6 +113,9 @@ bool CacheReclaimer::SameReclaimScope(const WaterLevelExceed &initial, const Wat
     if (current.CheckStorageTypeWaterLevelExceed()) {
         return false;
     }
+    if (initial.index_water_level_exceed) {
+        return current.index_water_level_exceed;
+    }
     if (initial.GetGroupBytesWaterLevelExceed()) {
         return current.GetGroupBytesWaterLevelExceed();
     }
@@ -158,7 +161,7 @@ bool CacheReclaimer::BuildGroupLruPlan(const RequestContext *request_context,
         if (!indexer) {
             continue;
         }
-        const auto key_count = static_cast<std::uint64_t>(indexer->GetKeyCount());
+        const auto key_count = scope.SamplingWeight(*info, *indexer);
         std::uint64_t usage = 0;
         if (!scope.CheckStorageTypeWaterLevelExceed() && !scope.GetGroupBytesWaterLevelExceed()) {
             usage = key_count;
@@ -173,7 +176,9 @@ bool CacheReclaimer::BuildGroupLruPlan(const RequestContext *request_context,
             }
         }
         if (usage > 0) {
-            any_recovering = any_recovering || (indexer->IsRecovering() && !indexer->PreferSingleTaskReclaimSampling());
+            any_recovering =
+                any_recovering ||
+                (indexer->IsRecovering() && !indexer->PreferSingleTaskReclaimSampling(scope.index_water_level_exceed));
             eligible.emplace(info->instance_id(), EligibleInstance{info, key_count});
         }
     }
@@ -199,8 +204,10 @@ bool CacheReclaimer::BuildGroupLruPlan(const RequestContext *request_context,
                        instance_group.c_str());
         return false;
     }
-    out_plan.theoretical_batch_size = configured_batch_size * n;
-    const auto sampling_plan = std::min(out_plan.normalized_sampling_size * n, group_lru_config_.max_sampling_size);
+    const auto multiplier = scope.index_water_level_exceed ? 1 : n;
+    out_plan.theoretical_batch_size = configured_batch_size * multiplier;
+    const auto sampling_plan =
+        std::min(out_plan.normalized_sampling_size * multiplier, group_lru_config_.max_sampling_size);
 
     auto &queue = group_lru_rotation_by_group_[instance_group].instance_ids;
     std::deque<std::string> next_queue;
@@ -373,6 +380,7 @@ bool CacheReclaimer::FilterGroupLruCandidates(const std::shared_ptr<RequestConte
                                             true,
                                             nullptr,
                                             nullptr,
+                                            nullptr,
                                             &batch_locations);
             if (!IsRunning() || IsPaused()) {
                 state.failed = true;
@@ -501,7 +509,8 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
             const auto effective_per_task = (indexer->IsRecovering() && per_task > 0 && recover_per_task > 0)
                                                 ? std::min(per_task, recover_per_task)
                                                 : per_task;
-            const auto count = indexer->PreferSingleTaskReclaimSampling() || effective_per_task == 0
+            const bool index_only = scope.index_water_level_exceed;
+            const auto count = indexer->PreferSingleTaskReclaimSampling(index_only) || effective_per_task == 0
                                    ? state.remaining
                                    : std::min(effective_per_task, state.remaining);
             state.remaining -= count;
@@ -515,7 +524,7 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
             auto ready_flag = std::make_shared<std::atomic<bool>>(false);
             tasks.push_back({index,
                              SubmitSamplingTask(
-                                 [this, indexer, task_context, cancelled, count, deadline]() {
+                                 [this, indexer, task_context, cancelled, count, deadline, index_only]() {
                                      SamplingResult result;
                                      const auto active = [&]() {
                                          return !cancelled->load(std::memory_order_relaxed) && IsRunning() &&
@@ -525,7 +534,7 @@ bool CacheReclaimer::CollectGroupLruCandidates(const std::shared_ptr<RequestCont
                                          return result;
                                      }
                                      result.ec = indexer->SampleReclaimCandidates(
-                                         task_context.get(), count, result.candidates, true);
+                                         task_context.get(), count, result.candidates, true, index_only);
                                      if (result.ec != ErrorCode::EC_OK) {
                                          return result;
                                      }
@@ -709,7 +718,8 @@ CacheReclaimer::ReclaimResult
 CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &request_context,
                                      const std::shared_ptr<const InstanceGroup> &instance_group,
                                      const InstanceGroupQuota &quota,
-                                     const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos) noexcept {
+                                     const std::vector<std::shared_ptr<const InstanceInfo>> &instance_infos,
+                                     const std::shared_ptr<GroupCacheBudget> &index_budget) noexcept {
     ReclaimResult result;
     if (!IsRunning() || IsPaused()) {
         return result;
@@ -723,7 +733,7 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
     const auto delay = reclaim_strategy->delay_before_delete_ms();
     const auto read_water_level = [&]() {
         return GetWaterLevelExceed(
-            request_context.get(), instance_group->name(), quota, reclaim_strategy, instance_infos);
+            request_context.get(), instance_group->name(), quota, reclaim_strategy, instance_infos, index_budget);
     };
     const auto initial = read_water_level();
     if (!IsTriggerReclaiming(initial)) {
@@ -738,15 +748,19 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
         METRICS_(cache_reclaimer, group_lru_backpressure_stop_count) += 1;
         return result;
     }
+    const auto batch_size = batching_size_.load();
+    const auto round_size = initial->index_water_level_exceed && batch_size ? kIndexRoundKeys : batch_size;
     GroupLruPlan plan;
     if (!BuildGroupLruPlan(request_context.get(),
                            instance_group->name(),
                            *initial,
                            instance_infos,
                            sampling_size_.load(),
-                           batching_size_.load(),
+                           round_size,
                            plan)) {
         METRICS_(cache_reclaimer, group_lru_plan_failure_count) += 1;
+        result.empty_index_sample =
+            initial->index_water_level_exceed && !plan.eligible_instance_count && batch_size && sampling_size_.load();
         return result;
     }
     METRICS_(cache_reclaimer, group_lru_plan_count) += 1;
@@ -767,6 +781,7 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
         record_read_metrics();
         return result;
     }
+    result.empty_index_sample = initial->index_water_level_exceed && candidates.empty();
     const auto top_count = candidates.size();
     METRICS_(cache_reclaimer, group_lru_selected_block_count) += top_count;
 
@@ -785,7 +800,8 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
         }
         return true;
     };
-    const auto request_limit = std::min(plan.configured_batch_size, kSizeLimit - 1);
+    const auto request_limit =
+        std::min(batch_size, initial->index_water_level_exceed ? kIndexRequestKeys : kSizeLimit - 1);
     const auto submit_begin = TimestampUtil::GetSteadyTimeUs();
     std::size_t attempted_requests = 0;
     std::size_t refill = 0;
@@ -842,6 +858,7 @@ CacheReclaimer::TryReclaimOnGroupLru(const std::shared_ptr<RequestContext> &requ
                              false,
                              true,
                              &request,
+                             nullptr,
                              &quota_deferred_keys,
                              nullptr,
                              &prefetched_locations)) {

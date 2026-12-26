@@ -111,8 +111,11 @@ struct MetaMemCacheItem {
 
     size_t EstimateLocationGrowth(const LocationId &id,
                                   const CacheLocationConstPtr &location,
-                                  bool include_inline_conversion) const;
-    size_t EstimateMergeGrowth(const CacheLocationMap &locations, const PropertyMap &properties) const;
+                                  bool include_inline_conversion,
+                                  bool preserve_key_meta = false) const;
+    size_t EstimateMergeGrowth(const CacheLocationMap &locations,
+                               const PropertyMap &properties,
+                               bool preserve_key_meta = false) const;
 
     ssize_t MergeLocations(const CacheLocationMap &locations) {
         return MutateExtra([&] { return locations_.Merge(locations, extra_); });
@@ -396,8 +399,15 @@ public:
     ErrorCode GetMetaData(FieldMap &field_maps) noexcept override;
     ErrorCode DeleteMetaData() noexcept override;
 
-    // LRU capacity charge, not process RSS or allocator allocated bytes.
+    // Last group sample of the LRU charge in bytes, or live usage for an unbound cache.
     size_t GetMemUsage() const noexcept override;
+    bool EstimateRecoveryGrowth(KeyType key,
+                                const CacheLocationMap &locations,
+                                size_t &growth,
+                                bool &resident) const noexcept;
+    static size_t EstimateColdRecoveryGrowth(const CacheLocationMap &stored,
+                                             const PropertyMap &properties,
+                                             const CacheLocationMap &incoming) noexcept;
     ErrorCode CheckWriteCapacity(KeyType key,
                                  const CacheLocationMap &locations,
                                  const PropertyMap &properties,
@@ -419,6 +429,12 @@ private:
         return key;
     }
 
+    size_t EstimateWriteGrowth(KeyType key,
+                               const CacheLocationMap &locations,
+                               const PropertyMap &properties,
+                               bool replace,
+                               bool preserve_key_meta,
+                               bool *resident = nullptr) const noexcept;
     size_t CollectOldestKeysFromShard(uint32_t shard_id, size_t count, std::vector<KeyType> &out_keys);
     ErrorCode CollectOldestCandidatesFromShard(uint32_t shard_id,
                                                size_t count,
@@ -471,16 +487,15 @@ private:
                           OnHit &&on_hit,
                           OnMiss &&on_miss) noexcept;
 
-    static size_t ClampCapacityBytes(size_t configured_bytes, uint64_t total_memory_bytes) noexcept;
-
     // The LRU maintenance callback holds its shard lock before taking this
     // lock. Normal paths must release it before AdjustCharge/Release/Erase.
     std::shared_mutex &ItemMutex(KeyType key) const {
         return item_mutexes_[GetShardIndex(key, item_mutex_shard_mask_)];
     }
 
-    std::shared_ptr<Cache::CacheItemHelper> cache_item_helper_;
     std::shared_ptr<Cache> cache_;
+    // Follow this cache's sample even if the instance later binds a replacement cache.
+    std::weak_ptr<const std::atomic<size_t>> sampled_usage_bytes_;
     std::unique_ptr<std::shared_mutex[]> item_mutexes_;
     uint32_t item_mutex_shard_mask_ = 0;
     std::unique_ptr<std::atomic<int64_t>[]> shard_oldest_access_time_;

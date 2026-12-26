@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/master/common/loop_thread.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/timestamp_util.h"
 #include "src/master/common/unittest.h"
@@ -22,6 +23,7 @@
 #include "src/master/config/cache_config.h"
 #include "src/master/config/cache_reclaim_strategy.h"
 #include "src/master/config/instance_group.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/meta_indexer_config.h"
 #include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/config/registry_manager.h"
@@ -426,7 +428,11 @@ protected:
         const auto [group_ec, group] = registry_manager_->GetInstanceGroup(&context_, "default");
         ASSERT_EQ(EC_OK, group_ec);
         ASSERT_TRUE(group);
-        InstanceGroup updated(*group);
+        InstanceGroup updated;
+        ASSERT_TRUE(updated.FromJsonString(group->ToJsonString()));
+        // Concurrent registration tests keep the default index and ten additional groups live.
+        const auto backend = updated.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig();
+        backend->SetStorageUri("local://?capacity=8");
         updated.set_storage_candidates({kStorageName});
         updated.set_version(group->version() + 1);
         ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(&context_, updated, group->version()));
@@ -1268,7 +1274,7 @@ TEST_F(KvMetaManagerTest, RemoveRetainsAllocationAndReportsMissingGraceGroup) {
     Commit(kDefaultInstance, "group-race", 31);
     const auto before = pace_backend_->delete_count();
     policy_backend->after_sync = [&]() {
-        ASSERT_NE(EC_OK, registry_manager_->RemoveInstanceGroup(&context_, "default"));
+        ASSERT_EQ(EC_BADARGS, registry_manager_->RemoveInstanceGroup(&context_, "default"));
         // Admin protects live references. Inject the missing group directly to exercise defensive cleanup.
         std::unique_lock lock(registry_manager_->mutex_);
         registry_manager_->instance_group_configs_.erase("default");
@@ -1428,6 +1434,128 @@ TEST_F(KvMetaManagerTest, GenerationComparisonIncludesCreationTime) {
     auto replacement = std::make_shared<CacheLocation>(*serving_generation);
     replacement->set_create_time(serving_generation->create_time() + 1);
     EXPECT_FALSE(KvMetaManager::SameGeneration(*serving_generation, *replacement));
+}
+
+TEST_F(KvMetaManagerTest, IndexWatermarkStopsNewObjectsAndTriggersReclaimBelowStorageQuota) {
+    constexpr const char *kGroup = "index-watermark";
+    constexpr const char *kInstance = "index-watermark-instance";
+    CreateGroup(kGroup, kInstance, 1000, 0.8);
+    const auto pending = Start(kInstance, {"first"}, {17});
+    const auto group = registry_manager_->GetInstanceGroupConfig(kGroup);
+    ASSERT_TRUE(group && group->cache_budget());
+    InstanceGroup updated;
+    ASSERT_TRUE(updated.FromJsonString(group->ToJsonString()));
+    updated.set_version(group->version() + 1);
+    updated.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig()->SetStorageUri(
+        "local://?capacity=1&enable_index_watermarks=true&reclaim_ratio=0.00001&resume_write_ratio=0.00002"
+        "&stop_write_ratio=0.00003");
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(&context_, updated, group->version()));
+    ASSERT_TRUE(group->cache_budget()->WriteStopped());
+    ASSERT_EQ(EC_OK, manager_->FinishWrite(&context_, kInstance, pending.write_session_id, {true}));
+    const auto count = pace_backend_->create_count();
+    const auto hit = Start(kInstance, {"first"}, {17});
+    EXPECT_EQ((std::vector<bool>{true}), hit.key_mask);
+    EXPECT_EQ(EC_NOSPC, manager_->StartWrite(&context_, kInstance, {"first", "second"}, {17, 21}, 30).first);
+    EXPECT_EQ(count, pace_backend_->create_count());
+    Commit(kDefaultInstance, "other-group", 12);
+
+    // Only index pressure can trigger a delete at 17 out of 1000 storage bytes.
+    ASSERT_EQ(17u, Indexer(kInstance)->GetStorageUsage());
+    cache_manager_->cache_reclaimer()->SetSleepIntervalMs(&context_, 10);
+    ASSERT_TRUE(manager_->ResumeMaintenance());
+    ASSERT_TRUE(WaitUntil([&]() { return Indexer(kInstance)->GetStorageUsage() == 0; }, std::chrono::seconds(3)));
+    // Sample after deletion without waiting for the periodic budget check.
+    ASSERT_TRUE(cache_manager_->index_budget_monitor_);
+    cache_manager_->index_budget_monitor_->RunOnce();
+    ASSERT_TRUE(WaitUntil([&]() { return !group->cache_budget()->WriteStopped(); }, std::chrono::seconds(3)));
+    EXPECT_EQ(1u, pace_backend_->delete_count());
+    EXPECT_EQ(12u, Indexer(kDefaultInstance)->GetStorageUsage());
+    EXPECT_EQ(EC_OK, manager_->StartWrite(&context_, kInstance, {"next"}, {21}, 30).first);
+}
+
+TEST_F(KvMetaManagerTest, ReclaimSkipsRegisteredInstanceWithoutIndexer) {
+    constexpr const char *kGroup = "partial-registration";
+    constexpr const char *kReady = "ready";
+    constexpr const char *kMissing = "missing";
+    CreateGroup(kGroup, kReady, 100, 0.8);
+    // The failed registration happens during service, after startup recovery has completed.
+    cache_manager_->cache_reclaimer()->SetSleepIntervalMs(&context_, 10);
+    ASSERT_TRUE(manager_->ResumeMaintenance());
+    ASSERT_TRUE(WaitUntil([&]() { return manager_->recovery_complete_.load(); }, std::chrono::seconds(3)));
+    Commit(kReady, "first", 17);
+
+    // Reproduce a persisted registration whose index initialization failed before publication.
+    const auto ready = registry_manager_->GetInstanceInfo(&context_, KvMetaManager::InternalInstanceId(kReady));
+    ASSERT_TRUE(ready);
+    const auto missing_id = KvMetaManager::InternalInstanceId(kMissing);
+    ASSERT_EQ(EC_OK,
+              registry_manager_->RegisterInstance(&context_,
+                                                  kGroup,
+                                                  missing_id,
+                                                  ready->block_size(),
+                                                  ready->location_spec_infos(),
+                                                  ready->model_deployment(),
+                                                  ready->location_spec_groups(),
+                                                  ready->default_query_type()));
+    const auto missing = registry_manager_->GetInstanceInfo(&context_, missing_id);
+    ASSERT_TRUE(missing);
+    registry_manager_->ReleaseFailedIndex(missing);
+    ASSERT_FALSE(Indexer(kMissing));
+
+    const auto budget = registry_manager_->GetInstanceGroupConfig(kGroup)->cache_budget();
+    ASSERT_TRUE(budget);
+    const auto original = budget->Sizing();
+    auto policy = original;
+    policy.enable_index_watermarks = true;
+    policy.reclaim_ratio = 0.00001;
+    policy.resume_write_ratio = 0.00002;
+    policy.stop_write_ratio = 0.00003;
+    ASSERT_GT(budget->MeasureUsage(), CapacityBytes(budget->CapacityBytes(), policy.stop_write_ratio));
+    budget->Update(policy);
+    const auto storage_empty = [&]() { return Indexer(kReady)->GetStorageUsage() == 0; };
+    ASSERT_TRUE(WaitUntil(storage_empty, std::chrono::seconds(3)));
+    ASSERT_TRUE(cache_manager_->index_budget_monitor_);
+    cache_manager_->index_budget_monitor_->RunOnce();
+    ASSERT_TRUE(WaitUntil([&]() { return !budget->WriteStopped(); }, std::chrono::seconds(3)));
+
+    // The healthy member can write again and storage pressure alone can reclaim it.
+    budget->Update(original);
+    Commit(kReady, "next", 90);
+    ASSERT_TRUE(WaitUntil(storage_empty, std::chrono::seconds(3)));
+    ASSERT_FALSE(budget->WriteStopped());
+    ASSERT_TRUE(registry_manager_->GetInstanceInfo(&context_, missing_id));
+    ASSERT_FALSE(Indexer(kMissing));
+    ASSERT_EQ(EC_OK, manager_->RegisterInstance(&context_, kGroup, kMissing, "emb-test").first);
+    EXPECT_TRUE(Indexer(kMissing));
+}
+
+TEST_F(KvMetaManagerTest, StoppedIndexTakesPriorityOverStorageExcess) {
+    constexpr const char *kGroup = "stopped-index";
+    constexpr const char *kInstance = "stopped-index-instance";
+    CreateGroup(kGroup, kInstance, 100, 0.8);
+    Commit(kInstance, "first", 45);
+    Commit(kInstance, "second", 45);
+    const auto budget = registry_manager_->GetInstanceGroupConfig(kGroup)->cache_budget();
+    ASSERT_TRUE(budget);
+    auto policy = budget->Sizing();
+    policy.enable_index_watermarks = true;
+    policy.reclaim_ratio = 0.00001;
+    policy.resume_write_ratio = 0.00002;
+    policy.stop_write_ratio = 0.00003;
+    budget->Update(policy);
+    ASSERT_TRUE(budget->WriteStopped());
+
+    // Storage is only 10 bytes over target. Index pressure should select both objects in one batch.
+    cache_manager_->cache_reclaimer()->SetSleepIntervalMs(&context_, 10);
+    ASSERT_EQ(EC_OK, cache_manager_->cache_reclaimer()->SetSamplingSize(&context_, 32));
+    ASSERT_EQ(EC_OK, cache_manager_->cache_reclaimer()->SetBatchingSize(&context_, 8));
+    ASSERT_TRUE(manager_->ResumeMaintenance());
+    const MetricsTags group{{"instance_group", kGroup}};
+    ASSERT_TRUE(WaitUntil(
+        [&]() { return metrics_registry_->GetCounter("kv_meta.reclaim.submitted_objects_total", group).Get() == 2; },
+        std::chrono::seconds(3)));
+    const MetricsTags tags{{"instance_group", kGroup}, {"stage", "delete_submit"}, {"status", "success"}};
+    EXPECT_EQ(1u, metrics_registry_->GetCounter("kv_meta.reclaim.stage_count", tags).Get());
 }
 
 TEST_F(KvMetaManagerTest, CapacityCheckIsSoftAndAllowsOneWriteToCrossTheLimit) {
@@ -1949,10 +2077,20 @@ TEST_F(KvMetaManagerTest, RecoveringHotCacheAllowsGcOfPersistentOnlyKey) {
     constexpr const char *name = "recover-hot-gc";
     CreateGroup(name, name, 100, 0.5);
     Commit(name, "gc-only", 80);
+    // Index pressure below the stop watermark must not hide persistent-only keys from storage reclaim.
+    const auto budget = registry_manager_->GetInstanceGroupConfig(name)->cache_budget();
+    ASSERT_TRUE(budget);
+    auto policy = budget->Sizing();
+    policy.enable_index_watermarks = true;
+    policy.reclaim_ratio = 0.00001;
+    budget->Update(policy);
+    ASSERT_TRUE(budget->ShouldReclaim());
+    ASSERT_FALSE(budget->WriteStopped());
     auto cached = std::make_unique<MetaLocalBackend>();
     ASSERT_EQ(EC_OK, cached->Init("recover-hot-gc-cache", std::make_shared<MetaStorageBackendConfig>()));
     ASSERT_EQ(EC_OK, cached->Open());
     auto &backends = Indexer(name)->backend_manager_;
+    backends->cache_budget_ = std::make_shared<MetaCacheBudget>(budget);
     backends->cache_backend_ = std::move(cached);
     backends->recover_state_.store(MetaStorageBackendManager::RecoverState::kRecover);
     cache_manager_->cache_reclaimer()->SetSleepIntervalMs(&context_, 10);

@@ -1,7 +1,8 @@
 import argparse
-from ..common.http_helper import *
-from ..common.common_args import *
-from ...util.json_helper import *
+from ..common.cache_sizing import format_cache_sizing
+from ..common.common_args import create_common_parser
+from ..common.http_helper import http_post
+from ...util.json_helper import pretty_print_json
 
 '''
 curl -g -vvv -X POST http://localhost:56040/api/getInstanceInfo \
@@ -42,7 +43,7 @@ def main():
         "instance_id": args.instance
     }
     result = http_post(args.host, "/api/getInstanceInfo", data, args.verbose)
-    pretty_print_json(result)
+    pretty_print_json(format_cache_sizing(result))
 
 if __name__ == "__main__":
     main()

@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <numeric>
+#include <vector>
 
 // #include "cache/secondary_cache_adapter.h"
 
@@ -180,8 +181,7 @@ void LRUCacheShard::EraseUnRefEntries() {
             LRU_Remove(old);
             table_.Remove(old->key(), old->hash);
             old->SetInCache(false);
-            assert(usage_ >= old->total_charge);
-            usage_ -= old->total_charge;
+            SubtractUsageLocked(old->total_charge);
             last_reference_list.push_back(old);
         }
     }
@@ -357,15 +357,14 @@ void LRUCacheShard::MaintainPoolSize() {
 }
 
 void LRUCacheShard::EvictFromLRU(size_t charge, autovector<LRUHandle *> *deleted) {
-    while ((usage_ + charge) > capacity_ && lru_.next != &lru_) {
+    while ((SampleUsage() + charge) > capacity_ && lru_.next != &lru_) {
         LRUHandle *old = lru_.next;
         // LRU list contains only elements which can be evicted.
         assert(old->InCache() && !old->HasRefs());
         LRU_Remove(old);
         table_.Remove(old->key(), old->hash);
         old->SetInCache(false);
-        assert(usage_ >= old->total_charge);
-        usage_ -= old->total_charge;
+        SubtractUsageLocked(old->total_charge);
         deleted->push_back(old);
     }
 }
@@ -384,14 +383,23 @@ void LRUCacheShard::NotifyEvicted(const autovector<LRUHandle *> &evicted_handles
     }
 }
 
+void LRUCacheShard::SetCapacityUnsafe(size_t capacity) {
+    capacity_ = capacity;
+    high_pri_pool_capacity_ = capacity_ * high_pri_pool_ratio_;
+    low_pri_pool_capacity_ = capacity_ * low_pri_pool_ratio_;
+}
+
 void LRUCacheShard::SetCapacity(size_t capacity) {
     autovector<LRUHandle *> last_reference_list;
     {
         std::lock_guard<std::mutex> l(mutex_);
-        capacity_ = capacity;
-        high_pri_pool_capacity_ = capacity_ * high_pri_pool_ratio_;
-        low_pri_pool_capacity_ = capacity_ * low_pri_pool_ratio_;
-        EvictFromLRU(0, &last_reference_list);
+        const bool shrinking = capacity < capacity_;
+        SetCapacityUnsafe(capacity);
+        // A metadata entry may have grown in place beyond the previous limit.
+        // Keep it on growth when the owner manages eviction explicitly.
+        if (shrinking || !no_evict_on_insert_) {
+            EvictFromLRU(0, &last_reference_list);
+        }
     }
 
     NotifyEvicted(last_reference_list);
@@ -410,7 +418,7 @@ LRUCacheShard::DoInsertItemUnsafe(LRUHandle *e, LRUHandle **handle, autovector<L
         EvictFromLRU(e->total_charge, last_reference_list);
     }
 
-    if ((usage_ + e->total_charge) > capacity_ && (strict_capacity_limit_ || handle == nullptr)) {
+    if ((SampleUsage() + e->total_charge) > capacity_ && (strict_capacity_limit_ || handle == nullptr)) {
         e->SetInCache(false);
         if (handle == nullptr) {
             // Don't insert the entry but still return ok, as if the entry inserted
@@ -426,15 +434,14 @@ LRUCacheShard::DoInsertItemUnsafe(LRUHandle *e, LRUHandle **handle, autovector<L
         // Insert into the cache. Note that the cache might get larger than its
         // capacity if not enough space was freed up.
         LRUHandle *old = table_.Insert(e);
-        usage_ += e->total_charge;
+        AddUsageLocked(e->total_charge);
         if (old != nullptr) {
             assert(old->InCache());
             old->SetInCache(false);
             if (!old->HasRefs()) {
                 // old is on LRU because it's in cache and its reference count is 0.
                 LRU_Remove(old);
-                assert(usage_ >= old->total_charge);
-                usage_ -= old->total_charge;
+                SubtractUsageLocked(old->total_charge);
                 last_reference_list->push_back(old);
             }
         }
@@ -545,7 +552,7 @@ bool LRUCacheShard::ApplyToEntryNoTouch(
     if (delta > 0) {
         const size_t increase = static_cast<size_t>(delta);
         e->total_charge += increase;
-        usage_ += increase;
+        AddUsageLocked(increase);
         if (in_lru) {
             lru_usage_ += increase;
             if (e->InHighPriPool()) {
@@ -558,9 +565,9 @@ bool LRUCacheShard::ApplyToEntryNoTouch(
     } else if (delta < 0) {
         size_t decrease = static_cast<size_t>(-delta);
         decrease = std::min(decrease, e->total_charge);
-        decrease = std::min(decrease, usage_);
+        decrease = std::min(decrease, SampleUsage());
         e->total_charge -= decrease;
-        usage_ -= decrease;
+        SubtractUsageLocked(decrease);
         if (in_lru) {
             assert(lru_usage_ >= decrease);
             lru_usage_ -= decrease;
@@ -590,13 +597,13 @@ void LRUCacheShard::AdjustCharge(LRUHandle *e, ssize_t delta) {
     assert(e->InCache());
     if (delta > 0) {
         e->total_charge += static_cast<size_t>(delta);
-        usage_ += static_cast<size_t>(delta);
+        AddUsageLocked(static_cast<size_t>(delta));
     } else if (delta < 0) {
         size_t decrease = static_cast<size_t>(-delta);
         decrease = std::min(decrease, e->total_charge);
-        decrease = std::min(decrease, usage_);
+        decrease = std::min(decrease, SampleUsage());
         e->total_charge -= decrease;
-        usage_ -= decrease;
+        SubtractUsageLocked(decrease);
     }
 }
 
@@ -626,7 +633,7 @@ bool LRUCacheShard::Release(LRUHandle *e, bool /*useful*/, bool erase_if_last_re
         was_in_cache = e->InCache();
         if (must_free && was_in_cache) {
             // The item is still in cache, and nobody else holds a reference to it.
-            if (erase_if_last_ref || (!no_evict_on_insert_ && usage_ > capacity_)) {
+            if (erase_if_last_ref || (!no_evict_on_insert_ && SampleUsage() > capacity_)) {
                 // When no_evict_on_insert_ is false: usage > capacity means the
                 // LRU list must be empty (EvictFromLRU drained it on Insert).
                 // When no_evict_on_insert_ is true: skip opportunistic eviction
@@ -644,8 +651,7 @@ bool LRUCacheShard::Release(LRUHandle *e, bool /*useful*/, bool erase_if_last_re
         }
         // If about to be freed, then decrement the cache usage.
         if (must_free) {
-            assert(usage_ >= e->total_charge);
-            usage_ -= e->total_charge;
+            SubtractUsageLocked(e->total_charge);
         }
     }
 
@@ -676,7 +682,7 @@ void LRUCacheShard::ReleaseBatch(Cache::Handle *const *handles, const size_t *or
             bool must_free = entry->Unref();
             const bool was_in_cache = entry->InCache();
             if (must_free && was_in_cache) {
-                if (!no_evict_on_insert_ && usage_ > capacity_) {
+                if (!no_evict_on_insert_ && SampleUsage() > capacity_) {
                     assert(lru_.next == &lru_);
                     table_.Remove(entry->key(), entry->hash);
                     entry->SetInCache(false);
@@ -686,8 +692,7 @@ void LRUCacheShard::ReleaseBatch(Cache::Handle *const *handles, const size_t *or
                 }
             }
             if (must_free) {
-                assert(usage_ >= entry->total_charge);
-                usage_ -= entry->total_charge;
+                SubtractUsageLocked(entry->total_charge);
                 free_handles.push_back(entry);
             }
         }
@@ -770,7 +775,7 @@ LRUHandle *LRUCacheShard::CreateStandalone(const std::string_view &key,
             EvictFromLRU(e->total_charge, &last_reference_list);
         }
 
-        if (strict_capacity_limit_ && (usage_ + e->total_charge) > capacity_) {
+        if (strict_capacity_limit_ && (SampleUsage() + e->total_charge) > capacity_) {
             if (allow_uncharged) {
                 e->total_charge = 0;
             } else {
@@ -778,7 +783,7 @@ LRUHandle *LRUCacheShard::CreateStandalone(const std::string_view &key,
                 e = nullptr;
             }
         } else {
-            usage_ += e->total_charge;
+            AddUsageLocked(e->total_charge);
         }
     }
 
@@ -798,8 +803,7 @@ bool LRUCacheShard::Erase(const std::string_view &key, uint32_t hash) {
             if (!e->HasRefs()) {
                 // The entry is in LRU since it's in hash and has no external references
                 LRU_Remove(e);
-                assert(usage_ >= e->total_charge);
-                usage_ -= e->total_charge;
+                SubtractUsageLocked(e->total_charge);
                 last_reference = true;
             }
         }
@@ -820,18 +824,20 @@ bool LRUCacheShard::Exists(const std::string_view &key, uint32_t hash) {
 
 size_t LRUCacheShard::GetAvailableCapacity() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return !strict_capacity_limit_ ? SIZE_MAX : (usage_ < capacity_ ? capacity_ - usage_ : 0);
+    const size_t used = SampleUsage();
+    return !strict_capacity_limit_ ? SIZE_MAX : (used < capacity_ ? capacity_ - used : 0);
 }
 
 size_t LRUCacheShard::GetUsage() const {
     std::lock_guard<std::mutex> l(mutex_);
-    return usage_;
+    return SampleUsage();
 }
 
 size_t LRUCacheShard::GetPinnedUsage() const {
     std::lock_guard<std::mutex> l(mutex_);
-    assert(usage_ >= lru_usage_);
-    return usage_ - lru_usage_;
+    const size_t used = SampleUsage();
+    assert(used >= lru_usage_);
+    return used - lru_usage_;
 }
 
 size_t LRUCacheShard::GetOccupancyCount() const {
@@ -956,6 +962,48 @@ LRUCache::LRUCache(const LRUCacheOptions &opts) : ShardedCache(opts) {
                                alloc,
                                &eviction_callback_);
     });
+}
+
+void LRUCache::SetCapacityWithoutEviction(size_t capacity) {
+    std::lock_guard<std::mutex> config_lock(config_mutex_);
+    const uint32_t count = GetNumShards();
+    std::vector<size_t> limits(count);
+    unsigned __int128 used = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        limits[i] = GetShard(i).GetUsage();
+        used += limits[i];
+    }
+
+    if (used <= capacity) {
+        // Keep each shard's resident charge and divide only the free bytes, including the remainder.
+        const size_t free_bytes = capacity - static_cast<size_t>(used);
+        const size_t share = free_bytes / count;
+        const size_t remainder = free_bytes % count;
+        for (uint32_t i = 0; i < count; ++i) {
+            limits[i] += share + (i < remainder ? 1 : 0);
+        }
+    } else {
+        // In-flight writes can outgrow the budget after validation. Reduce limits proportionally
+        // without dropping entries. The group reclaimer handles the excess resident charge.
+        size_t remaining = capacity;
+        for (auto &limit : limits) {
+            if (limit == 0) {
+                continue;
+            }
+            const auto adjusted = static_cast<size_t>(static_cast<unsigned __int128>(limit) * remaining / used);
+            used -= limit;
+            remaining -= adjusted;
+            limit = adjusted;
+        }
+    }
+
+    // Writers may have advanced since sampling. Apply admission limits under one shard lock at a time.
+    for (uint32_t i = 0; i < count; ++i) {
+        auto &shard = GetShard(i);
+        std::lock_guard<std::mutex> shard_lock(shard.mutex_);
+        shard.SetCapacityUnsafe(limits[i]);
+    }
+    capacity_ = capacity;
 }
 
 Cache::ObjectPtr LRUCache::Value(Handle *handle) {
