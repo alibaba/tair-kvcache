@@ -7,6 +7,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -371,6 +372,11 @@ public:
     std::vector<bool> MightExist(const std::vector<std::string_view> &uris) override {
         return probe ? probe(uris) : std::vector<bool>(uris.size(), true);
     }
+    bool SupportsMightExistSpecs() const noexcept override { return presence.has_value(); }
+    std::vector<LocationPresence> ProbeLocationSpecs(const std::vector<const LocationSpecStorage *> &) override {
+        return presence.value_or(std::vector<LocationPresence>{});
+    }
+    std::optional<std::vector<LocationPresence>> presence;
     std::function<std::vector<bool>(const std::vector<std::string_view> &)> probe;
     std::vector<ErrorCode> Lock(const std::vector<DataStorageUri> &uris) override {
         return std::vector<ErrorCode>(uris.size(), EC_OK);
@@ -590,6 +596,41 @@ TEST_F(KvMetaManagerTest, UnknownTopologyPreservesServingMetadata) {
     EXPECT_EQ((std::vector<bool>{true}), duplicate.key_mask);
     EXPECT_EQ(1, pace_backend_->create_count());
     EXPECT_EQ(0, pace_backend_->delete_count());
+}
+
+TEST_F(KvMetaManagerTest, UnreachableProviderIsAMissUntilTheSameLocationRecovers) {
+    const auto initial = Start(kDefaultInstance, {"object"}, {31});
+    ASSERT_EQ(1u, initial.locations.size());
+    ASSERT_EQ(EC_OK, manager_->FinishWrite(&context_, kDefaultInstance, initial.write_session_id, {true}));
+
+    // The legacy URI probe still returns true while the provider is unreachable.
+    pace_backend_->presence = std::vector<LocationPresence>{LocationPresence::kUnknown};
+    const auto [miss_ec, miss] = manager_->Get(&context_, kDefaultInstance, {"object"});
+    ASSERT_EQ(EC_OK, miss_ec);
+    ASSERT_EQ(1u, miss.size());
+    EXPECT_FALSE(miss[0].found);
+    EXPECT_TRUE(miss[0].location.specs.empty());
+    EXPECT_EQ(0u, miss[0].location.value_size);
+    const auto duplicate = Start(kDefaultInstance, {"object"}, {31});
+    EXPECT_EQ((std::vector<bool>{true}), duplicate.key_mask);
+    EXPECT_EQ(31u, Indexer(kDefaultInstance)->GetStorageUsage());
+
+    // A short result from an advertised probe cannot fall back to a positive URI lookup.
+    pace_backend_->presence = std::vector<LocationPresence>{};
+    const auto [short_ec, partial] = manager_->Get(&context_, kDefaultInstance, {"object"});
+    ASSERT_EQ(EC_OK, short_ec);
+    ASSERT_EQ(1u, partial.size());
+    EXPECT_FALSE(partial[0].found);
+
+    pace_backend_->presence = std::vector<LocationPresence>{LocationPresence::kMayExist};
+    const auto [hit_ec, hit] = manager_->Get(&context_, kDefaultInstance, {"object"});
+    ASSERT_EQ(EC_OK, hit_ec);
+    ASSERT_EQ(1u, hit.size());
+    ASSERT_TRUE(hit[0].found);
+    EXPECT_EQ(initial.locations[0].specs, hit[0].location.specs);
+    EXPECT_EQ(31u, hit[0].location.value_size);
+    EXPECT_EQ(1u, pace_backend_->create_count());
+    EXPECT_EQ(0u, pace_backend_->delete_count());
 }
 
 TEST_F(KvMetaManagerTest, VariableSizesBecomeVisibleOnlyAfterFinish) {
@@ -2375,11 +2416,14 @@ TEST_F(KvMetaManagerRedisTest, MissWritingAndMaintenanceDoNotTouch) {
     auto writing = Start(kDefaultInstance, {"writing"}, {17});
     Commit(kDefaultInstance, "serving", 23);
     SetLru("serving", 123);
-    auto [ec, values] = manager_->Get(&context_, kDefaultInstance, {"absent", "writing"});
+    pace_backend_->presence = std::vector<LocationPresence>{LocationPresence::kUnknown};
+    auto [ec, values] = manager_->Get(&context_, kDefaultInstance, {"absent", "writing", "serving"});
     ASSERT_EQ(EC_OK, ec);
-    ASSERT_EQ(2u, values.size());
+    ASSERT_EQ(3u, values.size());
     EXPECT_FALSE(values[0].found);
     EXPECT_FALSE(values[1].found);
+    EXPECT_FALSE(values[2].found);
+    EXPECT_EQ(123, Lru("serving"));
     ExpectAbsent("absent");
     EXPECT_EQ(-1, Lru("writing"));
     LocationsPerKey locations;

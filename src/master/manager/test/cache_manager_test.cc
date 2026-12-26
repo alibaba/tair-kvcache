@@ -12,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <shared_mutex>
+#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <tuple>
@@ -6072,6 +6073,38 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_VerifiesUriPassthrough) {
 
     EXPECT_EQ(1u, dsm->storage_map_.erase("mock_store"));
     EXPECT_EQ(1u, dsm->storage_map_.erase("mock_store2"));
+}
+
+TEST_F(CacheManagerTest, UnknownSpecLocationIsExcludedWithoutPruningOtherCandidates) {
+    class Backend final : public MockDataStorageBackend {
+    public:
+        using MockDataStorageBackend::MockDataStorageBackend;
+        bool SupportsMightExistSpecs() const noexcept override { return true; }
+        MOCK_METHOD(std::vector<LocationPresence>,
+                    ProbeLocationSpecs,
+                    (const std::vector<const LocationSpecStorage *> &),
+                    (override));
+    };
+    auto backend = std::make_shared<Backend>(metrics_registry_);
+    auto &stores = registry_manager_->data_storage_manager_->storage_map_;
+    stores["mixed"] = backend;
+    CacheLocation unknown(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, {{"tp0", "file://mixed/a"}});
+    CacheLocation live(DataStorageType::DATA_STORAGE_TYPE_NFS, 2, {{"tp0", "file://mixed/b"}});
+    CacheLocation missing(DataStorageType::DATA_STORAGE_TYPE_NFS, 3, {{"tp0", "file://mixed/c"}});
+    using P = LocationPresence;
+    EXPECT_CALL(*backend, ProbeLocationSpecs(testing::ElementsAre(
+                              unknown.spec_storage(), live.spec_storage(), missing.spec_storage())))
+        .WillOnce(testing::Return(std::vector<P>{P::kUnknown, P::kMayExist, P::kMissing}));
+    const auto result = cache_manager_->GetCheckStorageLocationsExistFunc()({&unknown, &live, &missing});
+    EXPECT_THAT(result.unknown, testing::UnorderedElementsAre(&unknown));
+    EXPECT_THAT(result.missing, testing::UnorderedElementsAre(&missing));
+
+    EXPECT_CALL(*backend, ProbeLocationSpecs(testing::ElementsAre(live.spec_storage())))
+        .WillOnce(testing::Throw(std::runtime_error("probe failed")));
+    const auto failed = cache_manager_->GetCheckStorageLocationsExistFunc()({&live});
+    EXPECT_THAT(failed.unknown, testing::UnorderedElementsAre(&live));
+    EXPECT_TRUE(failed.missing.empty());
+    stores.erase("mixed");
 }
 
 TEST_F(CacheManagerTest, TestMightExistSpecsProbesOncePerLocation) {

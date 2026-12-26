@@ -21,6 +21,7 @@
 namespace kv_cache_manager {
 
 class CacheLocation;
+enum class LocationPresence : uint8_t;
 class CacheManager;
 class DataStorageSelector;
 class InstanceInfo;
@@ -144,7 +145,7 @@ private:
                           bool maintenance_read,
                           std::vector<SessionItem> *deleted_items = nullptr,
                           bool recover_unpublished = false);
-    bool LocationMightExist(const CacheLocation &location) const;
+    LocationPresence ProbeLocation(const CacheLocation &location) const;
     bool DeletePhysicalBestEffort(RequestContext *request_context, const std::vector<SessionItem> &items) const;
     void
     ObserveReclaimStage(const std::string &group, const std::string &stage, const std::string &status) const noexcept;

@@ -1,6 +1,7 @@
 #include "data_storage_manager.h"
 
 #include <chrono>
+#include <exception>
 #include <memory>
 #include <string>
 #include <utility>
@@ -656,6 +657,30 @@ std::vector<bool> DataStorageManager::MightExist(std::string_view unique_name,
         return {};
     }
     return iter->second->MightExist(storage_uris);
+}
+
+std::vector<LocationPresence>
+DataStorageManager::ProbeLocationSpecs(std::string_view unique_name,
+                                      const std::vector<const LocationSpecStorage *> &storages) {
+    std::shared_lock<std::shared_mutex> lock(rw_lock_);
+    const auto iter = storage_map_.find(unique_name);
+    // Installation may have replaced the backend since the caller grouped its locations.
+    if (iter == storage_map_.end() || !iter->second || !iter->second->SupportsMightExistSpecs()) {
+        return {};
+    }
+    // Only lack of support permits a legacy URI fallback. An incomplete or failed
+    // observation provides neither a hit nor permission to remove any location.
+    try {
+        auto result = iter->second->ProbeLocationSpecs(storages);
+        if (result.size() == storages.size()) {
+            return result;
+        }
+        KVCM_INTERVAL_LOG_WARN(
+            10, "Location probe size mismatch, expected[%zu] got[%zu]", storages.size(), result.size());
+    } catch (const std::exception &e) {
+        KVCM_INTERVAL_LOG_WARN(10, "Location probe failed: %s", e.what());
+    }
+    return std::vector<LocationPresence>(storages.size(), LocationPresence::kUnknown);
 }
 
 bool DataStorageManager::SupportsMightExistSpecs(std::string_view unique_name) const {

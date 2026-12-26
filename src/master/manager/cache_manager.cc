@@ -222,14 +222,16 @@ CheckStorageLocationsExist(DataStorageManager &storage_manager, const std::vecto
     const auto probe = [&](const StorageBatch &batch) {
         const std::string_view name = batch.storage_name;
         if (!batch.storages.empty()) {
-            const std::vector<bool> result = storage_manager.MightExistSpecs(name, batch.storages);
+            const auto result = storage_manager.ProbeLocationSpecs(name, batch.storages);
             if (!check_size(name, batch.storages.size(), result.size())) {
                 probe_result.unknown.insert(batch.storage_locations.begin(), batch.storage_locations.end());
                 return;
             }
             const bool audit = ReplicationAuditEnabled();
             for (size_t k = 0; k < result.size(); ++k) {
-                if (!result[k]) {
+                if (result[k] == LocationPresence::kUnknown) {
+                    probe_result.unknown.insert(batch.storage_locations[k]);
+                } else if (result[k] == LocationPresence::kMissing) {
                     probe_result.missing.insert(batch.storage_locations[k]);
                     // 快路径只给 location 级 miss；审计开启时对该 miss location 的 spec URIs
                     // 补一次 URI 级 MightExist 填 confirmed_missing_uris（未开审计零开销）。

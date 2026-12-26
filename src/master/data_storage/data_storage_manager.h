@@ -133,6 +133,9 @@ public:
     std::vector<bool> MightExistSpecs(std::string_view unique_name,
                                       const std::vector<const LocationSpecStorage *> &storages);
 
+    std::vector<LocationPresence> ProbeLocationSpecs(std::string_view unique_name,
+                                                     const std::vector<const LocationSpecStorage *> &storages);
+
     // Draining-node queries: pass through to the backend's cached state for the read hot path.
     // An unknown storage name is normal, so a miss returns false / {} without logging.
     bool HasDrainingNodes(std::string_view unique_name);

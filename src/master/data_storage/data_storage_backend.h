@@ -20,6 +20,9 @@ namespace kv_cache_manager {
 
 class LocationSpecStorage;
 
+// Missing permits pruning. Unknown suppresses this hit but retains its metadata.
+enum class LocationPresence : uint8_t { kMayExist, kUnknown, kMissing };
+
 struct StorageCapacitySnapshot {
     // -1 is unknown; a successful zero is authoritative.
     int64_t capacity = -1;
@@ -337,6 +340,16 @@ public:
     // Return one result per location in input order. The pointers are borrowed only for this call.
     virtual std::vector<bool> MightExistSpecs(const std::vector<const LocationSpecStorage *> &storages) {
         return std::vector<bool>(storages.size(), true);
+    }
+    // One cached observation per location. Existing backends keep their two-state behavior.
+    virtual std::vector<LocationPresence> ProbeLocationSpecs(const std::vector<const LocationSpecStorage *> &storages) {
+        const auto present = MightExistSpecs(storages);
+        std::vector<LocationPresence> result;
+        result.reserve(present.size());
+        for (bool value : present) {
+            result.push_back(value ? LocationPresence::kMayExist : LocationPresence::kMissing);
+        }
+        return result;
     }
 
     // Whether any node of this storage is draining. Optional capability, default false: most
