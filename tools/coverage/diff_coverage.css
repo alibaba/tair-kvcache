@@ -1,0 +1,7 @@
+/* genhtml places the hit count in a span next to the line number.
+   Keep one line of context on either side of each measured change. */
+pre.source:has(.lineNum + span) { display: grid; }
+pre.source:has(.lineNum + span) > * { display: none; }
+pre.source > :has(.lineNum + span),
+pre.source > :has(.lineNum + span) + *,
+pre.source > :has(+ * > .lineNum + span) { display: block; }

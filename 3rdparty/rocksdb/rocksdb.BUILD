@@ -22,6 +22,9 @@ cc_library(
         "ROCKSDB_SUPPORT_THREAD_LOCAL",
         "ROCKSDB_USE_RTTI",
     ],
+    # Bazel 6 enables the C++ coverage feature even for excluded targets.
+    # GCC 10 crashes when it instruments memtable.cc.
+    features = ["-coverage"],
     includes = [
         ".",
         "include",
