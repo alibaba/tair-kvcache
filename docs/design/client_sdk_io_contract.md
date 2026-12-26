@@ -52,7 +52,7 @@ TairMempool、纯 CPU 且分层模式为 `TRANSPARENT` 时，整批 `ER_SDK_TIME
 分别返回 `ER_SDK_TIMEOUT_BUFFER_SAFE` 和 `ER_SDK_ERROR_BUFFER_SAFE`。写入仍然失败，调用方必须丢弃此次写入。
 调用方须保证源来自固定 MR 池，迟到的 CPU 拷贝、RDMA READ 或 TCP 发送结束前一直保留映射和注册，不能提前销毁持有注册的 SDK。
 `BUFFER_SAFE` 仅允许复用池内空间，迟到的读取可能看到复用后的数据，不证明已排空。KVMeta 和 Range 接口不适用。
-需要配套的 `PACE_HAS_TRANSPARENT_TIERING_QUERY`。部署须排除纯内存 push-only 及 SSD 初始化失败的降级场景，Consumer 的模式值无法识别这两种情况。
+KVCM SDK、PACE Client 和 Consumer Sidecar 在同一 Pod 内配套发布。部署须排除纯内存 push-only 及 SSD 初始化失败的降级场景，Consumer 的模式值无法识别这两种情况。
 
 ## 3. 后端履约矩阵
 
