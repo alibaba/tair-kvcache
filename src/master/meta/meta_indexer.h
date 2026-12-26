@@ -24,6 +24,7 @@
 namespace kv_cache_manager {
 
 class InstanceInfo;
+class LeaseTerm;
 class MetaIndexerConfig;
 class RequestContext;
 class MetricsCollector;
@@ -119,7 +120,8 @@ public:
                                            const LocationModifierFunc &modifier,
                                            bool adjust_reclaimed_key_count,
                                            bool fill_missing_cache,
-                                           LocationDeleteCheck delete_check = LocationDeleteCheck::kNone) noexcept;
+                                           LocationDeleteCheck delete_check = LocationDeleteCheck::kNone,
+                                           const LeaseTerm *write_term = nullptr) noexcept;
     LocationResult ReadModifyWriteLocationsForMaintenance(RequestContext *request_context,
                                                           const KeyVector &keys,
                                                           const LocationIdsPerKey &location_ids,
@@ -292,7 +294,8 @@ private:
                                                bool fill_missing_cache,
                                                bool maintenance_no_touch,
                                                bool allow_whole_key_delete = true,
-                                               LocationDeleteCheck delete_check = LocationDeleteCheck::kNone) noexcept;
+                                               LocationDeleteCheck delete_check = LocationDeleteCheck::kNone,
+                                               const LeaseTerm *write_term = nullptr) noexcept;
 
 private:
     int32_t GetMutexShardIndex(KeyType key) const noexcept;

@@ -71,6 +71,7 @@ cc_library(
         "//src/master/common:env_util",
         "//src/master/common:utils",
         "//src/master/config",
+        "//src/master/config:lease",
         "//src/master/metrics:revisit_interval_histogram",
     ],
 )

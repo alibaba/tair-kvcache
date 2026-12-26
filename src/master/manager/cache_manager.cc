@@ -2482,21 +2482,31 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
     ErrorCode ec = ErrorCode::EC_OK;
     KVCM_METRICS_COLLECTOR_SET_METRICS(
         service_metrics_collector, manager, request_key_count, success_batch_keys.size());
-    if (!success_batch_keys.empty() && !IsWriteTermCurrent()) {
-        // The session was consumed but no success was published. Reuse the
-        // ordinary abort path and never turn stale writes into serving rows.
-        for (size_t i = 0; i < success_batch_keys.size(); ++i) {
-            failed_del_request.block_keys.push_back(success_batch_keys[i]);
-            failed_del_request.location_ids.push_back({success_batch_location_ids[i]});
-        }
-        reclaimer_task_supervisor_->Submit(trace_id, std::move(failed_del_request));
-        return EC_SERVICE_NOT_LEADER;
-    }
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, ManagerBatchUpdateLocation);
     std::vector<std::vector<ErrorCode>> out_batch_results;
-    if (!success_batch_keys.empty()) {
+    const bool attempted = !success_batch_keys.empty() && IsWriteTermCurrent();
+    if (attempted) {
         ec = meta_searcher->BatchUpdateLocationStatus(
-            request_context, success_batch_keys, success_batch_update_tasks, out_batch_results);
+            request_context, success_batch_keys, success_batch_update_tasks, out_batch_results, &write_term_);
+    }
+    KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, ManagerBatchUpdateLocation);
+    if (!success_batch_keys.empty()) {
+        if (!attempted || !IsWriteTermCurrent()) {
+            // Reclaim only locations that never reached the backend. A previous
+            // batch might have published, even if its acknowledgement was lost.
+            for (size_t i = 0; i < success_batch_keys.size(); ++i) {
+                if (attempted && (i >= out_batch_results.size() || out_batch_results[i].size() != 1 ||
+                                  out_batch_results[i].front() != EC_SERVICE_NOT_LEADER)) {
+                    continue;
+                }
+                failed_del_request.block_keys.push_back(success_batch_keys[i]);
+                failed_del_request.location_ids.push_back({success_batch_location_ids[i]});
+            }
+            if (!failed_del_request.block_keys.empty()) {
+                reclaimer_task_supervisor_->Submit(trace_id, std::move(failed_del_request));
+            }
+            return EC_SERVICE_NOT_LEADER;
+        }
         // The indexer reports execution separately from individual location results.
         // A consumed session cannot be retried, and other keys may already be visible.
         if (ec == EC_OK &&
@@ -2512,8 +2522,6 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
             PREFIX_LOG(WARN, "update location status failed, ec: %d, ec_batches: %s", ec, detail_ec_str.c_str());
         }
     }
-    KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, ManagerBatchUpdateLocation);
-
     // 多层存储 Mark 消费完成：仅当本次 target location 成功 SERVING 后，按配置策略清标。
     // 仅处理启用了 tiered migration（配置了 migration_strategies）的 instance group，与
     // FilterWriteCache 的 mark 消费入口保持对称；非分层 group 无 mark 可清（admin 旁路打的标由 timeout 兜底）。
@@ -2584,6 +2592,9 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
     finish_write_event->SetAddtionalArgs(write_session_id, success_block_mask);
     if (event_manager_) {
         event_manager_->Publish(finish_write_event);
+    }
+    if (ec == EC_OK && !success_batch_keys.empty() && !IsWriteTermCurrent()) {
+        return EC_SERVICE_NOT_LEADER;
     }
     return ec;
 }

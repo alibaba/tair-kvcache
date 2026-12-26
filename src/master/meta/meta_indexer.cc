@@ -22,6 +22,7 @@
 #include "src/master/common/string_util.h"
 #include "src/master/common/timestamp_util.h"
 #include "src/master/config/instance_info.h"
+#include "src/master/config/lease.h"
 #include "src/master/config/meta_indexer_config.h"
 #include "src/master/data_storage/storage_config.h"
 #include "src/master/meta/meta_local_backend.h"
@@ -999,7 +1000,8 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocation(RequestContext 
                                                                  const LocationModifierFunc &modifier,
                                                                  bool adjust_reclaimed_key_count,
                                                                  bool fill_missing_cache,
-                                                                 LocationDeleteCheck delete_check) noexcept {
+                                                                 LocationDeleteCheck delete_check,
+                                                                 const LeaseTerm *write_term) noexcept {
     return ReadModifyWriteLocationImpl(request_context,
                                        keys,
                                        location_ids,
@@ -1009,7 +1011,8 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocation(RequestContext 
                                        fill_missing_cache,
                                        /*maintenance_no_touch=*/false,
                                        /*allow_whole_key_delete=*/true,
-                                       delete_check);
+                                       delete_check,
+                                       write_term);
 }
 
 MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationsForMaintenance(RequestContext *request_context,
@@ -1126,7 +1129,8 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                                                                      bool fill_missing_cache,
                                                                      bool maintenance_no_touch,
                                                                      bool allow_whole_key_delete,
-                                                                     LocationDeleteCheck delete_check) noexcept {
+                                                                     LocationDeleteCheck delete_check,
+                                                                     const LeaseTerm *write_term) noexcept {
     if (!modifier) {
         return LocationResult(EC_BADARGS);
     }
@@ -1463,6 +1467,16 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                 }
                 location_result.per_location_error_codes[global_idx] = std::move(modifier_ecs);
             }
+        }
+
+        // Waiting for the shards or reading the backend can outlast a grant.
+        // Check once per locked batch. Earlier batches may already be visible.
+        if (write_term && !write_term->IsValid()) {
+            for (const int32_t index : batch.global_indices) {
+                auto &row = location_result.per_location_error_codes[index];
+                std::replace(row.begin(), row.end(), EC_OK, EC_SERVICE_NOT_LEADER);
+            }
+            continue;
         }
 
         // 3. Dispatch upsert and delete sub-batches.

@@ -2473,6 +2473,29 @@ protected:
         std::string GetStorageType() noexcept override { return META_ASYNC_REDIS_BACKEND_TYPE_STR; }
     };
 
+    struct FinishBackup final : TestBackup {
+        using MetaLocalBackend::Upsert;
+        std::vector<ErrorCode> Upsert(RequestContext *context,
+                                      const KeyTypeVec &keys,
+                                      const CacheLocationMapVector &locations,
+                                      const PropertyMapVector &properties) noexcept override {
+            auto results = MetaLocalBackend::Upsert(context, keys, locations, properties);
+            for (size_t i = 0; i < locations.size(); ++i) {
+                for (const auto &[id, row] : locations[i]) {
+                    if (results[i] == EC_OK && row && row->status() == CLS_SERVING) {
+                        ++published;
+                        if (revoke_after_publish) {
+                            revoke_after_publish->Revoke();
+                        }
+                    }
+                }
+            }
+            return results;
+        }
+        std::atomic<size_t> published{0};
+        std::shared_ptr<Lease> revoke_after_publish;
+    };
+
     void Prepare(bool mixed_sizes = false, std::unique_ptr<TestBackup> backup = std::make_unique<TestBackup>()) {
         auto specs = createLocationSpecInfos();
         if (mixed_sizes) {
@@ -2514,6 +2537,49 @@ protected:
         }
         const auto &[id, location] = *entries[0].begin();
         return location && location->status() == CLS_WRITING ? id : std::string{};
+    }
+
+    KeyVector KeysOnDifferentShards() const {
+        KeyVector keys{1, 2};
+        while (indexer->GetMutexShardIndex(keys[0]) == indexer->GetMutexShardIndex(keys[1]) && keys[1] < 1024) {
+            ++keys[1];
+        }
+        return keys;
+    }
+
+    void CheckTermLostAfterFirstPublish(bool split_batches) {
+        auto lease = std::make_shared<Lease>([] { return 1; });
+        lease->Grant(1, 100);
+        auto backup = std::make_unique<FinishBackup>();
+        const auto *observer = backup.get();
+        backup->revoke_after_publish = lease;
+        ASSERT_NO_FATAL_FAILURE(Prepare(false, std::move(backup)));
+        cache_manager_->SetWriteTerm(LeaseTerm(lease));
+        auto *ctx = request_context_.get();
+        const KeyVector keys = split_batches ? KeysOnDifferentShards() : KeyVector{1};
+        indexer->batch_key_size_ = 1;
+        const auto batches = indexer->MakeBatches(keys);
+        ASSERT_EQ(keys.size(), batches.size());
+        auto [ec, info] = cache_manager_->StartWriteCache(ctx, instance, keys, {}, {}, 30);
+        ASSERT_EQ(EC_OK, ec);
+        const auto id = SingleWritingId(keys[batches.front().global_indices.front()]);
+        ASSERT_FALSE(id.empty());
+        EXPECT_EQ(EC_SERVICE_NOT_LEADER,
+                  cache_manager_->FinishWriteCache(
+                      ctx, instance, info.write_session_id(), BlockMaskOffset{keys.size()}));
+        EXPECT_FALSE(lease->IsValid());
+        EXPECT_EQ(1u, observer->published.load());
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (indexer->GetLocationCount() > 1 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        EXPECT_EQ(split_batches ? 4u : 0u, backend->DeletedUriCount());
+        MaintenanceScanBatch batch;
+        ASSERT_EQ(EC_OK, indexer->ScanLocationsForMaintenance(ctx, SCAN_BASE_CURSOR, 32, batch));
+        ASSERT_EQ(1u, batch.locations.size());
+        ASSERT_EQ(1u, batch.locations.front().count(id));
+        ASSERT_TRUE(batch.locations.front().at(id));
+        EXPECT_EQ(CLS_SERVING, batch.locations.front().at(id)->status());
     }
 
     void ExpectRolledBack(size_t count) {
@@ -2637,6 +2703,56 @@ TEST_F(WriteAllocationTest, ExpiredFinishCannotPublishServingRows) {
               cache_manager_->FinishWriteCache(
                   request_context_.get(), instance, info.write_session_id(), BlockMaskOffset{1}));
     ExpectRolledBack(8);
+}
+
+TEST_F(WriteAllocationTest, TermLostWhileFinishWaitsForShardPreventsPublication) {
+    auto backup = std::make_unique<FinishBackup>();
+    const auto *observer = backup.get();
+    ASSERT_NO_FATAL_FAILURE(Prepare(false, std::move(backup)));
+    auto lease = std::make_shared<Lease>([] { return 1; });
+    lease->Grant(1, 100);
+    cache_manager_->SetWriteTerm(LeaseTerm(lease));
+
+    const auto keys = KeysOnDifferentShards();
+    const auto batches = indexer->MakeBatches(keys);
+    ASSERT_EQ(1u, batches.size());
+    const auto &shards = batches.front().shard_indices;
+    ASSERT_EQ(2u, shards.size());
+    auto [ec, info] = cache_manager_->StartWriteCache(request_context_.get(), instance, keys, {}, {}, 30);
+    ASSERT_EQ(EC_OK, ec);
+
+    // Holding the second shard lets us observe the first lock after Finish's admission check.
+    auto &first = *indexer->mutex_shards_[shards[0]];
+    std::unique_lock second(*indexer->mutex_shards_[shards[1]]);
+    auto finish = std::async(std::launch::async, [&] {
+        RequestContext context("finish_waiting_for_shard");
+        return cache_manager_->FinishWriteCache(&context, instance, info.write_session_id(), BlockMaskOffset{2});
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    bool waiting = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (!first.try_lock()) {
+            waiting = true;
+            break;
+        }
+        first.unlock();
+        std::this_thread::yield();
+    }
+    lease->Revoke();
+    lease->Grant(2, 200);
+    second.unlock();
+    EXPECT_TRUE(waiting);
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, finish.get());
+    EXPECT_EQ(0u, observer->published.load());
+    ExpectRolledBack(8);
+}
+
+TEST_F(WriteAllocationTest, TermLostAfterFinishPublicationCannotAcknowledgeOrDeleteIt) {
+    CheckTermLostAfterFirstPublish(/*split_batches=*/false);
+}
+
+TEST_F(WriteAllocationTest, TermLostBetweenFinishBatchesOnlyReclaimsUnpublishedLocations) {
+    CheckTermLostAfterFirstPublish(/*split_batches=*/true);
 }
 
 TEST_F(WriteAllocationTest, FinishRejectsMissingSecondLocation) {

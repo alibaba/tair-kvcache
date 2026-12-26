@@ -27,6 +27,7 @@ using SubmitDelReqFunc = std::function<void(const std::vector<std::int64_t> &blk
                                             bool metadata_only)>;
 
 class MetaIndexer;
+class LeaseTerm;
 class LocationSpecGroup;
 class CacheManager;
 
@@ -500,7 +501,8 @@ public:
     ErrorCode BatchUpdateLocationStatus(RequestContext *request_context,
                                         const KeyVector &keys,
                                         const std::vector<std::vector<LocationUpdateTask>> &batch_tasks,
-                                        std::vector<std::vector<ErrorCode>> &out_batch_results);
+                                        std::vector<std::vector<ErrorCode>> &out_batch_results,
+                                        const LeaseTerm *write_term = nullptr);
     struct LocationCASTask {
         std::string location_id;
         CacheLocationStatus old_status;
