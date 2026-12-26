@@ -259,7 +259,10 @@ def send_node_register():
 def send_heartbeat(files):
     """独立于目录变化的 reporter 心跳:liveness 不随快照/数据事件刷新。
 
-    HeartbeatEventParams.system_status 为不透明观测数据,顺手携带清单概况。"""
+    HeartbeatEventParams.system_status 为不透明观测数据,顺手携带清单概况。
+    files 接受 {path: size} 字典或 [(path, size)] 列表。"""
+    total = (sum(files.values()) if isinstance(files, dict)
+             else sum(s for _, s in files))
     payload = {
         "instance_id": INSTANCE,
         "host_ip_port": HOST_IP_PORT,
@@ -268,7 +271,7 @@ def send_heartbeat(files):
             "event_type": "EVENT_HEARTBEAT",
             "heartbeat": {"system_status": {
                 "files": str(len(files)),
-                "bytes": str(sum(s for _, s in files)),
+                "bytes": str(total),
             }},
         }],
     }
