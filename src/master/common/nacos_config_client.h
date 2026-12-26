@@ -12,18 +12,29 @@ namespace kv_cache_manager {
 class NacosConfigClient {
 public:
     static constexpr size_t kMaxContentBytes = 100 * 1024;
+    enum class Mode {
+        ReadWrite,
+        ReadOnly
+    };
     struct Record {
         std::string content;
         std::string version;
     };
+
+    explicit NacosConfigClient(Mode mode = Mode::ReadWrite) : mode_(mode) {}
     static bool ValidEndpoint(const StandardUri &uri);
     // Use disjoint prefixes in a shared group. The client escapes the prefix
     // and key independently and reserves the key "cas-probe" for initialization.
+    // Read-only clients skip the CAS probe and reject writes locally.
     ErrorCode Init(const StandardUri &uri, const std::string &prefix);
+    std::string DataId(const std::string &key) const;
     ErrorCode Read(const std::string &key, Record &out) const;
     ErrorCode CompareExchange(const std::string &key, const std::string &expected, const std::string &value) const;
 
 private:
+    ErrorCode ProbeCas() const;
+
+    Mode mode_;
     std::string host_;
     int port_ = 0;
     std::string namespace_id_;

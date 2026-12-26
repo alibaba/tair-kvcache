@@ -784,6 +784,25 @@ TEST_F(NacosBackendTest, RejectsUnconditionalServer) {
     EXPECT_EQ(EC_CONFIG_ERROR, client.Init(StandardUri(uri.substr(0, uri.find("&cluster_name="))), "other"));
 }
 
+TEST_F(NacosBackendTest, ReadOnlyClientSkipsProbeAndRejectsWrites) {
+    const StandardUri endpoint(uri);
+    NacosConfigClient reader(NacosConfigClient::Mode::ReadOnly);
+    ASSERT_EQ(EC_OK, reader.Init(endpoint, "shared"));
+    EXPECT_EQ(0, reads);
+    EXPECT_EQ("shared-id.2fx", reader.DataId("id/x"));
+    NacosConfigClient::Record row;
+    EXPECT_EQ(EC_NOENT, reader.Read("id/x", row));
+    EXPECT_EQ(EC_CONFIG_ERROR, reader.CompareExchange("id/x", "", "value"));
+    EXPECT_EQ(0, posts);
+
+    NacosConfigClient writer;
+    ASSERT_EQ(EC_OK, writer.Init(endpoint, "shared"));
+    ASSERT_EQ(EC_OK, writer.CompareExchange("id/x", "", "value"));
+    ASSERT_EQ(EC_OK, reader.Read("id/x", row));
+    EXPECT_EQ("value", row.content);
+    EXPECT_FALSE(row.version.empty());
+}
+
 TEST_F(NacosBackendTest, VersionsAndIsolation) {
     NacosConfigClient client;
     const StandardUri endpoint(uri.substr(0, uri.find("&cluster_name=")));

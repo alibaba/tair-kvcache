@@ -56,6 +56,12 @@ ErrorCode NacosConfigClient::Init(const StandardUri &uri, const std::string &pre
     port_ = static_cast<int>(uri.GetPort());
     prefix_ = Encode(prefix) + "-";
     context_ = "uri[" + uri.ToUriString() + "]";
+    return mode_ == Mode::ReadOnly ? EC_OK : ProbeCas();
+}
+
+std::string NacosConfigClient::DataId(const std::string &key) const { return prefix_ + Encode(key); }
+
+ErrorCode NacosConfigClient::ProbeCas() const {
     // Some gateways silently strip casMd5. Test a deliberately wrong token
     // on a dedicated record before allowing writes.
     constexpr char probe[] = "cas-probe";
@@ -89,7 +95,7 @@ ErrorCode NacosConfigClient::Init(const StandardUri &uri, const std::string &pre
 
 ErrorCode NacosConfigClient::Read(const std::string &key, Record &out) const {
     out = {};
-    const auto id = prefix_ + Encode(key);
+    const auto id = DataId(key);
     if (key.empty() || id.size() > 255) {
         KVCM_INTERVAL_LOG_WARN(
             30, "Invalid Nacos GET %s dataId=%s length=%zu", context_.c_str(), id.c_str(), id.size());
@@ -136,7 +142,10 @@ ErrorCode NacosConfigClient::Read(const std::string &key, Record &out) const {
 ErrorCode NacosConfigClient::CompareExchange(const std::string &key,
                                              const std::string &expected,
                                              const std::string &value) const {
-    const auto id = prefix_ + Encode(key);
+    if (mode_ == Mode::ReadOnly) {
+        return EC_CONFIG_ERROR;
+    }
+    const auto id = DataId(key);
     if (value.size() > kMaxContentBytes) {
         KVCM_INTERVAL_LOG_WARN(30,
                                "Nacos config exceeds capacity %s dataId=%s bytes=%zu limit=%zu",
