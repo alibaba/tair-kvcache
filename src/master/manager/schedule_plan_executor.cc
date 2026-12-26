@@ -627,9 +627,11 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                     }
                     if (checked_backends.at(storage_unique_name) != backend) {
                         for (const auto &entry : entries) {
+                            auto &candidate = cad_candidates[entry.candidate_index];
                             if (!backend->SupportsOrdinaryDelete(entry.raw_uri) ||
-                                (task.replay_deleting && !backend->SupportsIdempotentDelete(entry.raw_uri))) {
-                                cad_candidates[entry.candidate_index].skip_physical = true;
+                                (task.replay_deleting && (!backend->SupportsIdempotentDelete(entry.raw_uri) ||
+                                                          backend->GetType() != candidate.location->type()))) {
+                                candidate.skip_physical = true;
                                 ++unsupported;
                             }
                         }

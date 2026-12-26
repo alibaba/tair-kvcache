@@ -10,16 +10,15 @@
 
 namespace kv_cache_manager {
 
-// One per executor. Normal transitions compete in the metadata CAS. Only a
-// DELETING -> DELETING transition needs exclusive admission here.
+// SERVING/WRITING deletes all compete in CAS because an earlier caller may
+// abort. They register before CAS so GC cannot take over a fresh DELETING location.
+// DELETING -> DELETING CAS can succeed more than once, so only a caller that
+// finds no outstanding references may take over an already DELETING location.
 class ActiveDeleteTracker {
     struct Slot {
         std::string id;
-        uint32_t preparing_count = 0;
-        // A finished replica may be recreated under the same id before the
-        // other storage groups finish. Each successful CAS owns one reference.
-        uint32_t deleting_count = 0;
-        bool occupied() const { return preparing_count || deleting_count; }
+        uint32_t count = 0;
+        bool occupied() const { return count != 0; }
     };
     struct Block {
         Slot first;
@@ -59,10 +58,6 @@ public:
         void RetainSuccessful(const std::vector<std::vector<ErrorCode>> &results);
 
     private:
-        struct Ref {
-            Slot *slot;
-            bool preparing;
-        };
         struct Row {
             int64_t key;
             size_t index;
@@ -79,7 +74,7 @@ public:
         std::string instance_;
         std::array<size_t, kShards> heads_;
         std::vector<Row> rows_;
-        std::vector<Ref> refs_;
+        std::vector<Slot *> refs_;
     };
 };
 

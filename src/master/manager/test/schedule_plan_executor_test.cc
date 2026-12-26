@@ -826,6 +826,43 @@ TEST_F(BackendGcDeleteTest, OnlineDeletesCaptureGenerationBeforeQueueDelayAndCad
     EXPECT_EQ(CLS_DELETING, Locations(1).at("live")->status());
 }
 
+TEST_F(BackendGcDeleteTest, ReplayRejectsDifferentBackendTypeBetweenPrecheckAndDispatch) {
+    struct ReplayBackend : RecordingDeleteBackend {
+        using RecordingDeleteBackend::RecordingDeleteBackend;
+        bool SupportsIdempotentDelete(std::string_view) const override {
+            if (on_check) {
+                on_check();
+            }
+            return true;
+        }
+        std::function<void()> on_check;
+    };
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    auto original = std::make_shared<ReplayBackend>("files", type);
+    auto replacement = std::make_shared<ReplayBackend>("files", DataStorageType::DATA_STORAGE_TYPE_DUMMY);
+    data_storage_manager_->storage_map_["files"] = original;
+    SetLocation(1, "old", type, {"nfs://files/1"}, CLS_DELETING);
+    auto request = Request(1, {"old"}, {});
+    request.replay_deleting = true;
+    auto &admission = executor->Deletes();
+    request.demand.Add(
+        admission.Describe(*Locations(1).at("old"), kTestInstanceName.size(), DeleteSource::GC, {}, request.demand));
+    request.reservation = admission.TryReserve(DeleteSource::GC, request.demand);
+    ASSERT_TRUE(request.reservation);
+    auto admitted = executor->PrepareDeleteTask(request);
+    ASSERT_TRUE(admitted.needs_physical_delete);
+
+    original->on_check = [&] {
+        DataStorageManager::PreparedStorage prepared;
+        prepared.backend = replacement;
+        data_storage_manager_->InstallStorage(std::move(prepared));
+    };
+    EXPECT_EQ(EC_PARTIAL_OK, executor->DoLocationDelTask(admitted.actual_task, admitted.indexer).status);
+    EXPECT_EQ(replacement, data_storage_manager_->GetDataStorageBackend("files"));
+    EXPECT_TRUE(original->delete_batches.empty());
+    EXPECT_TRUE(replacement->delete_batches.empty());
+}
+
 TEST_F(BackendGcDeleteTest, FinalCadRejectsReplacementWhileStorageDeleteRuns) {
     const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
     auto backend = AddBackend("files", type);

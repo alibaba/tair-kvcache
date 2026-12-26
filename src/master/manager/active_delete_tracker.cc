@@ -109,24 +109,19 @@ size_t ActiveDeleteTracker::Lease::Acquire(KeyVector &keys,
         auto &block = blocks[row.key];
         for (size_t j = 0; j < candidates.size(); ++j) {
             auto &task = candidates[j];
-            const bool preparing = task.old_status != CLS_DELETING;
             auto *slot = block.Find(task.location_id);
-            if (slot && !preparing) {
+            if (slot && task.old_status == CLS_DELETING) {
                 ++conflicts;
                 continue;
             }
             if (!slot) {
                 slot = &block.Insert(task.location_id);
             }
-            if (preparing) {
-                ++slot->preparing_count;
-            } else {
-                ++slot->deleting_count;
-            }
+            ++slot->count;
             if (row.count != j) {
                 candidates[row.count] = std::move(task);
             }
-            refs_[row.first + row.count++] = {slot, preparing};
+            refs_[row.first + row.count++] = slot;
         }
         candidates.resize(row.count);
     });
@@ -162,25 +157,14 @@ void ActiveDeleteTracker::Lease::Release(const std::vector<std::vector<ErrorCode
     VisitShards([&](Blocks &blocks, Row &row) {
         size_t retained = 0;
         for (size_t j = 0; j < row.count; ++j) {
-            const auto ref = refs_[row.first + j];
-            auto &slot = *ref.slot;
-            if (ref.preparing) {
-                --slot.preparing_count;
-            }
+            auto *slot = refs_[row.first + j];
             if (keep && (*keep)[row.index][j] == EC_OK) {
-                // Promote the winner without exposing an idle slot to concurrent GC.
-                if (ref.preparing) {
-                    ++slot.deleting_count;
-                }
-                refs_[row.first + retained++] = {ref.slot, false};
+                refs_[row.first + retained++] = slot;
                 continue;
             }
-            if (!ref.preparing) {
-                --slot.deleting_count;
-            }
-            if (!slot.occupied()) {
+            if (--slot->count == 0) {
                 const auto it = blocks.find(row.key);
-                it->second.Erase(ref.slot);
+                it->second.Erase(slot);
                 if (!it->second.first.occupied() && it->second.extra.empty()) {
                     blocks.erase(it);
                 }
