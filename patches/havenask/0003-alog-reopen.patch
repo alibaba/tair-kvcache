@@ -1,0 +1,215 @@
+diff --git aios/alog/include/alog/Appender.h aios/alog/include/alog/Appender.h
+--- aios/alog/include/alog/Appender.h
++++ aios/alog/include/alog/Appender.h
+@@ -24,6 +24,7 @@
+ #ifndef _ALOG_APPENDER_H_
+ #define _ALOG_APPENDER_H_
+ 
++#include <atomic>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <sys/types.h>
+@@ -126,12 +127,15 @@
+     */
+     static void release();
+ 
++    static Appender *getStderrAppender();
+ protected:
+     ConsoleAppender() {}
+     ConsoleAppender(const ConsoleAppender &app) {}
+     ~ConsoleAppender() {}
+ private:
+     static Appender *s_appender;
++    static Appender *s_stderrAppender;
++    bool m_stderr = false;
+     static std::unique_ptr<Mutex> s_appenderMutex;
+ };
+ 
+@@ -209,6 +213,7 @@
+     *@brief set method of m_bAsyncFlush.
+     */
+     void setAsyncFlush(bool bAsyncFlush);
++    void registerAsyncFlush();
+     /**
+     *@brief check whether async flush is enabled.
+     */
+@@ -237,6 +242,7 @@
+     *@brief write and flush the pending buffer list in the I/O thread asynchronously.
+     */
+     int64_t asyncFlush(int64_t now, bool force);
++    int reopen();
+ 
+     //only for test.
+     void setMaxSizeByBytes(int bytes) { m_nMaxSize = bytes;}
+@@ -276,17 +282,18 @@
+     uint64_t m_nCacheLimit;
+     bool m_bCompress;
+ 
+-    bool m_bAsyncFlush;
++    std::atomic<bool> m_bAsyncFlush;
++    bool m_asyncFlushRegistered = false;
+     uint32_t m_nFlushThreshold;
+     uint32_t m_nAcculatedBytes;
+     uint32_t m_nAcculatedBytesSinceLastSignal;
+-    uint32_t m_nFlushIntervalInMS;
++    std::atomic<uint32_t> m_nFlushIntervalInMS;
+     uint64_t m_nLastFlushTimeInMS;
+ 
+     std::unique_ptr<Mutex> m_pendingBufferListMutex;
+     std::list<std::string> *m_pPendingBufferList;
+     std::list<std::string> *m_pBufferList;
+-    volatile bool m_needFlush;
++    std::atomic<bool> m_needFlush;
+ };
+ 
+ /** syslog appender, its destination is unix syslog. */
+diff --git aios/alog/src/cpp/Appender.cpp aios/alog/src/cpp/Appender.cpp
+--- aios/alog/src/cpp/Appender.cpp
++++ aios/alog/src/cpp/Appender.cpp
+@@ -107,6 +107,7 @@
+ // ConsoleAppender
+ ///////////////////////////////////////////////////////////////////////////////////////////////////////////
+ Appender* ConsoleAppender::s_appender = NULL;
++Appender* ConsoleAppender::s_stderrAppender = NULL;
+ unique_ptr<Mutex> ConsoleAppender::s_appenderMutex(new Mutex);
+ 
+ Appender* ConsoleAppender::getAppender()
+@@ -120,6 +121,18 @@
+     return s_appender;
+ }
+ 
++Appender* ConsoleAppender::getStderrAppender()
++{
++    ScopedLock lock(*s_appenderMutex);
++    if (!s_stderrAppender) {
++        auto *appender = new ConsoleAppender();
++        appender->m_stderr = true;
++        s_stderrAppender = appender;
++        s_appenders.insert(appender);
++    }
++    return s_stderrAppender;
++}
++
+ int ConsoleAppender::append(LoggingEvent& event)
+ {
+     if(m_layout == NULL)
+@@ -128,21 +141,23 @@
+     size_t wCount = 0;
+     {
+         ScopedLock lock(*m_appendMutex);
+-        wCount = fwrite(formatedStr.data(), 1, formatedStr.length(), stdout);
++        FILE *output = m_stderr ? stderr : stdout;
++        wCount = fwrite(formatedStr.data(), 1, formatedStr.length(), output);
+         if (m_bAutoFlush || event.level < LOG_LEVEL_INFO)
+-            fflush(stdout);
++            fflush(output);
+     }
+     return (wCount == formatedStr.length())? formatedStr.length() : 0;
+ }
+ 
+ void ConsoleAppender::flush()
+ {
+-    fflush(stdout);
++    fflush(m_stderr ? stderr : stdout);
+ }
+ 
+ void ConsoleAppender::release()
+ {
+     s_appender = NULL;
++    s_stderrAppender = NULL;
+ }
+ ///////////////////////////////////////////////////////////////////////////////////////////////////////////
+ // FileAppender
+@@ -275,6 +290,14 @@
+     std::list<std::string> *pTempBufferList = NULL;
+     {
+         ScopedLock lockGuard(*m_appendMutex);
++        // A synchronous writer can rotate and close m_file under this same lock.
++        if (m_pPendingBufferList->empty() && (!force || !m_bAsyncFlush)) {
++            if (force && m_file) {
++                fflush(m_file);
++            }
++            m_nLastFlushTimeInMS = now;
++            return now + m_nFlushIntervalInMS;
++        }
+         pTempBufferList = m_pBufferList;
+         m_pBufferList = m_pPendingBufferList;
+         m_pPendingBufferList = pTempBufferList;
+@@ -351,6 +374,16 @@
+     gEventBase.flushFile(this);
+ }
+ 
++int FileAppender::reopen()
++{
++    ScopedLock flushGuard(gEventBase.m_flushMutex);
++    asyncFlush(Clock::nowMS(), true);
++    ScopedLock lockGuard(*m_appendMutex);
++    close();
++    open();
++    return m_file ? 0 : -1;
++}
++
+ int FileAppender :: open()
+ {
+     m_file = fopen64(m_fileName.c_str(), "a+");
+@@ -603,6 +636,17 @@
+     m_bAsyncFlush = bAsyncFlush;
+ }
+ 
++void FileAppender::registerAsyncFlush()
++{
++    ScopedLock lockGuard(*m_appendMutex);
++    if (!m_bAsyncFlush || m_asyncFlushRegistered) {
++        return;
++    }
++    // Reuse appender per path; config and programmatic callers share one registration.
++    gEventBase.addFileAppender(this);
++    m_asyncFlushRegistered = true;
++}
++
+ void FileAppender::setFlushThreshold(uint32_t nFlushThreshold)
+ {
+     m_nFlushThreshold = nFlushThreshold;
+diff --git aios/alog/src/cpp/Configurator.cpp aios/alog/src/cpp/Configurator.cpp
+--- aios/alog/src/cpp/Configurator.cpp
++++ aios/alog/src/cpp/Configurator.cpp
+@@ -274,7 +274,7 @@
+         // If AsyncFlush is set on, then fileAppender is added into
+         // EventBase for asynchronous flush event monitoring.
+         if (fileAppender->isAsyncFlush())
+-            gEventBase.addFileAppender(fileAppender);
++            fileAppender->registerAsyncFlush();
+     }
+     else if (appenderType == "SyslogAppender") {
+         std::string ident = properties.getString(appenderPrefix + ".ident", "syslog");
+diff --git aios/alog/src/cpp/EventBase.h aios/alog/src/cpp/EventBase.h
+--- aios/alog/src/cpp/EventBase.h
++++ aios/alog/src/cpp/EventBase.h
+@@ -111,6 +111,7 @@
+     void loop();
+ 
+ private:
++    friend class FileAppender;
+     Mutex m_pendingMutex;
+     Mutex m_flushMutex;
+     std::vector<FileAppender *> m_pendingFileAppenders;
+diff --git aios/alog/include/alog/Logger.h aios/alog/include/alog/Logger.h
+--- aios/alog/include/alog/Logger.h
++++ aios/alog/include/alog/Logger.h
+@@ -16,6 +16,7 @@
+ #ifndef _ALOG_LOGGER_H_
+ #define _ALOG_LOGGER_H_
+ 
++#include <atomic>
+ #include <map>
+ #include <memory>
+ #include <set>
+@@ -271,7 +272,7 @@
+     /* Logger's name.*/
+     std::string m_loggerName;
+     /* Logger's level.*/
+-    uint32_t m_loggerLevel;
++    std::atomic<uint32_t> m_loggerLevel;
+     /* Is level set not by parent.*/
+     bool m_bLevelSet;
+     /* Parent logger pointer */

@@ -3,6 +3,7 @@
 import threading
 import time
 import unittest
+
 import socket as socket_module
 
 
@@ -10,6 +11,7 @@ from kv_cache_manager.py_connector.common.tp_coordinator import (
     CoordinateMessage,
     CoordinateMsgSerializer,
     LoadBlockFinishedEvent,
+    LoadId,
     SendBlockFinishedEvent,
     SendBlockStartEvent,
     TpCoordinatorClient,
@@ -19,22 +21,9 @@ from kv_cache_manager.py_connector.common.tp_coordinator import (
 
 def _find_free_port():
     """Find a free TCP port."""
-    with socket_module.socket(socket_module.AF_INET, socket_module.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        return s.getsockname()[1]
-
-
-def _wait_for_server(port, timeout=5.0):
-    """Poll until server is ready to accept connections."""
-    start = time.time()
-    while time.time() - start < timeout:
-        try:
-            with socket_module.create_connection(("127.0.0.1", port), timeout=0.1):
-                time.sleep(0.05)  # Extra time for coordinator to enter recv loop
-                return True
-        except (ConnectionRefusedError, socket_module.timeout):
-            time.sleep(0.01)
-    raise TimeoutError(f"Server did not start within {timeout}s")
+    with socket_module.socket() as event:
+        event.bind(("127.0.0.1", 0))
+        return event.getsockname()[1]
 
 
 class TestTpCoordinatorNormalOrder(unittest.TestCase):
@@ -50,7 +39,6 @@ class TestTpCoordinatorNormalOrder(unittest.TestCase):
             self.callback_event.set()
 
         self.server = TpCoordinatorServer("127.0.0.1", self.port, 2, on_finished)
-        _wait_for_server(self.port)
         self.client = TpCoordinatorClient("127.0.0.1", self.port)
 
     def test_normal_order_callback_triggered(self):
@@ -98,10 +86,8 @@ class TestTpCoordinatorNormalOrder(unittest.TestCase):
         self.assertEqual(save_context.get_size(), 2)
 
     def tearDown(self):
-        self.server._coordinator_running = False
-        # Don't join - thread is blocked on recv() and will be cleaned up as daemon
-        self.client._socket.close()
-        self.client._zmq_context.term()
+        self.client.close()
+        self.server.close()
 
 
 class TestTpCoordinatorOutOfOrder(unittest.TestCase):
@@ -117,7 +103,6 @@ class TestTpCoordinatorOutOfOrder(unittest.TestCase):
             self.callback_event.set()
 
         self.server = TpCoordinatorServer("127.0.0.1", self.port, 2, on_finished)
-        _wait_for_server(self.port)
         self.client = TpCoordinatorClient("127.0.0.1", self.port)
 
     def test_finish_before_start_no_crash(self):
@@ -208,10 +193,8 @@ class TestTpCoordinatorOutOfOrder(unittest.TestCase):
         self.assertEqual(save_context.get_size(), 2)
 
     def tearDown(self):
-        self.server._coordinator_running = False
-        # Don't join - thread is blocked on recv() and will be cleaned up as daemon
-        self.client._socket.close()
-        self.client._zmq_context.term()
+        self.client.close()
+        self.server.close()
 
 
 class TestTpCoordinatorIdempotent(unittest.TestCase):
@@ -227,7 +210,6 @@ class TestTpCoordinatorIdempotent(unittest.TestCase):
             self.callback_event.set()
 
         self.server = TpCoordinatorServer("127.0.0.1", self.port, 2, on_finished)
-        _wait_for_server(self.port)
         self.client = TpCoordinatorClient("127.0.0.1", self.port)
 
     def test_duplicate_finish_ignored(self):
@@ -319,10 +301,8 @@ class TestTpCoordinatorIdempotent(unittest.TestCase):
         self.assertEqual(save_context.get_size(), 2)
 
     def tearDown(self):
-        self.server._coordinator_running = False
-        # Don't join - thread is blocked on recv() and will be cleaned up as daemon
-        self.client._socket.close()
-        self.client._zmq_context.term()
+        self.client.close()
+        self.server.close()
 
 
 class TestLoadFailureAggregation(unittest.TestCase):
@@ -338,29 +318,33 @@ class TestLoadFailureAggregation(unittest.TestCase):
     def setUp(self):
         self.port = _find_free_port()
         self.server = TpCoordinatorServer("127.0.0.1", self.port, 2, lambda *a: None)
-        _wait_for_server(self.port)
         self.client = TpCoordinatorClient("127.0.0.1", self.port)
 
-    def _send(self, tp_rank, failed):
+    def _send(self, tp_rank, failed, epoch=7, load_failed=False):
         msg = CoordinateMessage(
             time.time(),
             LoadBlockFinishedEvent(
                 request_id="req-load",
                 tp_rank=tp_rank,
-                epoch=7,
+                epoch=epoch,
                 failed_block_idxs=failed,
+                load_failed=load_failed,
             ),
         )
         self.client.send(CoordinateMsgSerializer.dumps(msg))
 
-    def _poll_failed(self, timeout=5.0):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            failed = self.server.get_failed_loading_block_idxs()
-            if failed:
-                return failed
+    def _poll_load(self):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            _, loads = self.server.drain_finished_tasks()
+            if loads:
+                self.assertEqual(len(loads), 1)
+                return loads[0]
             time.sleep(0.01)
-        return set()
+        self.fail("load barrier did not complete")
+
+    def _poll_failed(self):
+        return set(self._poll_load().failed_block_idxs)
 
     def test_failures_survive_later_success_event(self):
         # rank 0 fails blocks 3 and 5, then rank 1's all-success event
@@ -374,16 +358,88 @@ class TestLoadFailureAggregation(unittest.TestCase):
         self._send(1, [4])
         self.assertEqual(self._poll_failed(), {2, 4})
 
+    def test_request_failure_is_rank_global(self):
+        self._send(0, [], load_failed=True)
+        self._send(1, [])
+        completed = self._poll_load()
+        self.assertTrue(completed.load_failed)
+        self.assertEqual(completed.failed_block_idxs, [])
+
     def test_failures_reported_when_success_arrives_first(self):
         # Arrival order must not matter.
         self._send(1, [])
         self._send(0, [9])
         self.assertEqual(self._poll_failed(), {9})
 
+    def test_drain_keeps_the_load_epoch(self):
+        self._send(0, [])
+        self._send(1, [4])
+        completed = self._poll_load()
+        expected = LoadId("req-load", 7)
+        self.assertEqual(completed.load_id, expected)
+        self.assertEqual(completed.failed_block_idxs, [4])
+
+    def test_reused_request_id_does_not_mix_epochs(self):
+        self._send(0, [1], epoch=7)
+        self._send(1, [2], epoch=8)
+        self._send(0, [], epoch=8)
+        self._send(1, [], epoch=7)
+        deadline = time.monotonic() + 5
+        completed = []
+        while len(completed) < 2 and time.monotonic() < deadline:
+            _, loads = self.server.drain_finished_tasks()
+            completed.extend(loads)
+            time.sleep(0.01)
+        self.assertEqual(
+            [(load.load_id.epoch, load.failed_block_idxs) for load in completed],
+            [(8, [2]), (7, [1])],
+        )
+
     def tearDown(self):
-        self.server._coordinator_running = False
-        self.client._socket.close()
-        self.client._zmq_context.term()
+        self.client.close()
+        self.server.close()
+
+
+class TestCoordinatorEndpoint(unittest.TestCase):
+    def test_in_use_event_port_fails_startup(self):
+        with socket_module.socket() as blocker:
+            blocker.bind(("127.0.0.1", 0))
+            blocker.listen()
+            port = blocker.getsockname()[1]
+            with self.assertRaisesRegex(RuntimeError, rf":{port}$"):
+                TpCoordinatorServer("127.0.0.1", port, 2, lambda *a: None)
+
+    def test_adjacent_port_can_be_in_use(self):
+        with socket_module.socket() as blocker:
+            for _ in range(20):
+                port = _find_free_port()
+                if port == 65535:
+                    continue
+                try:
+                    blocker.bind(("127.0.0.1", port + 1))
+                except OSError:
+                    continue
+                break
+            else:
+                self.fail("could not reserve the adjacent port for this test")
+            blocker.listen()
+            server = TpCoordinatorServer("127.0.0.1", port, 2, lambda *a: None)
+            self.addCleanup(server.close)
+            client = TpCoordinatorClient("127.0.0.1", port)
+            self.addCleanup(client.close)
+            for rank in (0, 1):
+                event = LoadBlockFinishedEvent("r", rank, 7)
+                client.send(
+                    CoordinateMsgSerializer.dumps(CoordinateMessage(time.time(), event))
+                )
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                _, loads = server.drain_finished_tasks()
+                if loads:
+                    self.assertEqual([item.load_id for item in loads], [LoadId("r", 7)])
+                    return
+                time.sleep(0.01)
+            self.fail("load barrier did not complete")
 
 
 if __name__ == "__main__":

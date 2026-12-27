@@ -11,10 +11,13 @@ version_info_py(name = "gen_version_info")
 
 py_library(
     name = "common",
-    imports = ["../../.."],
     srcs = glob(["*.py"]) + [":gen_version_info"],
+    imports = ["../../.."],
     deps = [
         ":discovery_extension",
+        "@pip_cpu//orjson",
+        "@pip_cpu//pyzmq",
+        "@pip_cpu//requests",
     ],
 )
 
@@ -23,15 +26,15 @@ py_library(
 # modules add torch/attrs/zmq dependencies that the HTTP client does not need.
 py_library(
     name = "manager_client",
-    imports = ["../../.."],
     srcs = [
-        ":gen_version_info",
         "logger.py",
         "manager_client.py",
         "service_discovery.py",
         "service_discovery_factory.py",
         "static_service_discovery.py",
+        ":gen_version_info",
     ],
+    imports = ["../../.."],
     deps = [
         ":discovery_extension",
         "@pip_cpu//requests",

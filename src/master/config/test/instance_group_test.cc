@@ -15,6 +15,25 @@ public:
     void TearDown() override {}
 };
 
+TEST_F(InstanceGroupTest, IdleTimeoutPreservesProtoPresenceAndRejectsNegativeValues) {
+    proto::admin::InstanceGroup wire;
+    InstanceGroup absent;
+    ProtoConvert::InstanceGroupFromProto(&wire, absent);
+    EXPECT_FALSE(absent.has_empty_instance_idle_timeout_seconds());
+    EXPECT_EQ(0, absent.empty_instance_idle_timeout_seconds());
+
+    wire.mutable_empty_instance_idle_timeout_seconds()->set_value(0);
+    InstanceGroup disabled;
+    ProtoConvert::InstanceGroupFromProto(&wire, disabled);
+    EXPECT_TRUE(disabled.has_empty_instance_idle_timeout_seconds());
+    EXPECT_EQ(0, disabled.empty_instance_idle_timeout_seconds());
+
+    disabled.set_empty_instance_idle_timeout_seconds(-1);
+    std::string invalid;
+    EXPECT_FALSE(disabled.ValidateRequiredFields(invalid));
+    EXPECT_NE(std::string::npos, invalid.find("{empty_instance_idle_timeout_seconds}"));
+}
+
 TEST_F(InstanceGroupTest, DynamicQuotaProtoAndPersistenceRoundTrip) {
     proto::admin::InstanceGroup wire;
     InstanceGroup defaults;
@@ -149,7 +168,14 @@ TEST_F(InstanceGroupTest, JsonRoundTripWithoutBuckets) {
         "global_quota_group_name": "default",
         "max_instance_count": 10,
         "quota": {"capacity": 1024},
-        "cache_config": {"meta_indexer_config": {"max_key_count": 1000, "mutex_shard_num": 16, "batch_key_size": 32, "persist_meta_data_interval_time_ms": 1000, "meta_storage_backend_config": {"storage_type": "local"}}},
+        "cache_config": {
+            "reclaim_strategy": {"storage_unique_name": "local"},
+            "cache_prefer_strategy": 2,
+            "meta_indexer_config": {
+                "max_key_count": 1000, "mutex_shard_num": 16, "batch_key_size": 32,
+                "persist_meta_data_interval_time_ms": 1000, "meta_storage_backend_config": {"storage_type": "local"}
+            }
+        },
         "version": 1
     })";
 
@@ -158,6 +184,11 @@ TEST_F(InstanceGroupTest, JsonRoundTripWithoutBuckets) {
     EXPECT_EQ("test_group", parsed.name());
     EXPECT_TRUE(parsed.revisit_interval_buckets_raw().empty());
     EXPECT_TRUE(parsed.revisit_interval_buckets().empty());
+    EXPECT_EQ(0, parsed.empty_instance_idle_timeout_seconds());
+    parsed.set_empty_instance_idle_timeout_seconds(604800);
+    InstanceGroup enabled;
+    ASSERT_TRUE(enabled.FromJsonString(parsed.ToJsonString()));
+    EXPECT_EQ(604800, enabled.empty_instance_idle_timeout_seconds());
 }
 
 TEST_F(InstanceGroupTest, JsonRoundTripInvalidBuckets) {
@@ -192,6 +223,7 @@ TEST_F(InstanceGroupTest, AdaptiveReclaimPreservesExplicitFalseAndDefaultTrue) {
     static_assert(proto::admin::InstanceGroup::kAdaptiveReclaimDecayFactorFieldNumber == 18);
     InstanceGroup group;
     EXPECT_TRUE(group.adaptive_reclaim_enabled());
+    EXPECT_TRUE(group.gc_deleting_cleanup_enabled());
     EXPECT_DOUBLE_EQ(0.0, group.adaptive_reclaim_decay_factor());
     group.set_name("test_group");
     group.set_storage_candidates({"local"});
@@ -204,6 +236,7 @@ TEST_F(InstanceGroupTest, AdaptiveReclaimPreservesExplicitFalseAndDefaultTrue) {
     InstanceGroup restored;
     for (const bool enabled : {false, true}) {
         group.set_adaptive_reclaim_enabled(enabled);
+        group.set_gc_deleting_cleanup_enabled(!enabled);
         group.set_adaptive_reclaim_locations_scale(enabled ? 0.5 : 0.0);
         group.set_adaptive_reclaim_bytes_scale(enabled ? 2.5 : 0.0);
         group.set_adaptive_reclaim_decay_factor(enabled ? 0.8 : 0.0);
@@ -219,12 +252,14 @@ TEST_F(InstanceGroupTest, AdaptiveReclaimPreservesExplicitFalseAndDefaultTrue) {
         indexer->mutable_meta_storage_backend_config()->set_storage_type("local");
         ProtoConvert::InstanceGroupFromProto(&message, restored);
         EXPECT_EQ(enabled, restored.adaptive_reclaim_enabled());
+        EXPECT_EQ(!enabled, restored.gc_deleting_cleanup_enabled());
         EXPECT_DOUBLE_EQ(group.adaptive_reclaim_decay_factor(), restored.adaptive_reclaim_decay_factor());
         std::string invalid_fields;
         EXPECT_TRUE(restored.ValidateRequiredFields(invalid_fields)) << invalid_fields;
         InstanceGroup persisted;
         ASSERT_TRUE(persisted.FromJsonString(restored.ToJsonString())) << restored.ToJsonString();
         EXPECT_EQ(enabled, persisted.adaptive_reclaim_enabled());
+        EXPECT_EQ(!enabled, persisted.gc_deleting_cleanup_enabled());
         EXPECT_DOUBLE_EQ(group.adaptive_reclaim_locations_scale(), persisted.adaptive_reclaim_locations_scale());
         EXPECT_DOUBLE_EQ(group.adaptive_reclaim_bytes_scale(), persisted.adaptive_reclaim_bytes_scale());
         EXPECT_DOUBLE_EQ(group.adaptive_reclaim_decay_factor(), persisted.adaptive_reclaim_decay_factor());
@@ -254,6 +289,7 @@ TEST_F(InstanceGroupTest, AdaptiveReclaimPreservesExplicitFalseAndDefaultTrue) {
     restored.set_adaptive_reclaim_enabled(false);
     ProtoConvert::InstanceGroupFromProto(&unset_proto, restored);
     EXPECT_TRUE(restored.adaptive_reclaim_enabled());
+    EXPECT_TRUE(restored.gc_deleting_cleanup_enabled());
     std::string invalid = restored.ToJsonString();
     invalid.insert(1, R"("adaptive_reclaim_enabled":"false",)");
     EXPECT_FALSE(group.FromJsonString(invalid));

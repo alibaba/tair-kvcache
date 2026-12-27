@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 class TairKvCacheConnectorExtraConfig(BaseModel):
     # --- Identity / registration ---
     manager_uri: str
-    coordinator_base_port: int
+    coordinator_base_port: int = Field(ge=1, le=65535)
     instance_group: str
     instance_id: str
     # Manager block size override; 0 keeps the vLLM scheduler block size.
@@ -69,8 +69,11 @@ class TairKvCacheConnectorExtraConfig(BaseModel):
 
     # --- Manager queries ---
     async_get_cache_location: bool = True
+    # For managers that validate group counts before deriving keys from tokens.
+    hybrid_explicit_block_keys: bool = False
     # How long a cached GetCacheLocation answer may be served, measured
-    # from query issue; an older hit is a miss and re-fetched. Keep this
+    # from RPC start. Async queries retry expired hits up to three times
+    # per key. Expired inline responses fall back immediately. Keep this
     # plus one scheduling step plus the load transfer duration under the
     # manager's delay_before_delete_ms -- the reclaimer may delete the
     # pointed-to blocks that late.

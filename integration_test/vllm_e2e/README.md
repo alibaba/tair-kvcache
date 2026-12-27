@@ -6,8 +6,12 @@ End-to-end integration tests for the KVCM vLLM connector
 through the OpenAI API and verifies that the KV cache data saved to / loaded
 from KVCM is correct.
 
-Requires 1-2 GPUs and vLLM (0.22.1, 0.23.0 and 0.26.0 are e2e-verified; the
-connector detects the KV cache layout of each era from the tensor shape).
+Requires 1-2 GPUs and a compatible vLLM build. Full-attention coverage includes
+vLLM 0.22.1, 0.23.0 and 0.26.0. Hybrid round trips require a build with
+`KVConnectorBlockState.boundary_state_offloads`, block ID references via the
+scheduler's `KVCacheManager`, worker completion metadata, and request-level
+asynchronous load failure reporting. Older engines can publish attention
+pages, but those entries cannot end a hybrid external hit without state.
 
 ## What is verified
 
@@ -48,8 +52,9 @@ Hybrid specifics verified:
 
 * Per-group location specs (`tp{rank}_g{group}`) and per-group block tables.
 * Attention groups: token-granular gather/scatter through the Triton kernel.
-* Mamba/linear groups: per-block opaque state copy, where a manager block's
-  *last* token selects the state block (`_state_block_ids`).
+* For Mamba and linear groups, a manager block's ending boundary must coincide
+  with the end of the state slot. Save captures use the exact hand-off page
+  selected for that boundary and omit missing state pages.
 
 ## Scenarios
 

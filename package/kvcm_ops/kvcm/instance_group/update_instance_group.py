@@ -29,6 +29,12 @@ def main():
         current._user_data = args.user_data
     if hasattr(args, "max_instance_count"):
         current._max_instance_count = args.max_instance_count
+    if hasattr(args, "empty_instance_idle_timeout_seconds"):
+        current._empty_instance_idle_timeout_seconds = args.empty_instance_idle_timeout_seconds
+        # Older built-in groups omitted the storage name required by UpdateInstanceGroup.
+        strategy = current._cache_config._reclaim_strategy
+        if args.name == "default" and len(current._storage_candidates) == 1 and not strategy._storage_unique_name:
+            strategy._storage_unique_name = current._storage_candidates[0]
     if hasattr(args, "quota_capacity"):
         current._instance_group_quota._capacity = args.quota_capacity
     if hasattr(args, "quota_configs"):
@@ -70,6 +76,8 @@ def main():
         current._revisit_interval_buckets = args.revisit_interval_buckets
     if hasattr(args, "adaptive_reclaim_enabled"):
         current._adaptive_reclaim_enabled = args.adaptive_reclaim_enabled
+    if hasattr(args, "gc_deleting_cleanup_enabled"):
+        current._gc_deleting_cleanup_enabled = args.gc_deleting_cleanup_enabled
     if hasattr(args, "adaptive_reclaim_locations_scale"):
         current._adaptive_reclaim_locations_scale = args.adaptive_reclaim_locations_scale
     if hasattr(args, "adaptive_reclaim_bytes_scale"):

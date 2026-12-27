@@ -1,13 +1,18 @@
 import orjson
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Set, Tuple, Union
+from queue import Queue
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import zmq
 
 from kv_cache_manager.py_connector.common.logger import logger
+
+
+_LOAD_HISTORY_SIZE = 8192
 
 
 @dataclass
@@ -36,6 +41,7 @@ class LoadBlockFinishedEvent:
     epoch: int
     failed_block_idxs: List[int] = field(default_factory=list)
     type: str = "LoadBlockFinishedEvent"
+    load_failed: bool = False
 
 
 CoordinateEventUnion = Union[
@@ -81,7 +87,20 @@ class RunningId:
     request_id: str
 
 
-@dataclass()
+@dataclass(frozen=True)
+class LoadId:
+    request_id: str
+    epoch: int
+
+
+@dataclass
+class LoadCompletion:
+    load_id: LoadId
+    failed_block_idxs: List[int]
+    load_failed: bool = False
+
+
+@dataclass
 class LoadContext:
     finished_rank: Set[int] = field(default_factory=set)
     # Union of the per-rank failed vLLM block ids. A rank whose loads all
@@ -92,11 +111,14 @@ class LoadContext:
     # KV blocks.
     failed_block_idxs: List[int] = field(default_factory=list)
 
-    def add_new_rank(self, tp_rank: int, failed_block_idxs: List[int]) -> None:
-        if tp_rank in self.finished_rank:
+    load_failed: bool = False
+
+    def add_new_rank(self, event: LoadBlockFinishedEvent) -> None:
+        if event.tp_rank in self.finished_rank:
             return
-        self.finished_rank.add(tp_rank)
-        self.failed_block_idxs.extend(failed_block_idxs)
+        self.finished_rank.add(event.tp_rank)
+        self.failed_block_idxs.extend(event.failed_block_idxs)
+        self.load_failed |= event.load_failed
 
     def get_size(self) -> int:
         return len(self.finished_rank)
@@ -126,37 +148,57 @@ class TpCoordinatorServer:
         tp_world_size: int,
         on_finished_callback: Callable[[str, SaveContext], None],
     ) -> None:
-        self._host_ip = host_ip
-        self._base_port = base_port
         self._tp_world_size = tp_world_size
 
-        self._coordinator_running = True
-        self._coordinator_thread = threading.Thread(
-            target=self.coordinator_routine, daemon=True
-        )
-        self._coordinator_thread.start()
-
-        self._finished_loading = []
-        self._failed_loading_block_idxs = []
+        self._finished_loading: List[LoadCompletion] = []
+        self._loading_history: OrderedDict[LoadId, None] = OrderedDict()
         self._finished_loading_lock = threading.Lock()
-        self._finished_saving = []
+        self._finished_saving: List[RunningId] = []
         self._finished_saving_lock = threading.Lock()
         self._on_finished_callback = on_finished_callback
+        self._closed = threading.Event()
+        ready: Queue[Optional[Exception]] = Queue(maxsize=1)
+        endpoint = f"tcp://{host_ip}:{base_port}"
 
-    def coordinator_routine(self) -> None:
-        context = zmq.Context()
-        socket = context.socket(zmq.PULL)
-        port = self._base_port
-        socket.bind("tcp://%s:%d" % (self._host_ip, port))
+        def listen() -> None:
+            bound = False
+            try:
+                with zmq.Context() as context, context.socket(zmq.PULL) as socket:
+                    socket.linger = 0
+                    socket.bind(endpoint)
+                    ready.put(None)
+                    bound = True
+                    self._receive_events(socket)
+            except Exception as exc:
+                if not bound:
+                    ready.put(exc)
+                else:
+                    logger.exception("TP coordinator listener failed on %s", endpoint)
+                    self._closed.set()
+
+        self._listener = threading.Thread(target=listen, daemon=True)
+        self._listener.start()
+        error = ready.get()
+        if error is not None:
+            self._listener.join()
+            raise RuntimeError(
+                f"could not bind TP coordinator endpoint {endpoint}"
+            ) from error
+
         logger.warning("TairKvCacheConnector coordinator started")
 
-        running_load: Dict[RunningId, LoadContext] = {}
+    def close(self) -> None:
+        self._closed.set()
+        self._listener.join()
+
+    def _receive_events(self, socket: zmq.Socket) -> None:
+        running_load: Dict[LoadId, LoadContext] = {}
         running_save: Dict[RunningId, SaveContext] = {}
         # Buffer for SendBlockFinishedEvent that arrives before SendBlockStartEvent
         pending_save_finishes: Dict[RunningId, List[SendBlockFinishedEvent]] = {}
 
         def complete_save_if_ready(
-            save_id: RunningId, write_session_id: str, request_id: str
+            save_id: RunningId,
         ) -> None:
             save_context = running_save.get(save_id)
             if save_context is None:
@@ -164,11 +206,18 @@ class TpCoordinatorServer:
             if save_context.get_size() != self._tp_world_size:
                 return
             save_context = running_save.pop(save_id)
-            self._on_finished_callback(write_session_id, save_context)
+            try:
+                self._on_finished_callback(save_id.write_session_id, save_context)
+            except Exception:
+                logger.exception(
+                    "could not finalize write session %s", save_id.write_session_id
+                )
             with self._finished_saving_lock:
-                self._finished_saving.append(request_id)
+                self._finished_saving.append(save_id)
 
-        while self._coordinator_running:
+        while not self._closed.is_set():
+            if not socket.poll(100):
+                continue
             raw_msg = socket.recv()
             # logger.warning("[coordinator] received msg: %s", raw_msg)
             try:
@@ -192,9 +241,7 @@ class TpCoordinatorServer:
                             finish_event.tp_rank, finish_event.is_success_list
                         )
 
-                complete_save_if_ready(
-                    save_id, content.write_session_id, content.request_id
-                )
+                complete_save_if_ready(save_id)
 
             elif isinstance(msg.content, SendBlockFinishedEvent):
                 content: SendBlockFinishedEvent = msg.content
@@ -209,64 +256,55 @@ class TpCoordinatorServer:
                     running_save[save_id].add_new_rank(
                         content.tp_rank, content.is_success_list
                     )
-                    complete_save_if_ready(
-                        save_id, content.write_session_id, content.request_id
-                    )
+                    complete_save_if_ready(save_id)
             elif isinstance(msg.content, LoadBlockFinishedEvent):
                 content: LoadBlockFinishedEvent = msg.content
-                load_id = RunningId(str(content.epoch), content.request_id)
+                load_id = LoadId(content.request_id, content.epoch)
+                if load_id in self._loading_history:
+                    continue
                 if load_id not in running_load:
                     running_load[load_id] = LoadContext()
                 load_ctx = running_load[load_id]
-                load_ctx.add_new_rank(content.tp_rank, content.failed_block_idxs)
+                load_ctx.add_new_rank(content)
                 if load_ctx.get_size() == self._tp_world_size:
                     running_load.pop(load_id)
 
-                    self._finished_loading_lock.acquire()
-                    self._failed_loading_block_idxs.extend(load_ctx.failed_block_idxs)
-                    self._finished_loading.append(content.request_id)
-                    self._finished_loading_lock.release()
-                    # logger.warning("[coordinator] all rank finished load_blocks_finished %s", load_id)
+                    with self._finished_loading_lock:
+                        self._finished_loading.append(
+                            LoadCompletion(
+                                load_id,
+                                load_ctx.failed_block_idxs,
+                                load_ctx.load_failed,
+                            )
+                        )
+                        self._loading_history[load_id] = None
+                        if len(self._loading_history) > _LOAD_HISTORY_SIZE:
+                            self._loading_history.popitem(last=False)
             else:
                 logger.warning("[coordinator] received wrong msg: %s", msg)
 
-    def get_finished_tasks(self) -> Tuple[List[str], List[str]]:
-        finished_saving = []
-        finished_loading = []
-        if len(self._finished_loading) > 0:
-            self._finished_loading_lock.acquire()
-            finished_loading = self._finished_loading.copy()
-            self._finished_loading = []
-            self._finished_loading_lock.release()
-        if len(self._finished_saving) > 0:
-            self._finished_saving_lock.acquire()
-            finished_saving = self._finished_saving.copy()
-            self._finished_saving = []
-            self._finished_saving_lock.release()
+    def drain_finished_tasks(self) -> Tuple[List[RunningId], List[LoadCompletion]]:
+        """Drain the barrier and its failures together with their generation."""
+        with self._finished_loading_lock:
+            finished_loading, self._finished_loading = self._finished_loading, []
+        with self._finished_saving_lock:
+            finished_saving, self._finished_saving = self._finished_saving, []
         return finished_saving, finished_loading
-
-    def get_failed_loading_block_idxs(self) -> Set[int]:
-        if len(self._failed_loading_block_idxs) == 0:
-            return set()
-        self._finished_loading_lock.acquire()
-        failed_loading_block_idxs = self._failed_loading_block_idxs.copy()
-        self._failed_loading_block_idxs = []
-        self._finished_loading_lock.release()
-        return set(failed_loading_block_idxs)
 
 
 class TpCoordinatorClient:
     def __init__(self, host_ip: str, port: int) -> None:
-        self._host_ip = host_ip
-        self._port = port
         self._lock = threading.Lock()
-
         self._zmq_context = zmq.Context()
-        # all rank need report finishing (include rank0)
         socket = self._zmq_context.socket(zmq.PUSH)
-        socket.connect("tcp://%s:%d" % (self._host_ip, self._port))
+        socket.sndtimeo = 1000
+        socket.connect(f"tcp://{host_ip}:{port}")
         self._socket = socket
 
     def send(self, param: bytes) -> None:
         with self._lock:
             self._socket.send(param)
+
+    def close(self) -> None:
+        self._socket.close(linger=0)
+        self._zmq_context.term()

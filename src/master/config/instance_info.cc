@@ -20,6 +20,7 @@ bool InstanceInfo::FromRapidValue(const rapidjson::Value &rapid_value) {
         return false;
     }
     state_ = state == "serving" ? State::kServing : State::kDeleting;
+    KVCM_JSON_GET_DEFAULT_MACRO(rapid_value, "idle_removal_id", idle_removal_id_, std::string());
     SortLocationSpecGroups();
     return true;
 }
@@ -34,6 +35,9 @@ void InstanceInfo::ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &wri
     Put(writer, "location_spec_groups", location_spec_groups_);
     Put(writer, "default_query_type", default_query_type_);
     Put(writer, "state", std::string(state_ == State::kServing ? "serving" : "deleting"));
+    if (!idle_removal_id_.empty()) {
+        Put(writer, "idle_removal_id", idle_removal_id_);
+    }
 }
 
 std::string InstanceInfo::ToString() const { return Jsonizable::ToJsonString(); }

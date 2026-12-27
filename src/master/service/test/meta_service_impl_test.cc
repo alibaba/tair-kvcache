@@ -5,6 +5,7 @@
 
 #include "src/master/common/request_context.h"
 #include "src/master/common/unittest.h"
+#include "src/master/config/instance_group.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/manager/cache_manager.h"
 #include "src/master/meta/metadata_replica_store.h"
@@ -184,6 +185,38 @@ TEST_F(MetaServiceImplTest, FullAccessLogOverridesApplyToTheirApi) {
     }
 }
 
+TEST_F(MetaServiceImplTest, IdleAccessIsRecordedAfterLeaderAdmissionAndBeforeBusinessExecution) {
+    Stub stub;
+    stub.set(ADDR(CacheManager, ReportEvent), ReportEventForMetrics);
+    cache_manager_->EnableIdleInstanceReclaim();
+    auto group = std::make_shared<InstanceGroup>();
+    group->set_empty_instance_idle_timeout_seconds(60);
+    auto activity = std::make_shared<CacheManager::IdleInstanceActivity>();
+    activity->group = group;
+    activity->observing.store(true);
+    cache_manager_->idle_activities_.TryEmplace("observed", activity);
+
+    const auto report = [&] {
+        RequestContext context("failure");
+        proto::meta::ReportEventRequest request;
+        request.set_instance_id("observed");
+        proto::meta::ReportEventResponse response;
+        service_->ReportEvent(&context, &request, &response);
+        return response.header().status().code();
+    };
+    EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, report());
+    EXPECT_EQ(0U, activity->revision);
+
+    service_->EnableLeaderOnlyRequests();
+    EXPECT_EQ(proto::meta::INTERNAL_ERROR, report());
+    EXPECT_EQ(1U, activity->revision);
+
+    activity->closing = true;
+    EXPECT_EQ(proto::meta::INSTANCE_NOT_EXIST, report());
+    EXPECT_EQ(1U, activity->revision);
+    EXPECT_EQ(0, service_->active_leader_only_request_count_.load());
+}
+
 TEST_F(MetaServiceImplTest, FollowerRejectsReportEventQueryAndWrite) {
     RequestContext query_context("follower-query");
     proto::meta::GetHostCacheStateRequest query_request;
@@ -250,6 +283,29 @@ TEST_F(MetaServiceImplTest, HotStandbyOnlyAcceptsCacheQueries) {
     service_->EnableLeaderOnlyRequests();
     service_->PauseLeaderOnlyAdmission(true);
     EXPECT_FALSE(service_->AcceptingMetaRequest(GetCacheLocationRequest{}));
+}
+
+TEST_F(MetaServiceImplTest, StandbyReadsLeaveIdleInstanceActivityUnchanged) {
+    Stub stub;
+    StubCacheRead(
+        stub, &CacheManager::GetCacheLocationLen, [](auto...) { return std::make_pair(EC_OK, int64_t{1}); });
+    cache_manager_->EnableIdleInstanceReclaim();
+    auto group = std::make_shared<InstanceGroup>();
+    group->set_empty_instance_idle_timeout_seconds(60);
+    auto activity = std::make_shared<CacheManager::IdleInstanceActivity>();
+    activity->group = group;
+    activity->observing.store(true);
+    cache_manager_->idle_activities_.TryEmplace("observed", activity);
+    service_->SetReplicaReadProvider(std::make_shared<MetadataReplicaStore>(MetadataReplicaStore::Options{}),
+                                     [] { return 7; });
+    RequestContext context("standby-idle");
+    proto::meta::GetCacheLocationLenRequest request;
+    request.set_instance_id("observed");
+    request.add_block_keys(1);
+    proto::meta::GetCacheLocationLenResponse response;
+    service_->GetCacheLocationLen(&context, &request, &response);
+    EXPECT_EQ(proto::meta::OK, response.header().status().code());
+    EXPECT_EQ(0U, activity->revision);
 }
 
 TEST_F(MetaServiceImplTest, HotStandbyRejectsUnavailableReplicaWithoutFallingBackToPrimary) {

@@ -1146,6 +1146,382 @@ TEST_F(CacheManagerTest, TestInitRejectsInvalidMigrationWorkerBudget) {
     }
 }
 
+TEST_F(CacheManagerTest, IdleReclaimChecksLeadershipBetweenRemovalStages) {
+    const std::string id = "test_instance";
+    const auto instance = registry_manager_->instance_infos_.at(id);
+    auto group = *registry_manager_->GetInstanceGroupConfig("default");
+    const auto version = group.version();
+    group.set_version(version + 1);
+    group.set_empty_instance_idle_timeout_seconds(1);
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), group, version));
+
+    std::weak_ptr<MetaIndexer> indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer(id);
+    enum class LoseLeaseBefore { Mark, Retire, Complete, Never };
+    auto stop = LoseLeaseBefore::Mark;
+    cache_manager_->EnableIdleInstanceReclaim([&] {
+        if (stop == LoseLeaseBefore::Retire) {
+            return !registry_manager_->GetRemovingInstanceInfo(id);
+        }
+        if (stop == LoseLeaseBefore::Complete) {
+            return !indexer.expired();
+        }
+        return stop == LoseLeaseBefore::Never;
+    });
+    cache_manager_->AllowIdleInstanceReclaim();
+    ASSERT_TRUE(cache_manager_->RememberIdleInstance(instance));
+    cache_manager_->RunIdleInstanceReclaim();
+    {
+        std::shared_ptr<CacheManager::IdleInstanceActivity> activity;
+        ASSERT_TRUE(cache_manager_->idle_activities_.Get(id, activity));
+        std::lock_guard lock(activity->mutex);
+        activity->last_access -= std::chrono::seconds(2);
+    }
+
+    cache_manager_->RunIdleInstanceReclaim();
+    ASSERT_EQ(instance, registry_manager_->GetInstanceInfo(request_context_.get(), id));
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo(id));
+    std::shared_ptr<CacheManager::IdleInstanceActivity> activity;
+    ASSERT_TRUE(cache_manager_->idle_activities_.Get(id, activity));
+    EXPECT_FALSE(activity->closing);
+
+    stop = LoseLeaseBefore::Retire;
+    cache_manager_->RunIdleInstanceReclaim();
+    const auto pending = registry_manager_->GetRemovingInstanceInfo(id);
+    ASSERT_NE(nullptr, pending);
+    EXPECT_FALSE(pending->idle_removal_id().empty());
+    EXPECT_EQ(indexer.lock(), cache_manager_->meta_indexer_manager_->GetMetaIndexer(id));
+    EXPECT_FALSE(indexer.expired());
+    EXPECT_FALSE(cache_manager_->RecordIdleInstanceAccess(id));
+    EXPECT_TRUE(activity->closing);
+
+    stop = LoseLeaseBefore::Complete;
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_TRUE(indexer.expired());
+    EXPECT_EQ(pending, registry_manager_->GetRemovingInstanceInfo(id));
+
+    stop = LoseLeaseBefore::Never;
+    cache_manager_->RunIdleInstanceReclaim(); // Reopen the pending indexer.
+    cache_manager_->RunIdleInstanceReclaim(); // Verify emptiness and complete.
+    EXPECT_EQ(nullptr, registry_manager_->GetInstanceInfo(request_context_.get(), id));
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo(id));
+}
+
+TEST_F(CacheManagerTest, IdleInstanceRemovalWaitsForSearcherAndIndexerOwnersAndAllowsReregistration) {
+    const std::string id = "test_instance";
+    auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), id);
+    ASSERT_NE(nullptr, instance);
+    cache_manager_->EnableIdleInstanceReclaim();
+    cache_manager_->AllowIdleInstanceReclaim();
+    ASSERT_EQ(EC_OK, cache_manager_->DoRecoverOnce());
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_EQ(instance, registry_manager_->GetInstanceInfo(request_context_.get(), id));
+
+    const auto group = registry_manager_->GetInstanceGroupConfig(instance->instance_group_name());
+    ASSERT_NE(nullptr, group);
+    auto enabled = *group;
+    enabled.set_version(group->version() + 1);
+    enabled.set_empty_instance_idle_timeout_seconds(1);
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), enabled, group->version()));
+    cache_manager_->RunIdleInstanceReclaim();
+
+    std::shared_ptr<CacheManager::IdleInstanceActivity> activity;
+    ASSERT_TRUE(cache_manager_->idle_activities_.Get(id, activity));
+    activity->last_access -= std::chrono::seconds(2);
+
+    // The activity record is not a request lease. Only actual searcher/indexer owners block removal.
+    auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher(id);
+    ASSERT_NE(nullptr, searcher);
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_EQ(searcher, cache_manager_->meta_searcher_manager_->GetMetaSearcher(id));
+    EXPECT_FALSE(activity->closing);
+    searcher.reset();
+
+    auto indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer(id);
+    ASSERT_NE(nullptr, indexer);
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_EQ(indexer, cache_manager_->meta_indexer_manager_->GetMetaIndexer(id));
+    EXPECT_FALSE(activity->closing);
+    indexer.reset();
+    EXPECT_EQ(nullptr, metrics_registry_->GetMetricsData("idle_instance_reclaim.result_count"));
+    {
+        std::shared_lock lock(cache_manager_->metrics_lifecycle_->mut_);
+        auto scan = std::async(std::launch::async, [&] { cache_manager_->RunIdleInstanceReclaim(); });
+        const auto status = scan.wait_for(std::chrono::seconds(2));
+        lock.unlock();
+        scan.get();
+        EXPECT_EQ(std::future_status::ready, status);
+        EXPECT_FALSE(activity->closing);
+        ASSERT_EQ(instance, registry_manager_->GetInstanceInfo(request_context_.get(), id));
+    }
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_EQ(nullptr, registry_manager_->GetInstanceInfo(request_context_.get(), id));
+    EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager_->GetMetaIndexer(id));
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo(id));
+    EXPECT_EQ(1U, metrics_registry_->GetCounter("idle_instance_reclaim.result_count", {{"result", "removed"}}).Get());
+
+    EXPECT_EQ(EC_OK,
+              cache_manager_
+                  ->RegisterInstance(request_context_.get(),
+                                     instance->instance_group_name(),
+                                     id,
+                                     instance->block_size(),
+                                     instance->location_spec_infos(),
+                                     instance->model_deployment(),
+                                     instance->location_spec_groups(),
+                                     CacheManager::QueryType::QT_UNSPECIFIED)
+                  .first);
+    cache_manager_->RunIdleInstanceReclaim();
+    const auto registered_again = registry_manager_->GetInstanceInfo(request_context_.get(), id);
+    EXPECT_NE(nullptr, registered_again);
+    EXPECT_NE(instance, registered_again);
+}
+
+TEST_F(CacheManagerTest, IdleReclaimRestartsObservationWhenGroupIsReenabled) {
+    const std::string id = "test_instance";
+    auto group = *registry_manager_->GetInstanceGroupConfig("default");
+    const auto set_timeout = [&](int64_t seconds) {
+        const auto version = group.version();
+        group.set_version(version + 1);
+        group.set_empty_instance_idle_timeout_seconds(seconds);
+        ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), group, version));
+    };
+    cache_manager_->EnableIdleInstanceReclaim();
+    cache_manager_->AllowIdleInstanceReclaim();
+    ASSERT_EQ(EC_OK, cache_manager_->DoRecoverOnce());
+    std::shared_ptr<CacheManager::IdleInstanceActivity> activity;
+    ASSERT_TRUE(cache_manager_->idle_activities_.Get(id, activity));
+    for (int i = 0; i < 2; ++i) {
+        set_timeout(0);
+        cache_manager_->RunIdleInstanceReclaim();
+        const auto revision = activity->revision;
+        ASSERT_TRUE(cache_manager_->RecordIdleInstanceAccess(id));
+        EXPECT_FALSE(activity->observing.load());
+        EXPECT_EQ(revision, activity->revision);
+
+        activity->last_access -= std::chrono::seconds(120);
+        set_timeout(60);
+        const auto enabled_at = std::chrono::steady_clock::now();
+        cache_manager_->RunIdleInstanceReclaim();
+        EXPECT_TRUE(activity->observing.load());
+        EXPECT_GE(activity->last_access, enabled_at);
+        EXPECT_EQ(registry_manager_->GetInstanceGroupConfig("default"), activity->group.lock());
+        ASSERT_TRUE(cache_manager_->RecordIdleInstanceAccess(id));
+        EXPECT_EQ(revision + 1, activity->revision);
+        EXPECT_NE(nullptr, registry_manager_->GetInstanceInfo(request_context_.get(), id));
+    }
+}
+
+TEST_F(CacheManagerTest, IdleInstanceRemovalDiscardsPagedProbeAfterMetadataWrite) {
+    class PagedProbeBackend : public MetaLocalBackend {
+    public:
+        size_t pages_read = 0;
+        bool nonempty = false;
+        bool sync_ok = true;
+        size_t syncs = 0;
+
+        bool SyncAll() noexcept override {
+            ++syncs;
+            return sync_ok;
+        }
+
+        ErrorCode ListKeys(RequestContext *,
+                           const std::string &,
+                           int64_t,
+                           std::string &next_cursor,
+                           KeyTypeVec &keys) noexcept override {
+            // Later SCAN pages may all be empty after a write behind the cursor.
+            next_cursor = std::to_string(++pages_read);
+            if (nonempty) {
+                keys.push_back(123);
+            }
+            return EC_OK;
+        }
+    };
+
+    const std::string id = "test_instance";
+    const auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), id);
+    ASSERT_NE(nullptr, instance);
+    const auto group = registry_manager_->GetInstanceGroupConfig(instance->instance_group_name());
+    ASSERT_NE(nullptr, group);
+    auto enabled = *group;
+    enabled.set_version(group->version() + 1);
+    enabled.set_empty_instance_idle_timeout_seconds(1);
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), enabled, group->version()));
+
+    cache_manager_->EnableIdleInstanceReclaim();
+    cache_manager_->AllowIdleInstanceReclaim();
+    ASSERT_EQ(EC_OK, cache_manager_->DoRecoverOnce());
+    cache_manager_->RunIdleInstanceReclaim(); // Start the observation window.
+    {
+        std::shared_ptr<CacheManager::IdleInstanceActivity> activity;
+        ASSERT_TRUE(cache_manager_->idle_activities_.Get(id, activity));
+        std::lock_guard lock(activity->mutex);
+        activity->last_access -= std::chrono::seconds(2);
+    }
+
+    auto indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer(id);
+    ASSERT_NE(nullptr, indexer);
+    auto backend = std::make_unique<PagedProbeBackend>();
+    ASSERT_EQ(EC_OK, backend->Init(id, std::make_shared<MetaStorageBackendConfig>()));
+    ASSERT_EQ(EC_OK, backend->Open());
+    auto *backend_ptr = backend.get();
+    ASSERT_EQ(EC_OK, indexer->backend_manager_->persistent_backend_->Close());
+    indexer->backend_manager_->persistent_backend_ = std::move(backend);
+
+    cache_manager_->RunIdleInstanceReclaim();
+    ASSERT_TRUE(cache_manager_->idle_probe_);
+    ASSERT_NE(SCAN_BASE_CURSOR, cache_manager_->idle_probe_->scan.cursor);
+    EXPECT_TRUE(indexer->IsIdleReclaimProbeValid());
+    const size_t pages_read = backend_ptr->pages_read;
+
+    // Write through the indexer without renewing the instance's activity.
+    CacheLocationMapVector locations(1);
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, indexer->Put(request_context_.get(), {123}, locations, properties).ec);
+    EXPECT_FALSE(indexer->IsIdleReclaimProbeValid());
+    indexer.reset();
+
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_FALSE(cache_manager_->idle_probe_);
+    EXPECT_EQ(instance, registry_manager_->GetInstanceInfo(request_context_.get(), id));
+    const auto retained = cache_manager_->meta_indexer_manager_->GetMetaIndexer(id);
+    ASSERT_NE(nullptr, retained);
+    EXPECT_EQ(1U, retained->GetKeyCount());
+    EXPECT_EQ(pages_read, backend_ptr->pages_read);
+
+    backend_ptr->nonempty = true;
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_FALSE(retained->IsIdleReclaimProbeValid());
+    EXPECT_EQ(pages_read + 1, backend_ptr->pages_read);
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_EQ(pages_read + 1, backend_ptr->pages_read);
+    const auto expire_backoff = [&] {
+        std::shared_ptr<CacheManager::IdleInstanceActivity> activity;
+        ASSERT_TRUE(cache_manager_->idle_activities_.Get(id, activity));
+        EXPECT_GT(activity->next_probe_after, activity->last_access);
+        activity->next_probe_after = {};
+    };
+    expire_backoff();
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_EQ(pages_read + 2, backend_ptr->pages_read);
+
+    expire_backoff();
+    backend_ptr->sync_ok = false;
+    const auto syncs = backend_ptr->syncs;
+    cache_manager_->RunIdleInstanceReclaim();
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_EQ(syncs + 1, backend_ptr->syncs);
+    EXPECT_EQ(pages_read + 2, backend_ptr->pages_read);
+    EXPECT_FALSE(retained->IsIdleReclaimProbeValid());
+
+    expire_backoff();
+    backend_ptr->sync_ok = true;
+    backend_ptr->nonempty = false;
+    cache_manager_->RunIdleInstanceReclaim();
+    ASSERT_TRUE(cache_manager_->idle_probe_);
+    const auto before_disable = backend_ptr->pages_read;
+    // Changing one group must invalidate its probe even if another group remains enabled.
+    auto other = enabled;
+    other.set_name("other_enabled_group");
+    ASSERT_EQ(EC_OK, registry_manager_->CreateInstanceGroup(request_context_.get(), other));
+    auto disabled = enabled;
+    disabled.set_version(enabled.version() + 1);
+    disabled.set_empty_instance_idle_timeout_seconds(0);
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), disabled, enabled.version()));
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_FALSE(cache_manager_->idle_probe_);
+    EXPECT_EQ(before_disable, backend_ptr->pages_read);
+    EXPECT_FALSE(retained->IsIdleReclaimProbeValid());
+    ASSERT_TRUE(cache_manager_->RecordIdleInstanceAccess(id));
+    std::shared_ptr<CacheManager::IdleInstanceActivity> activity;
+    ASSERT_TRUE(cache_manager_->idle_activities_.Get(id, activity));
+    EXPECT_FALSE(activity->observing.load());
+}
+
+TEST_F(CacheManagerTest, PendingIdleRemovalBacksOffBeforeRescanButNotRegistryCompletion) {
+    class PendingBackend : public MetaLocalBackend {
+    public:
+        int syncs = 0;
+        bool sync_ok = false;
+        ErrorCode scan_result = EC_TIMEOUT;
+        bool nonempty = true;
+
+        bool SyncAll() noexcept override {
+            ++syncs;
+            return sync_ok;
+        }
+        ErrorCode ListKeys(RequestContext *,
+                           const std::string &,
+                           int64_t,
+                           std::string &next_cursor,
+                           KeyTypeVec &keys) noexcept override {
+            next_cursor = SCAN_BASE_CURSOR;
+            if (nonempty) {
+                keys.push_back(123);
+            }
+            return scan_result;
+        }
+    };
+
+    const std::string id = "test_instance";
+    auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), id);
+    auto group = registry_manager_->instance_group_configs_.at("default");
+    group->set_empty_instance_idle_timeout_seconds(1);
+    ASSERT_EQ(EC_OK, registry_manager_->BeginIdleInstanceRemoval(instance, group, "remove-1"));
+    auto indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer(id);
+    ASSERT_NE(nullptr, indexer);
+    auto backend = std::make_unique<PendingBackend>();
+    ASSERT_EQ(EC_OK, backend->Init(id, std::make_shared<MetaStorageBackendConfig>()));
+    ASSERT_EQ(EC_OK, backend->Open());
+    auto *probe = backend.get();
+    ASSERT_EQ(EC_OK, indexer->backend_manager_->persistent_backend_->Close());
+    indexer->backend_manager_->persistent_backend_ = std::move(backend);
+    indexer.reset();
+
+    cache_manager_->EnableIdleInstanceReclaim();
+    cache_manager_->AllowIdleInstanceReclaim();
+    const auto expect_backoff = [&](int seconds) {
+        const auto before = std::chrono::steady_clock::now();
+        const int syncs = probe->syncs;
+        cache_manager_->RunIdleInstanceReclaim();
+        auto &retry = cache_manager_->idle_pending_retry_after_.at("remove-1");
+        EXPECT_GE(retry, before + std::chrono::seconds(seconds));
+        EXPECT_LE(retry, std::chrono::steady_clock::now() + std::chrono::seconds(seconds));
+        cache_manager_->RunIdleInstanceReclaim();
+        EXPECT_EQ(syncs + 1, probe->syncs);
+        retry = {};
+    };
+    expect_backoff(30); // SyncAll failed.
+    probe->sync_ok = true;
+    expect_backoff(30); // Scan timed out.
+    probe->scan_result = EC_OK;
+    expect_backoff(30); // Residual key.
+    probe->nonempty = false;
+
+    struct FailFirstMark : FailFinalIndexDeleteRegistryBackend {
+        bool fail_mark = true;
+        ErrorCode UpsertField(const std::string &key,
+                              const std::string &field,
+                              const std::string &value) noexcept override {
+            return std::exchange(fail_mark, false) ? EC_IO_ERROR : RegistryLocalBackend::UpsertField(key, field, value);
+        }
+    };
+    registry_manager_->storage_ = std::make_unique<FailFirstMark>();
+    ASSERT_EQ(EC_OK, registry_manager_->storage_->Init(StandardUri::FromUri("local://?cluster_name=test")));
+    expect_backoff(10); // Mark failed.
+    {
+        Stub stub;
+        stub.set(ADDR(MetaIndexer, Retire), remove_instance_retire_stub::Fail);
+        expect_backoff(10);
+    }
+    cache_manager_->RunIdleInstanceReclaim(); // Final directory deletion failed.
+    ASSERT_TRUE(registry_manager_->IsInstanceRemovalRetired(id));
+    EXPECT_TRUE(cache_manager_->idle_pending_retry_after_.empty());
+    cache_manager_->RunIdleInstanceReclaim();
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo(id));
+    EXPECT_TRUE(cache_manager_->idle_pending_retry_after_.empty());
+}
+
 TEST_F(CacheManagerTest, TestRegisterInstance) {
     // register same instance in each round
     {
@@ -1439,6 +1815,30 @@ TEST_F(CacheManagerTest, TestRemoveInstanceIndexerDrainWaitExceedsDefaultTimeout
     EXPECT_NE(nullptr, registry_manager_->GetRemovingInstanceInfo("test_instance"));
     indexer.reset();
     EXPECT_EQ(EC_OK, remove.get());
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("test_instance"));
+}
+
+TEST_F(CacheManagerTest, RemoveInstanceDrainsDeleteLeaseAfterIndexerDetach) {
+    AddDummyLocationsForTrim(1, "hot_01");
+    auto &executor = *cache_manager_->schedule_plan_executor_;
+    auto pending =
+        executor.PrepareDeleteTask(CacheMetaDelRequest{"test_instance", {0}}, executor.Deletes().Generation());
+    ASSERT_TRUE(pending.needs_physical_delete);
+    // FreeBusy holds the lease but only a weak indexer while waiting to retry.
+    pending.indexer.reset();
+    auto remove = std::async(std::launch::async, [this] {
+        RequestContext context("remove_during_delete_backoff");
+        return cache_manager_->RemoveInstance(&context, "default", "test_instance");
+    });
+    auto &manager = *cache_manager_->meta_indexer_manager_;
+    for (int i = 0; i < 3000 && manager.GetMetaIndexer("test_instance"); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(nullptr, manager.GetMetaIndexer("test_instance"));
+    EXPECT_EQ(std::future_status::timeout, remove.wait_for(std::chrono::milliseconds(50)));
+    pending.lease.reset();
+    EXPECT_EQ(EC_OK, remove.get());
+    EXPECT_FALSE(executor.HasActiveDeletes("test_instance"));
     EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("test_instance"));
 }
 
@@ -4180,6 +4580,28 @@ TEST_F(CacheManagerTest, TestRemoveCache) {
         const auto &metas = cache_metas.metas();
         ASSERT_EQ(3, cache_locations_view.size());
         ASSERT_EQ(3, metas.size());
+    }
+
+    {
+        auto indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer("placeholder_id");
+        CacheLocationMapVector before;
+        ASSERT_EQ(EC_OK, indexer->GetLocations(request_context_.get(), keys, before).ec);
+        ASSERT_FALSE(before.front().empty());
+        auto migration = cache_manager_->migration_manager();
+        migration->DebugInsertActiveCopyTask("placeholder_id", keys.front(), before.front().begin()->first);
+        EXPECT_EQ(EC_EXIST,
+                  cache_manager_->RemoveCache(request_context_.get(), "placeholder_id", keys, {}, block_mask));
+        CacheLocationMapVector after;
+        ASSERT_EQ(EC_OK, indexer->GetLocations(request_context_.get(), keys, after).ec);
+        ASSERT_EQ(before.size(), after.size());
+        for (size_t i = 0; i < before.size(); ++i) {
+            ASSERT_EQ(before[i].size(), after[i].size());
+            for (const auto &[id, original] : before[i]) {
+                EXPECT_TRUE(after[i].at(id)->Equals(*original));
+            }
+        }
+        std::lock_guard lock(migration->task_mutex_);
+        ASSERT_TRUE(migration->RemoveActiveTaskLocked("placeholder_id", keys.front()));
     }
 
     {
@@ -13388,6 +13810,81 @@ TEST_F(HostCacheStateWithoutP2PTest, TairProjectsSharedVineyardReporterToRankedH
     }
     EXPECT_EQ((std::set<std::string>{worker_, peer_, rank0, rank1}), hosts);
     EXPECT_EQ(0u, hosts.count(shared_reporter));
+}
+
+TEST_F(HostCacheStateWithoutP2PTest, CrossNodeMambaCombinesN0WithBareTairSpecsOnlyWhenRequested) {
+    using QueryType = CacheManager::QueryType;
+    std::vector<LocationSpecInfo> specs;
+    std::vector<LocationSpecGroup> groups;
+    for (const std::string base : {"F0", "F1", "L2", "L3"}) {
+        for (const auto *suffix : {"", "_N0", "_N1"}) {
+            const std::string name = base + suffix;
+            specs.emplace_back(name, 512);
+            groups.emplace_back(name, std::vector<std::string>{name});
+        }
+    }
+    Prepare(QueryType::QT_PREFIX_MATCH_WITH_MAMBA, specs, groups);
+    Report(101, {"F0_N0", "F1_N0", "L2_N0", "L3_N0"});
+    Report(101, {"F0_N1", "F1_N1", "L2_N1", "L3_N1"}, true);
+    Report(102, {"F0_N0", "L2"});
+    AddTair(102, "F1");
+    Report(103, {"F0_N0", "F1_N0", "L2_N0"});
+    AddTair(103, "L3");
+    Report(104, {"F0_N0", "L2_N0", "L3_N0"});
+    AddTair(104, "F1_N1");
+    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<std::string_view> &uris) {
+        return std::vector<bool>(uris.size(), true);
+    });
+    for (size_t top_k : {0, 2}) {
+        const auto query = [&](QueryType type) {
+            return cache_manager_->GetHostCacheState(request_context_.get(),
+                                                     instance_id_,
+                                                     type,
+                                                     {101, 102, 103, 104},
+                                                     {"mem"},
+                                                     top_k,
+                                                     {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL});
+        };
+        auto [ec, matches] = query(QueryType::QT_PREFIX_MATCH_WITH_MAMBA_CROSS_NODE_TP);
+        ASSERT_EQ(EC_OK, ec);
+        ASSERT_EQ(1u, matches.size());
+        EXPECT_EQ(worker_, matches[0].host_ip_port);
+        EXPECT_EQ(1, matches[0].local);
+        EXPECT_EQ(top_k == 0 ? 1 : 3, matches[0].global);
+        for (auto type : {QueryType::QT_UNSPECIFIED, QueryType::QT_PREFIX_MATCH_WITH_MAMBA}) {
+            auto [legacy_ec, legacy_matches] = query(type);
+            EXPECT_EQ(EC_OK, legacy_ec);
+            EXPECT_TRUE(legacy_matches.empty());
+        }
+    }
+}
+
+TEST_F(HostCacheStateWithoutP2PTest, CrossNodeMambaPureTairSkipsKnownSecondaryReporters) {
+    using QueryType = CacheManager::QueryType;
+    Prepare(QueryType::QT_PREFIX_MATCH_WITH_MAMBA_CROSS_NODE_TP,
+            {LocationSpecInfo("F0", 512), LocationSpecInfo("L1", 512), LocationSpecInfo("F0_N1", 512)},
+            {LocationSpecGroup("F0", {"F0"}), LocationSpecGroup("L1", {"L1"}), LocationSpecGroup("F0_N1", {"F0_N1"})});
+    for (int64_t key : {101, 102}) {
+        AddTairLocation(key, tair_name_, {"F0", "L1"});
+    }
+    Report(102, {"F0_N1"}, true);
+    ON_CALL(*tair_, MightExist(_)).WillByDefault([](const std::vector<std::string_view> &uris) {
+        return std::vector<bool>(uris.size(), true);
+    });
+    for (const KeyVector &keys : {KeyVector{101, 102}, KeyVector{102, 101}}) {
+        auto [ec, matches] = cache_manager_->GetHostCacheState(request_context_.get(),
+                                                               instance_id_,
+                                                               QueryType::QT_UNSPECIFIED,
+                                                               keys,
+                                                               {"mem"},
+                                                               2,
+                                                               {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL});
+        ASSERT_EQ(EC_OK, ec);
+        ASSERT_EQ(1u, matches.size());
+        EXPECT_EQ(worker_, matches[0].host_ip_port);
+        EXPECT_EQ(0, matches[0].local);
+        EXPECT_EQ(2, matches[0].global);
+    }
 }
 
 TEST_F(HostCacheStateWithoutP2PTest, MambaPureTairUsesReporterHosts) {

@@ -107,6 +107,12 @@ public:
         return std::vector<ErrorCode>(keys.size(), EC_UNIMPLEMENTED);
     }
 
+    // The caller holds the key's shard lock and has drained its queued writes.
+    virtual ErrorCode
+    CompareAndUpsertLocations(RequestContext *, KeyType, const CacheLocationMap &, const CacheLocationMap &) noexcept {
+        return EC_UNIMPLEMENTED;
+    }
+
     // Capacity-unbounded admission for critical async backup writes. Only the
     // async Redis backend supports this operation.
     virtual std::vector<ErrorCode> ForceUpsert(RequestContext * /*request_context*/,

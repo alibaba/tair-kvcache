@@ -73,6 +73,10 @@ public:
     // Put / Upsert merge CacheLocations into batch.batch_properties in place.
     std::vector<ErrorCode> Put(RequestContext *request_context, BatchMetaData &batch) noexcept;
     std::vector<ErrorCode> Upsert(RequestContext *request_context, BatchMetaData &batch) noexcept;
+    ErrorCode CompareAndUpsertLocations(RequestContext *request_context,
+                                        KeyType key,
+                                        const CacheLocationMap &expected,
+                                        const CacheLocationMap &replacement) noexcept;
     std::vector<ErrorCode> UpsertSingleLocations(RequestContext *request_context,
                                                  const KeyVector &keys,
                                                  const LocationIdRefVector &location_ids,
@@ -100,14 +104,18 @@ public:
                                                          const KeyVector &keys,
                                                          const LocationIdsPerKey &location_ids,
                                                          int32_t &out_reclaimed_count,
-                                                         bool local_primary) noexcept;
+                                                         bool local_primary,
+                                                         bool allow_whole_key_delete = true) noexcept;
+    std::pair<ErrorCode, bool>
+    RetireLocationTombstone(RequestContext *request_context, KeyType key, const CacheLocation &expected) noexcept;
     ErrorCode
     TrimPersistentOrphans(RequestContext *request_context, const KeyVector &keys, KeyVector &out_trimmed_keys) noexcept;
 
     // ----- Read APIs -----
     std::vector<ErrorCode> GetLocationMapsForMaintenance(RequestContext *request_context,
                                                          const KeyVector &keys,
-                                                         CacheLocationMapVector &out_locations) noexcept;
+                                                         CacheLocationMapVector &out_locations,
+                                                         bool allow_recover_fallback = true) noexcept;
     std::vector<ErrorCode> Get(RequestContext *request_context,
                                const KeyVector &keys,
                                CacheLocationMapVector &out_locations,
@@ -126,6 +134,10 @@ public:
     std::vector<ErrorCode> GetLocationsFromPrimary(RequestContext *request_context,
                                                    const KeyVector &keys,
                                                    CacheLocationMapVector &out_location_maps) noexcept;
+    std::vector<std::vector<ErrorCode>> GetLocationsFromPrimary(RequestContext *request_context,
+                                                                const KeyVector &keys,
+                                                                const LocationIdsPerKey &location_ids,
+                                                                LocationsPerKey &out_locations) noexcept;
     // Fill missing keys completely during Recover before an ordinary GC RMW.
     // Existing hot keys are never overwritten; Running never falls back.
     // The caller must hold the corresponding shard locks and reread hot after
@@ -186,6 +198,10 @@ public:
                                  int64_t limit,
                                  std::string &out_next_cursor,
                                  KeyTypeVec &out_keys) noexcept;
+    ErrorCode ProbeIdleReclaimKeys(RequestContext *request_context,
+                                   IdleReclaimScan &scan,
+                                   bool &has_keys,
+                                   bool &complete) noexcept;
     // Scan the in-memory cache when dual-backend metadata is configured;
     // single-backend deployments scan their only persistent backend.
     ErrorCode ScanLocationsForMaintenance(RequestContext *request_context,
@@ -238,6 +254,7 @@ public:
     bool SyncBeforeMaintenanceRead(const KeyVector &keys) noexcept { return cache_backend_ || Sync(keys); }
     bool IsMemoryPrimary() const noexcept { return memory_primary_; }
     bool HasCacheBackend() const noexcept { return cache_backend_ != nullptr; }
+    bool HasCachedAsyncRedisPrimary() const noexcept;
     bool HasSyncRemoteWrites() const noexcept {
         return persistent_backend_ && persistent_backend_->HasSyncPersistentWrites();
     }
@@ -282,6 +299,10 @@ private:
     }
     std::vector<ErrorCode>
     WritePrimary(RequestContext *request_context, BatchMetaData &batch, const WriteRoute &route, bool replace) noexcept;
+    std::vector<ErrorCode> FinishUpsert(RequestContext *request_context,
+                                        BatchMetaData &batch,
+                                        const WriteRoute &route,
+                                        std::vector<ErrorCode> primary_results) noexcept;
     std::unique_ptr<MetaAsyncRecoverer> CreateRecoverer();
     void OnRecoverComplete() noexcept;
     int64_t BackfillKeysToCache(const KeyTypeVec &keys,

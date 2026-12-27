@@ -126,12 +126,14 @@ public:
                                            const LocationIdsPerKey &location_ids,
                                            const LocationModifierFunc &modifier,
                                            bool adjust_reclaimed_key_count,
-                                           bool fill_missing_cache) noexcept;
+                                           bool fill_missing_cache,
+                                           LocationDeleteCheck delete_check = LocationDeleteCheck::kNone) noexcept;
     LocationResult ReadModifyWriteLocationsForMaintenance(RequestContext *request_context,
                                                           const KeyVector &keys,
                                                           const LocationIdsPerKey &location_ids,
                                                           const LocationModifierFunc &modifier,
-                                                          bool adjust_reclaimed_key_count) noexcept;
+                                                          bool adjust_reclaimed_key_count,
+                                                          bool allow_whole_key_delete = true) noexcept;
     // Targeted upsert RMW that also distinguishes a brand-new key from an
     // existing key missing the requested location. This lets ReportEvent
     // create or merge locations in one shard-lock/read/write pass while
@@ -140,6 +142,10 @@ public:
                                                   const KeyVector &keys,
                                                   const LocationIdsPerKey &location_ids,
                                                   const LocationModifierFunc &modifier) noexcept;
+    LocationResult RewriteExistingLocations(RequestContext *request_context,
+                                            const KeyVector &keys,
+                                            const LocationIdsPerKey &location_ids,
+                                            const LocationModifierFunc &modifier) noexcept;
     // Pure-local fast path for one target location per unique key. It keeps
     // ids and results flat, avoids per-key temporary maps/vectors, and retains
     // the same metadata shard locking and key-count semantics as the generic
@@ -245,7 +251,27 @@ public:
                               const KeyVector &keys,
                               const LocationIdsPerKey &location_ids,
                               std::vector<bool> *confirmed_by_key = nullptr) noexcept;
+    ErrorCode RetireLocationTombstone(RequestContext *request_context,
+                                      KeyType key,
+                                      const CacheLocation &expected,
+                                      uint64_t bytes) noexcept;
+    bool ConfirmLocations(RequestContext *request_context,
+                          KeyType key,
+                          const LocationIdVector &ids,
+                          const std::function<bool(const CacheLocationVector &)> &matches) noexcept;
+    bool ConfirmLocationsAbsent(RequestContext *request_context, KeyType key, const LocationIdVector &ids) noexcept;
     bool SyncAll() noexcept;
+    void BeginIdleReclaimProbe() noexcept { idle_probe_valid_.store(true); }
+    void InvalidateIdleReclaimProbe() noexcept {
+        if (idle_probe_valid_.load()) {
+            idle_probe_valid_.store(false);
+        }
+    }
+    bool IsIdleReclaimProbeValid() const noexcept { return idle_probe_valid_.load(); }
+    ErrorCode ProbeIdleReclaimKeys(RequestContext *request_context,
+                                   IdleReclaimScan &scan,
+                                   bool &has_keys,
+                                   bool &complete) noexcept;
 
     // Returns async write path stats from async backend.
     MetaStorageBackend::AsyncWriteStats GetAsyncWriteStats() noexcept;
@@ -267,7 +293,8 @@ private:
     Result ReadModifyWriteBlockImpl(RequestContext *request_context,
                                     const KeyVector &keys,
                                     const BlockIdsOnlyModifierFunc &ids_modifier,
-                                    const AllLocationsModifierFunc &all_modifier) noexcept;
+                                    const AllLocationsModifierFunc &all_modifier,
+                                    bool require_primary_agreement = false) noexcept;
 
     LocationResult ReadModifyWriteLocationImpl(RequestContext *request_context,
                                                const KeyVector &keys,
@@ -276,7 +303,9 @@ private:
                                                bool adjust_reclaimed_key_count,
                                                bool track_created_key_count,
                                                bool fill_missing_cache,
-                                               bool maintenance_no_touch) noexcept;
+                                               bool maintenance_no_touch,
+                                               bool allow_whole_key_delete = true,
+                                               LocationDeleteCheck delete_check = LocationDeleteCheck::kNone) noexcept;
 
 private:
     int32_t GetMutexShardIndex(KeyType key) const noexcept;
@@ -341,7 +370,8 @@ private:
                                                  RmwStats &stats,
                                                  Result &result,
                                                  bool maintenance_no_touch,
-                                                 bool maintenance_write_local_primary) noexcept;
+                                                 bool maintenance_write_local_primary,
+                                                 bool allow_whole_key_delete = true) noexcept;
     void
     EmitRmwMetrics(MetricsCollector *metrics_collector, const RmwStats &stats, size_t total_key_count) const noexcept;
 
@@ -366,6 +396,9 @@ private:
     std::shared_ptr<QueryExecutor> query_executor_;
 
     std::atomic<int64_t> key_count_ = {0};
+    // A single scanner owns the probe. Only the first overlapping write
+    // needs to invalidate it, including batches already running at probe start.
+    std::atomic<bool> idle_probe_valid_{false};
     std::atomic<int64_t> location_count_ = {0};
     int64_t last_persist_metadata_time_ = 0;
     int64_t persist_metadata_interval_time_ms_ = 0;

@@ -410,6 +410,11 @@ TEST_F(MetadataHotAdoptionTest, HandoffDrainsEarlierMutationAndRejectsNewMutatio
         ++independent;
     }
     EXPECT_EQ(EC_SERVICE_NOT_LEADER, indexer.Delete(&context, {independent}).ec);
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, indexer.RetireLocationTombstone(&context, independent, *Location("first"), 0));
+    const auto rewrite = [](const auto &, const auto &, size_t, auto &, auto &) {
+        return LocationModifierResult{MA_OK, {EC_OK}};
+    };
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, indexer.RewriteExistingLocations(&context, {independent}, {{"first"}}, rewrite).ec);
     gate->Release();
     ASSERT_EQ(EC_OK, pending.get());
     EXPECT_TRUE(indexer.MutationsDrained());

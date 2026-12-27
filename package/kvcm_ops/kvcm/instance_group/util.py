@@ -406,6 +406,14 @@ def revisit_interval_buckets_value(value: str) -> str:
     return ",".join(token.strip() for token in value.split(","))
 
 
+def idle_timeout_seconds_value(value):
+    if isinstance(value, str):
+        value = int(value)
+    if type(value) is not int or not 0 <= value <= (1 << 63) - 1:
+        raise ValueError("idle timeout must be a non-negative int64")
+    return value
+
+
 class InstanceGroup(JsonData):
     def __init__(self,
                  name: str,
@@ -423,6 +431,8 @@ class InstanceGroup(JsonData):
                  adaptive_reclaim_locations_scale: float = 0.0,
                  adaptive_reclaim_bytes_scale: float = 0.0,
                  adaptive_reclaim_decay_factor: float = 0.0,
+                 empty_instance_idle_timeout_seconds=None,
+                 gc_deleting_cleanup_enabled: bool = True,
                  ):
         self._name = name
         self._storage_candidates = storage_candidates
@@ -435,10 +445,12 @@ class InstanceGroup(JsonData):
         self._extra_info = extra_info
         self._event_report_storage_candidates = event_report_storage_candidates or []
         self._revisit_interval_buckets = revisit_interval_buckets
+        self._empty_instance_idle_timeout_seconds = empty_instance_idle_timeout_seconds
         self._adaptive_reclaim_enabled = adaptive_reclaim_enabled
         self._adaptive_reclaim_locations_scale = adaptive_reclaim_locations_scale
         self._adaptive_reclaim_bytes_scale = adaptive_reclaim_bytes_scale
         self._adaptive_reclaim_decay_factor = adaptive_reclaim_decay_factor
+        self._gc_deleting_cleanup_enabled = gc_deleting_cleanup_enabled
         self.check()
 
     def check(self):
@@ -452,6 +464,8 @@ class InstanceGroup(JsonData):
                 raise RuntimeError(f"extra_info must be valid JSON, got: '{self._extra_info}'") from exc
         if not isinstance(self._adaptive_reclaim_enabled, bool):
             raise RuntimeError("adaptive_reclaim_enabled must be a boolean")
+        if not isinstance(self._gc_deleting_cleanup_enabled, bool):
+            raise RuntimeError("gc_deleting_cleanup_enabled must be a boolean")
         import math
         for name in ("adaptive_reclaim_locations_scale", "adaptive_reclaim_bytes_scale"):
             value = getattr(self, "_" + name)
@@ -466,6 +480,9 @@ class InstanceGroup(JsonData):
                 parse_bucket_boundaries(self._revisit_interval_buckets)
             except ValueError as exc:
                 raise RuntimeError(f"revisit_interval_buckets invalid: {exc}") from exc
+        if self._empty_instance_idle_timeout_seconds is not None:
+            self._empty_instance_idle_timeout_seconds = idle_timeout_seconds_value(
+                self._empty_instance_idle_timeout_seconds)
         self._instance_group_quota.check()
         self._cache_config.check()
 
@@ -483,6 +500,7 @@ class InstanceGroup(JsonData):
             "revisit_interval_buckets": self._revisit_interval_buckets,
         }
         data["adaptive_reclaim_enabled"] = self._adaptive_reclaim_enabled
+        data["gc_deleting_cleanup_enabled"] = self._gc_deleting_cleanup_enabled
         if self._adaptive_reclaim_locations_scale > 0:
             data["adaptive_reclaim_locations_scale"] = float(self._adaptive_reclaim_locations_scale)
         if self._adaptive_reclaim_bytes_scale > 0:
@@ -491,6 +509,8 @@ class InstanceGroup(JsonData):
             data["adaptive_reclaim_decay_factor"] = float(self._adaptive_reclaim_decay_factor)
         if self._event_report_storage_candidates:
             data["event_report_storage_candidates"] = self._event_report_storage_candidates
+        if self._empty_instance_idle_timeout_seconds is not None:
+            data["empty_instance_idle_timeout_seconds"] = str(self._empty_instance_idle_timeout_seconds)
         return data
 
     @classmethod
@@ -519,7 +539,9 @@ class InstanceGroup(JsonData):
                    revisit_interval_buckets, json_data.get("adaptive_reclaim_enabled", True),
                    float(json_data.get("adaptive_reclaim_locations_scale", 0.0)),
                    float(json_data.get("adaptive_reclaim_bytes_scale", 0.0)),
-                   float(json_data.get("adaptive_reclaim_decay_factor", 0.0)))
+                   float(json_data.get("adaptive_reclaim_decay_factor", 0.0)),
+                   json_data.get("empty_instance_idle_timeout_seconds"),
+                   json_data.get("gc_deleting_cleanup_enabled", True))
 
 # create or update
 
@@ -565,6 +587,13 @@ def parse_instance_group_args(is_create: bool):
         type=int,
         default=100 if is_create else argparse.SUPPRESS,
         help="max_instance_count"
+    )
+
+    parser.add_argument(
+        "--empty_instance_idle_timeout_seconds",
+        type=idle_timeout_seconds_value,
+        default=argparse.SUPPRESS,
+        help="Idle timeout in seconds. 0 disables reclamation (default). Omit on update to keep the current value."
     )
 
     parser.add_argument(
@@ -705,6 +734,12 @@ def parse_instance_group_args(is_create: bool):
     )
 
     parser.add_argument(
+        "--gc_deleting_cleanup_enabled",
+        choices=["true", "false"],
+        default="true" if is_create else argparse.SUPPRESS,
+        help="Enable background GC of stale DELETING locations for this group (default: true)."
+    )
+    parser.add_argument(
         "--adaptive_reclaim_enabled",
         choices=["true", "false"],
         default="true" if is_create else argparse.SUPPRESS,
@@ -728,4 +763,6 @@ def parse_instance_group_args(is_create: bool):
     args = parser.parse_args()
     if hasattr(args, "adaptive_reclaim_enabled"):
         args.adaptive_reclaim_enabled = args.adaptive_reclaim_enabled == "true"
+    if hasattr(args, "gc_deleting_cleanup_enabled"):
+        args.gc_deleting_cleanup_enabled = args.gc_deleting_cleanup_enabled == "true"
     return args

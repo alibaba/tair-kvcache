@@ -14,6 +14,13 @@ bool InstanceGroup::FromRapidValue(const rapidjson::Value &rapid_value) {
     KVCM_JSON_GET_MACRO(rapid_value, "storage_candidates", storage_candidates_);
     KVCM_JSON_GET_MACRO(rapid_value, "global_quota_group_name", global_quota_group_name_);
     KVCM_JSON_GET_MACRO(rapid_value, "max_instance_count", max_instance_count_);
+    int64_t idle_seconds;
+    KVCM_JSON_GET_DEFAULT_MACRO(
+        rapid_value, "empty_instance_idle_timeout_seconds", idle_seconds, kDefaultEmptyInstanceIdleTimeoutSeconds);
+    if (idle_seconds < 0) {
+        return false;
+    }
+    set_empty_instance_idle_timeout_seconds(idle_seconds);
     KVCM_JSON_GET_MACRO(rapid_value, "quota", quota_);
     KVCM_JSON_GET_MACRO(rapid_value, "cache_config", cache_config_);
     KVCM_JSON_GET_MACRO(rapid_value, "user_data", user_data_);
@@ -59,6 +66,7 @@ bool InstanceGroup::FromRapidValue(const rapidjson::Value &rapid_value) {
         }
         adaptive_reclaim_enabled_ = it->value.GetBool();
     }
+    KVCM_JSON_GET_DEFAULT_MACRO(rapid_value, "gc_deleting_cleanup_enabled", gc_deleting_cleanup_enabled_, true);
     std::string buckets_str;
     KVCM_JSON_GET_DEFAULT_MACRO(rapid_value, "revisit_interval_buckets", buckets_str, std::string(""));
     set_revisit_interval_buckets(buckets_str);
@@ -70,6 +78,9 @@ void InstanceGroup::ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &wr
     Put(writer, "storage_candidates", storage_candidates_);
     Put(writer, "global_quota_group_name", global_quota_group_name_);
     Put(writer, "max_instance_count", max_instance_count_);
+    if (empty_instance_idle_timeout_seconds() != kDefaultEmptyInstanceIdleTimeoutSeconds) {
+        Put(writer, "empty_instance_idle_timeout_seconds", empty_instance_idle_timeout_seconds());
+    }
     Put(writer, "quota", quota_);
     Put(writer, "cache_config", cache_config_);
     Put(writer, "user_data", user_data_);
@@ -87,6 +98,9 @@ void InstanceGroup::ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &wr
     if (!adaptive_reclaim_enabled_) {
         Put(writer, "adaptive_reclaim_enabled", false);
     }
+    if (!gc_deleting_cleanup_enabled_) {
+        Put(writer, "gc_deleting_cleanup_enabled", false);
+    }
     Put(writer, "event_report_storage_candidates", event_report_storage_candidates_);
     Put(writer, "revisit_interval_buckets", revisit_interval_buckets_str_);
 }
@@ -94,6 +108,10 @@ void InstanceGroup::ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &wr
 bool InstanceGroup::ValidateRequiredFields(std::string &invalid_fields) const {
     bool valid = true;
     std::string local_invalid_fields;
+    if (empty_instance_idle_timeout_seconds() < 0) {
+        valid = false;
+        local_invalid_fields += "{empty_instance_idle_timeout_seconds}";
+    }
     if (name_.empty()) {
         valid = false;
         local_invalid_fields += "{name}";

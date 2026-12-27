@@ -314,6 +314,101 @@ TEST_F(RegistryManagerRedisBackendTest, TestRedisDbIsolation) {
     EXPECT_EQ(EC_OK, backend_db1->Delete(key));
 }
 
+TEST_F(RegistryManagerRedisBackendTest, IdleTimeoutTracksGroupChangesAndSurvivesRecovery) {
+    registry_manager_ = std::make_shared<RegistryManager>(NewRegistryUri(), metrics_registry_);
+    ASSERT_TRUE(registry_manager_->Init());
+    auto *ctx = request_context_.get();
+    CreateInstanceGroup("off");
+    auto group = *registry_manager_->GetInstanceGroupConfig("off");
+    EXPECT_EQ(0, group.empty_instance_idle_timeout_seconds());
+    auto omitted = group;
+    group.set_version(1);
+    group.set_empty_instance_idle_timeout_seconds(60);
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(ctx, group, 0));
+    omitted.set_version(2);
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(ctx, omitted, 1));
+    EXPECT_EQ(60, registry_manager_->GetInstanceGroupConfig("off")->empty_instance_idle_timeout_seconds());
+    group.set_version(3);
+    group.set_empty_instance_idle_timeout_seconds(0);
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(ctx, group, 2));
+    EXPECT_EQ(0, registry_manager_->GetInstanceGroupConfig("off")->empty_instance_idle_timeout_seconds());
+    group.set_name("on");
+    group.set_version(0);
+    group.set_empty_instance_idle_timeout_seconds(60);
+    ASSERT_EQ(EC_OK, registry_manager_->CreateInstanceGroup(ctx, group));
+    ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+    EXPECT_EQ(0, registry_manager_->GetInstanceGroupConfig("off")->empty_instance_idle_timeout_seconds());
+    EXPECT_EQ(60, registry_manager_->GetInstanceGroupConfig("on")->empty_instance_idle_timeout_seconds());
+    ASSERT_EQ(EC_OK, registry_manager_->RemoveInstanceGroup(ctx, "on"));
+    ASSERT_EQ(EC_OK, registry_manager_->RemoveInstanceGroup(ctx, "off"));
+}
+
+TEST_F(RegistryManagerRedisBackendTest, IdleRemovalResumesWithOriginalDirectoryFormat) {
+    registry_manager_ = std::make_shared<RegistryManager>(NewRegistryUri(), metrics_registry_);
+    ASSERT_TRUE(registry_manager_->Init());
+    auto *ctx = request_context_.get();
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+    CreateInstanceGroup("idle");
+    auto group = *registry_manager_->GetInstanceGroupConfig("idle");
+    group.set_empty_instance_idle_timeout_seconds(2);
+    group.set_version(1);
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(ctx, group, 0));
+    const std::string id = "silent";
+    RegisterInstance("idle", id);
+    auto instance = registry_manager_->GetInstanceInfo(ctx, id);
+    ASSERT_NE(nullptr, instance);
+    const auto enabled = registry_manager_->GetInstanceGroupConfig("idle");
+    ASSERT_EQ(EC_OK, registry_manager_->BeginIdleInstanceRemoval(instance, enabled, "pending"));
+    std::map<std::string, std::string> fields;
+    ASSERT_EQ(EC_OK, registry_manager_->storage_->Load("instance", fields));
+    EXPECT_EQ(id, fields.at(id));
+
+    ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+    auto pending = registry_manager_->GetRemovingInstanceInfo(id);
+    ASSERT_NE(nullptr, pending);
+    EXPECT_EQ("pending", pending->idle_removal_id());
+    ASSERT_EQ(EC_OK, registry_manager_->BeginRemoveInstance(ctx, id));
+    ASSERT_EQ(EC_OK, registry_manager_->CompleteRemoveInstance(id));
+    RegisterInstance("idle", id);
+    const auto fresh = registry_manager_->GetInstanceInfo(ctx, id);
+    ASSERT_NE(nullptr, fresh);
+    EXPECT_TRUE(fresh->idle_removal_id().empty());
+    ASSERT_EQ(EC_OK, registry_manager_->BeginRemoveInstance(ctx, id));
+    ASSERT_EQ(EC_OK, registry_manager_->CompleteRemoveInstance(id));
+    ASSERT_EQ(EC_OK, registry_manager_->RemoveInstanceGroup(ctx, "idle"));
+}
+
+TEST_F(RegistryManagerRedisBackendTest, IncompleteSnapshotKeepsIdleReclaimDisabledUntilRecovery) {
+    registry_manager_ = std::make_shared<RegistryManager>(NewRegistryUri(), metrics_registry_);
+    ASSERT_TRUE(registry_manager_->Init());
+    auto *ctx = request_context_.get();
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+    CreateInstanceGroup("partial");
+    auto group = *registry_manager_->GetInstanceGroupConfig("partial");
+    group.set_empty_instance_idle_timeout_seconds(60);
+    group.set_version(1);
+    ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(ctx, group, 0));
+    RegisterInstance("partial", "known");
+    auto &storage = registry_manager_->storage_;
+    ASSERT_EQ(EC_OK, storage->UpsertField("instance", "unloaded", "unloaded"));
+    ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
+    ASSERT_NE(EC_OK, registry_manager_->DoRecover());
+    EXPECT_FALSE(registry_manager_->IsRecoverComplete());
+    EXPECT_TRUE(registry_manager_->ListIdleReclaimCandidates().empty());
+    EXPECT_EQ(nullptr, registry_manager_->GetInstanceGroupConfig("partial"));
+    ASSERT_EQ(EC_OK, storage->DeleteField("instance", "unloaded"));
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+    const auto restored_group = registry_manager_->GetInstanceGroupConfig("partial");
+    ASSERT_NE(nullptr, restored_group);
+    EXPECT_EQ(60, restored_group->empty_instance_idle_timeout_seconds());
+    ASSERT_NE(nullptr, registry_manager_->GetInstanceInfo(ctx, "known"));
+    ASSERT_EQ(EC_OK, registry_manager_->BeginRemoveInstance(ctx, "known"));
+    ASSERT_EQ(EC_OK, registry_manager_->CompleteRemoveInstance("known"));
+    ASSERT_EQ(EC_OK, registry_manager_->RemoveInstanceGroup(ctx, "partial"));
+}
+
 TEST_F(RegistryManagerRedisBackendTest, TestRemovingInstanceKeepsIndexValueSmall) {
     ASSERT_TRUE(InitRegistryManager());
     CreateInstanceGroup("removal_group");

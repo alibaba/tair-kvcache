@@ -28,6 +28,7 @@ cc_library(
     name = "cache_manager",
     srcs = [
         "cache_manager.cc",
+        "cache_manager_idle_reclaim.cc",
     ],
     hdrs = [
         "cache_manager.h",
@@ -48,11 +49,14 @@ cc_library(
         ":write_location_manager",
         "//src/master/common",
         "//src/master/common:bounded_parallel",
+        "//src/master/common:concurrent_hash_map",
+        "//src/master/common:loop_thread",
         "//src/master/config",
         "//src/master/data_storage",
         "//src/master/event:event_publisher",
         "//src/master/meta:meta_indexer",
         "//src/master/meta:metadata_replica_store",
+        "//src/master/meta:types",
         "//src/master/metrics:metrics_collector",
         "//src/master/metrics:metrics_lifecycle",
         "//src/master/metrics:metrics_registry",
@@ -194,11 +198,13 @@ cc_library(
 cc_library(
     name = "schedule_plan_executor",
     srcs = [
+        "active_delete_tracker.cc",
         "delete_admission.cc",
         "reclaim_delete_task.cc",
         "schedule_plan_executor.cc",
     ],
     hdrs = [
+        "active_delete_tracker.h",
         "delete_admission.h",
         "delete_limits.h",
         "free_busy.h",

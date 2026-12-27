@@ -117,6 +117,12 @@ class FakeAdminClient:
 
 
 class EnvironmentParsingTest(unittest.TestCase):
+    def test_idle_timeout_requires_non_negative_int64(self):
+        for value in (-1, 1 << 63, True, 1.5, "86400", None):
+            env = dict(BASE_ENV, KVCM_INSTANCE_GROUP=group_env(empty_instance_idle_timeout_seconds=value))
+            with self.subTest(value=value), self.assertRaisesRegex(BootstrapError, "idle_timeout_seconds"):
+                parse_environment(env)
+
     def test_invalid_storage_quotas_are_rejected(self):
         for entries in (None, {}, [1], [{"mode": "auto", "ratio": 0.5}],
                         [{"storage_type": "ST_TAIRMEMPOOL", "mode": "auto"}],
@@ -160,6 +166,8 @@ class EnvironmentParsingTest(unittest.TestCase):
         })
 
         self.assertEqual(1000000000, config.quota_capacity)
+        self.assertEqual([{"storage_type": "ST_EVENT_REPORT_L1P5", "capacity": 1000000000}],
+                         config.new_group_quota().to_json_data()["quota_config"])
         self.assertEqual(512, config.max_instance_count)
         self.assertEqual("POLICY_LRU", config.reclaim_policy)
         self.assertEqual(0.8, config.reclaim_used_percentage)
@@ -340,6 +348,49 @@ class EnvironmentParsingTest(unittest.TestCase):
         self.assertNotIn("persistent_type", query)
         self.assertNotIn("async_queue_count", query)
 
+    def test_cached_rocksdb_uses_local_cache_without_redis_defaults(self):
+        environ = dict(BASE_ENV)
+        environ["KVCM_INSTANCE_GROUP"] = group_env(
+            meta_storage_backend_config="cached,rocksdb:///var/lib/kvcm/meta?capacity=4096")
+        config = parse_environment(environ)
+        client = FakeAdminClient()
+        with self.assertLogs("kvcm_ops.bootstrap", level="INFO") as logs:
+            bootstrap_once(config, client)
+
+        backend = client.groups[0]["cache_config"]["meta_indexer_config"]["meta_storage_backend_config"]
+        self.assertEqual("cached", backend["storage_type"])
+        uri = urlsplit(backend["storage_uri"])
+        self.assertEqual(("rocksdb", "/var/lib/kvcm/meta"), (uri.scheme, uri.path))
+        self.assertEqual({
+            "capacity": ["4096"], "num_shard_bits": ["15"], "sample_times": ["1024"],
+            "persistent_type": ["rocksdb"], "cache_type": ["local"],
+        }, parse_qs(uri.query))
+        self.assertIn("rocksdb at /var/lib/kvcm/meta", logs.output[-1])
+
+    def test_reconcile_preserves_explicit_rocksdb_options(self):
+        uri = "rocksdb:///data/meta?persistent_type=rocksdb&rocksdb_async=false&async_queue_count=2"
+        environ = dict(BASE_ENV)
+        environ["KVCM_INSTANCE_GROUP"] = group_env(meta_storage_backend_config="cached,{},true".format(uri))
+        client = FakeAdminClient()
+        bootstrap_once(parse_environment(BASE_ENV), client)
+        bootstrap_once(parse_environment(environ), client, reconcile=True)
+
+        backend = client.groups[0]["cache_config"]["meta_indexer_config"]["meta_storage_backend_config"]
+        self.assertTrue(backend["memory_primary"])
+        self.assertTrue(backend["storage_uri"].startswith(uri + "&"))
+        self.assertEqual(["rocksdb"], parse_qs(urlsplit(backend["storage_uri"]).query)["persistent_type"])
+
+    def test_rejects_invalid_rocksdb_backend_or_path(self):
+        for value in ("redis,rocksdb:///data/meta", "cached,rocksdb://host/data", "cached,rocksdb://",
+                      "cached,rocksdb:relative", "cached,rocksdb:///data/meta?persistent_type=redis",
+                      "cached,rocksdb:///data/meta?cache_type=redis",
+                      "cached,{}&persistent_type=rocksdb".format(META_STORAGE_URI)):
+            with self.subTest(value=value):
+                environ = dict(BASE_ENV)
+                environ["KVCM_INSTANCE_GROUP"] = group_env(meta_storage_backend_config=value)
+                with self.assertRaises(BootstrapError):
+                    parse_environment(environ)
+
     def test_local_uri_preserves_explicit_parameters_without_redis_defaults(self):
         environ = dict(BASE_ENV)
         environ["KVCM_INSTANCE_GROUP"] = group_env(
@@ -476,6 +527,16 @@ class ErrorReportingTest(unittest.TestCase):
 
 
 class DesiredConfigurationTest(unittest.TestCase):
+    def test_idle_timeout_on_create_preserves_omission_and_zero(self):
+        field = "empty_instance_idle_timeout_seconds"
+        original = _build_new_instance_group(parse_environment(BASE_ENV))
+        self.assertNotIn(field, original)
+        for seconds in (0, 86400, (1 << 63) - 1):
+            with self.subTest(seconds=seconds):
+                env = dict(BASE_ENV, KVCM_INSTANCE_GROUP=group_env(empty_instance_idle_timeout_seconds=seconds))
+                group = _build_new_instance_group(parse_environment(env))
+                self.assertEqual({**original, field: str(seconds)}, group)
+
     def test_pace_primary_drives_quota_reclaim_and_strategy(self):
         environ = dict(BASE_ENV)
         environ["KVCM_PACE_STORAGE"] = json.dumps({
@@ -487,10 +548,27 @@ class DesiredConfigurationTest(unittest.TestCase):
 
         self.assertEqual([PACE_NAME], group["storage_candidates"])
         self.assertEqual([L1P5_NAME, L2_NAME], group["event_report_storage_candidates"])
-        self.assertEqual(1000000000, group["quota"]["capacity"])
-        self.assertEqual("ST_TAIRMEMPOOL", group["quota"]["quota_config"][0]["storage_type"])
+        self.assertEqual({
+            "capacity": -1,
+            "quota_config": [{"storage_type": "ST_TAIRMEMPOOL", "mode": "auto", "ratio": 0.9}],
+        }, group["quota"])
         self.assertEqual(PACE_NAME, group["cache_config"]["reclaim_strategy"]["storage_unique_name"])
         self.assertEqual("CPS_PREFER_TAIR_MEMPOOL", group["cache_config"]["data_storage_strategy"])
+
+    def test_pace_respects_explicit_quota_fields(self):
+        pace = json.dumps({"unique_name": PACE_NAME, "domain": "http://pace.example", "timeout": 5})
+        auto = {"storage_type": "ST_TAIRMEMPOOL", "mode": "auto", "ratio": 0.5}
+        cases = (
+            ({"quota_capacity": 123}, 123, [{"storage_type": "ST_TAIRMEMPOOL", "capacity": 123}]),
+            ({"quota_capacity": 0}, 0, [{"storage_type": "ST_TAIRMEMPOOL", "capacity": 0}]),
+            ({"quota_capacity": -1}, -1, []),
+            ({"quota_config": [auto]}, 1000000000, [auto]),
+            ({"quota_config": []}, 1000000000, []),
+        )
+        for fields, capacity, quotas in cases:
+            with self.subTest(fields=fields):
+                config = parse_environment({"KVCM_PACE_STORAGE": pace, "KVCM_INSTANCE_GROUP": group_env(**fields)})
+                self.assertEqual({"capacity": capacity, "quota_config": quotas}, config.new_group_quota().to_json_data())
 
     def test_explicit_meta_backend_flags_reach_created_and_reconciled_group(self):
         environ = dict(BASE_ENV)
@@ -539,6 +617,36 @@ class DesiredConfigurationTest(unittest.TestCase):
 
 
 class BootstrapReconciliationTest(unittest.TestCase):
+    def test_idle_timeout_is_only_managed_when_explicitly_reconciled(self):
+        client = FakeAdminClient()
+
+        def run(reconcile=False, **fields):
+            env = dict(BASE_ENV, KVCM_INSTANCE_GROUP=group_env(**fields))
+            outcome = bootstrap_once(parse_environment(env), client, reconcile=reconcile)
+            self.assertEqual(BootstrapOutcome.COMPLETE, outcome)
+
+        field = "empty_instance_idle_timeout_seconds"
+        run(empty_instance_idle_timeout_seconds=86400)
+        client.instances = [{"instance_id": "i-1"}]
+        client.groups[0]["extra_info"] = '{"custom":true}'
+        original = copy.deepcopy(client.groups[0])
+        run(empty_instance_idle_timeout_seconds=0)
+        self.assertEqual(original, client.groups[0])
+
+        run(reconcile=True, empty_instance_idle_timeout_seconds=0)
+        self.assertEqual({**original, field: "0", "version": 2}, client.groups[0])
+        client.groups[0][field] = 0  # Admin responses can represent int64 values as numbers or strings.
+        run(reconcile=True, empty_instance_idle_timeout_seconds=0)
+        self.assertEqual(1, client.update_group_calls)
+        self.assertEqual(0, client.update_storage_calls)
+        self.assertEqual(0, client.list_instance_calls)
+
+        run(reconcile=True, empty_instance_idle_timeout_seconds=86400, user_data="updated")
+        run(reconcile=True, user_data="changed")
+        self.assertEqual("86400", client.groups[0][field])
+        self.assertEqual("changed", client.groups[0]["user_data"])
+        self.assertEqual(3, client.update_group_calls)
+
     def test_explicit_storage_quotas_on_create_and_reconcile(self):
         client = FakeAdminClient()
         auto = {"storage_type": "ST_TAIRMEMPOOL", "mode": "auto", "ratio": 0.5}

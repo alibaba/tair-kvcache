@@ -66,6 +66,13 @@ using LocationsPerKey = std::vector<CacheLocationVector>;
 // explicit handle release. These views must never escape that interval.
 using CacheLocationViewVector = std::vector<const CacheLocation *>;
 
+// Keep the backend cursor opaque. Zero shards selects ordinary ListKeys.
+struct IdleReclaimScan {
+    std::string cursor = "0";
+    int32_t shard = 0;
+    int32_t shard_count = -1;
+};
+
 // A maintenance scan reads keys and locations from the backend selected by
 // MetaStorageBackendManager without updating online access/LRU state. The
 // three vectors are always index-aligned when the scan succeeds.
@@ -84,6 +91,12 @@ struct MaintenanceScanBatch {
 };
 
 // ---------- Read-Modify-Write helpers ----------
+enum class LocationDeleteCheck {
+    kNone,
+    kAdmission,
+    kTrim
+};
+
 // Action codes shared by both block-level and location-level RMW modifiers.
 enum ModifierAction {
     MA_OK = 1,

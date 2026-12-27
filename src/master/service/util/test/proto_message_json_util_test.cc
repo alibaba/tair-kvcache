@@ -1223,6 +1223,23 @@ TEST_F(ProtoMessageJsonUtilTest, TestSwaModelDeploymentAndQueryTypeConversion) {
     EXPECT_NE(std::string::npos, json.find("QT_PREFIX_MATCH_WITH_SWA"));
 }
 
+TEST_F(ProtoMessageJsonUtilTest, TestCrossNodeMambaQueryTypeConversion) {
+    proto::meta::GetHostCacheStateRequest query;
+    ASSERT_TRUE(
+        FastProtoJsonCodec::TryFromJson(R"({"query_type":"QT_PREFIX_MATCH_WITH_MAMBA_CROSS_NODE_TP"})", &query));
+    EXPECT_EQ(proto::meta::QT_PREFIX_MATCH_WITH_MAMBA_CROSS_NODE_TP, query.query_type());
+    proto::meta::GetHostCacheStateRequest parsed;
+    ASSERT_TRUE(parsed.ParseFromString(query.SerializeAsString()));
+    EXPECT_EQ(6, parsed.query_type());
+
+    proto::admin::InstanceInfo instance;
+    instance.set_default_query_type(proto::admin::QT_PREFIX_MATCH_WITH_MAMBA_CROSS_NODE_TP);
+    EXPECT_EQ(6, instance.default_query_type());
+    std::string json;
+    ASSERT_TRUE(FastProtoJsonCodec::TryToJson(instance, json));
+    EXPECT_NE(std::string::npos, json.find("QT_PREFIX_MATCH_WITH_MAMBA_CROSS_NODE_TP"));
+}
+
 TEST_F(ProtoMessageJsonUtilTest, TestModelDeploymentUseEaglePopConversion) {
     ModelDeployment default_model_deployment;
     EXPECT_FALSE(default_model_deployment.use_eagle_pop());

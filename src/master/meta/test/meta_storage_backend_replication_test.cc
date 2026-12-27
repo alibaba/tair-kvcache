@@ -376,6 +376,39 @@ TEST_F(SharedMetadataEncodingTest, PutSharesOneEncodingWithRocks) {
     EXPECT_EQ(MetadataMutationKind::kPut, observer_->Records().front()->mutation.kind);
 }
 
+TEST_F(SharedMetadataEncodingTest, SwapReplayAndRetirementReachReplicationAndRocksInOrder) {
+    auto batch = Batch({11});
+    const auto before = batch.batch_locations.front();
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager_.Put(nullptr, batch));
+    ASSERT_TRUE(manager_.SyncAll());
+    observer_->Clear();
+
+    auto tombstone = MakeCountingLocation("location-11", serializations_);
+    tombstone->set_status(CLS_DELETING);
+    const CacheLocationMap after{{tombstone->id(), tombstone}};
+    ASSERT_EQ(EC_OK, manager_.CompareAndUpsertLocations(nullptr, 11, before, after));
+    EXPECT_EQ(EC_MISMATCH, manager_.CompareAndUpsertLocations(nullptr, 11, before, after));
+    ASSERT_TRUE(manager_.SyncAll());
+    CacheLocationMapVector persisted;
+    PropertyMapVector properties;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, rocks_->Get(nullptr, {11}, persisted, properties));
+    ASSERT_EQ(CLS_DELETING, persisted[0].at("location-11")->status());
+
+    const auto [ec, removed] = manager_.RetireLocationTombstone(nullptr, 11, *tombstone);
+    ASSERT_EQ(EC_OK, ec);
+    EXPECT_TRUE(removed);
+    ASSERT_TRUE(manager_.SyncAll());
+
+    const auto records = observer_->Records();
+    ASSERT_EQ(2u, records.size());
+    EXPECT_EQ(MetadataMutationKind::kUpsert, records[0]->mutation.kind);
+    EXPECT_EQ(MetadataMutationKind::kDeleteLocations, records[1]->mutation.kind);
+    EXPECT_EQ(std::vector<std::string>{"L#location-11"}, records[1]->mutation.EraseFields());
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, rocks_->Get(nullptr, {11}, persisted, properties));
+    EXPECT_TRUE(persisted[0].empty());
+    EXPECT_EQ(std::string("a\0b", 3), properties[0].at("BP#note"));
+}
+
 TEST_F(SharedMetadataEncodingTest, SharedEncodingPreservesOpaqueLocationMetadata) {
     auto batch = Batch({11});
     auto location = std::const_pointer_cast<CacheLocation>(batch.batch_locations[0].at("location-11"));

@@ -27,13 +27,18 @@ from kv_cache_manager.py_connector.vllm.vllm_common import (
     AttentionGroupMeta,
     StateGroupMeta,
     state_kv_view,
+    attention_page_view,
 )
 import torch
 from kv_cache_manager.py_connector.vllm.v1_connector import (
     attn_kv_views,
     ensure_hybrid_supported,
 )
-from kv_cache_manager.py_connector.vllm.transfer_types import KVLayout
+from kv_cache_manager.py_connector.vllm.transfer_types import (
+    KVLayout,
+    PageTransferGroup,
+)
+from kv_cache_manager.py_connector.vllm.data_transfer import DataTransferManager
 
 ITEMSIZE = 2  # bf16/fp16
 BASE_PTR = 1 << 20
@@ -536,6 +541,30 @@ class TestHybridGate(unittest.TestCase):
         self._with_scheduler(_BlockedScheduler)
         with self.assertRaises(NotImplementedError):
             ensure_hybrid_supported(force=True)
+
+
+@unittest.skipIf("torch" in STUBBED, "requires real CPU tensor views")
+class TestWholePageBytes(unittest.TestCase):
+    def test_copies_unequal_layer_sizes_without_stride_padding(self):
+        raw = torch.arange(96, dtype=torch.uint8)
+        first = raw.as_strided((3, 1, 3, 4), (32, 12, 4, 1), 2)
+        second = raw.as_strided((3, 1, 2, 4), (32, 8, 4, 1), 16)
+        views = [attention_page_view(first, 12), attention_page_view(second, 8)]
+        group = PageTransferGroup(0, "group", ["qsa", "index"], 16, 20, 2, views)
+        staged = torch.zeros(20, dtype=torch.uint8)
+        before = raw.clone()
+        DataTransferManager._copy_pages(group, staged, [1], [0], load=False)
+        self.assertTrue(torch.equal(staged, torch.cat((before[34:46], before[48:56]))))
+        DataTransferManager._copy_pages(group, staged, [2], [0], load=True)
+        expected = before.clone()
+        expected[66:78], expected[80:88] = staged[:12], staged[12:]
+        self.assertTrue(torch.equal(raw, expected))
+
+    def test_rejects_non_dense_page(self):
+        raw = torch.zeros(64, dtype=torch.uint8)
+        gapped = raw.as_strided((2, 1, 3, 4), (32, 0, 8, 1))
+        with self.assertRaisesRegex(ValueError, "not dense"):
+            attention_page_view(gapped, 12)
 
 
 if __name__ == "__main__":

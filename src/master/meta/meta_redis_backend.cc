@@ -144,6 +144,19 @@ std::vector<ErrorCode> MetaRedisBackend::Upsert(RequestContext *request_context,
     return handle->Upsert(full_keys, field_maps);
 }
 
+ErrorCode MetaRedisBackend::CompareAndUpsertLocations(RequestContext *,
+                                                      KeyType key,
+                                                      const CacheLocationMap &expected,
+                                                      const CacheLocationMap &replacement) noexcept {
+    auto handle = client_pool_->AcquireClient(timeout_ms_);
+    if (!handle) {
+        return EC_TIMEOUT;
+    }
+    return handle->CompareAndSetHashFields(AppendPrefixToKeys(cache_key_prefix_, {key})[0],
+                                           codec_.SerializeToFieldMap(expected, {}),
+                                           codec_.SerializeToFieldMap(replacement, {}));
+}
+
 std::vector<ErrorCode> MetaRedisBackend::Delete(RequestContext * /*request_context*/, const KeyTypeVec &keys) noexcept {
     auto handle = client_pool_->AcquireClient(timeout_ms_);
     if (!handle) {
