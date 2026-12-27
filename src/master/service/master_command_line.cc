@@ -22,6 +22,7 @@ public:
             return false;
         }
         server_ = CreateServer(config);
+        server_->SetLeaderEligibility(extension_->LeaderEligibility());
         if (!server_->Init(config)) {
             return false;
         }

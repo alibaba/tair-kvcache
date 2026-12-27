@@ -18,6 +18,7 @@
 #include "src/master/common/concurrent_hash_map.h"
 #include "src/master/common/error_code.h"
 #include "src/master/config/instance_info.h"
+#include "src/master/config/lease.h"
 #include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/data_storage/snapshot_uri_utils.h"
 #include "src/master/manager/cache_garbage_collector.h"
@@ -129,6 +130,13 @@ public:
     void StartRecoverRetryLoop();
     void StopRecoverRetryLoop();
     ErrorCode DoCleanup();
+    // After Start admission closes and all admitted Starts return, the
+    // session shards can only shrink. A zero sum is then conclusive.
+    // Installed during promotion, after the previous term drained and before
+    // leader-only requests are admitted. A default term has no dependency.
+    void SetWriteTerm(LeaseTerm term) { write_term_ = std::move(term); }
+    bool IsWriteTermCurrent() const { return write_term_.IsValid(); }
+    bool HasPendingWriteSessions() const { return write_location_manager_->ExpireSize() != 0; }
     std::shared_ptr<RegistryManager> GetRegistryManager() { return registry_manager_; }
     [[nodiscard]] std::shared_ptr<MetricsLifecycle> metrics_lifecycle() const { return metrics_lifecycle_; }
 
@@ -436,6 +444,7 @@ private:
                                              std::optional<DataStorageType> target_storage_type = std::nullopt,
                                              const std::vector<DataStorageType> &excluded_storage_types = {},
                                              ExistingKeyMetaRefresh *refresh = nullptr);
+    using WriteAllocations = std::vector<DataStorageManager::WriteAllocation>;
     ErrorCode GenWriteLocation(RequestContext *request_context,
                                const std::string &instance_id,
                                const CacheManager::KeyVector &keys,
@@ -444,7 +453,8 @@ private:
                                CacheLocationVector &new_locations,
                                std::optional<DataStorageType> target_storage_type = std::nullopt,
                                const std::vector<DataStorageType> &excluded_storage_types = {},
-                               const std::vector<std::string_view> &cache_key_metas = {});
+                               const std::vector<std::string_view> &cache_key_metas = {},
+                               WriteAllocations *pending = nullptr);
     // 按 LocationSpec URI 汇总各 storage 的预估写入字节并记录到 per-storage 指标。
     // URI 约定：hostname = storage unique_name（DataStorageManager::Create 设置），
     // size 参数 = 该 spec 的字节数（各 backend Create 时写入）。解析失败的 spec 跳过。
@@ -460,7 +470,8 @@ private:
                                         const std::string &storage_name,
                                         DataStorageType storage_type,
                                         CacheLocationVector &out_locations,
-                                        const std::vector<std::string_view> &cache_key_metas = {});
+                                        const std::vector<std::string_view> &cache_key_metas = {},
+                                        WriteAllocations *pending = nullptr);
     void RollbackAddLocations(RequestContext *request_context,
                               const std::string &instance_id,
                               const KeyVector &keys,
@@ -476,7 +487,8 @@ private:
                                   std::vector<DataStorageUri> &allocated_uris,
                                   std::vector<std::vector<std::pair<size_t, const LocationSpecInfo *>>> &key_to_uris,
                                   bool &is_create_success,
-                                  int64_t common_size);
+                                  int64_t common_size,
+                                  DataStorageManager::WriteAllocation *pending);
     ErrorCode CreateBySpec(RequestContext *request_context,
                            const std::string &instance_id,
                            const CacheManager::KeyVector &keys,
@@ -486,7 +498,8 @@ private:
                            const std::string &unique_name,
                            std::vector<DataStorageUri> &allocated_uris,
                            std::vector<std::vector<std::pair<size_t, const LocationSpecInfo *>>> &key_to_uris,
-                           bool &is_create_success);
+                           bool &is_create_success,
+                           DataStorageManager::WriteAllocation *pending);
 
     ErrorCode TryCreateMetaSearcher(RequestContext *request_context, const std::string &instance_id);
     std::pair<ErrorCode, std::shared_ptr<MetaSearcher>>
@@ -568,6 +581,7 @@ private:
     // 需要清理
     std::shared_ptr<MetaIndexerManager> meta_indexer_manager_;
     // 需要清理 - 所有正在执行的写入均按失败处理
+    LeaseTerm write_term_;
     std::shared_ptr<WriteLocationManager> write_location_manager_;
     // 需要清理
     std::shared_ptr<MetaSearcherManager> meta_searcher_manager_;
@@ -588,7 +602,7 @@ private:
     // 需要清理 - 声明在 migration_manager_ 之后，反向析构时先于其依赖销毁；
     // 析构函数里也在 schedule_plan_executor_.reset() 之前显式 Stop + reset。
     std::shared_ptr<ReplicationTrigger> replication_trigger_;
-    // 无需清理 - SchedulePlanExecutor遗留的Plan会继续跑完
+    // 降主时中止写会话后，等待普通删除完成再卸载存储。
     std::unique_ptr<ReclaimerTaskSupervisor> reclaimer_task_supervisor_;
     // 无需清理 - 不包含运行时状态
     std::shared_ptr<EventManager> event_manager_;

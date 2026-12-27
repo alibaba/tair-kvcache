@@ -59,6 +59,9 @@ Server::~Server() {
     if (leader_elector_) {
         leader_elector_->Stop();
     }
+    if (cleanup_task_.valid()) {
+        cleanup_task_.wait();
+    }
 }
 
 bool Server::Init(const ServerConfig &config) {
@@ -197,15 +200,26 @@ bool Server::Init(const ServerConfig &config) {
 bool Server::OnBecomeLeader() {
     KVCM_LOG_INFO("Server promoted to leader, starting recover...");
     const auto term = leader_elector_->CurrentTerm();
+    if (!term.IsValid()) {
+        return false;
+    }
     ErrorCode ec = registry_manager_->DoRecover(term, config_.startup_config());
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("registry_manager recover failed node=[%s] ec=%d", leader_elector_->GetSelfNodeID().c_str(), ec);
         return false;
     }
 
+    if (!term.IsValid()) {
+        return false;
+    }
     ec = cache_manager_->DoRecover();
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("cache_manager recover failed node=[%s] ec=%d", leader_elector_->GetSelfNodeID().c_str(), ec);
+        return false;
+    }
+    // A blocking recovery can return after revocation. Do not start
+    // maintenance on that stale snapshot while waiting for demotion.
+    if (!term.IsValid()) {
         return false;
     }
     ec = cache_manager_->StartCacheGarbageCollector();
@@ -227,6 +241,7 @@ bool Server::OnBecomeLeader() {
     }
     if (leader_elector_->RunIfCurrentPromotionValid([this, kv_meta_ready, &term]() {
             cache_manager_->AllowIdleInstanceReclaim();
+            cache_manager_->SetWriteTerm(term);
             meta_impl_->EnableLeaderOnlyRequests(term);
             if (kv_meta_manager_ && kv_meta_ready) {
                 kv_meta_impl_->EnableLeaderOnlyRequests(term);
@@ -279,15 +294,46 @@ void Server::OnNoLongerLeader() {
         kv_meta_manager_->DoCleanup();
     }
 
-    ErrorCode ec = cache_manager_->DoCleanup();
-    if (ec != EC_OK) {
-        KVCM_LOG_ERROR("cache_manager DoCleanup failed ec=%d", ec);
+    // A deferred prune can hold the executor's lifecycle lock, and write
+    // rollback can wait on a delete future. Neither permits closing storage
+    // under the worker. Let the election callback return while cleanup owns storage.
+    if (leader_elector_) {
+        leader_elector_->SetCleanupPending(true);
     }
-    ec = registry_manager_->DoCleanup();
-    if (ec != EC_OK) {
-        KVCM_LOG_ERROR("registry_manager DoCleanup failed ec=%d", ec);
+    auto cleanup = [cache = cache_manager_, registry = registry_manager_, elector = leader_elector_] {
+        try {
+            ErrorCode ec = cache->DoCleanup();
+            if (ec != EC_OK) {
+                KVCM_LOG_ERROR("cache_manager DoCleanup failed ec=%d; campaign remains disabled", ec);
+                return;
+            }
+            ec = registry->DoCleanup();
+            if (ec != EC_OK) {
+                KVCM_LOG_ERROR("registry_manager DoCleanup failed ec=%d; campaign remains disabled", ec);
+                return;
+            }
+        } catch (const std::exception &e) {
+            KVCM_LOG_ERROR("cleanup failed; campaign remains disabled: %s", e.what());
+            return;
+        } catch (...) {
+            KVCM_LOG_ERROR("cleanup failed; campaign remains disabled");
+            return;
+        }
+        KVCM_LOG_INFO("Server cleanup completed");
+        if (elector) {
+            elector->SetCleanupPending(false);
+        }
+    };
+    try {
+        cleanup_task_ = std::async(std::launch::async, cleanup);
+    } catch (const std::system_error &e) {
+        KVCM_LOG_ERROR("cannot start cleanup worker, cleaning up synchronously: %s", e.what());
+        cleanup();
+        return;
     }
-    KVCM_LOG_INFO("Server cleanup completed");
+    if (cleanup_task_.wait_for(std::chrono::milliseconds(500)) != std::future_status::ready) {
+        KVCM_LOG_WARN("demotion cleanup still running; campaign disabled until cleanup completes");
+    }
 }
 
 bool Server::Start() {
@@ -637,6 +683,9 @@ bool Server::CreateLeaderElector() {
     ConfigurePromotion();
     leader_elector_->SetNoLongerLeaderHandler([this]() { OnNoLongerLeader(); });
     leader_elector_->SetLeadershipLostHandler([this]() {
+        if (Stopping()) {
+            lost_leadership_during_stop_.store(true);
+        }
         cache_manager_->RequestStopIdleInstanceReclaim();
         meta_impl_->DisableLeaderOnlyRequests();
         admin_impl_->DisableLeaderOnlyRequests();
@@ -672,6 +721,9 @@ Server::CreateCoordination(const ServerConfig &config, const std::string &, std:
 }
 
 void Server::ConfigurePromotion() {
+    if (dynamic_cast<CoordinationRedisBackend *>(coordination_backend_.get())) {
+        leader_elector_->ConfigureLocalLease(std::move(leader_eligibility_));
+    }
     leader_elector_->ConfigurePromotion([this] { return OnBecomeLeader(); });
 }
 
@@ -811,6 +863,66 @@ void Server::ReportMetrics(bool final_snapshot) {
     }
 }
 
+void Server::DrainWriteSessions(std::chrono::milliseconds budget) {
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + budget;
+    const int64_t margin_us = config_.GetLeaderElectorLoopIntervalMs() * 1000;
+    const auto still_leader = [this, margin_us] {
+        // OnBecomeLeader can admit writes before the election thread
+        // publishes LEADER. A recovering node with no sessions returns at once.
+        const auto role = leader_elector_->GetRoleState();
+        return (role == RoleState::LEADER || role == RoleState::PROMOTING) && leader_elector_->IsLeader() &&
+               TimestampUtil::GetCurrentTimeUs() <= leader_elector_->GetLeaseExpirationTime() - margin_us &&
+               !lost_leadership_during_stop_.load();
+    };
+    if (!meta_impl_ || !admin_impl_ || !leader_elector_) {
+        return;
+    }
+
+    // Close Start before checking the role. A concurrent promotion may
+    // reopen general admission, but cannot undo this one-way drain.
+    admin_impl_->DisableLeaderOnlyRequests();
+    meta_impl_->BeginWriteDrain();
+    while (still_leader()) {
+        if (meta_impl_->WriteSessionsDrained()) {
+            KVCM_LOG_INFO("server write sessions drained");
+            return;
+        }
+        const auto now = Clock::now();
+        if (now >= deadline) {
+            KVCM_LOG_WARN("server write session drain timed out");
+            return;
+        }
+        std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds(5)));
+    }
+    KVCM_LOG_INFO("server write session drain interrupted by leadership loss");
+}
+
+namespace {
+
+// After relinquishing the lease, a closed executor still answers new Meta
+// RPCs with SERVER_NOT_LEADER. Keep the listener until arrivals go quiet
+// for one discovery retry interval. A stale client cannot block shutdown.
+void WaitForLateRequests(ServiceRequestExecutor &executor) {
+    using Clock = std::chrono::steady_clock;
+    constexpr auto quiet = std::chrono::milliseconds(100);
+    const auto deadline = Clock::now() + std::chrono::milliseconds(500);
+    auto previous = executor.GetSnapshot();
+    if (previous.queue_wait.count == 0 && previous.rejected == 0) {
+        return;
+    }
+    while (Clock::now() < deadline) {
+        std::this_thread::sleep_until(std::min(deadline, Clock::now() + quiet));
+        const auto current = executor.GetSnapshot();
+        if (current.rejected == previous.rejected && current.completion_tokens == 0) {
+            break;
+        }
+        previous = current;
+    }
+}
+
+} // namespace
+
 void Server::Stop() {
     if (stop_.exchange(true)) {
         return;
@@ -822,14 +934,19 @@ void Server::Stop() {
     if (coordination_redis_health_metrics_) {
         coordination_redis_health_metrics_->RequestStop();
     }
-    // Revoke Leader readiness before closing the business queue. During the
-    // potentially slow cleanup, requests must still reach the original
-    // SERVER_NOT_LEADER gate and GetClusterInfo must remain callable.
+    const bool was_leader = leader_elector_ && leader_elector_->IsLeader();
+    DrainWriteSessions(std::chrono::milliseconds(500));
+    // While the elector drains, requests can still reach the role gate.
+    // Once it stops, its last observed leader is no longer refreshed. The
+    // listener then only rejects late RPCs, including GetClusterInfo.
     StopElection();
     if (request_executor_) {
         request_executor_->CloseAdmission(config_.GetServiceWorkerShutdownMode() == "drain"
                                               ? ServiceRequestExecutor::ShutdownMode::kDrain
                                               : ServiceRequestExecutor::ShutdownMode::kDiscardPending);
+        if (was_leader && meta_service_) {
+            WaitForLateRequests(*request_executor_);
+        }
     }
     if (report_event_body_budget_thread_) {
         report_event_body_budget_thread_->Stop();

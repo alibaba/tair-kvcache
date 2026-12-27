@@ -22,6 +22,7 @@
 #include "src/master/common/string_util.h"
 #include "src/master/common/timestamp_util.h"
 #include "src/master/config/instance_info.h"
+#include "src/master/config/lease.h"
 #include "src/master/config/meta_indexer_config.h"
 #include "src/master/data_storage/storage_config.h"
 #include "src/master/meta/meta_local_backend.h"
@@ -999,7 +1000,8 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocation(RequestContext 
                                                                  const LocationModifierFunc &modifier,
                                                                  bool adjust_reclaimed_key_count,
                                                                  bool fill_missing_cache,
-                                                                 LocationDeleteCheck delete_check) noexcept {
+                                                                 LocationDeleteCheck delete_check,
+                                                                 const LeaseTerm *write_term) noexcept {
     return ReadModifyWriteLocationImpl(request_context,
                                        keys,
                                        location_ids,
@@ -1009,7 +1011,8 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocation(RequestContext 
                                        fill_missing_cache,
                                        /*maintenance_no_touch=*/false,
                                        /*allow_whole_key_delete=*/true,
-                                       delete_check);
+                                       delete_check,
+                                       write_term);
 }
 
 MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationsForMaintenance(RequestContext *request_context,
@@ -1126,7 +1129,8 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                                                                      bool fill_missing_cache,
                                                                      bool maintenance_no_touch,
                                                                      bool allow_whole_key_delete,
-                                                                     LocationDeleteCheck delete_check) noexcept {
+                                                                     LocationDeleteCheck delete_check,
+                                                                     const LeaseTerm *write_term) noexcept {
     if (!modifier) {
         return LocationResult(EC_BADARGS);
     }
@@ -1463,6 +1467,16 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                 }
                 location_result.per_location_error_codes[global_idx] = std::move(modifier_ecs);
             }
+        }
+
+        // Waiting for the shards or reading the backend can outlast a grant.
+        // Check once per locked batch. Earlier batches may already be visible.
+        if (write_term && !write_term->IsValid()) {
+            for (const int32_t index : batch.global_indices) {
+                auto &row = location_result.per_location_error_codes[index];
+                std::replace(row.begin(), row.end(), EC_OK, EC_SERVICE_NOT_LEADER);
+            }
+            continue;
         }
 
         // 3. Dispatch upsert and delete sub-batches.
@@ -2705,6 +2719,58 @@ size_t MetaIndexer::GetMaxKeyCount() const noexcept { return max_key_count_; }
 size_t MetaIndexer::GetMemUsage() const noexcept { return backend_manager_->GetMemUsage(); }
 
 bool MetaIndexer::Sync(const KeyVector &keys) noexcept { return backend_manager_->Sync(keys); }
+
+bool MetaIndexer::SyncWritingLocations(RequestContext *request_context,
+                                       const KeyVector &keys,
+                                       const LocationIdVector &ids,
+                                       const CacheLocationVector &expected) noexcept {
+    if (keys.size() != ids.size() || keys.size() != expected.size() || !Sync(keys)) {
+        return false;
+    }
+    if (backend_manager_->HasSyncRemoteWrites() && !backend_manager_->IsMemoryPrimary()) {
+        return true;
+    }
+    // A queue barrier alone cannot prove that a best-effort backup was enqueued.
+    // Match the exact WRITING allocations before the backend drops its expiry lease.
+    KeyVector batch_keys;
+    std::string actual_uri;
+    std::string expected_uri;
+    for (const auto &batch : MakeBatches(keys)) {
+        FillBatchKeys(batch.global_indices, keys, batch_keys);
+        LocationIdsPerKey requested;
+        requested.reserve(batch_keys.size());
+        for (const auto index : batch.global_indices) {
+            requested.push_back({ids[index]});
+        }
+        ScopedBatchLock lock(*this, batch.shard_indices, nullptr, nullptr);
+        LocationsPerKey rows;
+        const auto results = backend_manager_->GetPersistedLocations(request_context, batch_keys, requested, rows);
+        if (results.size() != batch_keys.size() || rows.size() != batch_keys.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto index = batch.global_indices[i];
+            if (results[i].size() != 1 || results[i][0] != EC_OK || rows[i].size() != 1 || !rows[i][0] ||
+                !expected[index]) {
+                return false;
+            }
+            const auto &actual = *rows[i][0];
+            const auto &wanted = *expected[index];
+            // Recovery GC cannot age a row without a creation timestamp.
+            if (actual.id() != ids[index] || actual.status() != CLS_WRITING || actual.create_time() <= 0 ||
+                actual.type() != wanted.type() || actual.SpecCount() != wanted.SpecCount()) {
+                return false;
+            }
+            for (size_t j = 0; j < actual.SpecCount(); ++j) {
+                if (actual.SpecNameId(j) != wanted.SpecNameId(j) ||
+                    actual.SpecUriView(j, actual_uri) != wanted.SpecUriView(j, expected_uri)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
 
 bool MetaIndexer::SyncDeletedLocations(RequestContext *request_context,
                                        const KeyVector &keys,

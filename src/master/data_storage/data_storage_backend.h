@@ -20,6 +20,9 @@ namespace kv_cache_manager {
 
 class LocationSpecStorage;
 
+// Missing permits pruning. Unknown suppresses this hit but retains its metadata.
+enum class LocationPresence : uint8_t { kMayExist, kUnknown, kMissing };
+
 struct StorageCapacitySnapshot {
     // -1 is unknown; a successful zero is authoritative.
     int64_t capacity = -1;
@@ -47,13 +50,13 @@ struct StorageReclaimCapacity {
 };
 
 enum class DataStorageDeleteOutcome : uint8_t {
-    // Deleted or terminal ordinary error; caller may proceed with metadata cleanup.
+    // Ordinary result. Only EC_OK and EC_NOENT confirm physical release.
     kDeleted = 0,
     // Refused due to backend backpressure without side effects; caller should back off and retry.
     kBusy = 1,
     // Physical release stopped. Only an active reclaim task may conditionally clean up admitted metadata.
     kRetained = 2,
-    // Terminal storage failure. Report it, then conditionally retire the original metadata.
+    // Terminal for this attempt. GC may replay locations with idempotent delete support.
     kFailed = 3,
     // Transient route failure, explicitly not dispatched. Retry without capacity feedback.
     kRouteUnavailable = 4,
@@ -258,6 +261,27 @@ public:
         }
         return results;
     }
+    // Opt in only when both allocation paths hold undisclosed allocations until confirmation.
+    // A provider must expire unconfirmed allocations independently of the allocating process.
+    // Confirm by immutable allocation identity, rejecting stale or expired owners. Only EC_OK
+    // authorizes client access to the entire batch. All other outcomes permit rollback.
+    virtual bool RequiresWriteAllocationConfirmation() const { return false; }
+    virtual DataStorageCreateResult CreateForWrite(const std::vector<std::string> &keys,
+                                                   size_t size_per_key,
+                                                   const std::string &trace_id,
+                                                   std::function<void()> cb) {
+        return Create(keys, size_per_key, trace_id, std::move(cb));
+    }
+    virtual DataStorageBatchCreateResult CreateBatchForWrite(const std::vector<DataStorageCreateRequest> &requests,
+                                                             const std::string &trace_id,
+                                                             std::function<void()> cb) {
+        return CreateBatch(requests, trace_id, std::move(cb));
+    }
+    virtual ErrorCode ConfirmWriteAllocations(const std::vector<DataStorageUri> & /*storage_uris*/,
+                                              const std::string & /*trace_id*/) {
+        return EC_OK;
+    }
+
     virtual std::vector<ErrorCode>
     Delete(const std::vector<DataStorageUri> &storage_uris, const std::string &trace_id, std::function<void()> cb) = 0;
     // Structured Delete overload supporting backpressure feedback and per-item outcomes.
@@ -316,6 +340,16 @@ public:
     // Return one result per location in input order. The pointers are borrowed only for this call.
     virtual std::vector<bool> MightExistSpecs(const std::vector<const LocationSpecStorage *> &storages) {
         return std::vector<bool>(storages.size(), true);
+    }
+    // One cached observation per location. Existing backends keep their two-state behavior.
+    virtual std::vector<LocationPresence> ProbeLocationSpecs(const std::vector<const LocationSpecStorage *> &storages) {
+        const auto present = MightExistSpecs(storages);
+        std::vector<LocationPresence> result;
+        result.reserve(present.size());
+        for (bool value : present) {
+            result.push_back(value ? LocationPresence::kMayExist : LocationPresence::kMissing);
+        }
+        return result;
     }
 
     // Whether any node of this storage is draining. Optional capability, default false: most

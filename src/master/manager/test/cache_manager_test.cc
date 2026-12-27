@@ -12,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <shared_mutex>
+#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <tuple>
@@ -2239,6 +2240,135 @@ TEST_F(CacheManagerTest, TestCleanup) {
     ASSERT_EQ("test_instance", meta_indexer->instance_id_);
 }
 
+TEST_F(CacheManagerTest, TestCleanupDrainsQueuedDeletesFromAbortedWriteSessions) {
+    auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("test_instance");
+    ASSERT_TRUE(searcher);
+    const KeyVector keys{1, 2};
+    auto [ec, write] = cache_manager_->StartWriteCache(request_context_.get(), "test_instance", keys, {}, {}, 1000);
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(keys.size(), write.locations().cache_locations_view().size());
+    auto storage = registry_manager_->data_storage_manager();
+    auto original = storage->GetDataStorageBackend("nfs_01");
+    ASSERT_TRUE(original);
+    auto backend = std::make_shared<DeleteRecordingBackend>(original);
+    {
+        std::unique_lock lock(storage->rw_lock_);
+        storage->storage_map_["nfs_01"] = backend;
+    }
+
+    // Hold every worker before it can acquire the storage read lock. Without
+    // draining, the registry can close the backend with the delete still queued.
+    auto executor = cache_manager_->schedule_plan_executor_;
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    for (size_t i = 0; i < executor->GetWorkerCount(); ++i) {
+        auto started = std::make_shared<std::promise<void>>();
+        EXPECT_TRUE(executor->SubmitTask([started, gate] {
+            started->set_value();
+            gate.wait();
+        }));
+        EXPECT_EQ(std::future_status::ready, started->get_future().wait_for(std::chrono::seconds(5)));
+    }
+    auto cleanup = std::async(std::launch::async, [this] { return cache_manager_->DoCleanup(); });
+    bool queued = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            std::lock_guard lock(executor->queue_mutex_);
+            queued = executor->WaitingTaskCountLocked() > 0;
+        }
+        if (queued) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(queued);
+    EXPECT_EQ(std::future_status::timeout, cleanup.wait_for(std::chrono::milliseconds(30)));
+    EXPECT_EQ(searcher, cache_manager_->meta_searcher_manager_->GetMetaSearcher("test_instance"));
+    EXPECT_EQ(0u, backend->DeletedUriCount());
+    release.set_value();
+    EXPECT_EQ(EC_OK, cleanup.get());
+    EXPECT_EQ(keys.size() * createLocationSpecInfos().size(), backend->DeletedUriCount());
+    std::vector<CacheLocationMap> locations;
+    BlockMask mask;
+    ASSERT_EQ(EC_OK, searcher->BatchGetLocation(request_context_.get(), keys, mask, locations));
+    ASSERT_EQ(keys.size(), locations.size());
+    for (const auto &location : locations) {
+        EXPECT_TRUE(location.empty());
+    }
+}
+
+TEST_F(CacheManagerTest, GarbageCollectorReplaysUnconfirmedReleaseFromTheRegisteredInstance) {
+    struct LostReplyBackend final : DeleteRecordingBackend {
+        using DeleteRecordingBackend::DeleteRecordingBackend;
+        bool SupportsIdempotentDelete(std::string_view) const override { return true; }
+        std::vector<ErrorCode>
+        Delete(const std::vector<DataStorageUri> &uris, const std::string &, std::function<void()>) override {
+            for (const auto &uri : uris) {
+                calls.push_back(uri.ToUriString());
+            }
+            return std::vector<ErrorCode>(uris.size(), calls.size() == 1 ? EC_TIMEOUT : EC_NOENT);
+        }
+        std::vector<std::string> calls;
+    };
+    // Reinitialize with GC enabled. The extra unnamed fixture group cannot participate in a registry scan.
+    cache_manager_.reset();
+    registry_manager_->instance_group_configs_.erase("test_group");
+    auto storage = registry_manager_->data_storage_manager();
+    auto original = storage->GetDataStorageBackend("hot_01");
+    ASSERT_TRUE(original);
+    auto backend = std::make_shared<LostReplyBackend>(original);
+    {
+        std::unique_lock lock(storage->rw_lock_);
+        storage->storage_map_["hot_01"] = backend;
+    }
+    CacheManager manager(metrics_registry_, registry_manager_);
+    CacheGarbageCollector::Config config;
+    config.enabled = true;
+    ASSERT_TRUE(manager.Init(2,
+                             /*cache_reclaimer_key_sampling_size_total=*/100,
+                             /*cache_reclaimer_key_sampling_size_per_task=*/1000,
+                             /*cache_reclaimer_del_batch_size=*/1000,
+                             /*cache_reclaimer_idle_interval_ms=*/100,
+                             /*cache_reclaimer_worker_size=*/1,
+                             CacheReclaimerAsyncDeleteConfig{},
+                             DEFAULT_SCHEDULE_PLAN_MIGRATION_WORKER_BUDGET,
+                             DEFAULT_META_QUERY_WORKER_COUNT,
+                             DEFAULT_META_QUERY_PARALLEL_THRESHOLD,
+                             DEFAULT_META_QUERY_CHUNK_SIZE,
+                             config));
+    ASSERT_EQ(EC_OK, manager.DoRecover());
+    const std::string instance = "test_instance";
+    const auto searcher = manager.meta_searcher_manager_->GetMetaSearcher(instance);
+    ASSERT_TRUE(searcher);
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    const std::string uri = "dummy://hot_01/failed?size=8";
+    std::vector<ErrorCode> results;
+    ASSERT_EQ(EC_OK,
+              searcher->BatchReplaceLocationSpecs(
+                  request_context_.get(), {7}, {{{"old", type, CLS_SERVING, {LocationSpec("tp0", uri)}}}}, results));
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), results);
+    auto executor = manager.schedule_plan_executor();
+    auto first = executor->Submit(CacheLocationDelRequest{instance, {7}, {{"old"}}});
+    ASSERT_EQ(EC_PARTIAL_OK, first.get().status);
+    EXPECT_EQ(8u, searcher->meta_indexer_->GetStorageUsageByType(type));
+    EXPECT_FALSE(executor->HasActiveDeletes(instance));
+
+    // Run one real scan synchronously so there is no timing race with the initial release.
+    auto &gc = *manager.cache_garbage_collector_;
+    gc.RegisterMetrics();
+    gc.ResetWorkerState();
+    gc.stop_requested_.store(false);
+    gc.RunOneTick();
+    ASSERT_EQ(1u, gc.inflight_deletes_.size());
+    auto &replay = gc.inflight_deletes_.front().future;
+    ASSERT_EQ(std::future_status::ready, replay.wait_for(std::chrono::seconds(5)));
+    EXPECT_EQ(EC_OK, replay.get().status);
+    EXPECT_EQ((std::vector<std::string>{uri, uri}), backend->calls);
+    EXPECT_EQ(0u, searcher->meta_indexer_->GetStorageUsageByType(type));
+    EXPECT_FALSE(executor->HasActiveDeletes(instance));
+}
+
 TEST_F(CacheManagerTest, TestCleanupStopsActiveCacheGarbageCollector) {
     CacheGarbageCollector::Config config;
     config.enabled = true;
@@ -2290,6 +2420,615 @@ TEST_F(CacheManagerTest, TestStartWriteCache) {
             ASSERT_EQ(std::string("tp") + std::to_string(j), cache_location.SpecName(j));
         }
     }
+}
+
+class WriteAllocationTest : public CacheManagerTest {
+protected:
+    class Backend final : public DeleteRecordingBackend {
+    public:
+        using DeleteRecordingBackend::DeleteRecordingBackend;
+        bool RequiresWriteAllocationConfirmation() const override { return enabled; }
+        DataStorageCreateResult CreateForWrite(const std::vector<std::string> &keys,
+                                               size_t size,
+                                               const std::string &trace,
+                                               std::function<void()> cb) override {
+            ++single_creates;
+            return DataStorageBackend::CreateForWrite(keys, size, trace, std::move(cb));
+        }
+        DataStorageBatchCreateResult CreateBatchForWrite(const std::vector<DataStorageCreateRequest> &requests,
+                                                         const std::string &trace,
+                                                         std::function<void()> cb) override {
+            ++batch_creates;
+            auto result = DataStorageBackend::CreateBatchForWrite(requests, trace, std::move(cb));
+            if (partial && !result.empty() && !result.front().empty()) {
+                result.front().pop_back();
+            }
+            return result;
+        }
+        ErrorCode ConfirmWriteAllocations(const std::vector<DataStorageUri> &uris, const std::string &trace) override {
+            ++confirmations;
+            return confirm ? confirm(uris, trace) : DataStorageBackend::ConfirmWriteAllocations(uris, trace);
+        }
+        bool SupportsIdempotentDelete(std::string_view) const override { return true; }
+        std::vector<ErrorCode> Delete(const std::vector<DataStorageUri> &uris,
+                                      const std::string &trace,
+                                      std::function<void()> cb) override {
+            auto results = DeleteRecordingBackend::Delete(uris, trace, std::move(cb));
+            if (lose_delete_reply.load()) {
+                results.assign(uris.size(), EC_TIMEOUT);
+            }
+            return results;
+        }
+
+        std::atomic<bool> lose_delete_reply{false};
+        bool enabled = true;
+        bool partial = false;
+        std::atomic<size_t> single_creates{0};
+        std::atomic<size_t> batch_creates{0};
+        std::atomic<size_t> confirmations{0};
+        std::function<ErrorCode(const std::vector<DataStorageUri> &, const std::string &)> confirm;
+    };
+
+    // Exercise the asynchronous backup readback path without a running Redis server.
+    struct TestBackup : MetaLocalBackend {
+        std::string GetStorageType() noexcept override { return META_ASYNC_REDIS_BACKEND_TYPE_STR; }
+    };
+
+    struct FinishBackup final : TestBackup {
+        using MetaLocalBackend::Upsert;
+        std::vector<ErrorCode> Upsert(RequestContext *context,
+                                      const KeyTypeVec &keys,
+                                      const CacheLocationMapVector &locations,
+                                      const PropertyMapVector &properties) noexcept override {
+            auto results = MetaLocalBackend::Upsert(context, keys, locations, properties);
+            for (size_t i = 0; i < locations.size(); ++i) {
+                for (const auto &[id, row] : locations[i]) {
+                    if (results[i] == EC_OK && row && row->status() == CLS_SERVING) {
+                        ++published;
+                        if (revoke_after_publish) {
+                            revoke_after_publish->Revoke();
+                        }
+                    }
+                }
+            }
+            return results;
+        }
+        std::atomic<size_t> published{0};
+        std::shared_ptr<Lease> revoke_after_publish;
+    };
+
+    void Prepare(bool mixed_sizes = false, std::unique_ptr<TestBackup> backup = std::make_unique<TestBackup>()) {
+        auto specs = createLocationSpecInfos();
+        if (mixed_sizes) {
+            specs[0] = LocationSpecInfo("tp0", 1024);
+        }
+        ASSERT_EQ(EC_OK,
+                  cache_manager_
+                      ->RegisterInstance(request_context_.get(),
+                                         "default",
+                                         instance,
+                                         64,
+                                         specs,
+                                         createModelDeployment(),
+                                         {},
+                                         CacheManager::QueryType::QT_UNSPECIFIED)
+                      .first);
+        indexer = cache_manager_->meta_indexer_manager_->GetMetaIndexer(instance);
+        ASSERT_TRUE(indexer);
+        if (backup) {
+            ASSERT_EQ(EC_OK, backup->Init(instance, std::make_shared<MetaStorageBackendConfig>()));
+            ASSERT_EQ(EC_OK, backup->Open());
+            indexer->backend_manager_->persistent_backend_->Close();
+            indexer->backend_manager_->persistent_backend_ = std::move(backup);
+        }
+        auto storage = registry_manager_->data_storage_manager();
+        auto original = storage->GetDataStorageBackend("nfs_01");
+        ASSERT_TRUE(original);
+        backend = std::make_shared<Backend>(original);
+        std::unique_lock lock(storage->rw_lock_);
+        storage->storage_map_["nfs_01"] = backend;
+    }
+
+    std::string SingleWritingId(int64_t key) {
+        CacheLocationMapVector entries;
+        PropertyMapVector properties;
+        auto result = indexer->Get(request_context_.get(), {key}, entries, properties);
+        if (result.ec != EC_OK || entries.size() != 1 || entries[0].size() != 1) {
+            return {};
+        }
+        const auto &[id, location] = *entries[0].begin();
+        return location && location->status() == CLS_WRITING ? id : std::string{};
+    }
+
+    KeyVector KeysOnDifferentShards() const {
+        KeyVector keys{1, 2};
+        while (indexer->GetMutexShardIndex(keys[0]) == indexer->GetMutexShardIndex(keys[1]) && keys[1] < 1024) {
+            ++keys[1];
+        }
+        return keys;
+    }
+
+    void CheckTermLostAfterFirstPublish(bool split_batches) {
+        auto lease = std::make_shared<Lease>([] { return 1; });
+        lease->Grant(1, 100);
+        auto backup = std::make_unique<FinishBackup>();
+        const auto *observer = backup.get();
+        backup->revoke_after_publish = lease;
+        ASSERT_NO_FATAL_FAILURE(Prepare(false, std::move(backup)));
+        cache_manager_->SetWriteTerm(LeaseTerm(lease));
+        auto *ctx = request_context_.get();
+        const KeyVector keys = split_batches ? KeysOnDifferentShards() : KeyVector{1};
+        indexer->batch_key_size_ = 1;
+        const auto batches = indexer->MakeBatches(keys);
+        ASSERT_EQ(keys.size(), batches.size());
+        auto [ec, info] = cache_manager_->StartWriteCache(ctx, instance, keys, {}, {}, 30);
+        ASSERT_EQ(EC_OK, ec);
+        const auto id = SingleWritingId(keys[batches.front().global_indices.front()]);
+        ASSERT_FALSE(id.empty());
+        EXPECT_EQ(EC_SERVICE_NOT_LEADER,
+                  cache_manager_->FinishWriteCache(
+                      ctx, instance, info.write_session_id(), BlockMaskOffset{keys.size()}));
+        EXPECT_FALSE(lease->IsValid());
+        EXPECT_EQ(1u, observer->published.load());
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (indexer->GetLocationCount() > 1 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        EXPECT_EQ(split_batches ? 4u : 0u, backend->DeletedUriCount());
+        MaintenanceScanBatch batch;
+        ASSERT_EQ(EC_OK, indexer->ScanLocationsForMaintenance(ctx, SCAN_BASE_CURSOR, 32, batch));
+        ASSERT_EQ(1u, batch.locations.size());
+        ASSERT_EQ(1u, batch.locations.front().count(id));
+        ASSERT_TRUE(batch.locations.front().at(id));
+        EXPECT_EQ(CLS_SERVING, batch.locations.front().at(id)->status());
+    }
+
+    void ExpectRolledBack(size_t count) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while ((backend->DeletedUriCount() < count || indexer->GetStorageUsage() != 0 ||
+                indexer->GetLocationCount() != 0) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        EXPECT_EQ(count, backend->DeletedUriCount());
+        EXPECT_EQ(0u, indexer->GetStorageUsage());
+        EXPECT_EQ(0u, indexer->GetLocationCount());
+        EXPECT_EQ(0u, cache_manager_->write_location_manager_->ExpireSize());
+    }
+
+    void SubmitGcRequest(CacheLocationDelRequest request, ErrorCode expected) {
+        auto executor = cache_manager_->schedule_plan_executor();
+        request.reservation = executor->Deletes().TryReserve(DeleteSource::GC, request.demand);
+        ASSERT_TRUE(request.reservation);
+        request.free_busy = request.reservation->protocol;
+        ASSERT_EQ(expected, executor->Submit(request).get().status);
+    }
+
+    void ExpectDeletingAndReplay() {
+        auto executor = cache_manager_->schedule_plan_executor();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while ((backend->DeletedUriCount() < 4 || executor->HasActiveDeletes(instance)) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        ASSERT_EQ(4u, backend->DeletedUriCount());
+        ASSERT_FALSE(executor->HasActiveDeletes(instance));
+        MaintenanceScanBatch batch;
+        ASSERT_EQ(EC_OK, indexer->ScanLocationsForMaintenance(request_context_.get(), SCAN_BASE_CURSOR, 32, batch));
+        ASSERT_EQ(1u, batch.locations.size());
+        ASSERT_EQ(1u, batch.locations[0].size());
+        const auto &[id, location] = *batch.locations[0].begin();
+        ASSERT_TRUE(location);
+        ASSERT_EQ(CLS_DELETING, location->status());
+        EXPECT_GT(indexer->GetStorageUsage(), 0u);
+        EXPECT_FALSE(cache_manager_->write_location_manager_->HasLocationId(id));
+        backend->lose_delete_reply = false;
+        auto &gc = *cache_manager_->cache_garbage_collector_;
+        gc.stop_requested_.store(false);
+        auto group = registry_manager_->GetInstanceGroupConfig("default");
+        ASSERT_TRUE(group);
+        auto replay = gc.BuildDeleteActions(instance, batch, location->create_time(), group.get()).deleting_request;
+        ASSERT_EQ((KeyVector{1}), replay.block_keys);
+        ASSERT_TRUE(replay.replay_deleting);
+        ASSERT_NO_FATAL_FAILURE(SubmitGcRequest(std::move(replay), EC_OK));
+        ExpectRolledBack(8);
+    }
+
+    const std::string instance = "confirmed_write";
+    std::shared_ptr<Backend> backend;
+    std::shared_ptr<MetaIndexer> indexer;
+};
+
+TEST_F(WriteAllocationTest, ConfirmsMixedSizesOnceAfterWritingAndBeforeSession) {
+    ASSERT_NO_FATAL_FAILURE(Prepare(true));
+    const KeyVector keys{1, 2};
+    backend->confirm = [&](const auto &uris, const std::string &trace) {
+        EXPECT_EQ(request_context_->trace_id(), trace);
+        EXPECT_EQ(8u, uris.size());
+        EXPECT_TRUE(std::all_of(uris.begin(), uris.end(), [](const auto &u) { return u.GetHostName() == "nfs_01"; }));
+        EXPECT_EQ(2u, indexer->GetLocationCount());
+        EXPECT_GT(indexer->GetStorageUsage(), 0u);
+        EXPECT_EQ(0u, cache_manager_->write_location_manager_->ExpireSize());
+        return EC_OK;
+    };
+    auto [ec, info] = cache_manager_->StartWriteCache(request_context_.get(), instance, keys, {}, {}, 30);
+    ASSERT_EQ(EC_OK, ec);
+    EXPECT_EQ(0u, backend->single_creates.load());
+    EXPECT_EQ(1u, backend->batch_creates.load());
+    EXPECT_EQ(1u, backend->confirmations.load());
+    EXPECT_FALSE(info.write_session_id().empty());
+    ASSERT_EQ(EC_OK,
+              cache_manager_->FinishWriteCache(
+                  request_context_.get(), instance, info.write_session_id(), BlockMaskOffset{2}));
+}
+
+TEST_F(WriteAllocationTest, TimeoutRollsBackAllWritingLocationsWithoutExposingUris) {
+    ASSERT_NO_FATAL_FAILURE(Prepare());
+    backend->confirm = [](const auto &, const auto &) { return EC_TIMEOUT; };
+    auto [ec, info] = cache_manager_->StartWriteCache(request_context_.get(), instance, {1, 2}, {}, {}, 30);
+    EXPECT_EQ(EC_TIMEOUT, ec);
+    EXPECT_EQ(1u, backend->single_creates.load());
+    EXPECT_EQ(1u, backend->confirmations.load());
+    EXPECT_TRUE(info.write_session_id().empty());
+    EXPECT_TRUE(info.locations().cache_locations_view().empty());
+    ExpectRolledBack(8);
+}
+
+TEST_F(WriteAllocationTest, TermExpiredDuringConfirmationCannotDeliverSession) {
+    ASSERT_NO_FATAL_FAILURE(Prepare());
+    auto lease = std::make_shared<Lease>([] { return 1; });
+    lease->Grant(1, 100);
+    cache_manager_->SetWriteTerm(LeaseTerm(lease));
+    backend->confirm = [lease](const auto &, const auto &) {
+        lease->Revoke();
+        lease->Grant(2, 200); // Reacquiring must not revive the in-flight request.
+        return EC_OK;
+    };
+    auto [ec, info] = cache_manager_->StartWriteCache(request_context_.get(), instance, {1}, {}, {}, 30);
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, ec);
+    EXPECT_EQ(1u, backend->confirmations.load());
+    EXPECT_TRUE(info.write_session_id().empty());
+    EXPECT_TRUE(info.locations().cache_locations_view().empty());
+    ExpectRolledBack(4);
+}
+
+TEST_F(WriteAllocationTest, ExpiredFinishCannotPublishServingRows) {
+    ASSERT_NO_FATAL_FAILURE(Prepare());
+    auto lease = std::make_shared<Lease>([] { return 1; });
+    lease->Grant(1, 100);
+    cache_manager_->SetWriteTerm(LeaseTerm(lease));
+    auto [ec, info] = cache_manager_->StartWriteCache(request_context_.get(), instance, {1, 2}, {}, {}, 30);
+    ASSERT_EQ(EC_OK, ec);
+    lease->Revoke();
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER,
+              cache_manager_->FinishWriteCache(
+                  request_context_.get(), instance, info.write_session_id(), BlockMaskOffset{1}));
+    ExpectRolledBack(8);
+}
+
+TEST_F(WriteAllocationTest, TermLostWhileFinishWaitsForShardPreventsPublication) {
+    auto backup = std::make_unique<FinishBackup>();
+    const auto *observer = backup.get();
+    ASSERT_NO_FATAL_FAILURE(Prepare(false, std::move(backup)));
+    auto lease = std::make_shared<Lease>([] { return 1; });
+    lease->Grant(1, 100);
+    cache_manager_->SetWriteTerm(LeaseTerm(lease));
+
+    const auto keys = KeysOnDifferentShards();
+    const auto batches = indexer->MakeBatches(keys);
+    ASSERT_EQ(1u, batches.size());
+    const auto &shards = batches.front().shard_indices;
+    ASSERT_EQ(2u, shards.size());
+    auto [ec, info] = cache_manager_->StartWriteCache(request_context_.get(), instance, keys, {}, {}, 30);
+    ASSERT_EQ(EC_OK, ec);
+
+    // Holding the second shard lets us observe the first lock after Finish's admission check.
+    auto &first = *indexer->mutex_shards_[shards[0]];
+    std::unique_lock second(*indexer->mutex_shards_[shards[1]]);
+    auto finish = std::async(std::launch::async, [&] {
+        RequestContext context("finish_waiting_for_shard");
+        return cache_manager_->FinishWriteCache(&context, instance, info.write_session_id(), BlockMaskOffset{2});
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    bool waiting = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (!first.try_lock()) {
+            waiting = true;
+            break;
+        }
+        first.unlock();
+        std::this_thread::yield();
+    }
+    lease->Revoke();
+    lease->Grant(2, 200);
+    second.unlock();
+    EXPECT_TRUE(waiting);
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, finish.get());
+    EXPECT_EQ(0u, observer->published.load());
+    ExpectRolledBack(8);
+}
+
+TEST_F(WriteAllocationTest, TermLostAfterFinishPublicationCannotAcknowledgeOrDeleteIt) {
+    CheckTermLostAfterFirstPublish(/*split_batches=*/false);
+}
+
+TEST_F(WriteAllocationTest, TermLostBetweenFinishBatchesOnlyReclaimsUnpublishedLocations) {
+    CheckTermLostAfterFirstPublish(/*split_batches=*/true);
+}
+
+TEST_F(WriteAllocationTest, FinishRejectsMissingSecondLocation) {
+    ASSERT_NO_FATAL_FAILURE(Prepare());
+    auto *ctx = request_context_.get();
+    auto [ec, info] = cache_manager_->StartWriteCache(ctx, instance, {1, 2}, {}, {}, 30);
+    ASSERT_EQ(EC_OK, ec);
+    const auto keep_id = SingleWritingId(1);
+    ASSERT_FALSE(keep_id.empty());
+    const auto id = SingleWritingId(2);
+    ASSERT_FALSE(id.empty());
+    auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher(instance);
+    ASSERT_TRUE(searcher);
+    // Inject loss of one target after confirmation. The session still has both slots.
+    std::vector<std::vector<ErrorCode>> results;
+    ASSERT_EQ(EC_OK, searcher->BatchCADLocationStatus(ctx, {2}, {{{id, CLS_WRITING}}}, results));
+    ASSERT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK}}), results);
+    ASSERT_TRUE(cache_manager_->write_location_manager_->HasLocationId(id));
+
+    EXPECT_EQ(EC_MISMATCH,
+              cache_manager_->FinishWriteCache(ctx, instance, info.write_session_id(), BlockMaskOffset{2}));
+    MaintenanceScanBatch batch;
+    ASSERT_EQ(EC_OK, indexer->ScanLocationsForMaintenance(ctx, SCAN_BASE_CURSOR, 32, batch));
+    ASSERT_EQ(1u, batch.locations.size());
+    ASSERT_EQ(1u, batch.locations.front().count(keep_id));
+    ASSERT_TRUE(batch.locations.front().at(keep_id));
+    EXPECT_EQ(CLS_SERVING, batch.locations.front().at(keep_id)->status());
+    EXPECT_EQ(EC_ERROR, cache_manager_->FinishWriteCache(ctx, instance, info.write_session_id(), BlockMaskOffset{2}));
+}
+
+TEST_F(WriteAllocationTest, FinishCannotReviveDeletingLocation) {
+    ASSERT_NO_FATAL_FAILURE(Prepare());
+    auto *ctx = request_context_.get();
+    auto [ec, info] = cache_manager_->StartWriteCache(ctx, instance, {1}, {}, {}, 30);
+    ASSERT_EQ(EC_OK, ec);
+    const auto id = SingleWritingId(1);
+    ASSERT_FALSE(id.empty());
+    auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher(instance);
+    ASSERT_TRUE(searcher);
+    std::vector<std::vector<ErrorCode>> results;
+    ASSERT_EQ(EC_OK, searcher->BatchCASLocationStatus(ctx, {1}, {{{id, CLS_WRITING, CLS_DELETING}}}, results));
+    ASSERT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK}}), results);
+
+    EXPECT_EQ(EC_MISMATCH,
+              cache_manager_->FinishWriteCache(ctx, instance, info.write_session_id(), BlockMaskOffset{1}));
+    MaintenanceScanBatch batch;
+    ASSERT_EQ(EC_OK, indexer->ScanLocationsForMaintenance(ctx, SCAN_BASE_CURSOR, 32, batch));
+    ASSERT_EQ(1u, batch.locations.size());
+    const auto &row = batch.locations.front().at(id);
+    ASSERT_TRUE(row);
+    EXPECT_EQ(CLS_DELETING, row->status());
+}
+
+TEST_F(WriteAllocationTest, FinishWithoutLocalSessionLeavesConfirmedWritingForRecovery) {
+    ASSERT_NO_FATAL_FAILURE(Prepare());
+    auto *ctx = request_context_.get();
+    auto [ec, info] = cache_manager_->StartWriteCache(ctx, instance, {1}, {}, {}, 30);
+    ASSERT_EQ(EC_OK, ec);
+    const auto id = SingleWritingId(1);
+    ASSERT_FALSE(id.empty());
+    // Model a successor with the confirmed WRITING row but no session or decision receipt.
+    WriteLocationManager::WriteLocationInfo lost;
+    ASSERT_TRUE(cache_manager_->write_location_manager_->GetAndDelete(info.write_session_id(), lost));
+    EXPECT_NE(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, info.write_session_id(), BlockMaskOffset{1}));
+    EXPECT_EQ(id, SingleWritingId(1));
+    EXPECT_EQ(0u, backend->DeletedUriCount());
+}
+
+TEST_F(WriteAllocationTest, FinishCorrectedRequestPublishesConfirmedLocationAndChecksum) {
+    ASSERT_NO_FATAL_FAILURE(Prepare());
+    auto *ctx = request_context_.get();
+    auto [ec, info] = cache_manager_->StartWriteCache(ctx, instance, {1}, {}, {}, 30);
+    ASSERT_EQ(EC_OK, ec);
+    const auto id = SingleWritingId(1);
+    ASSERT_FALSE(id.empty());
+    using Options = CacheManager::FinishWriteCacheOptions;
+    EXPECT_EQ(EC_BADARGS,
+              cache_manager_->FinishWriteCache(ctx,
+                                               instance,
+                                               info.write_session_id(),
+                                               BlockMaskOffset{1},
+                                               Options::WithChecksumBatches({{"tp0", {}}})));
+    ASSERT_EQ(id, SingleWritingId(1));
+    ASSERT_EQ(EC_OK,
+              cache_manager_->FinishWriteCache(ctx,
+                                               instance,
+                                               info.write_session_id(),
+                                               BlockMaskOffset{1},
+                                               Options::WithChecksumBatches({{"tp0", {"published"}}})));
+    MaintenanceScanBatch batch;
+    ASSERT_EQ(EC_OK, indexer->ScanLocationsForMaintenance(ctx, SCAN_BASE_CURSOR, 32, batch));
+    ASSERT_EQ(1u, batch.locations.size());
+    const auto &row = batch.locations.front().at(id);
+    ASSERT_TRUE(row);
+    ASSERT_EQ(CLS_SERVING, row->status());
+    ASSERT_GT(row->SpecCount(), 0u);
+    ASSERT_EQ("tp0", row->SpecName(0));
+    EXPECT_EQ("published", row->SpecChecksum(0));
+}
+
+TEST_F(WriteAllocationTest, FinishExplicitFailureReclaimsAndRejectsLatePublish) {
+    ASSERT_NO_FATAL_FAILURE(Prepare());
+    auto *ctx = request_context_.get();
+    auto [ec, info] = cache_manager_->StartWriteCache(ctx, instance, {1}, {}, {}, 30);
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_FALSE(SingleWritingId(1).empty());
+    ASSERT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, info.write_session_id(), BlockMaskOffset{0}));
+    ExpectRolledBack(4);
+    EXPECT_NE(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, info.write_session_id(), BlockMaskOffset{1}));
+    EXPECT_EQ(0u, indexer->GetLocationCount());
+}
+
+TEST_F(WriteAllocationTest, UncertainRollbackRetainsDeletingUntilReplay) {
+    ASSERT_NO_FATAL_FAILURE(Prepare());
+    auto executor = cache_manager_->schedule_plan_executor();
+    executor->SetDeleteReplayPolicy([](const std::string &) { return true; });
+    backend->lose_delete_reply = true;
+    backend->confirm = [](const auto &, const auto &) { return EC_TIMEOUT; };
+    auto [ec, info] = cache_manager_->StartWriteCache(request_context_.get(), instance, {1}, {}, {}, 30);
+    ASSERT_EQ(EC_TIMEOUT, ec);
+    ASSERT_TRUE(info.write_session_id().empty());
+    ASSERT_NO_FATAL_FAILURE(ExpectDeletingAndReplay());
+}
+
+TEST_F(WriteAllocationTest, GarbageCollectorReclaimsConfirmedWritingAfterSessionLoss) {
+    ASSERT_NO_FATAL_FAILURE(Prepare());
+    auto executor = cache_manager_->schedule_plan_executor();
+    executor->SetDeleteReplayPolicy([](const std::string &) { return true; });
+    auto [ec, info] = cache_manager_->StartWriteCache(request_context_.get(), instance, {1}, {}, {}, 30);
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(1u, backend->confirmations.load());
+
+    // A successor recovers WRITING but not the former owner's in-memory session.
+    WriteLocationManager::WriteLocationInfo lost;
+    ASSERT_TRUE(cache_manager_->write_location_manager_->GetAndDelete(info.write_session_id(), lost));
+    ASSERT_EQ(1u, lost.location_ids.size());
+    MaintenanceScanBatch batch;
+    ASSERT_EQ(EC_OK, indexer->ScanLocationsForMaintenance(request_context_.get(), SCAN_BASE_CURSOR, 32, batch));
+    ASSERT_EQ(1u, batch.locations.size());
+    const auto &row = batch.locations[0].at(lost.location_ids[0]);
+    ASSERT_TRUE(row);
+    ASSERT_EQ(CLS_WRITING, row->status());
+    auto &gc = *cache_manager_->cache_garbage_collector_;
+    gc.stop_requested_.store(false);
+    const auto deadline = row->create_time() + gc.config_.orphan_writing_grace_period_ms * 1000;
+    ASSERT_TRUE(gc.BuildDeleteActions(instance, batch, deadline - 1).executor_request.block_keys.empty());
+    auto request = gc.BuildDeleteActions(instance, batch, deadline).executor_request;
+    ASSERT_EQ((KeyVector{1}), request.block_keys);
+    backend->lose_delete_reply = true;
+    ASSERT_NO_FATAL_FAILURE(SubmitGcRequest(std::move(request), EC_PARTIAL_OK));
+    ASSERT_NO_FATAL_FAILURE(ExpectDeletingAndReplay());
+}
+
+TEST_F(WriteAllocationTest, PartialAllocationSkipsConfirmationAndReleasesEveryReturnedUri) {
+    ASSERT_NO_FATAL_FAILURE(Prepare(true));
+    backend->partial = true;
+    auto [ec, info] = cache_manager_->StartWriteCache(request_context_.get(), instance, {1, 2}, {}, {}, 30);
+    EXPECT_NE(EC_OK, ec);
+    EXPECT_TRUE(info.write_session_id().empty());
+    EXPECT_TRUE(info.locations().cache_locations_view().empty());
+    EXPECT_EQ(1u, backend->batch_creates.load());
+    EXPECT_EQ(0u, backend->confirmations.load());
+    ExpectRolledBack(7);
+}
+
+TEST_F(WriteAllocationTest, LocalOnlyIndexCannotTakeOwnershipOfProvisionalAllocations) {
+    ASSERT_NO_FATAL_FAILURE(Prepare(false, nullptr));
+    auto [ec, info] = cache_manager_->StartWriteCache(request_context_.get(), instance, {1}, {}, {}, 30);
+    EXPECT_EQ(EC_IO_ERROR, ec);
+    EXPECT_TRUE(info.write_session_id().empty());
+    EXPECT_TRUE(info.locations().cache_locations_view().empty());
+    EXPECT_EQ(0u, backend->confirmations.load());
+    ExpectRolledBack(4);
+}
+
+TEST_F(WriteAllocationTest, OrdinaryBackendsAndIndependentCreatesSkipConfirmation) {
+    ASSERT_NO_FATAL_FAILURE(Prepare(false, nullptr));
+    auto storage = registry_manager_->data_storage_manager();
+    ASSERT_EQ(1u, storage->Create(request_context_.get(), "nfs_01", {"other"}, 512, nullptr).size());
+    ASSERT_EQ(1u, storage->CreateBatch(request_context_.get(), "nfs_01", {{{"other"}, 512}}, nullptr).size());
+    backend->enabled = false;
+    auto [ec, info] = cache_manager_->StartWriteCache(request_context_.get(), instance, {1}, {}, {}, 30);
+    ASSERT_EQ(EC_OK, ec);
+    EXPECT_FALSE(info.write_session_id().empty());
+    EXPECT_EQ(0u, backend->single_creates.load());
+    EXPECT_EQ(0u, backend->batch_creates.load());
+    EXPECT_EQ(0u, backend->confirmations.load());
+}
+
+TEST_F(WriteAllocationTest, ConcurrentConfirmationsKeepSessionsAndRollbackIndependent) {
+    ASSERT_NO_FATAL_FAILURE(Prepare());
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    backend->confirm = [&](const auto &, const std::string &trace) {
+        if (trace == "slow") {
+            entered.set_value();
+            gate.wait_for(std::chrono::seconds(5));
+            return EC_TIMEOUT;
+        }
+        return EC_OK;
+    };
+    auto slow = std::async(std::launch::async, [&]() {
+        RequestContext context("slow");
+        return cache_manager_->StartWriteCache(&context, instance, {1}, {}, {}, 30);
+    });
+    const auto blocked = entered.get_future().wait_for(std::chrono::seconds(3));
+    EXPECT_EQ(std::future_status::ready, blocked);
+    const auto pending_id = SingleWritingId(1);
+    EXPECT_FALSE(pending_id.empty());
+    EXPECT_TRUE(cache_manager_->write_location_manager_->HasLocationId(pending_id));
+    EXPECT_EQ(0u, cache_manager_->write_location_manager_->ExpireSize());
+    auto [ec, info] = cache_manager_->StartWriteCache(request_context_.get(), instance, {2}, {}, {}, 30);
+    EXPECT_EQ(std::future_status::timeout, slow.wait_for(std::chrono::milliseconds(0)));
+    release.set_value();
+    const auto failed = slow.get();
+    ASSERT_EQ(EC_OK, ec);
+    EXPECT_EQ(EC_TIMEOUT, failed.first);
+    EXPECT_TRUE(failed.second.write_session_id().empty());
+    EXPECT_EQ(2u, backend->confirmations.load());
+    EXPECT_FALSE(cache_manager_->write_location_manager_->HasLocationId(pending_id));
+    const auto active_id = SingleWritingId(2);
+    EXPECT_FALSE(active_id.empty());
+    EXPECT_TRUE(cache_manager_->write_location_manager_->HasLocationId(active_id));
+    EXPECT_EQ(1u, cache_manager_->write_location_manager_->ExpireSize());
+    EXPECT_EQ(EC_OK,
+              cache_manager_->FinishWriteCache(
+                  request_context_.get(), instance, info.write_session_id(), BlockMaskOffset{1}));
+    EXPECT_FALSE(cache_manager_->write_location_manager_->HasLocationId(active_id));
+}
+
+TEST_F(WriteAllocationTest, MissingPersistentWritingAfterSyncPreventsConfirmation) {
+    struct MissingBackup final : TestBackup {
+        std::vector<std::vector<ErrorCode>> GetLocationsForMaintenance(RequestContext *context,
+                                                                      const KeyTypeVec &keys,
+                                                                      const LocationIdsPerKey &ids,
+                                                                      LocationsPerKey &rows) noexcept override {
+            auto results = MetaLocalBackend::GetLocationsForMaintenance(context, keys, ids, rows);
+            if (!hidden && !rows.empty() && !rows[0].empty() && rows[0][0] && rows[0][0]->status() == CLS_WRITING) {
+                // Simulate an acknowledged local write whose backup was not enqueued.
+                rows[0][0].reset();
+                results[0][0] = EC_NOENT;
+                hidden = true;
+            }
+            return results;
+        }
+        bool hidden = false;
+    };
+    auto metadata = std::make_unique<MissingBackup>();
+    auto *source = metadata.get();
+    ASSERT_NO_FATAL_FAILURE(Prepare(false, std::move(metadata)));
+    auto [ec, info] = cache_manager_->StartWriteCache(request_context_.get(), instance, {1}, {}, {}, 30);
+    EXPECT_TRUE(source->hidden);
+    EXPECT_EQ(EC_IO_ERROR, ec);
+    EXPECT_TRUE(info.write_session_id().empty());
+    EXPECT_EQ(0u, backend->confirmations.load());
+    ExpectRolledBack(4);
+}
+
+TEST_F(WriteAllocationTest, BackendReplacementCannotConfirmPreviousAllocations) {
+    ASSERT_NO_FATAL_FAILURE(Prepare());
+    auto storage = registry_manager_->data_storage_manager();
+    DataStorageManager::WriteAllocation pending;
+    auto results = storage->CreateForWrite(request_context_.get(), "nfs_01", {"key"}, 512, nullptr, &pending);
+    ASSERT_EQ(1u, results.size());
+    ASSERT_EQ(EC_OK, results[0].first);
+    pending.uris.push_back(std::move(results[0].second));
+    auto replacement = std::make_shared<Backend>(backend);
+    {
+        std::unique_lock lock(storage->rw_lock_);
+        storage->storage_map_["nfs_01"] = replacement;
+    }
+    EXPECT_NE(EC_OK, storage->ConfirmWriteAllocations(pending, "test"));
+    EXPECT_EQ(0u, backend->confirmations.load());
+    EXPECT_EQ(0u, replacement->confirmations.load());
 }
 
 TEST_F(CacheManagerTest, TestStartWriteCacheRollsBackPartialBatchAdd) {
@@ -5334,6 +6073,58 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_VerifiesUriPassthrough) {
 
     EXPECT_EQ(1u, dsm->storage_map_.erase("mock_store"));
     EXPECT_EQ(1u, dsm->storage_map_.erase("mock_store2"));
+}
+
+TEST_F(CacheManagerTest, UnknownSpecLocationIsExcludedWithoutPruningOtherCandidates) {
+    class Backend final : public MockDataStorageBackend {
+    public:
+        using MockDataStorageBackend::MockDataStorageBackend;
+        bool SupportsMightExistSpecs() const noexcept override { return true; }
+        MOCK_METHOD(std::vector<LocationPresence>,
+                    ProbeLocationSpecs,
+                    (const std::vector<const LocationSpecStorage *> &),
+                    (override));
+    };
+    auto backend = std::make_shared<Backend>(metrics_registry_);
+    auto &stores = registry_manager_->data_storage_manager_->storage_map_;
+    stores["mixed"] = backend;
+    CacheLocation unknown(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, {{"tp0", "file://mixed/a"}});
+    CacheLocation live(DataStorageType::DATA_STORAGE_TYPE_NFS, 2, {{"tp0", "file://mixed/b"}});
+    CacheLocation missing(DataStorageType::DATA_STORAGE_TYPE_NFS, 3, {{"tp0", "file://mixed/c"}});
+    using P = LocationPresence;
+    EXPECT_CALL(*backend, ProbeLocationSpecs(testing::ElementsAre(
+                              unknown.spec_storage(), live.spec_storage(), missing.spec_storage())))
+        .WillOnce(testing::Return(std::vector<P>{P::kUnknown, P::kMayExist, P::kMissing}));
+    const auto result = cache_manager_->GetCheckStorageLocationsExistFunc()({&unknown, &live, &missing});
+    EXPECT_THAT(result.unknown, testing::UnorderedElementsAre(&unknown));
+    EXPECT_THAT(result.missing, testing::UnorderedElementsAre(&missing));
+
+    EXPECT_CALL(*backend, ProbeLocationSpecs(testing::ElementsAre(live.spec_storage())))
+        .WillOnce(testing::Throw(std::runtime_error("probe failed")));
+    const auto failed = cache_manager_->GetCheckStorageLocationsExistFunc()({&live});
+    EXPECT_THAT(failed.unknown, testing::UnorderedElementsAre(&live));
+    EXPECT_TRUE(failed.missing.empty());
+
+    EXPECT_CALL(*backend, ProbeLocationSpecs(testing::ElementsAre(live.spec_storage(), missing.spec_storage())))
+        .WillOnce(testing::Throw(EC_IO_ERROR));
+    const auto unavailable = cache_manager_->GetCheckStorageLocationsExistFunc()({&live, &missing});
+    EXPECT_THAT(unavailable.unknown, testing::UnorderedElementsAre(&live, &missing));
+    EXPECT_TRUE(unavailable.missing.empty());
+    stores.erase("mixed");
+}
+
+TEST_F(CacheManagerTest, OnlyRegisteredLegacyBackendsCanRequestUriFallback) {
+    const auto storage = registry_manager_->data_storage_manager();
+    auto backend = std::make_shared<MockDataStorageBackend>(metrics_registry_);
+    storage->storage_map_["legacy_probe"] = backend;
+    CacheLocation loc(DataStorageType::DATA_STORAGE_TYPE_NFS, 1, {{"tp0", "file://legacy_probe/a"}});
+    EXPECT_TRUE(storage->ProbeLocationSpecs("legacy_probe", {loc.spec_storage()}).empty());
+
+    // The backend can disappear between metadata validation and the probe.
+    EXPECT_CALL(*backend, Close()).WillOnce(testing::Return(EC_OK));
+    ASSERT_EQ(EC_OK, storage->UnRegisterStorage("legacy_probe"));
+    EXPECT_THAT(storage->ProbeLocationSpecs("legacy_probe", {loc.spec_storage()}),
+                testing::ElementsAre(LocationPresence::kUnknown));
 }
 
 TEST_F(CacheManagerTest, TestMightExistSpecsProbesOncePerLocation) {

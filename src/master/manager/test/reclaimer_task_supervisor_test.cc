@@ -1,5 +1,6 @@
 #include <chrono>
 #include <condition_variable>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -157,6 +158,34 @@ public:
     Stub stub_;
     std::unique_ptr<ReclaimerTaskSupervisor> task_supervisor_;
 };
+
+TEST_F(ReclaimerTaskSupervisorTest, DrainContinuesAfterBrokenPromise) {
+    task_supervisor_->Stop();
+    auto broken = std::make_shared<ReclaimerTaskSupervisor::ReclaimerTaskSupervisorCell>();
+    broken->result = std::promise<PlanExecuteResult>().get_future();
+    task_supervisor_->cell_queue_.Push(broken);
+    task_supervisor_->Submit("next", CacheLocationDelRequest{});
+    EXPECT_NO_THROW(task_supervisor_->Drain());
+    EXPECT_TRUE(task_supervisor_->cell_queue_.Empty());
+}
+
+TEST_F(ReclaimerTaskSupervisorTest, DrainRetainsDeferredTargetsUntilTheResultArrives) {
+    task_supervisor_->Stop();
+    async_loc_hold = true;
+    task_supervisor_->SubmitDeferred("first", MakePruneRequest(1, {"loc_a"}));
+    auto drain = std::async(std::launch::async, [this] { task_supervisor_->Drain(); });
+    EXPECT_EQ(std::future_status::timeout, drain.wait_for(std::chrono::milliseconds(30)));
+    task_supervisor_->SubmitDeferred("duplicate", MakePruneRequest(1, {"loc_a"}));
+    EXPECT_EQ(1u, AsyncSubmitCount());
+    ReleaseAsyncPromises();
+    drain.get();
+    EXPECT_TRUE(task_supervisor_->pending_targets_.empty());
+    async_loc_hold = false;
+    task_supervisor_->SubmitDeferred("next", MakePruneRequest(1, {"loc_a"}));
+    EXPECT_EQ(2u, AsyncSubmitCount());
+    task_supervisor_->Drain();
+    EXPECT_TRUE(task_supervisor_->pending_targets_.empty());
+}
 
 TEST_F(ReclaimerTaskSupervisorTest, TestCacheMetaDelRequest) {
     CacheMetaDelRequest req;

@@ -76,11 +76,25 @@ public:
                                  const std::shared_ptr<DataStorageBackend> &backend,
                                  const std::function<void()> &publish) const;
 
+    // Only StartWriteCache passes a confirmation target. Keep the allocating backend
+    // alive across metadata publication, even if another backend later takes its name.
+    struct WriteAllocation {
+        std::shared_ptr<DataStorageBackend> backend;
+        std::vector<DataStorageUri> uris;
+    };
+    ErrorCode ConfirmWriteAllocations(const WriteAllocation &allocation, const std::string &trace_id) const;
+
     std::vector<std::pair<ErrorCode, DataStorageUri>> Create(RequestContext *request_context,
                                                              const std::string &unique_name,
                                                              const std::vector<std::string> &keys,
                                                              size_t size_per_key,
                                                              std::function<void()> cb);
+    DataStorageCreateResult CreateForWrite(RequestContext *request_context,
+                                          const std::string &unique_name,
+                                          const std::vector<std::string> &keys,
+                                          size_t size_per_key,
+                                          std::function<void()> cb,
+                                          WriteAllocation *pending);
 
     // cb runs once on the calling thread after result processing and releasing
     // the storage lock, so it may reenter this manager.
@@ -88,6 +102,11 @@ public:
                                              const std::string &unique_name,
                                              const std::vector<DataStorageCreateRequest> &requests,
                                              std::function<void()> cb);
+    DataStorageBatchCreateResult CreateBatchForWrite(RequestContext *request_context,
+                                                     const std::string &unique_name,
+                                                     const std::vector<DataStorageCreateRequest> &requests,
+                                                     std::function<void()> cb,
+                                                     WriteAllocation *pending);
 
     std::vector<ErrorCode> Delete(RequestContext *request_context,
                                   const std::string &unique_name,
@@ -113,6 +132,9 @@ public:
     bool SupportsMightExistSpecs(std::string_view unique_name) const;
     std::vector<bool> MightExistSpecs(std::string_view unique_name,
                                       const std::vector<const LocationSpecStorage *> &storages);
+
+    std::vector<LocationPresence> ProbeLocationSpecs(std::string_view unique_name,
+                                                     const std::vector<const LocationSpecStorage *> &storages);
 
     // Draining-node queries: pass through to the backend's cached state for the read hot path.
     // An unknown storage name is normal, so a miss returns false / {} without logging.

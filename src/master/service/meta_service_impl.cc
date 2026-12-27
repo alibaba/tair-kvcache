@@ -137,6 +137,23 @@ namespace kv_cache_manager {
 
 namespace {
 
+// SERVER_NOT_LEADER lets clients redirect a request rejected at admission.
+// The manager may already have allocated storage or consumed a write session.
+proto::meta::ErrorCode MutationErrorAfterAdmission(ErrorCode ec) {
+    return ec == EC_SERVICE_NOT_LEADER ? proto::meta::SERVICE_NOT_READY : ToMetaPbError(ec);
+}
+
+class WriteCallGuard {
+public:
+    explicit WriteCallGuard(std::atomic<int> &count) : count_(count) { ++count_; }
+    ~WriteCallGuard() { --count_; }
+    WriteCallGuard(const WriteCallGuard &) = delete;
+    WriteCallGuard &operator=(const WriteCallGuard &) = delete;
+
+private:
+    std::atomic<int> &count_;
+};
+
 RequestContext::JsonFragment BuildProtoMessageDebugJson(const google::protobuf::Message *message) {
     RequestContext::JsonFragment fragment;
     fragment.valid = ProtoMessageJsonUtil::ToJson(message, fragment.json);
@@ -713,6 +730,12 @@ void MetaServiceImpl::GetCacheMeta(RequestContext *request_context,
     SET_SPAN_TRACER_STR_IN_HEADER(request_context);
 }
 
+bool MetaServiceImpl::WriteSessionsDrained() const {
+    // Check in handoff order. A Start may not have published its session
+    // yet, and a Finish removes its session before committing the result.
+    return active_starts_.load() == 0 && !cache_manager_->HasPendingWriteSessions() && active_finishes_.load() == 0;
+}
+
 void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
                                       const proto::meta::StartWriteCacheRequest *request,
                                       proto::meta::StartWriteCacheResponse *response) {
@@ -720,6 +743,15 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
     API_CALL_GUARD("StartWriteCache", true);
     auto *header = response->mutable_header();
     auto *status = header->mutable_status();
+    // Count before checking the gate so shutdown cannot miss an admitted Start.
+    WriteCallGuard write_call(active_starts_);
+    if (draining_writes_.load()) {
+        status->set_code(proto::meta::SERVICE_NOT_READY);
+        status->set_message("Server draining write sessions");
+        request_context->set_status_code(status->code());
+        SET_SPAN_TRACER_STR_IN_HEADER(request_context);
+        return;
+    }
     CHECK_FAULT_INJECTION("StartWriteCache");
     std::string invalid_fields = "missing or invalid fields: ";
     if (request->instance_id().empty()) {
@@ -778,7 +810,7 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
     CacheLocationViewVecWrapper cache_locations_res(std::move(start_write_cache.second.locations_mut()));
 
     if (ec_info != EC_OK) {
-        status->set_code(ToMetaPbError(ec_info));
+        status->set_code(MutationErrorAfterAdmission(ec_info));
         request_context->set_status_code(status->code());
         status->set_message("Failed to start write cache : " + request_context->error_tracer()->ToJsonString());
         KVCM_LOG_ERROR("[traceId: %s] StartWriteCache failed", request->trace_id().c_str());
@@ -791,6 +823,20 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
             // StartWrite returns allocation URIs, not persisted integrity
             // metadata. Keep this legacy response checksum-free.
             ProtoConvert::CacheLocationViewToProto(cache_location, location_meta, false);
+        }
+        if (!cache_manager_->IsWriteTermCurrent()) {
+            // Session insertion, event publication and response encoding can
+            // block after the final allocation check. No address was disclosed.
+            response->clear_write_session_id();
+            response->clear_block_mask();
+            response->clear_locations();
+            status->set_code(proto::meta::SERVICE_NOT_READY);
+            request_context->set_status_code(status->code());
+            status->set_message("Leadership lost before write session delivery");
+            RequestContext rollback(request_context->trace_id());
+            (void)cache_manager_->FinishWriteCache(
+                &rollback, request->instance_id(), write_session_id_res, BlockMaskOffset{0});
+            return;
         }
         status->set_code(proto::meta::OK);
         request_context->set_status_code(status->code());
@@ -808,6 +854,7 @@ void MetaServiceImpl::FinishWriteCache(RequestContext *request_context,
                                        proto::meta::CommonResponse *response) {
     SPAN_TRACER(request_context);
     API_CALL_GUARD("FinishWriteCache", true);
+    WriteCallGuard write_call(active_finishes_);
     // 设置响应头
     auto *header = response->mutable_header();
     auto *status = header->mutable_status();
@@ -846,7 +893,7 @@ void MetaServiceImpl::FinishWriteCache(RequestContext *request_context,
         CacheManager::FinishWriteCacheOptions::WithChecksumBatches(std::move(checksum_batches)));
 
     if (ec_info != EC_OK) {
-        status->set_code(ToMetaPbError(ec_info));
+        status->set_code(MutationErrorAfterAdmission(ec_info));
         request_context->set_status_code(status->code());
         status->set_message("Failed to finish write cache : " + request_context->error_tracer()->ToJsonString());
         KVCM_LOG_ERROR("[traceId: %s] FinishWriteCache failed", request->trace_id().c_str());
@@ -889,7 +936,7 @@ void MetaServiceImpl::RemoveCache(RequestContext *request_context,
                                     std::vector<int64_t>(request->token_ids().begin(), request->token_ids().end()),
                                     block_mask_req);
     if (ec_info != EC_OK) {
-        status->set_code(ToMetaPbError(ec_info));
+        status->set_code(MutationErrorAfterAdmission(ec_info));
         request_context->set_status_code(status->code());
         status->set_message("Failed to remove cache : " + request_context->error_tracer()->ToJsonString());
         KVCM_LOG_ERROR("[traceId: %s] RemoveCache failed", request->trace_id().c_str());

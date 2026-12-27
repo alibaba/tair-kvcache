@@ -129,6 +129,144 @@ protected:
     std::atomic<int> cleanups{0};
 };
 
+TEST_F(LeaderReconcileTest, LocalDeadlineClosesAdmissionAndDiscoveryBeforeLeaseCheckerRuns) {
+    int64_t now = 100;
+    elector->local_lease_ = std::make_shared<Lease>([&] { return now; });
+    Acquire();
+    EXPECT_TRUE(elector->GetLeaderNodeID().empty()); // Still promoting.
+    Reconcile();
+    const auto old_term = elector->CurrentTerm();
+    ASSERT_TRUE(old_term.IsValid());
+    ASSERT_EQ("self", elector->GetLeaderNodeID());
+    now += 60000 - 10;
+    EXPECT_TRUE(ready); // No election or cleanup callback has run during the pause.
+    EXPECT_FALSE(old_term.IsValid());
+    EXPECT_FALSE(elector->IsLeader());
+    EXPECT_TRUE(elector->GetLeaderNodeID().empty());
+    Acquire();
+    Reconcile();
+    EXPECT_FALSE(ready);
+    Acquire(); // Redis can still report this process as owner after a lost reply.
+    Reconcile();
+    EXPECT_TRUE(ready);
+    EXPECT_TRUE(elector->CurrentTerm().IsValid());
+    EXPECT_FALSE(old_term.IsValid());
+}
+
+TEST_F(LeaderReconcileTest, EligibilityIsRequiredAcrossAcquisitionAndEveryAdmittedTerm) {
+    uint64_t generation = 0;
+    elector->ConfigureLocalLease([&] { return generation; });
+    Acquire();
+    EXPECT_EQ(0, backend->campaigns);
+    EXPECT_EQ(EC_OK, backend->TryLock("lock", "other", 60000));
+    Acquire();
+    EXPECT_EQ("other", elector->GetLeaderNodeID());
+    EXPECT_EQ(EC_OK, backend->Unlock("lock", "other"));
+    generation = 10;
+    backend->before_try = [&] { ++generation; };
+    Acquire();
+    EXPECT_FALSE(elector->IsLeader());
+    ExpectBackendUnlocked();
+    backend->before_try = {};
+    Acquire();
+    Reconcile();
+    ASSERT_TRUE(ready);
+    const auto old_term = elector->CurrentTerm();
+    ++generation; // The zero interval fell between polls.
+    EXPECT_FALSE(old_term.IsValid());
+    EXPECT_FALSE(elector->IsLeader());
+    Acquire();
+    Reconcile();
+    EXPECT_FALSE(ready);
+    Acquire();
+    Reconcile();
+    EXPECT_TRUE(ready);
+    EXPECT_FALSE(old_term.IsValid());
+    generation = 0;
+    EXPECT_FALSE(elector->CurrentTerm().IsValid());
+}
+
+TEST_F(LeaderReconcileTest, EligibilityLossBetweenRenewalsLetsStandbyAcquireBeforeExpiry) {
+    uint64_t generation = 1;
+    elector->ConfigureLocalLease([&] { return generation; });
+    Acquire();
+    Reconcile();
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(1, backend->renewals);
+
+    generation = 0;
+    EXPECT_FALSE(elector->DoCheckLeaseTimeout(TimestampUtil::GetCurrentTimeUs()));
+    EXPECT_FALSE(ready);
+    Acquire(); // Give the lock loop a turn without waiting for demotion cleanup.
+    EXPECT_EQ(1, backend->renewals);
+    ASSERT_EQ(EC_OK, backend->TryLock("lock", "standby", 60000));
+    Acquire();
+    EXPECT_EQ("standby", elector->GetLeaderNodeID());
+}
+
+TEST_F(LeaderReconcileTest, RestoredEligibilityCannotReuseOwnerUntilUnlockReturns) {
+    uint64_t generation = 1;
+    elector->ConfigureLocalLease([&] { return generation; });
+    Acquire();
+    Reconcile();
+    ASSERT_TRUE(ready);
+    const auto old_term = elector->CurrentTerm();
+    ++generation; // The dependency recovered between polls.
+    EXPECT_FALSE(elector->DoCheckLeaseTimeout(TimestampUtil::GetCurrentTimeUs()));
+    Reconcile();
+
+    BlockingPoint unlock;
+    backend->before_unlock = [&] { unlock.Block(); };
+    auto loop = std::async(std::launch::async, [&] { Acquire(); });
+    EXPECT_TRUE(unlock.WaitEntered());
+    EXPECT_FALSE(elector->IsStableState());
+    EXPECT_EQ(1, backend->campaigns);
+    EXPECT_EQ(1, backend->renewals);
+    unlock.Release();
+    loop.get();
+    backend->before_unlock = {};
+    Reconcile();
+    EXPECT_TRUE(ready);
+    EXPECT_FALSE(old_term.IsValid());
+    EXPECT_EQ(2, backend->campaigns);
+}
+
+TEST_F(LeaderReconcileTest, LocalDeadlineCannotBeRevivedByDelayedRedisResponses) {
+    int64_t now = 100;
+    elector->local_lease_ = std::make_shared<Lease>([&] { return now; });
+    backend->before_try = [&] { now += 60000; };
+    Acquire();
+    EXPECT_FALSE(elector->IsLeader());
+    ExpectBackendUnlocked();
+    backend->before_try = {};
+    Acquire();
+    Reconcile();
+    ASSERT_TRUE(ready);
+    const auto term = elector->CurrentTerm();
+    backend->after_renew = [&] { now += 60000; };
+    Acquire();
+    EXPECT_FALSE(ready);
+    EXPECT_FALSE(term.IsValid());
+    ExpectBackendUnlocked();
+}
+
+TEST_F(LeaderReconcileTest, RedisDiscoveryCannotReuseStaleSelfAfterOwnershipChange) {
+    elector->ConfigureLocalLease();
+    ASSERT_EQ(EC_OK, backend->TryLock("lock", "self", 60000));
+    backend->after_get = [&] {
+        EXPECT_EQ(EC_OK, backend->Unlock("lock", "self"));
+        EXPECT_EQ(EC_OK, backend->TryLock("lock", "other", 60000));
+    };
+    Acquire();
+    Reconcile();
+    EXPECT_FALSE(ready);
+    EXPECT_FALSE(elector->IsLeader());
+    EXPECT_TRUE(elector->GetLeaderNodeID().empty());
+    backend->after_get = {};
+    Acquire();
+    EXPECT_EQ("other", elector->GetLeaderNodeID());
+}
+
 TEST_F(LeaderReconcileTest, LockChurnBeforeRecoveryCoalescesWithoutStaleCallbacks) {
     for (int i = 0; i < 200; ++i) {
         Acquire();
@@ -144,6 +282,31 @@ TEST_F(LeaderReconcileTest, LockChurnBeforeRecoveryCoalescesWithoutStaleCallback
     EXPECT_TRUE(ready);
     EXPECT_EQ(RoleState::LEADER, elector->GetRoleState());
     EXPECT_EQ(1, recoveries);
+}
+
+TEST_F(LeaderReconcileTest, DeferredCleanupBlocksCampaignButStillDiscoversTheNewLeader) {
+    Acquire();
+    Reconcile();
+    ASSERT_TRUE(ready);
+    elector->SetNoLongerLeaderHandler([this] { elector->SetCleanupPending(true); });
+    LoseLock();
+    Reconcile();
+    EXPECT_FALSE(elector->WaitForStableState(0));
+    const int campaigns = backend->campaigns;
+    Acquire();
+    EXPECT_EQ(campaigns, backend->campaigns);
+    ExpectBackendUnlocked();
+    ASSERT_EQ(EC_OK, backend->TryLock("lock", "other", 60000));
+    Acquire();
+    EXPECT_EQ("other", elector->GetLeaderNodeID());
+    EXPECT_FALSE(ready);
+    ASSERT_EQ(EC_OK, backend->Unlock("lock", "other"));
+    elector->SetCleanupPending(false);
+    EXPECT_TRUE(elector->WaitForStableState(0));
+    Acquire();
+    Reconcile();
+    EXPECT_EQ(2, recoveries);
+    EXPECT_TRUE(ready);
 }
 
 TEST_F(LeaderReconcileTest, LossDuringRecoveryBlocksCampaignThroughCleanupAndRecoversAgain) {

@@ -41,6 +41,9 @@ public:
     // All promotions must succeed before serving. Only partition publishers
     // and backends with a local lease require durable epochs on the wire.
     void ConfigurePromotion(std::function<bool()> promote, std::function<void(uint64_t, bool)> publish = {});
+    // Call before Start for an owner-checked lock without a backend-provided local lease.
+    // This adds a local deadline and does not change the coordination wire format.
+    void ConfigureLocalLease(std::function<uint64_t()> eligibility = {});
     uint64_t ReadyEpoch() const;
     bool Start();
     bool Start(const std::string &assigned_lock_key);
@@ -48,7 +51,7 @@ public:
 
     // 角色状态查询
     bool IsLeader() const;
-    LeaseTerm CurrentTerm() const { return LeaseTerm(lease_); }
+    LeaseTerm CurrentTerm() const { return LeaseTerm(local_lease_ ? local_lease_ : lease_); }
     RoleState GetRoleState() const;
     bool IsStableState() const;
 
@@ -60,6 +63,10 @@ public:
 
     // 主动降级
     void Demote();
+
+    // A demotion may hand off slow cleanup. Keep discovering other leaders but
+    // do not acquire another lease or report a stable follower until it finishes.
+    void SetCleanupPending(bool pending);
 
     // 设置回调（必须在 Start 之前调用）
     void SetNoLongerLeaderHandler(const HandlerFuncType &handler);
@@ -105,7 +112,13 @@ private:
     bool HasPendingTransitionLocked() const;
     bool IsStableStateLocked() const;
     bool CanCampaignLocked(int64_t current_time) const;
-    bool AcceptLease(int64_t current_time, int64_t expiration, uint64_t request_epoch, uint64_t granted_epoch = 0);
+    bool AcceptLease(int64_t current_time,
+                     int64_t expiration,
+                     uint64_t request_epoch,
+                     uint64_t granted_epoch = 0,
+                     uint64_t eligibility = 1,
+                     int64_t local_deadline_ms = 0);
+    int64_t NextLocalDeadlineMs() const;
     bool CheckLeaseLocked(int64_t current_time);
     void LoseLeaseLocked(int64_t current_time);
     void ReleaseLock(uint64_t granted_epoch);
@@ -119,6 +132,7 @@ private:
     // === 分布式锁相关 ===
     std::shared_ptr<CoordinationBackend> coordination_backend_;
     std::shared_ptr<Lease> lease_;
+    std::shared_ptr<Lease> local_lease_;
     std::string lock_key_;
     std::string lock_value_;
     int64_t lease_timeout_us_;
@@ -137,6 +151,8 @@ private:
     uint64_t lock_epoch_ = 0;
     uint64_t promotion_epoch_ = 0;
     bool release_in_progress_ = false;
+    bool local_release_pending_ = false;
+    bool cleanup_pending_ = false;
     mutable std::mutex transition_mutex_;
     std::condition_variable transition_cv_;
 

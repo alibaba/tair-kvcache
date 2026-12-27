@@ -35,7 +35,10 @@ The master follows this lifecycle.
 
 1. Parse the normal arguments/configuration, daemonize if requested, initialize logging.
 2. Construct `MasterWorker` with the supplied extension or the one returned by `CreateProcessExtension()`, then start the extension.
-3. Create and initialize the Server. After initialization succeeds, pass its metrics registry to the extension via `OnServerReady` and start the Server. The runner then waits for a termination signal.
+3. Create the Server and pass it the result of `LeaderEligibility()` before
+   `Server::Init`. After initialization succeeds, pass the metrics registry to
+   the extension via `OnServerReady` and start the Server. The runner then
+   waits for a termination signal.
 4. Stop and join the Server, call `OnServerShutdown` so the extension releases
    registry references, then destroy the Server, including active election callbacks.
 5. Stop and destroy the extension, then destroy logging.
@@ -56,6 +59,32 @@ termination request received during extension startup is retained until Server
 startup completes. This does not cancel an extension blocked inside `Start`;
 implementations should bound their own initialization operations.
 
+## Redis leader eligibility
+
+`ProcessExtension::LeaderEligibility() const` returns a
+`std::function<uint64_t()>`. The default empty function leaves Redis election
+independent of the extension. The Server still checks its local lease deadline.
+Other coordination backends ignore the callback.
+
+Use this callback when leadership depends on another service's readiness.
+Return zero while the dependency is unavailable. The Server can still discover
+another leader. During an uninterrupted period of eligibility, return the same
+positive value. Choose a fresh value each time eligibility resumes, even if
+the interruption was shorter than the polling interval. A change from one
+positive value to another invalidates the previous term.
+
+Election and request threads can call the function concurrently, including
+while holding locks. Read local state without blocking or calling back into
+the Server. The function can outlive the Server. For example, capture a weak
+reference to the dependency and return zero if the reference has expired.
+
+The Server checks the term before publishing each batch of completed writes
+and before acknowledging success. Losing eligibility can leave earlier batches
+visible. A failed response does not imply that every batch was rolled back.
+The local check cannot cancel a command already sent to storage.
+
+## Build and test
+
 An embedding Bazel root selects its implementation with
 `--@kv_cache_manager//src/master/service:process_extension_impl=//extensions:process_extension`.
 The selected target implements the factory declared by `process_extension.h` and
@@ -67,6 +96,9 @@ that link a static TLS implementation may set `--define=server_hide_tls_symbols=
 on Linux to hide the bundled TLS archive symbols from dynamically loaded clients.
 See [Build dependencies](build_dependencies.md) for workspace and factory configuration.
 
-Regression targets: `ProcessExtensionTest`, `CommandLineTest`,
-`ServerConfigTest`, and `ServerEventPublisherTest` under
-`//src/master/service/test`.
+Rebuild the extension together with the Server when the C++ interface changes.
+The lifecycle tests under `//src/master/service/test` include
+`ProcessExtensionTest`, `CommandLineTest`, `ServerConfigTest`,
+`ServerEventPublisherTest` and `ServerLifecycleTest`.
+`//src/master/config/test:leader_elector_reconcile_test` covers eligibility
+changes during acquisition and after promotion.

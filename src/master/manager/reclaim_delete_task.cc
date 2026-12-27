@@ -127,6 +127,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
         , indexer(indexer)
         , task(request.free_busy)
         , reservation(request.reservation)
+        , replay_deleting(request.replay_deleting)
         , instance(request.instance_id)
         , name(std::move(name))
         , completion(std::move(completion))
@@ -140,6 +141,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
     const std::weak_ptr<MetaIndexer> indexer;
     const std::shared_ptr<FreeBusyTask> task;
     const std::shared_ptr<DeleteReservation> reservation;
+    const bool replay_deleting;
     const std::string instance, name;
     const std::shared_ptr<TaskCompletion> completion;
     std::map<std::pair<int64_t, std::string>, SavedLocation> records;
@@ -535,7 +537,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
                         has_busy_item = true;
                         break;
                     case DataStorageDeleteOutcome::kRetained:
-                        // No physical request is safe. The admitted metadata can still be retired by CAD.
+                        // Physical release was not confirmed. CompleteTargets checks GC replay eligibility.
                         saved.state = SpecState::kFailed;
                         saved.retain_reason = item.retain_reason ? item.retain_reason : "backend_unavailable";
                         break;
@@ -577,6 +579,8 @@ struct Batch : std::enable_shared_from_this<Batch> {
         }
         ReclaimDeleteLocations completed;
         ReclaimDeleteLocations failed_targets;
+        SchedulePlanExecutor::FailedDeleteBatch replay;
+        size_t retained = 0;
         struct FailureSummary {
             size_t count = 0;
             size_t target = 0;
@@ -621,8 +625,13 @@ struct Batch : std::enable_shared_from_this<Batch> {
                 continue;
             }
             records.erase(record_it);
+            if (storage_failed && (replay_deleting || executor.RetainFailedDelete(instance, *loc, replay))) {
+                ++retained;
+                continue;
+            }
             (storage_failed ? failed_targets : completed).emplace_back(key, loc);
         }
+        RecordRetained(*task->resources, "pending_replay", retained);
         if (!completed.empty() && !Cad(completed, idx)) {
             failed = true;
             KVCM_LOG_WARN("Reclaim CAD failed instance[%s] storage[%s] locations[%zu]",

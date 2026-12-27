@@ -12,6 +12,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "src/master/manager/cache_location_view.h"
 
@@ -90,6 +91,21 @@ public:
                                      const std::vector<std::string> &location_spec_names,
                                      WriteLocationInfo &location_info);
     bool HasLocationId(const std::string &location_id) const;
+    // Temporarily pin WRITING IDs against pressure eviction until a session
+    // takes over or publication fails. These references are not write sessions.
+    class PendingLocations {
+    public:
+        explicit PendingLocations(WriteLocationManager &owner) : owner_(owner) {}
+        PendingLocations(const PendingLocations &) = delete;
+        PendingLocations &operator=(const PendingLocations &) = delete;
+        ~PendingLocations();
+        void Protect(const std::string &id);
+
+    private:
+        WriteLocationManager &owner_;
+        std::vector<std::string> ids_;
+    };
+
     // Approximate count under concurrency (lock-free sum across session shards);
     // intended for observability/metrics rather than synchronization decisions.
     size_t ExpireSize() const { return session_id_map_.Size(); }
@@ -169,6 +185,8 @@ private:
             return MixHash(std::hash<std::string>{}(location_id)) & location_shard_mask_;
         }
 
+        friend class PendingLocations;
+        void AddLocation(const std::string &id);
         void AddToLocationIndex(const std::vector<std::string> &location_ids);
         void RemoveFromLocationIndex(const std::vector<std::string> &location_ids);
 
@@ -185,6 +203,9 @@ private:
     bool started_ = false;
     std::atomic_bool stop_ = false;
     alignas(64) std::atomic_int64_t next_sleep_time_us_;
+    // Expiration unlinks sessions before running callbacks outside the shard locks.
+    // Cleanup must also wait for those callbacks to finish submitting deletes.
+    std::mutex expiry_mutex_;
     std::mutex stop_mutex_;
     std::condition_variable stop_cond_;
 };

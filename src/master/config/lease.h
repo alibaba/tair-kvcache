@@ -12,13 +12,26 @@ namespace kv_cache_manager {
 // may grant a new term. A reader can revoke an expired term during a slow CAS.
 class Lease {
 public:
-    explicit Lease(std::function<int64_t()> clock) : now_ms_(std::move(clock)) {}
+    explicit Lease(std::function<int64_t()> clock, std::function<uint64_t()> eligibility = {})
+        : now_ms_(std::move(clock)), eligibility_(std::move(eligibility)) {}
+
+    int64_t NowMs() const { return now_ms_(); }
+    uint64_t Eligibility() const noexcept {
+        try {
+            return eligibility_ ? eligibility_() : 1;
+        } catch (...) {
+            return 0;
+        }
+    }
 
     bool IsValid() const {
         auto deadline = Deadline();
         while (deadline) {
+            // Sample the clock after consulting the dependency. A process
+            // pause in that callback must consume the remaining budget.
+            const auto eligible = Eligibility();
             const auto now = now_ms_();
-            if (now >= 0 && now < deadline) {
+            if (now >= 0 && now < deadline && eligible && eligible == eligibility_epoch_.load()) {
                 return now < Deadline();
             }
             if (deadline_ms_.compare_exchange_strong(deadline, 0)) {
@@ -30,7 +43,8 @@ public:
 
     int64_t Deadline() const { return deadline_ms_.load(std::memory_order_acquire); }
     uint64_t Epoch() const { return epoch_.load(std::memory_order_acquire); }
-    void Grant(uint64_t epoch, int64_t deadline) {
+    void Grant(uint64_t epoch, int64_t deadline, uint64_t eligibility_epoch = 1) {
+        eligibility_epoch_.store(eligibility_epoch, std::memory_order_release);
         epoch_.store(epoch, std::memory_order_release);
         deadline_ms_.store(deadline, std::memory_order_release);
     }
@@ -42,6 +56,8 @@ public:
 
 private:
     const std::function<int64_t()> now_ms_;
+    const std::function<uint64_t()> eligibility_;
+    std::atomic<uint64_t> eligibility_epoch_{1};
     std::atomic<uint64_t> epoch_{0};
     mutable std::atomic<int64_t> deadline_ms_{0};
 };

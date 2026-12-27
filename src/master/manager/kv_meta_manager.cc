@@ -1402,25 +1402,29 @@ ErrorCode KvMetaManager::LoadExactLocations(RequestContext *request_context,
     return overall;
 }
 
-bool KvMetaManager::LocationMightExist(const CacheLocation &location) const {
-    // Reuse the ordinary cache's topology-only probe. A healthy backend
-    // reports false only for a confirmed missing provider; outages stay unknown.
+LocationPresence KvMetaManager::ProbeLocation(const CacheLocation &location) const {
+    // An explicit outage suppresses hits. Keep the legacy URI fallback conservative
+    // when a backend has no per-location probe or the probe throws.
     if (location.SpecCount() != 1) {
-        return true;
+        return LocationPresence::kMayExist;
     }
     std::string scratch;
     const std::string_view text = location.SpecUriView(0, scratch);
     std::string_view host;
     const auto storage = registry_manager_->data_storage_manager();
     if (!storage || !DataStorageUri::ExtractHostName(text, host)) {
-        return true;
+        return LocationPresence::kMayExist;
     }
     try {
+        const auto presence = storage->ProbeLocationSpecs(host, {location.spec_storage()});
+        if (!presence.empty()) {
+            return presence.size() == 1 ? presence.front() : LocationPresence::kUnknown;
+        }
         const auto exists = storage->MightExist(host, {text});
-        return exists.size() != 1 || exists.front();
+        return exists.size() == 1 && !exists.front() ? LocationPresence::kMissing : LocationPresence::kMayExist;
     } catch (const std::exception &error) {
         KVCM_LOG_ERROR("KVMeta topology probe failed storage[%s] error[%s]", std::string(host).c_str(), error.what());
-        return true;
+        return LocationPresence::kMayExist;
     }
 }
 
@@ -1454,7 +1458,8 @@ std::pair<ErrorCode, std::vector<KvMetaManager::GetResult>> KvMetaManager::Get(
             ec != EC_OK) {
             return {ec, {}};
         }
-        if (exact[i].location->status() != CLS_SERVING || !LocationMightExist(*exact[i].location)) {
+        if (exact[i].location->status() != CLS_SERVING ||
+            ProbeLocation(*exact[i].location) != LocationPresence::kMayExist) {
             continue;
         }
         result[i].location = ToValueLocation(*exact[i].location, size);
@@ -1840,7 +1845,7 @@ KvMetaManager::StartWrite(RequestContext *request_context,
         }
         std::uint64_t size = 0;
         if (ValidateLocation(request_context, item.internal_key, item.location_id, *item.location, size) == EC_OK &&
-            !LocationMightExist(*item.location)) {
+            ProbeLocation(*item.location) == LocationPresence::kMissing) {
             stale.push_back({item.internal_key, item.location_id, item.location, size});
         }
     }

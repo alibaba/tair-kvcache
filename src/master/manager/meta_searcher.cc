@@ -3206,6 +3206,15 @@ ErrorCode MetaSearcher::BatchAddLocation(RequestContext *request_context,
                                          const CacheLocationVector &locations,
                                          std::vector<AddLocationResult> &out_results,
                                          const LocationIdVector &metadata_source_ids) {
+    return BatchAddProtectedLocation(request_context, keys, locations, out_results, metadata_source_ids, {});
+}
+
+ErrorCode MetaSearcher::BatchAddProtectedLocation(RequestContext *request_context,
+                                                  const KeyVector &keys,
+                                                  const CacheLocationVector &locations,
+                                                  std::vector<AddLocationResult> &out_results,
+                                                  const LocationIdVector &metadata_source_ids,
+                                                  const std::function<void(const std::string &)> &protect_writing) {
     out_results.assign(keys.size(), AddLocationResult{});
     if (keys.size() != locations.size() ||
         (!metadata_source_ids.empty() && metadata_source_ids.size() != keys.size())) {
@@ -3217,7 +3226,7 @@ ErrorCode MetaSearcher::BatchAddLocation(RequestContext *request_context,
     std::vector<std::pair<DataStorageType, std::uint64_t>> loc_sz(keys.size());
 
     const int64_t batch_create_time = TimestampUtil::GetCurrentTimeUs();
-    auto modifier = [&locations, &out_results, &keys, &loc_sz, batch_create_time](
+    auto modifier = [&locations, &out_results, &keys, &loc_sz, batch_create_time, &protect_writing](
                         const LocationIdVector &existing_location_ids,
                         ErrorCode get_ec,
                         size_t index,
@@ -3251,6 +3260,10 @@ ErrorCode MetaSearcher::BatchAddLocation(RequestContext *request_context,
         new_loc->set_id(location_id);
         new_loc->set_status(CLS_WRITING);
         new_loc->set_create_time(batch_create_time);
+        if (protect_writing) {
+            // Still under the key shard lock, before the reclaimer can observe this ID.
+            protect_writing(location_id);
+        }
         out_new_locations[location_id] = std::move(new_loc);
 
         // compute storage size for usage tracking
@@ -4803,7 +4816,8 @@ ErrorCode MetaSearcher::BatchDeleteLocationSpecs(RequestContext *request_context
 ErrorCode MetaSearcher::BatchUpdateLocationStatus(RequestContext *request_context,
                                                   const KeyVector &keys,
                                                   const std::vector<std::vector<LocationUpdateTask>> &batch_tasks,
-                                                  std::vector<std::vector<ErrorCode>> &out_batch_results) {
+                                                  std::vector<std::vector<ErrorCode>> &out_batch_results,
+                                                  const LeaseTerm *write_term) {
 
     if (keys.size() != batch_tasks.size()) {
         return EC_BADARGS;
@@ -4819,9 +4833,8 @@ ErrorCode MetaSearcher::BatchUpdateLocationStatus(RequestContext *request_contex
         }
     }
 
-    // Per-key modifier: OK slots flip to new_status and report EC_OK so the
-    // upsert ec eventually lands on them; NOENT slots are reported as EC_OK
-    // (idempotent no-op); hard errors are surfaced verbatim per slot.
+    // Check the precondition inside the same RMW as the checksum and status update.
+    // A skipped row retains its own error even when the overall RMW succeeds.
     auto modifier = [&keys, &batch_tasks](const std::vector<ErrorCode> &get_ecs,
                                           const LocationIdVector &loc_ids,
                                           size_t key_index,
@@ -4844,11 +4857,15 @@ ErrorCode MetaSearcher::BatchUpdateLocationStatus(RequestContext *request_contex
                 }
                 continue;
             }
+            const auto &task = batch_tasks[key_index][loc_index];
+            if (task.expected_status && locs[loc_index]->status() != *task.expected_status) {
+                modifier_ecs[loc_index] = EC_MISMATCH;
+                continue;
+            }
             updated = true;
-            // COW: copy the location, modify the copy, replace the pointer
             auto new_loc = std::make_shared<CacheLocation>(*locs[loc_index]);
-            new_loc->set_status(batch_tasks[key_index][loc_index].new_status);
-            new_loc->set_location_spec_checksums(batch_tasks[key_index][loc_index].spec_checksums);
+            new_loc->set_status(task.new_status);
+            new_loc->set_location_spec_checksums(task.spec_checksums);
             locs[loc_index] = std::move(new_loc);
         }
         if (!updated) {
@@ -4860,8 +4877,8 @@ ErrorCode MetaSearcher::BatchUpdateLocationStatus(RequestContext *request_contex
 
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
-    auto result =
-        meta_indexer_->ReadModifyWriteLocation(request_context, keys, location_ids_per_key, modifier, true, false);
+    auto result = meta_indexer_->ReadModifyWriteLocation(
+        request_context, keys, location_ids_per_key, modifier, true, false, LocationDeleteCheck::kNone, write_term);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
     out_batch_results = std::move(result.per_location_error_codes);
 

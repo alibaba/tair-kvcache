@@ -19,6 +19,7 @@ py_test(
     data = ["//src/master:kv_cache_manager_bin"],
     tags = ["no-remote-exec"],
     deps = [
+        "//integration_test/testlib:ranged_port_util",
         "//src/master/protocol/protobuf:admin_service_py_proto",
         "//src/master/protocol/protobuf:meta_service_py_proto",
         "@pip_cpu//grpcio",

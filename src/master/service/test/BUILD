@@ -372,6 +372,8 @@ cc_test(
     deps = [
         "//src/master/common:unittest",
         "//src/master/config:leader_elector_base",
+        "//src/master/manager:reclaimer_task_supervisor",
+        "//src/master/manager:schedule_plan_executor",
         "//src/master/service",
         "//src/master/service:kv_meta_service_impl",
         "//src/master/service:service_request_executor",

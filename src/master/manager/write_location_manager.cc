@@ -28,11 +28,24 @@ void WriteLocationManager::SessionIdMap::Reset(size_t session_shard_count, size_
     location_shards_ = std::make_unique<LocationShard[]>(location_shard_count_);
 }
 
+WriteLocationManager::PendingLocations::~PendingLocations() {
+    owner_.session_id_map_.RemoveFromLocationIndex(ids_);
+}
+
+void WriteLocationManager::PendingLocations::Protect(const std::string &id) {
+    ids_.push_back(id);
+    owner_.session_id_map_.AddLocation(id);
+}
+
+void WriteLocationManager::SessionIdMap::AddLocation(const std::string &id) {
+    auto &shard = location_shards_[LocationShardIndex(id)];
+    std::lock_guard<std::mutex> lock(shard.mux);
+    ++shard.location_id_index[id];
+}
+
 void WriteLocationManager::SessionIdMap::AddToLocationIndex(const std::vector<std::string> &location_ids) {
     for (const auto &id : location_ids) {
-        auto &shard = location_shards_[LocationShardIndex(id)];
-        std::lock_guard<std::mutex> lock(shard.mux);
-        ++shard.location_id_index[id];
+        AddLocation(id);
     }
 }
 
@@ -277,6 +290,7 @@ void WriteLocationManager::Stop() {
 
 void WriteLocationManager::DoCleanup() {
     KVCM_LOG_DEBUG("Cleaning up all write sessions");
+    std::lock_guard lock(expiry_mutex_);
     session_id_map_.DropAll();
     next_sleep_time_us_.store(kDefaultExpireLoopSleepTimeUs, std::memory_order_relaxed);
 }
@@ -300,6 +314,7 @@ void WriteLocationManager::ExpireLoop() {
                 });
             }
 
+            std::lock_guard lock(expiry_mutex_);
             if (session_id_map_.Empty()) {
                 KVCM_INTERVAL_LOG_DEBUG(100, "expire queue empty");
                 continue;

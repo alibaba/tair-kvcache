@@ -1,3 +1,6 @@
+#include <chrono>
+#include <future>
+
 #include "src/master/common/unittest.h"
 #include "src/master/manager/write_location_manager.h"
 
@@ -212,6 +215,30 @@ TEST_F(WriteLocationManagerTest, DoCleanupTest) {
     // session_1和session_3应该被清理，session_2应该被跳过（因为已从map中删除）
     ASSERT_EQ(2, cleanup_called_count);  // 只有session_1和session_3的回调被调用
     ASSERT_EQ(0, manager_.ExpireSize()); // 所有会话都被清理
+}
+
+TEST_F(WriteLocationManagerTest, CleanupWaitsForAlreadyUnlinkedExpiryCallback) {
+    std::promise<void> callback_started;
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    manager_.Put("session", {1}, {"location"}, 0, [&](WriteLocationInfoPtr) {
+        callback_started.set_value();
+        gate.wait();
+    });
+    manager_.Start();
+    EXPECT_EQ(std::future_status::ready, callback_started.get_future().wait_for(std::chrono::seconds(5)));
+    EXPECT_EQ(0u, manager_.ExpireSize());
+
+    std::promise<void> cleanup_started;
+    auto cleanup = std::async(std::launch::async, [&] {
+        cleanup_started.set_value();
+        manager_.DoCleanup();
+    });
+    EXPECT_EQ(std::future_status::ready, cleanup_started.get_future().wait_for(std::chrono::seconds(5)));
+    EXPECT_EQ(std::future_status::timeout, cleanup.wait_for(std::chrono::milliseconds(30)));
+    release.set_value();
+    cleanup.get();
+    manager_.Stop();
 }
 
 TEST_F(WriteLocationManagerTest, DoCleanupEmptyTest) {

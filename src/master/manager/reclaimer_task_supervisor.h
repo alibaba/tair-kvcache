@@ -19,6 +19,8 @@ public:
     explicit ReclaimerTaskSupervisor(std::shared_ptr<SchedulePlanExecutor> schedule_plan_executor);
     ~ReclaimerTaskSupervisor();
     void Start();
+    // Call after producers have quiesced. The supervisor remains reusable after recovery.
+    void Drain();
     ErrorCode Submit(const std::string &trace_id, CacheMetaDelRequest &&request);
     void Submit(const std::string &trace_id, CacheLocationDelRequest &&request);
     // 准入含权威预读与 Sync，放到后台 worker 执行，调用线程只付入队代价。
@@ -38,8 +40,11 @@ private:
 
     void Stop();
     void WorkLoop();
+    void Consume(ReclaimerTaskSupervisorCell &cell);
     void ErasePending(const std::vector<std::tuple<std::string, int64_t, std::string>> &targets);
 
+    // Serialize consumers across Pop and requeue, without blocking Submit.
+    std::mutex consumer_mutex_;
     autil::LockFreeQueue<std::shared_ptr<ReclaimerTaskSupervisorCell>> cell_queue_;
     std::shared_ptr<SchedulePlanExecutor> schedule_plan_executor_;
     std::thread supervisor_;

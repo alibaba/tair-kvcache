@@ -218,8 +218,10 @@ public:
     void DrainDeferredPrunes();
     DeleteAdmission &Deletes() const { return *delete_admission_; }
     using CopyFenceSnapshotReader = std::function<CopyLocationFenceSnapshot(const std::string &, const KeyVector &)>;
+    using DeleteReplayPolicy = std::function<bool(const std::string &)>;
     // Configure before submitting work.
     void SetCopyFenceSnapshotReader(CopyFenceSnapshotReader reader) { copy_fence_snapshot_reader_ = std::move(reader); }
+    void SetDeleteReplayPolicy(DeleteReplayPolicy policy) { delete_replay_policy_ = std::move(policy); }
     bool IsLocationDeleteActive(const std::string &instance, int64_t key, const std::string &id) {
         return active_deletes_.Active(instance, key, id);
     }
@@ -228,6 +230,12 @@ public:
     bool CanReplayDelete(const CacheLocation &location,
                          DeleteBackendCache &backends,
                          const DeleteReservation *reservation = nullptr) const;
+    // Reuse the capability and instance checks for failures within a single batch.
+    struct FailedDeleteBatch {
+        std::optional<bool> enabled;
+        DeleteBackendCache backends;
+    };
+    bool RetainFailedDelete(const std::string &instance, const CacheLocation &location, FailedDeleteBatch &batch) const;
     ErrorCode SubmitTrimPage(RequestContext *context,
                              const CacheMetaDelRequest &page,
                              const std::shared_ptr<MetaIndexer> &indexer,
@@ -281,6 +289,7 @@ private:
     std::shared_ptr<MetaIndexerManager> meta_manager_;
     std::shared_ptr<DataStorageManager> data_storage_manager_;
     CopyFenceSnapshotReader copy_fence_snapshot_reader_;
+    DeleteReplayPolicy delete_replay_policy_;
     std::shared_ptr<MetricsRegistry> metrics_registry_;
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_;
@@ -315,6 +324,10 @@ private:
                                std::string &error_message,
                                const std::vector<const CacheLocationMap *> &batch_snapshots = {},
                                bool carry_expected_locations = false);
+    bool CheckDeleteReplay(const CacheLocation &location,
+                           DeleteBackendCache &backends,
+                           const DeleteReservation *reservation,
+                           bool require_writable) const;
     // Decide before marking a location deleting. Memoize one verdict per storage and batch.
     bool ShouldDeferDelete(const CacheLocation &location,
                            std::unordered_map<std::string, bool> &deferred_by_storage,

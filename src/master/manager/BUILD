@@ -45,6 +45,7 @@ cc_library(
         ":write_location_manager",
         "//src/master/common",
         "//src/master/common:bounded_parallel",
+        "//src/master/config:lease",
         "//src/master/common:concurrent_hash_map",
         "//src/master/common:loop_thread",
         "//src/master/config",

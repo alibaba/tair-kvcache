@@ -164,34 +164,53 @@ void ReclaimerTaskSupervisor::SubmitDeferred(const std::string &trace_id, CacheL
     cell_queue_.Push(cell);
 }
 
+void ReclaimerTaskSupervisor::Consume(ReclaimerTaskSupervisorCell &cell) {
+    try {
+        auto del_result = cell.result.get();
+        KVCM_LOG_INFO("delete task finish : instance_id[%s] trace_id [%s] ec[%d] message[%s]",
+                      cell.instance_id.c_str(),
+                      cell.trace_id.c_str(),
+                      del_result.status,
+                      del_result.error_message.c_str());
+    } catch (const std::future_error &e) {
+        // A broken promise must not prevent the remaining deletes from draining.
+        KVCM_LOG_ERROR("delete task completion failed instance_id[%s] trace_id[%s]: %s",
+                       cell.instance_id.c_str(),
+                       cell.trace_id.c_str(),
+                       e.what());
+    }
+    ErasePending(cell.admitted_targets);
+}
+
+void ReclaimerTaskSupervisor::Drain() {
+    std::lock_guard lock(consumer_mutex_);
+    std::shared_ptr<ReclaimerTaskSupervisorCell> cell;
+    while (cell_queue_.Pop(&cell)) {
+        Consume(*cell);
+    }
+}
+
 void ReclaimerTaskSupervisor::WorkLoop() {
     while (!stop_.load(std::memory_order_relaxed)) {
-        std::vector<std::shared_ptr<ReclaimerTaskSupervisorCell>> sweep;
-        std::shared_ptr<ReclaimerTaskSupervisorCell> cell;
-        while (cell_queue_.Pop(&cell)) {
-            sweep.push_back(std::move(cell));
-        }
-        if (sweep.empty()) {
-            std::this_thread::sleep_for(kDefaultSupervisorSleepTime);
-            continue;
-        }
         bool progressed = false;
-        for (const auto &entry : sweep) {
-            // 延迟准入用 ready 标志轮询，避免 future 的 futex 定时器开销；
-            // 同步 Submit 的 cell 没有 ready，保留原来的短等待。
-            const auto status = entry->ready != nullptr ? PollAsyncDeleteStatus(entry->result, entry->ready)
-                                                        : entry->result.wait_for(kDefaultFutureWaitTime);
-            if (status == std::future_status::ready) {
-                auto del_result = entry->result.get();
-                KVCM_LOG_INFO("delete task finish : instance_id[%s] trace_id [%s] ec[%d] message[%s]",
-                              entry->instance_id.c_str(),
-                              entry->trace_id.c_str(),
-                              del_result.status,
-                              del_result.error_message.c_str());
-                ErasePending(entry->admitted_targets);
-                progressed = true;
-            } else {
-                cell_queue_.Push(entry);
+        {
+            std::lock_guard lock(consumer_mutex_);
+            std::vector<std::shared_ptr<ReclaimerTaskSupervisorCell>> sweep;
+            std::shared_ptr<ReclaimerTaskSupervisorCell> cell;
+            while (cell_queue_.Pop(&cell)) {
+                sweep.push_back(std::move(cell));
+            }
+            for (const auto &entry : sweep) {
+                // 延迟准入用 ready 标志轮询，避免 future 的 futex 定时器开销；
+                // 同步 Submit 的 cell 没有 ready，保留原来的短等待。
+                const auto status = entry->ready != nullptr ? PollAsyncDeleteStatus(entry->result, entry->ready)
+                                                            : entry->result.wait_for(kDefaultFutureWaitTime);
+                if (status == std::future_status::ready) {
+                    Consume(*entry);
+                    progressed = true;
+                } else {
+                    cell_queue_.Push(entry);
+                }
             }
         }
         if (!progressed) {

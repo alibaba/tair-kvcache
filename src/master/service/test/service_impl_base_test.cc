@@ -40,6 +40,49 @@ TEST_F(ServiceImplBaseTest, RequestGateChecksTheAdmittedTermBeforeAnElectionTick
     service.Finish(false);
 }
 
+TEST_F(ServiceImplBaseTest, RedisGateRejectsExpiredOrSupersededTermsWithoutWaitingForElectionLoop) {
+    auto backend = std::make_shared<CoordinationMemoryBackend>();
+    ASSERT_EQ(EC_OK, backend->Init(StandardUri("memory://")));
+    int64_t now = 1;
+    uint64_t eligible = 1;
+    LeaderElector elector(backend, "lock", "self", 2000, 100);
+    elector.local_lease_ = std::make_shared<Lease>([&] { return now; }, [&] { return eligible; });
+    RequestGateForTest service;
+    elector.WorkLoop();
+    service.EnableLeaderOnlyRequests(elector.CurrentTerm());
+    ASSERT_TRUE(service.Begin());
+    service.Finish();
+    now += 1899;
+    ASSERT_TRUE(service.Begin());
+    service.Finish();
+    ++now;
+    EXPECT_FALSE(service.Begin());
+    ASSERT_TRUE(service.Begin(false));
+    service.Finish(false);
+    elector.WorkLoop();
+    elector.WorkLoop();
+    ASSERT_TRUE(elector.CurrentTerm().IsValid());
+    EXPECT_FALSE(service.Begin());
+    service.EnableLeaderOnlyRequests(elector.CurrentTerm());
+    ASSERT_TRUE(service.Begin());
+    service.Finish();
+    ++eligible;
+    EXPECT_FALSE(service.Begin());
+}
+
+TEST_F(ServiceImplBaseTest, PauseDuringEligibilityReadConsumesTheLeaseBudget) {
+    int64_t now = 1;
+    auto lease = std::make_shared<Lease>([&] { return now; }, [&]() -> uint64_t {
+        now = 100;
+        return 1;
+    });
+    lease->Grant(1, 100);
+    RequestGateForTest service;
+    service.EnableLeaderOnlyRequests(LeaseTerm(lease));
+    EXPECT_FALSE(service.Begin());
+    EXPECT_EQ(0, lease->Deadline());
+}
+
 TEST_F(ServiceImplBaseTest, ClosingGateRejectsNewRequestsAndDrainsAcceptedRequests) {
     RequestGateForTest service;
     ASSERT_TRUE(service.Begin());

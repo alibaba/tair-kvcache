@@ -27,6 +27,7 @@ using SubmitDelReqFunc = std::function<void(const std::vector<std::int64_t> &blk
                                             bool metadata_only)>;
 
 class MetaIndexer;
+class LeaseTerm;
 class LocationSpecGroup;
 class CacheManager;
 
@@ -228,6 +229,12 @@ public:
                                const CacheLocationVector &locations,
                                std::vector<AddLocationResult> &out_results,
                                const LocationIdVector &metadata_source_ids = {});
+    ErrorCode BatchAddProtectedLocation(RequestContext *request_context,
+                                        const KeyVector &keys,
+                                        const CacheLocationVector &locations,
+                                        std::vector<AddLocationResult> &out_results,
+                                        const LocationIdVector &metadata_source_ids,
+                                        const std::function<void(const std::string &)> &protect_writing);
     struct AdoptReplicaTask {
         std::string src_location_id;
         std::string dst_location_id;
@@ -489,11 +496,13 @@ public:
         // Optional independently stored spec payload checksums. Unnamed specs
         // and empty values leave existing checksums untouched.
         std::vector<SpecChecksum> spec_checksums;
+        std::optional<CacheLocationStatus> expected_status = std::nullopt;
     };
     ErrorCode BatchUpdateLocationStatus(RequestContext *request_context,
                                         const KeyVector &keys,
                                         const std::vector<std::vector<LocationUpdateTask>> &batch_tasks,
-                                        std::vector<std::vector<ErrorCode>> &out_batch_results);
+                                        std::vector<std::vector<ErrorCode>> &out_batch_results,
+                                        const LeaseTerm *write_term = nullptr);
     struct LocationCASTask {
         std::string location_id;
         CacheLocationStatus old_status;

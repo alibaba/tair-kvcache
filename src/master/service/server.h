@@ -3,8 +3,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
+#include <future>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "src/master/common/error_code.h"
 #include "src/master/common/logger.h"
@@ -51,6 +54,7 @@ class ReportEventBodyBudget;
 class Server : public Worker {
 public:
     ~Server() override;
+    void SetLeaderEligibility(std::function<uint64_t()> eligibility) { leader_eligibility_ = std::move(eligibility); }
     bool Init(const ServerConfig &config) override;
     bool Start() override;
     bool Wait() override;
@@ -71,6 +75,7 @@ private:
     void RegisterEventPublishers(const std::shared_ptr<EventManager> &event_manager);
     bool CreateLeaderElector();
 
+    void DrainWriteSessions(std::chrono::milliseconds budget);
     void OnNoLongerLeader();
 
 protected:
@@ -90,7 +95,9 @@ protected:
 
 private:
     std::atomic<bool> stop_{false};
+    std::atomic<bool> lost_leadership_during_stop_{false};
     ServerConfig config_;
+    std::function<uint64_t()> leader_eligibility_;
     std::shared_ptr<ServiceRequestExecutor> request_executor_;
     std::shared_ptr<ReportEventBodyBudget> report_event_body_budget_;
     std::shared_ptr<LoopThread> report_event_body_budget_thread_;
@@ -129,5 +136,8 @@ private:
     uint64_t last_request_rejected_ = 0;
     uint64_t last_request_discarded_ = 0;
     ServiceRequestExecutor::QueueWaitStats last_queue_wait_;
+    // The transition thread owns the only outstanding cleanup. Join it before
+    // destroying managers even if Stop returned while a backend was blocked.
+    std::future<void> cleanup_task_;
 };
 } // namespace kv_cache_manager

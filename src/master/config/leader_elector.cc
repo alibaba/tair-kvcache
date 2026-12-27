@@ -34,6 +34,16 @@ void LeaderElector::ConfigurePromotion(std::function<bool()> promote, std::funct
     publish_epoch_ = std::move(publish);
 }
 
+void LeaderElector::ConfigureLocalLease(std::function<uint64_t()> eligibility) {
+    local_lease_ = std::make_shared<Lease>(TimestampUtil::GetSteadyTimeMs, std::move(eligibility));
+}
+
+int64_t LeaderElector::NextLocalDeadlineMs() const {
+    // Start the budget before sending the lock request. A slow reply consumes
+    // that budget and cannot extend the deadline past the coordinator's TTL.
+    return local_lease_ ? local_lease_->NowMs() + (lease_timeout_us_ - loop_interval_us_) / 1000 : 0;
+}
+
 uint64_t LeaderElector::ReadyEpoch() const {
     std::lock_guard lock(transition_mutex_);
     return IsLeader() && role_state_.load() == RoleState::LEADER &&
@@ -156,9 +166,19 @@ void LeaderElector::CampaignLeader(int64_t current_time) {
     uint64_t request_epoch;
     bool campaign_allowed;
     {
-        std::lock_guard guard(transition_mutex_);
+        std::unique_lock guard(transition_mutex_);
         if (stop_flag_ || lock_acquired_.load()) {
             return;
+        }
+        if (local_release_pending_ && !release_in_progress_) {
+            // The lock loop serializes renewals and campaigns. Finish the old
+            // unlock here before another term can reuse the same owner value.
+            guard.unlock();
+            DoDemote(current_time);
+            guard.lock();
+            if (stop_flag_) {
+                return;
+            }
         }
         request_epoch = lock_epoch_;
         campaign_allowed = CanCampaignLocked(current_time);
@@ -201,6 +221,25 @@ void LeaderElector::CampaignLeader(int64_t current_time) {
         }
     }
 
+    if (local_lease_) {
+        if (!current_value.empty() && current_value != lock_value_) {
+            return;
+        }
+        const auto eligibility = local_lease_->Eligibility();
+        if (!eligibility) {
+            return;
+        }
+        // A discovery GET and PTTL need not describe the same owner. When
+        // recovering a lost acquisition reply, verify ownership by renewing
+        // atomically before starting another local term.
+        const auto deadline = NextLocalDeadlineMs();
+        ec = current_value.empty() ? coordination_backend_->TryLock(lock_key_, lock_value_, lease_timeout_us_ / 1000)
+                                   : coordination_backend_->RenewLock(lock_key_, lock_value_, lease_timeout_us_ / 1000);
+        if (ec == EC_OK) {
+            AcceptLease(current_time, current_time + lease_timeout_us_, request_epoch, 0, eligibility, deadline);
+        }
+        return;
+    }
     if (Fenced()) {
         if (!current_value.empty() && current_value != lock_value_)
             return;
@@ -250,6 +289,7 @@ void LeaderElector::HoldLeader(int64_t current_time) {
         granted_epoch = granted_epoch_;
     }
 
+    const auto deadline = NextLocalDeadlineMs();
     ErrorCode ec = Fenced() ? coordination_backend_->UpdateEpochLease(lock_key_,
                                                                       lock_value_,
                                                                       CoordinationBackend::LeaseAction::Renew,
@@ -268,6 +308,12 @@ void LeaderElector::HoldLeader(int64_t current_time) {
     }
 
     if (ec == EC_OK) {
+        if (local_lease_ && !local_lease_->Renew(local_lease_->NowMs(), deadline)) {
+            LoseLeaseLocked(now);
+            lock.unlock();
+            ReleaseLock(granted_epoch);
+            return;
+        }
         lease_expiration_time_us_.store(current_time + lease_timeout_us_);
         if (!CheckLeaseLocked(now)) {
             lock.unlock();
@@ -314,6 +360,7 @@ bool LeaderElector::CheckLeaseLocked(int64_t current_time) {
     int64_t lease_expiration_time_us = GetLeaseExpirationTime();
     if (current_time > lease_expiration_time_us - loop_interval_us_ || !IsLeader()) {
         KVCM_LOG_WARN("lease timeout, current[%ld] expiration[%ld]", current_time, lease_expiration_time_us);
+        local_release_pending_ = local_lease_ != nullptr;
         LoseLeaseLocked(current_time);
         return false;
     }
@@ -493,20 +540,27 @@ void LeaderElector::InvokeHandler(const HandlerFuncType &handler) {
 
 bool LeaderElector::CanCampaignLocked(int64_t current_time) const {
     // A started recovery must be cleaned up before this node can campaign again.
-    return !stop_flag_ && !release_in_progress_ && !lock_acquired_.load() &&
+    return !stop_flag_ && !release_in_progress_ && !cleanup_pending_ && !lock_acquired_.load() &&
            role_state_.load() == RoleState::FOLLOWER && current_time >= next_can_campaign_time_us_.load();
 }
 
 bool LeaderElector::AcceptLease(int64_t current_time,
                                 int64_t expiration,
                                 uint64_t request_epoch,
-                                uint64_t granted_epoch) {
+                                uint64_t granted_epoch,
+                                uint64_t eligibility,
+                                int64_t local_deadline_ms) {
     {
         std::lock_guard guard(transition_mutex_);
         int64_t now = std::max(current_time, TimestampUtil::GetCurrentTimeUs());
         if (request_epoch == lock_epoch_ && CanCampaignLocked(now) && (!Fenced() || granted_epoch > granted_epoch_) &&
-            now <= expiration - loop_interval_us_) {
+            now <= expiration - loop_interval_us_ &&
+            (!local_lease_ || (eligibility && eligibility == local_lease_->Eligibility() &&
+                               local_lease_->NowMs() < local_deadline_ms))) {
             ++lock_epoch_;
+            if (local_lease_) {
+                local_lease_->Grant(lock_epoch_, local_deadline_ms, eligibility);
+            }
             granted_epoch_ = granted_epoch;
             if (publish_epoch_) {
                 publish_epoch_(granted_epoch_, false);
@@ -535,6 +589,9 @@ void LeaderElector::LoseLeaseLocked(int64_t current_time) {
     if (was_acquired) {
         if (lease_) {
             lease_->Revoke();
+        }
+        if (local_lease_) {
+            local_lease_->Revoke();
         }
         int64_t forbid_time = forbid_campaign_time_ms_.load();
         if (forbid_time > 0) {
@@ -579,6 +636,10 @@ void LeaderElector::ReleaseLock(uint64_t granted_epoch) {
     // read the old self-held key must not publish it after this cleanup.
     std::lock_guard transition_guard(transition_mutex_);
     if (!lock_acquired_.load()) {
+        if (local_release_pending_) {
+            local_release_pending_ = false;
+            transition_cv_.notify_all();
+        }
         ++lock_epoch_;
         std::unique_lock holder_guard(current_lock_holder_mutex_);
         if (current_lock_holder_ == lock_value_) {
@@ -589,7 +650,9 @@ void LeaderElector::ReleaseLock(uint64_t granted_epoch) {
 
 // ==================== 查询接口 ====================
 
-bool LeaderElector::IsLeader() const { return lock_acquired_.load() && (!lease_ || lease_->IsValid()); }
+bool LeaderElector::IsLeader() const {
+    return lock_acquired_.load() && (!lease_ || lease_->IsValid()) && (!local_lease_ || local_lease_->IsValid());
+}
 
 RoleState LeaderElector::GetRoleState() const { return role_state_.load(); }
 
@@ -616,7 +679,7 @@ bool LeaderElector::IsStableState() const {
 bool LeaderElector::IsStableStateLocked() const {
     RoleState state = role_state_.load();
     return (state == RoleState::LEADER || state == RoleState::FOLLOWER) && !HasPendingTransitionLocked() &&
-           !release_in_progress_;
+           !release_in_progress_ && !local_release_pending_ && !cleanup_pending_;
 }
 
 bool LeaderElector::WaitForStableState(int64_t timeout_ms) {
@@ -638,6 +701,12 @@ bool LeaderElector::WaitForStableState(int64_t timeout_ms) {
 int64_t LeaderElector::GetLeaseExpirationTime() const { return lease_expiration_time_us_.load(); }
 
 // ==================== 配置接口 ====================
+
+void LeaderElector::SetCleanupPending(bool pending) {
+    std::lock_guard guard(transition_mutex_);
+    cleanup_pending_ = pending;
+    transition_cv_.notify_all();
+}
 
 void LeaderElector::SetNoLongerLeaderHandler(const HandlerFuncType &handler) { no_longer_leader_handler_ = handler; }
 
@@ -672,6 +741,12 @@ int64_t LeaderElector::GetLastLoopTimeUs() const { return last_loop_time_; }
 
 std::string LeaderElector::GetLeaderNodeID() const {
     std::unique_lock guard(current_lock_holder_mutex_);
+    // Discovery may see our lock during promotion or before the lease checker
+    // runs after a process pause. Do not advertise a stale local endpoint.
+    if (local_lease_ && current_lock_holder_ == lock_value_ &&
+        (role_state_.load() != RoleState::LEADER || !IsLeader())) {
+        return {};
+    }
     return current_lock_holder_;
 }
 
