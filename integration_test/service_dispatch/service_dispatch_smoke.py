@@ -14,12 +14,12 @@ from pathlib import Path
 import re
 import shutil
 import signal
-import socket
 import subprocess
 import tempfile
 import time
 
 import grpc
+from integration_test.testlib.ranged_port_util import RangedPortUtil
 from src.master.protocol.protobuf import admin_service_pb2, admin_service_pb2_grpc
 from src.master.protocol.protobuf import meta_service_pb2, meta_service_pb2_grpc
 
@@ -36,7 +36,12 @@ def http_json(port, path, payload=None):
         connection.request("GET" if body is None else "POST", path, body,
                            {"Content-Type": "application/json"})
         response = connection.getresponse()
-        return response.status, json.loads(response.read())
+        data = response.read()
+        try:
+            return response.status, json.loads(data)
+        except json.JSONDecodeError as error:
+            raise AssertionError(f"{path} on port {port} returned HTTP {response.status}, "
+                                 f"{len(data)} bytes of invalid JSON") from error
     finally:
         connection.close()
 
@@ -170,19 +175,15 @@ def check_logging_metrics(workdir, capacity, minimum_completed, timeout):
 
 def run_case(binary, name, timeout, *, exit_timeout, mode=None, conflict=None, shared_rpc=False, capacity=None,
              evidence=None):
-    reservations = []
     process = None
     with tempfile.TemporaryDirectory(prefix="kvcm-dispatch-") as temporary:
         workdir = Path(temporary)
         log_path = workdir / "process.log"
+        # Use the same aligned blocks as the integration workers. Keep the guard
+        # through shutdown so another worker cannot reuse this block during startup.
+        lease = RangedPortUtil(10000, 19999).get_unused_ports(4)
         try:
-            # Hold all four reservations until their distinct port numbers are known.
-            for _ in range(4):
-                listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                reservations.append(listener)
-                listener.bind(("127.0.0.1", 0))
-                listener.listen(1)
-            ports = [listener.getsockname()[1] for listener in reservations]
+            ports = lease.get_ports()
             if shared_rpc:
                 ports[2] = ports[0]
             # An empty startup_config would install the built-in /tmp/nfs root.
@@ -226,8 +227,10 @@ def run_case(binary, name, timeout, *, exit_timeout, mode=None, conflict=None, s
             env = {key: value for key, value in os.environ.items()
                    if not key.lower().startswith(("kvcm.", "kvcm_"))}
             env.update(KVCM_LOG_TO_CONSOLE="1", KVCM_LOG_LEVEL="INFO")
-            for index, listener in enumerate(reservations):
-                if index != conflict:
+            for index, listener in enumerate(lease.sockets):
+                if index == conflict:
+                    listener.listen(1)
+                else:
                     listener.close()
             with log_path.open("wb") as output:
                 process = subprocess.Popen([str(binary), "-c", str(config_path)], cwd=workdir,
@@ -261,12 +264,15 @@ def run_case(binary, name, timeout, *, exit_timeout, mode=None, conflict=None, s
                 process.kill()  # Only the process created by this case, never a name/port match.
                 process.wait(timeout=5)
             if log_path.exists():
-                print(f"--- {name}: process log tail ---\n{log_path.read_text(errors='replace')[-12000:]}",
-                      flush=True)
+                output = log_path.read_text(errors="replace")
+                # A final metrics report can push startup errors out of the tail.
+                for line in output[:-12000].splitlines():
+                    if "HTTP server" in line and "port" in line:
+                        print(line, flush=True)
+                print(f"--- {name}: process log tail ---\n{output[-12000:]}", flush=True)
             raise
         finally:
-            for listener in reservations:
-                listener.close()
+            lease.release()
             if evidence:
                 destination = evidence / re.sub(r"[^a-zA-Z0-9_-]+", "_", name)
                 shutil.copytree(workdir, destination, dirs_exist_ok=True)
