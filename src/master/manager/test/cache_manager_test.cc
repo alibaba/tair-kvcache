@@ -2524,7 +2524,15 @@ TEST_F(CacheManagerTest, RevokedQueuedWriteRollbacksReleaseBackpressureWithoutFr
     cache_manager_->SetPrimaryEpochProvider([epoch] { return epoch->load(); });
     auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("test_instance");
     auto indexer = cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance");
-    indexer->backend_manager_->replication_rocks_ = true;
+    // Model cached RocksDB: deletion admission checks Local, while the queued worker owns disk sync.
+    auto cache = std::make_unique<MetaLocalBackend>();
+    ASSERT_EQ(EC_OK, cache->Init("test_instance", std::make_shared<MetaStorageBackendConfig>()));
+    ASSERT_EQ(EC_OK, cache->Open());
+    auto &manager = *indexer->backend_manager_;
+    manager.cache_backend_ = std::move(cache);
+    manager.memory_primary_ = true;
+    manager.replication_rocks_ = true;
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
     auto executor = cache_manager_->schedule_plan_executor();
     executor->SetWorkersPaused(true);
     const auto limit = 2 * executor->GetWorkerCount();
@@ -2542,6 +2550,7 @@ TEST_F(CacheManagerTest, RevokedQueuedWriteRollbacksReleaseBackpressureWithoutFr
     EXPECT_EQ(limit, searcher->pending_write_rollbacks_.load());
     EXPECT_EQ(EC_OUT_OF_LIMIT, cache_manager_->StartWriteCache(ctx, "test_instance", {42}, {}, {}, 1000).first);
     EXPECT_EQ(EC_OK, cache_manager_->GetCacheMeta(ctx, "test_instance", {42}, {}, BlockMaskOffset{0}, 0).first);
+    EXPECT_EQ(0u, backend->GetSyncCallCount());
     epoch->store(8);
     executor->SetWorkersPaused(false);
     ASSERT_TRUE(WaitForWriteRollbacks(searcher));
