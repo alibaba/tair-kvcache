@@ -58,6 +58,13 @@ protected:
     static MetadataMutation Upsert(KeyType key, std::string value) {
         return {MetadataMutationKind::kUpsert, key, {{"BP#value", std::move(value)}}, {}};
     }
+    KeyType KeyForLane(uint32_t lane) const {
+        KeyType key = 0;
+        while (HashKey(key) % origin.lane_count != lane) {
+            ++key;
+        }
+        return key;
+    }
     std::string root;
     MetadataReplicationOrigin origin;
 };
@@ -159,6 +166,132 @@ TEST_F(MetadataReplicaStoreTest, RebindKeepsTheHotIndexButResetsMemoryAndDiskSeq
     ASSERT_EQ(EC_OK, runtime.rocks->GetReplicationProgress(0, history, sequence));
     EXPECT_EQ("next", history);
     EXPECT_EQ(1, sequence);
+    PropertyMapVector persisted;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}),
+              runtime.rocks->GetProperties(nullptr, {1, 2}, {"BP#value"}, persisted));
+    EXPECT_EQ("kept", persisted[0].at("BP#value"));
+    EXPECT_EQ("new", persisted[1].at("BP#value"));
+}
+
+TEST_F(MetadataReplicaStoreTest, RebindAndHotTransferDoNotWaitForAnOldWriterOnAnotherLane) {
+    origin.lane_count = 2;
+    origin.registration_fingerprint = "schema";
+    origin.local_copy_id = "copy";
+    auto next = origin;
+    next.source_id = "new-source";
+    next.history_id = "next";
+    next.instance_generation = "next:instance";
+    ++next.leader_epoch;
+    const KeyVector keys{KeyForLane(0), KeyForLane(1)};
+
+    std::promise<void> entered;
+    std::atomic<bool> first{true};
+    MetadataReplicaStore store(Options());
+    MetadataStoreRuntime runtime;
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 1, {Upsert(keys[0], "first")}));
+    ASSERT_TRUE(WaitDurable(store, {1, 0}));
+    std::promise<void> release;
+    store.SetBeforeWriteHookForTesting("instance", 1, [&, released = release.get_future().share()] {
+        if (first.exchange(false)) {
+            entered.set_value();
+            released.wait();
+        }
+        return EC_OK;
+    });
+    ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 1, 1, {Upsert(keys[1], "second"), Upsert(keys[1], "old")}));
+    ASSERT_EQ(std::future_status::ready, entered.get_future().wait_for(std::chrono::seconds(5)));
+
+    // Lane 0 is free, but the old history must remain on disk until lane 1 drains.
+    auto transfer = std::async(std::launch::async, [&] {
+        ASSERT_EQ(EC_OK, store.RebindHotReplica({next}));
+        for (uint32_t lane = 0; lane < next.lane_count; ++lane) {
+            ASSERT_EQ(EC_OK, store.ApplyBatch("instance", lane, 1, {Upsert(keys[lane], "new")}));
+        }
+        ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", runtime));
+        ASSERT_TRUE(runtime.rocks);
+        std::string history;
+        uint64_t sequence = 0;
+        ASSERT_EQ(EC_OK, runtime.rocks->GetReplicationProgress(0, history, sequence));
+        EXPECT_EQ(origin.history_id, history);
+        EXPECT_EQ(1, sequence);
+    });
+    const auto transferred = transfer.wait_for(std::chrono::seconds(5));
+    release.set_value();
+    transfer.get();
+    ASSERT_EQ(std::future_status::ready, transferred);
+    ASSERT_TRUE(runtime.local);
+    ASSERT_TRUE(runtime.rocks);
+    EXPECT_EQ(next.history_id, runtime.origin.history_id);
+    EXPECT_EQ((std::vector<uint64_t>{1, 1}), runtime.memory_progress);
+    EXPECT_EQ((std::vector<uint64_t>{0, 0}), runtime.durable_progress);
+    ASSERT_TRUE(runtime.rocks->SyncAll());
+    for (uint32_t lane = 0; lane < next.lane_count; ++lane) {
+        std::string history;
+        uint64_t sequence = 0;
+        ASSERT_EQ(EC_OK, runtime.rocks->GetReplicationProgress(lane, history, sequence));
+        EXPECT_EQ(next.history_id, history);
+        EXPECT_EQ(1, sequence);
+    }
+    PropertyMapVector local, persisted;
+    const std::vector<ErrorCode> ok{EC_OK, EC_OK};
+    ASSERT_EQ(ok, runtime.local->GetProperties(nullptr, keys, {"BP#value"}, local));
+    ASSERT_EQ(ok, runtime.rocks->GetProperties(nullptr, keys, {"BP#value"}, persisted));
+    EXPECT_EQ("new", local[0].at("BP#value"));
+    EXPECT_EQ("new", local[1].at("BP#value"));
+    EXPECT_EQ(local, persisted);
+}
+
+TEST_F(MetadataReplicaStoreTest, OldWriterFailureReleasesBothRebindsAndPreservesTheLatestHotCopy) {
+    origin.lane_count = 2;
+    origin.registration_fingerprint = "schema";
+    origin.local_copy_id = "copy";
+    const auto blocked = KeyForLane(1);
+    const auto active = KeyForLane(0);
+    std::promise<void> entered;
+    MetadataReplicaStore store(Options());
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    std::promise<void> release;
+    store.SetBeforeWriteHookForTesting("instance", 1, [&, released = release.get_future().share()] {
+        entered.set_value();
+        released.wait();
+        return EC_IO_ERROR;
+    });
+    ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 1, 1, {Upsert(blocked, "original")}));
+    ASSERT_EQ(std::future_status::ready, entered.get_future().wait_for(std::chrono::seconds(5)));
+
+    auto rebind = std::async(std::launch::async, [&] {
+        auto next = origin;
+        for (const std::string history : {"second", "third"}) {
+            next.source_id = history + "-source";
+            next.history_id = history;
+            next.instance_generation = history + ":instance";
+            ++next.leader_epoch;
+            ASSERT_EQ(EC_OK, store.RebindHotReplica({next}));
+            ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 1, {Upsert(active, history)}));
+        }
+    });
+    const auto rebound = rebind.wait_for(std::chrono::seconds(5));
+    release.set_value();
+    rebind.get();
+    ASSERT_EQ(std::future_status::ready, rebound);
+    // A failure on lane 1 must also complete the queued work on lane 0.
+    for (size_t i = 0; i < 5000 && store.GetBackupStatus("instance").quality != MetadataBackupQuality::kIoError; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(MetadataBackupQuality::kIoError, store.GetBackupStatus("instance").quality);
+    MetadataStoreRuntime runtime;
+    ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", runtime));
+    EXPECT_EQ("third", runtime.origin.history_id);
+    EXPECT_EQ((std::vector<uint64_t>{1, 0}), runtime.memory_progress);
+    EXPECT_EQ((std::vector<uint64_t>{0, 0}), runtime.durable_progress);
+    ASSERT_TRUE(runtime.rocks);
+    EXPECT_EQ(EC_IO_ERROR, runtime.rocks->Close());
+    PropertyMapVector properties;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}),
+              runtime.local->GetProperties(nullptr, {blocked, active}, {"BP#value"}, properties));
+    EXPECT_EQ("original", properties[0].at("BP#value"));
+    EXPECT_EQ("third", properties[1].at("BP#value"));
 }
 
 TEST_F(MetadataReplicaStoreTest, RebindRejectsPartialOrIncompatibleCatalogWithoutChangingThePreviousCopy) {
@@ -542,10 +675,7 @@ TEST_F(MetadataReplicaStoreTest, IndependentLanesApplyConcurrently) {
     std::atomic<size_t> succeeded{0};
     for (uint32_t lane = 0; lane < origin.lane_count; ++lane) {
         threads.emplace_back([&, lane] {
-            KeyType key = 0;
-            while (HashKey(key) % origin.lane_count != lane) {
-                ++key;
-            }
+            const auto key = KeyForLane(lane);
             if (store.ApplyBatch("instance", lane, 1, {Upsert(key, std::to_string(lane))}) == EC_OK) {
                 ++succeeded;
             }

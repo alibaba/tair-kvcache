@@ -297,12 +297,10 @@ ErrorCode MetadataReplicaStore::RebindHotReplica(const std::vector<MetadataRepli
         }
         for (const auto &old : current) {
             const auto &next = replacements.at(old->origin.instance_id);
-            if (old->rocks && old->rocks->SyncAll() &&
-                old->rocks->RebaseReplication(next->origin, next->recovery_start) == EC_OK) {
-                next->rocks = std::move(old->rocks);
-            }
-            next->backup->quality.store(next->rocks ? MetadataBackupQuality::kGap
-                                                    : MetadataBackupQuality::kUnavailable);
+            // Keep even a failed writer alive: its destructor joins outstanding disk I/O.
+            next->rocks = std::move(old->rocks);
+            const bool backed = next->rocks && next->rocks->SubmitReplicationRebase(next->origin) == EC_OK;
+            next->backup->quality.store(backed ? MetadataBackupQuality::kGap : MetadataBackupQuality::kUnavailable);
         }
         std::lock_guard lock(impl_->mutex);
         if (impl_->stopped) {
@@ -1015,7 +1013,7 @@ ErrorCode MetadataReplicaStore::TakeHotRuntime(const std::string &instance_id, M
                 runtime.storage_usage_by_type[type] += lane->usage[type];
             }
         }
-        if (instance->rocks) {
+        if (instance->rocks && !instance->rocks->HasPersistentFailure()) {
             const auto ec = instance->rocks->SealReplication(instance->origin.history_id);
             if (ec != EC_OK) {
                 return ec;

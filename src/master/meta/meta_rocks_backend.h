@@ -177,6 +177,8 @@ public:
                                          MetadataReplicationOrigin &out) noexcept;
     ErrorCode ReadRecoveryOrigin(MetadataReplicationOrigin &out) noexcept;
     ErrorCode SubmitRecoveryOrigin(const MetadataReplicationOrigin &origin) noexcept;
+    // Switch admission immediately and serialize the change behind pending replica writes.
+    ErrorCode SubmitReplicationRebase(const MetadataReplicationOrigin &origin) noexcept;
     // A new recovery session establishes a different starting point, not a durable prefix.
     ErrorCode RebaseReplication(const MetadataReplicationOrigin &origin,
                                 const std::vector<uint64_t> &memory_start) noexcept;
