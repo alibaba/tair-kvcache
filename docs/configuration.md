@@ -160,7 +160,8 @@ kvcm.cache_gc.scan_interval_ms=100
 kvcm.cache_gc.round_pause_ms=300000
 # backend key 数 hint，同时限制单 tick 两类 action 合计的 Location target 数。
 kvcm.cache_gc.scan_batch_size=256
-# orphan WRITING grace，最小 1 小时（3600000ms），默认 1 小时。
+# GC 和水位回收共用的孤儿 WRITING 保护期，从 Location 创建时算起，默认和最小值均为 1 小时。
+# 关闭后台 GC 后，水位回收仍遵守该保护期。
 kvcm.cache_gc.orphan_writing_grace_period_ms=3600000
 # 普通删除与 EventReport metadata action 共用的 GC 在途硬上限，默认 32。
 # 一个慢 action 只占一个槽位，全部槽位占满后暂停扫描。

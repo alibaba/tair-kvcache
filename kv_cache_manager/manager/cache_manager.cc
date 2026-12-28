@@ -722,6 +722,8 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
     // instance-group property (IsTieredMigrationEnabled), never expressed via pointer nullness.
     assert(migration_manager_ != nullptr);
 
+    cache_reclaimer_async_delete_config.orphan_writing_grace_period_ms =
+        std::max(kMinCacheGcOrphanWritingGracePeriodMs, cache_gc_config.orphan_writing_grace_period_ms);
     cache_garbage_collector_ = std::make_shared<CacheGarbageCollector>(std::move(cache_gc_config),
                                                                        registry_manager_,
                                                                        meta_indexer_manager_,

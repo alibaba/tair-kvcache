@@ -71,6 +71,7 @@ struct CacheReclaimerAsyncDeleteConfig {
     std::uint64_t pending_bytes_limit_per_group_type{2ULL * 1024 * 1024 * 1024 * 1024};
     std::uint64_t pending_delete_handler_limit{1024};
     std::uint64_t pending_bytes_limit{4ULL * 1024 * 1024 * 1024 * 1024};
+    int64_t orphan_writing_grace_period_ms{60LL * 60 * 1000};
 };
 
 struct CacheReclaimerGroupLruConfig {
