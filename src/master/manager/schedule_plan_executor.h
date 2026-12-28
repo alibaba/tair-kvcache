@@ -260,7 +260,7 @@ public:
     // Coalesce already prepared locations before acquiring executor workers.
     // Each future still belongs to exactly one original location.
     std::vector<std::future<PlanExecuteResult>> SubmitCopyBatch(const std::vector<CacheLocationCopyRequest> &tasks,
-                                                                size_t max_gas = 32,
+                                                                size_t max_uris = 32,
                                                                 uint64_t max_bytes = 8ULL * 1024 * 1024);
     AsyncCopyExecuteSubmitResult SubmitAsyncCopy(const CacheLocationCopyRequest &task,
                                                  const std::string &operation_id,

@@ -1578,11 +1578,11 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
 
             item->result = EC_OK;
         }
-        const auto batch_gas =
-            std::clamp<int32_t>(EnvUtil::GetEnv<int32_t>("KVCM_MIGRATION_COPY_BATCH_MAX_GAS", 32), 1, 32);
+        const auto batch_uris =
+            std::clamp<int32_t>(EnvUtil::GetEnv<int32_t>("KVCM_MIGRATION_COPY_BATCH_MAX_URIS", 32), 1, 32);
         const auto batch_bytes =
             std::max<int64_t>(1, EnvUtil::GetEnv<int64_t>("KVCM_MIGRATION_COPY_BATCH_MAX_BYTES", 8LL * 1024 * 1024));
-        auto sync_futures = schedule_plan_executor_->SubmitCopyBatch(sync_requests, batch_gas, batch_bytes);
+        auto sync_futures = schedule_plan_executor_->SubmitCopyBatch(sync_requests, batch_uris, batch_bytes);
         for (size_t i = 0; i < sync_items.size(); ++i) {
             auto &item = *sync_items[i];
             auto &ctx = item.context;

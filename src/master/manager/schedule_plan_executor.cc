@@ -2447,9 +2447,9 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::Submit(const CacheLocationC
 }
 
 std::vector<std::future<PlanExecuteResult>> SchedulePlanExecutor::SubmitCopyBatch(
-    const std::vector<CacheLocationCopyRequest> &tasks, size_t max_gas, uint64_t max_bytes) {
+    const std::vector<CacheLocationCopyRequest> &tasks, size_t max_uris, uint64_t max_bytes) {
     std::vector<std::future<PlanExecuteResult>> futures(tasks.size());
-    if (tasks.size() <= 1 || max_gas == 0 || max_bytes == 0) {
+    if (tasks.size() <= 1 || max_uris == 0 || max_bytes == 0) {
         for (size_t i = 0; i < tasks.size(); ++i)
             futures[i] = Submit(tasks[i]);
         return futures;
@@ -2462,7 +2462,7 @@ std::vector<std::future<PlanExecuteResult>> SchedulePlanExecutor::SubmitCopyBatc
     for (size_t i = 0; i < tasks.size();) {
         const auto &first = tasks[i];
         if (first.src_uris.empty() || first.src_uris.size() != first.dst_uris.size() ||
-            first.src_uris.size() > max_gas || first.total_bytes == 0 || first.total_bytes > max_bytes) {
+            first.src_uris.size() > max_uris || first.total_bytes == 0 || first.total_bytes > max_bytes) {
             futures[i] = Submit(first);
             ++i;
             continue;
@@ -2477,7 +2477,7 @@ std::vector<std::future<PlanExecuteResult>> SchedulePlanExecutor::SubmitCopyBatc
             if (task.instance_id != first.instance_id || task.exec_storage_name != first.exec_storage_name ||
                 task.delay != first.delay || task.src_uris.empty() || task.total_bytes == 0 ||
                 task.src_uris.size() != task.dst_uris.size() ||
-                task.src_uris.size() > max_gas - batch.src_uris.size() || task.total_bytes > max_bytes - bytes)
+                task.src_uris.size() > max_uris - batch.src_uris.size() || task.total_bytes > max_bytes - bytes)
                 break;
             auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
             futures[i] = promise->get_future();
@@ -2532,8 +2532,10 @@ std::vector<std::future<PlanExecuteResult>> SchedulePlanExecutor::SubmitCopyBatc
                 }
                 member.promise->set_value(std::move(result));
             }
-            KVCM_LOG_DEBUG(
-                "Copy batch completed: locations %zu, GA %zu, bytes %lu", members.size(), batch.src_uris.size(), bytes);
+            KVCM_LOG_DEBUG("Copy batch completed: locations %zu, URI pairs %zu, bytes %lu",
+                           members.size(),
+                           batch.src_uris.size(),
+                           bytes);
         };
         if (stop_ || !SubmitRaw(std::move(execute), first.delay, cancel, ScheduleTaskClass::kMigrationContinuation)) {
             cancel();
