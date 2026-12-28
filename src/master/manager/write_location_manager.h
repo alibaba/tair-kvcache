@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <functional>
@@ -63,6 +64,9 @@ public:
     void Stop();
     // Pause before the next scan. A scan already invoking callbacks must finish first.
     bool SetExpirationPaused(bool paused);
+    // Pause expiration and wait boundedly for an active expiration scan to finish.
+    // A negative timeout waits without a deadline.
+    bool DrainExpiration(std::chrono::milliseconds timeout = std::chrono::milliseconds(-1));
     void DoCleanup();
     // The caller stops expiration and drains requests before dropping obsolete sessions.
     void ClearSessionsWithoutCallbacks();

@@ -44,8 +44,7 @@ class CacheGarbageCollectorTest(TestBase, unittest.TestCase):
             response = self._start_write(instance_id, self._block_key)
             self.assertTrue(response.get("locations"))
 
-        # A crash loses write sessions without aborting persisted WRITING.
-        # Graceful shutdown now waits for cleanup and removes those locations.
+        # A crash or demotion loses write sessions without aborting persisted WRITING.
         # Backdate only instance A so instance B remains inside grace.
         self.worker_manager.stop_worker(0, force=True)
         self._backdate_persisted_writing(instance_ids[0], self._block_key)
@@ -160,8 +159,8 @@ class CacheGarbageCollectorTest(TestBase, unittest.TestCase):
             "orphan restored into cached metadata should be collected",
         )
 
-    def test_graceful_stop_aborts_pending_writes(self):
-        """A graceful stop finishes cleanup before the process exits."""
+    def test_graceful_stop_preserves_pending_writes_for_gc(self):
+        """A graceful stop discards local write sessions without remote aborts; GC collects orphans later."""
         self._create_topology()
         instance_id = "cache_gc_graceful_stop_instance"
         self._register_instance(instance_id)
@@ -173,12 +172,47 @@ class CacheGarbageCollectorTest(TestBase, unittest.TestCase):
             persisted = json.load(source)
         self.assertIn(str(self._block_key), persisted)
 
+        # Graceful shutdown must not issue remote abort deletes for in-flight writes.
         self.worker_manager.stop_worker(0)
         with open(path, "r", encoding="utf-8") as source:
             persisted = json.load(source)
-        self.assertNotIn(
-            str(self._block_key), persisted,
-            "graceful shutdown must abort the pending write before exit",
+        self.assertIn(
+            str(self._block_key),
+            persisted,
+            "graceful shutdown must preserve persisted WRITING entries instead of aborting remotely",
+        )
+
+        # After backdating past the grace period, the restarted leader's GC collects the orphan.
+        self._backdate_persisted_writing(instance_id, self._block_key)
+        self.assertTrue(
+            self.worker_manager.start_worker(
+                0,
+                **{
+                    "kvcm.cache_gc.enabled": "true",
+                    "kvcm.cache_gc.scan_interval_ms": 25,
+                    "kvcm.cache_gc.round_pause_ms": 100,
+                    "kvcm.cache_gc.scan_batch_size": 8,
+                    "kvcm.cache_gc.orphan_writing_grace_period_ms": self._GRACE_MS,
+                    "kvcm.cache_gc.max_inflight_delete_requests": 2,
+                },
+            )
+        )
+        self._admin_client.close()
+        self._client.close()
+        self._admin_client, self._client = self._get_manager_clients()
+
+        self._create_topology()
+        self._register_instance(instance_id)
+        self._wait_metric_at_least(
+            "cache_gc.delete_result_count",
+            1,
+            tags={"status": "0"},
+            timeout_s=10,
+        )
+        rewritten = self._start_write(instance_id, self._block_key)
+        self.assertTrue(
+            rewritten.get("locations"),
+            "preserved WRITING orphan should be reclaimed by GC after restart",
         )
 
     def test_missing_serving_data_is_collected_without_query(self):

@@ -319,9 +319,22 @@ bool WriteLocationManager::SetExpirationPaused(bool paused) {
     std::lock_guard lock(stop_mutex_);
     if (expiration_paused_ != paused) {
         expiration_paused_ = paused;
-        stop_cond_.notify_one();
+        stop_cond_.notify_all();
     }
     return !expiring_;
+}
+
+bool WriteLocationManager::DrainExpiration(std::chrono::milliseconds timeout) {
+    std::unique_lock lock(stop_mutex_);
+    if (!expiration_paused_) {
+        expiration_paused_ = true;
+        stop_cond_.notify_all();
+    }
+    if (timeout.count() < 0) {
+        stop_cond_.wait(lock, [this] { return !expiring_; });
+        return true;
+    }
+    return stop_cond_.wait_for(lock, timeout, [this] { return !expiring_; });
 }
 
 void WriteLocationManager::ExpireLoop() {
@@ -349,6 +362,7 @@ void WriteLocationManager::ExpireLoop() {
         }
         lock.lock();
         expiring_ = false;
+        stop_cond_.notify_all();
     }
 }
 

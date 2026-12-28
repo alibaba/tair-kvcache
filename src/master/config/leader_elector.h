@@ -104,8 +104,12 @@ public:
     ErrorCode GetLeaderNodeInfo(NodeEndpointInfo &out_node_info);
 
     // 选主控制
+    static constexpr int64_t kDefaultGracefulReleaseWaitMs = 3000;
     void SetForbidCampaignLeaderTimeMs(int64_t forbid_time);
     int64_t GetForbidCampaignLeaderTimeMs() const;
+    // Upper bound for waiting on cleanup before releasing the lock on Demote()/Stop().
+    void SetGracefulReleaseWaitMs(int64_t wait_ms);
+    int64_t GetGracefulReleaseWaitMs() const;
     int64_t GetLastLoopTimeUs() const;
     static const char *RoleStateToString(const RoleState state);
 
@@ -130,6 +134,7 @@ private:
     bool CanCampaignLocked(int64_t current_time) const;
     bool AcceptLease(int64_t current_time, int64_t expiration, uint64_t request_epoch, uint64_t granted_epoch = 0);
     bool CheckLeaseLocked(int64_t current_time);
+    int64_t ComputeGracefulReleaseWaitUsLocked(int64_t current_time) const;
     void LoseLeaseLocked(int64_t current_time);
     ErrorCode ReleaseLock(uint64_t granted_epoch);
     void InvokeHandler(const HandlerFuncType &handler);
@@ -186,6 +191,7 @@ private:
     // === 其他配置 ===
     std::atomic<int64_t> next_can_campaign_time_us_{0};
     std::atomic<int64_t> forbid_campaign_time_ms_{0};
+    std::atomic<int64_t> graceful_release_wait_us_{kDefaultGracefulReleaseWaitMs * 1000};
     std::atomic<bool> campaign_enabled_{true};
     std::function<bool()> campaign_eligibility_;
     std::function<bool()> campaign_preference_;

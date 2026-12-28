@@ -115,6 +115,9 @@ void RollbackAddedLocations(RequestContext *request_context,
         if (!epoch_guard.IsCurrent(primary_epoch)) {
             return;
         }
+        if (schedule_plan_executor) {
+            known_success_request.generation = schedule_plan_executor->Deletes().Generation();
+        }
         if (!schedule_plan_executor || !schedule_plan_executor->SubmitNonBlocking(
                                            known_success_request, ScheduleTaskClass::kMigrationContinuation)) {
             KVCM_LOG_WARN("[%s] rollback known successful migration locations failed to submit delete, instance %s, "
@@ -2461,6 +2464,7 @@ void MigrationManager::SubmitTargetLocationDelete(const CopyTaskContext &ctx) {
     del_req.block_keys = {ctx.block_key};
     del_req.location_ids = {{ctx.dst_location_id}};
     del_req.migration_cleanup_task_ids = {ctx.copy_task_id};
+    del_req.generation = schedule_plan_executor_->Deletes().Generation();
     // 这里刻意不设 authoritative_read：目标行是本进程刚创建的，默认 async-Redis 配置下
     // 持久视图可能尚未可见，权威读取会让清理变成静默 no-op 而泄漏分配。走到本函数的前提
     // 是交换未落地（modifier 未接受，或权威判别为 kNotLanded），此时热视图与持久视图
@@ -2482,6 +2486,7 @@ void MigrationManager::SubmitSourceLocationDelete(const CopyTaskContext &ctx) {
     del_req.block_keys = {ctx.block_key};
     del_req.location_ids = {{ctx.src_location_id}};
     del_req.migration_cleanup_task_ids = {ctx.copy_task_id};
+    del_req.generation = schedule_plan_executor_->Deletes().Generation();
     if (!schedule_plan_executor_->SubmitNonBlocking(del_req, ScheduleTaskClass::kMigrationContinuation)) {
         KVCM_LOG_WARN("migration source cleanup enqueue failed: instance %s block_key %ld location %s",
                       ctx.instance_id.c_str(),
