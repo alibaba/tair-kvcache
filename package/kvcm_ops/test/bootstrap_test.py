@@ -418,15 +418,16 @@ class EnvironmentParsingTest(unittest.TestCase):
             for options in ("capacity=auto&num_shard_bits=auto", "capacity=auto&num_shard_bits=8",
                             "capacity=4096&num_shard_bits=auto", "capacity=4096", "num_shard_bits=0",
                             "enable_index_watermarks=true", "enable_index_watermarks=false",
-                            "capacity_ratio=0.40", "reclaim_ratio=0.5&stop_write_ratio=0.85&resume_write_ratio=0.7"):
+                            "index_capacity_ratio=0.40",
+                            "index_reclaim_ratio=0.5&index_stop_write_ratio=0.85&index_resume_write_ratio=0.7"):
                 with self.subTest(prefix=prefix, options=options):
                     environ = dict(BASE_ENV)
                     environ["KVCM_INSTANCE_GROUP"] = group_env(meta_storage_backend_config=prefix + options)
                     group = _build_new_instance_group(parse_environment(environ))
                     backend = group["cache_config"]["meta_indexer_config"]["meta_storage_backend_config"]
                     query = parse_qs(urlsplit(backend["storage_uri"]).query, keep_blank_values=True)
-                    keys = ("capacity", "num_shard_bits", "capacity_ratio", "reclaim_ratio",
-                            "stop_write_ratio", "resume_write_ratio", "enable_index_watermarks")
+                    keys = ("capacity", "num_shard_bits", "index_capacity_ratio", "index_reclaim_ratio",
+                            "index_stop_write_ratio", "index_resume_write_ratio", "enable_index_watermarks")
                     sizing = {key: query[key] for key in keys if key in query}
                     self.assertEqual(parse_qs(options), sizing)
 
@@ -439,21 +440,22 @@ class EnvironmentParsingTest(unittest.TestCase):
                     parse_environment(env)
 
     def test_group_watermarks_are_validated_before_bootstrap(self):
-        for options in ("reclaim_ratio=0", "reclaim_ratio=0.85", "stop_write_ratio=0.80",
-                        "resume_write_ratio=0.5", "reclaim_ratio=0.2&reclaim_ratio=0.3", "stop%5Fwrite_ratio=0.92"):
+        for options in ("index_reclaim_ratio=0", "index_reclaim_ratio=0.85", "index_stop_write_ratio=0.80",
+                        "index_resume_write_ratio=0.5", "index_reclaim_ratio=0.2&index_reclaim_ratio=0.3",
+                        "index_stop%5Fwrite_ratio=0.92"):
             with self.subTest(options=options):
                 environ = dict(BASE_ENV)
                 environ["KVCM_INSTANCE_GROUP"] = group_env(meta_storage_backend_config="local,local://?" + options)
                 with self.assertRaisesRegex(BootstrapError, "ratio"):
                     parse_environment(environ)
 
-    def test_capacity_ratio_is_passed_through_with_auto_or_fixed_capacity(self):
+    def test_index_capacity_ratio_is_passed_through_with_auto_or_fixed_capacity(self):
         for prefix in ("local,local://?", "cached,redis://redis.example:6379?cluster_name=test&"):
             for capacity, ratio in (("auto", "0.75"), ("auto", "0.000001"), ("auto", "1"),
                                     ("auto", "1.000000"), ("4096", "0.40")):
                 with self.subTest(prefix=prefix, capacity=capacity, ratio=ratio):
                     environ = dict(BASE_ENV)
-                    options = "capacity={}&capacity_ratio={}&num_shard_bits=auto".format(capacity, ratio)
+                    options = "capacity={}&index_capacity_ratio={}&num_shard_bits=auto".format(capacity, ratio)
                     environ["KVCM_INSTANCE_GROUP"] = group_env(meta_storage_backend_config=prefix + options)
                     config = parse_environment(environ)
                     group = _build_new_instance_group(config)
@@ -461,21 +463,21 @@ class EnvironmentParsingTest(unittest.TestCase):
                     self.assertIn(options, backend["storage_uri"])
                     self.assertEqual(config.meta_storage_uri, backend["storage_uri"])
 
-    def test_invalid_capacity_ratio_is_rejected_without_exposing_credentials(self):
+    def test_invalid_index_capacity_ratio_is_rejected_without_exposing_credentials(self):
         invalid = (
             "", "0", "0.0", "0.000000", "-0.1", "1.01", "+1", ".5", "1.", "00.5",
-            "0.5000000", "1e-2", "inf", "NaN", "%30.5", "0.5&capacity_ratio=0.5",
+            "0.5000000", "1e-2", "inf", "NaN", "%30.5", "0.5&index_capacity_ratio=0.5",
         )
-        options = ["capacity_ratio=" + value for value in invalid]
-        options.extend(("capacity%5Fratio=0.5", "max_total_capacity_ratio=0.8",
-                        "max_total_capacity%5Fratio=0.8"))
+        options = ["index_capacity_ratio=" + value for value in invalid]
+        options.extend(("index_capacity%5Fratio=0.5", "max_total_index_capacity_ratio=0.8",
+                        "max_total_index_capacity%5Fratio=0.8"))
         for prefix in ("local,local://?", "cached," + META_STORAGE_URI + "&"):
             for option in options:
                 with self.subTest(backend=prefix.partition(",")[0], option=option):
                     environ = dict(BASE_ENV)
                     environ["KVCM_INSTANCE_GROUP"] = group_env(
                         meta_storage_backend_config=prefix + "capacity=auto&" + option)
-                    with self.assertRaisesRegex(BootstrapError, "capacity_ratio") as context:
+                    with self.assertRaisesRegex(BootstrapError, "index_capacity_ratio") as context:
                         parse_environment(environ)
                     self.assertNotIn("p%40ss", str(context.exception))
 
@@ -912,10 +914,10 @@ class BootstrapReconciliationTest(unittest.TestCase):
     def test_reconcile_live_group_limits_without_rebuilding_indexes(self):
         for before, after in (("local", "local,local://?enable_index_watermarks=true"),
                               ("local,local://?enable_index_watermarks=true", "local,local://?enable_index_watermarks=false"),
-                              ("local", "local,local://?capacity=100&reclaim_ratio=0.5"),
-                              ("cached,rocksdb:///data/meta", "cached,rocksdb:///data/meta?capacity_ratio=0.5"),
+                              ("local", "local,local://?capacity=100&index_reclaim_ratio=0.5"),
+                              ("cached,rocksdb:///data/meta", "cached,rocksdb:///data/meta?index_capacity_ratio=0.5"),
                               ("cached," + META_STORAGE_URI, "cached," + META_STORAGE_URI +
-                               "&capacity_ratio=0.5&stop_write_ratio=0.95&resume_write_ratio=0.7")):
+                               "&index_capacity_ratio=0.5&index_stop_write_ratio=0.95&index_resume_write_ratio=0.7")):
             with self.subTest(before=before):
                 def config(backend):
                     env = dict(BASE_ENV, KVCM_INSTANCE_GROUP=group_env(meta_storage_backend_config=backend))

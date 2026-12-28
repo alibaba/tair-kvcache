@@ -368,10 +368,10 @@ def _validate_cache_sizing(uri):
     for item in uri.partition("?")[2].split("&"):
         raw_name, _, raw_value = item.partition("=")
         name = unquote_plus(raw_name)
-        if name == "max_total_capacity_ratio":
-            raise BootstrapError("max_total_capacity_ratio must be set in the Master startup configuration")
-        if name not in ("capacity", "num_shard_bits", "capacity_ratio",
-                        "enable_index_watermarks", "reclaim_ratio", "stop_write_ratio", "resume_write_ratio"):
+        if name == "max_total_index_capacity_ratio":
+            raise BootstrapError("max_total_index_capacity_ratio must be set in the Master startup configuration")
+        if name not in ("capacity", "num_shard_bits", "index_capacity_ratio", "enable_index_watermarks",
+                        "index_reclaim_ratio", "index_stop_write_ratio", "index_resume_write_ratio"):
             continue
         if raw_name != name:
             raise BootstrapError("storage URI query parameter {} must be an unescaped key".format(name))
@@ -379,9 +379,14 @@ def _validate_cache_sizing(uri):
 
     if _single_query_value(query, "enable_index_watermarks") not in (None, "true", "false"):
         raise BootstrapError("storage URI query parameter enable_index_watermarks must be true or false")
-    # capacity_ratio sizes an automatic group from the Master's effective memory limit.
+    # index_capacity_ratio sizes an automatic group from the Master's effective memory limit.
     # The three watermarks use group capacity. Validate their order even when enforcement is off.
-    ratios = {"capacity_ratio": 0.75, "reclaim_ratio": 0.60, "stop_write_ratio": 0.90, "resume_write_ratio": 0.80}
+    ratios = {
+        "index_capacity_ratio": 0.75,
+        "index_reclaim_ratio": 0.60,
+        "index_stop_write_ratio": 0.90,
+        "index_resume_write_ratio": 0.80,
+    }
     for name in ratios:
         raw = _single_query_value(query, name)
         if raw is None:
@@ -390,8 +395,8 @@ def _validate_cache_sizing(uri):
             raise BootstrapError(
                 "storage URI query parameter {} must be a decimal in (0, 1] with at most 6 decimal places".format(name))
         ratios[name] = float(raw)
-    if not ratios["reclaim_ratio"] <= ratios["resume_write_ratio"] < ratios["stop_write_ratio"]:
-        raise BootstrapError("expected reclaim_ratio <= resume_write_ratio < stop_write_ratio")
+    if not ratios["index_reclaim_ratio"] <= ratios["index_resume_write_ratio"] < ratios["index_stop_write_ratio"]:
+        raise BootstrapError("expected index_reclaim_ratio <= index_resume_write_ratio < index_stop_write_ratio")
     for name, maximum in (("capacity", LOCAL_SIZE_T_MAX // (1024 * 1024)),
                           ("num_shard_bits", CACHE_SHARD_BITS_UPPER_BOUND - 1)):
         raw = _single_query_value(query, name)
@@ -928,8 +933,8 @@ def _restart_sensitive_indexer_view(group):
         # geometry and all other options verbatim when deciding on a rebuild.
         uri = view["meta_storage_uri"] or "local://"
         base, _, query = uri.partition("?")
-        live = {"capacity", "capacity_ratio", "enable_index_watermarks",
-                "reclaim_ratio", "stop_write_ratio", "resume_write_ratio"}
+        live = {"capacity", "index_capacity_ratio", "enable_index_watermarks",
+                "index_reclaim_ratio", "index_stop_write_ratio", "index_resume_write_ratio"}
         options = [item for item in query.split("&") if item and item.partition("=")[0] not in live]
         view["meta_storage_uri"] = (base, options)
     return view

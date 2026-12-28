@@ -1447,8 +1447,8 @@ TEST_F(KvMetaManagerTest, IndexWatermarkStopsNewObjectsAndTriggersReclaimBelowSt
     ASSERT_TRUE(updated.FromJsonString(group->ToJsonString()));
     updated.set_version(group->version() + 1);
     updated.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig()->SetStorageUri(
-        "local://?capacity=1&enable_index_watermarks=true&reclaim_ratio=0.00001&resume_write_ratio=0.00002"
-        "&stop_write_ratio=0.00003");
+        "local://?capacity=1&enable_index_watermarks=true&index_reclaim_ratio=0.00001&index_resume_write_ratio=0.00002"
+        "&index_stop_write_ratio=0.00003");
     ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(&context_, updated, group->version()));
     ASSERT_TRUE(group->cache_budget()->WriteStopped());
     ASSERT_EQ(EC_OK, manager_->FinishWrite(&context_, kInstance, pending.write_session_id, {true}));
@@ -1507,10 +1507,10 @@ TEST_F(KvMetaManagerTest, ReclaimSkipsRegisteredInstanceWithoutIndexer) {
     const auto original = budget->Sizing();
     auto policy = original;
     policy.enable_index_watermarks = true;
-    policy.reclaim_ratio = 0.00001;
-    policy.resume_write_ratio = 0.00002;
-    policy.stop_write_ratio = 0.00003;
-    ASSERT_GT(budget->MeasureUsage(), CapacityBytes(budget->CapacityBytes(), policy.stop_write_ratio));
+    policy.index_reclaim_ratio = 0.00001;
+    policy.index_resume_write_ratio = 0.00002;
+    policy.index_stop_write_ratio = 0.00003;
+    ASSERT_GT(budget->MeasureUsage(), CapacityBytes(budget->CapacityBytes(), policy.index_stop_write_ratio));
     budget->Update(policy);
     const auto storage_empty = [&]() { return Indexer(kReady)->GetStorageUsage() == 0; };
     ASSERT_TRUE(WaitUntil(storage_empty, std::chrono::seconds(3)));
@@ -1539,9 +1539,9 @@ TEST_F(KvMetaManagerTest, StoppedIndexTakesPriorityOverStorageExcess) {
     ASSERT_TRUE(budget);
     auto policy = budget->Sizing();
     policy.enable_index_watermarks = true;
-    policy.reclaim_ratio = 0.00001;
-    policy.resume_write_ratio = 0.00002;
-    policy.stop_write_ratio = 0.00003;
+    policy.index_reclaim_ratio = 0.00001;
+    policy.index_resume_write_ratio = 0.00002;
+    policy.index_stop_write_ratio = 0.00003;
     budget->Update(policy);
     ASSERT_TRUE(budget->WriteStopped());
 
@@ -2082,7 +2082,7 @@ TEST_F(KvMetaManagerTest, RecoveringHotCacheAllowsGcOfPersistentOnlyKey) {
     ASSERT_TRUE(budget);
     auto policy = budget->Sizing();
     policy.enable_index_watermarks = true;
-    policy.reclaim_ratio = 0.00001;
+    policy.index_reclaim_ratio = 0.00001;
     budget->Update(policy);
     ASSERT_TRUE(budget->ShouldReclaim());
     ASSERT_FALSE(budget->WriteStopped());

@@ -135,7 +135,7 @@ size_t GroupCacheBudget::SnapshotGrowthLimit() const {
     const size_t capacity = sizing_.EffectiveCapacityBytes();
     const size_t used = MeasureUsageLocked(/*sample=*/false);
     // Keep half of the configured headroom for transient allocations and concurrent index activity.
-    const size_t stop = kv_cache_manager::CapacityBytes(capacity, sizing_.stop_write_ratio);
+    const size_t stop = kv_cache_manager::CapacityBytes(capacity, sizing_.index_stop_write_ratio);
     const size_t limit = capacity - (capacity - stop) / 2;
     return used < limit ? limit - used : 0;
 }
@@ -162,9 +162,9 @@ void GroupCacheBudget::RefreshLocked(uint64_t partial_sample) {
     }
     const auto capacity = sizing_.EffectiveCapacityBytes();
     const bool stopped = WriteStopped();
-    const bool stop = stopped ? used > kv_cache_manager::CapacityBytes(capacity, sizing_.resume_write_ratio)
-                              : used >= kv_cache_manager::CapacityBytes(capacity, sizing_.stop_write_ratio);
-    const auto threshold = kv_cache_manager::CapacityBytes(capacity, sizing_.reclaim_ratio);
+    const bool stop = stopped ? used > kv_cache_manager::CapacityBytes(capacity, sizing_.index_resume_write_ratio)
+                              : used >= kv_cache_manager::CapacityBytes(capacity, sizing_.index_stop_write_ratio);
+    const auto threshold = kv_cache_manager::CapacityBytes(capacity, sizing_.index_reclaim_ratio);
     if (stop != stopped) {
         write_stopped_.store(stop, std::memory_order_relaxed);
     }
@@ -228,10 +228,10 @@ bool ValidateCapacityQuery(const std::string &raw, std::string &error, bool stor
     auto pos = raw.find('?');
     constexpr std::array<std::string_view, 7> keys{"capacity",
                                                    "num_shard_bits",
-                                                   "capacity_ratio",
-                                                   "reclaim_ratio",
-                                                   "stop_write_ratio",
-                                                   "resume_write_ratio",
+                                                   "index_capacity_ratio",
+                                                   "index_reclaim_ratio",
+                                                   "index_stop_write_ratio",
+                                                   "index_resume_write_ratio",
                                                    "enable_index_watermarks"};
     std::array<bool, keys.size()> seen{};
     while (pos != std::string::npos) {
@@ -239,12 +239,12 @@ bool ValidateCapacityQuery(const std::string &raw, std::string &error, bool stor
         pos = raw.find('&', begin);
         const auto item = std::string_view(raw).substr(begin, pos - begin);
         const auto key = item.substr(0, item.find('='));
-        if (MatchesQueryKey(key, "max_total_capacity_ratio")) {
-            if (stored && key != "max_total_capacity_ratio") {
-                KVCM_LOG_WARN("ignoring escaped stored index parameter max_total_capacity_ratio");
+        if (MatchesQueryKey(key, "max_total_index_capacity_ratio")) {
+            if (stored && key != "max_total_index_capacity_ratio") {
+                KVCM_LOG_WARN("ignoring escaped stored index parameter max_total_index_capacity_ratio");
                 continue;
             }
-            error = "max_total_capacity_ratio belongs in the Master startup configuration";
+            error = "max_total_index_capacity_ratio belongs in the Master startup configuration";
             return false;
         }
         for (size_t i = 0; i < keys.size(); ++i) {
@@ -280,26 +280,28 @@ std::optional<MetaCacheSizing> ParsePolicy(const StandardUri &uri, bool stored, 
         }
         sizing.enable_index_watermarks = value == "true";
     }
-    for (const auto &[name, ratio] : {std::pair{"reclaim_ratio", &sizing.reclaim_ratio},
-                                      std::pair{"stop_write_ratio", &sizing.stop_write_ratio},
-                                      std::pair{"resume_write_ratio", &sizing.resume_write_ratio}}) {
+    for (const auto &[name, ratio] : {std::pair{"index_reclaim_ratio", &sizing.index_reclaim_ratio},
+                                      std::pair{"index_stop_write_ratio", &sizing.index_stop_write_ratio},
+                                      std::pair{"index_resume_write_ratio", &sizing.index_resume_write_ratio}}) {
         if (uri.HasParam(name) && !ParseCapacityRatio(uri.GetParam(name), *ratio)) {
             error = std::string(name) + " must be a decimal in (0, 1] with at most 6 decimal places";
             return std::nullopt;
         }
     }
-    if (sizing.reclaim_ratio > sizing.resume_write_ratio || sizing.resume_write_ratio >= sizing.stop_write_ratio) {
-        error = "expected reclaim_ratio <= resume_write_ratio < stop_write_ratio";
+    if (sizing.index_reclaim_ratio > sizing.index_resume_write_ratio ||
+        sizing.index_resume_write_ratio >= sizing.index_stop_write_ratio) {
+        error = "expected index_reclaim_ratio <= index_resume_write_ratio < index_stop_write_ratio";
         return std::nullopt;
     }
     const auto capacity = uri.GetParam("capacity");
     sizing.capacity_auto = !uri.HasParam("capacity") || capacity == "auto";
-    if (uri.HasParam("capacity_ratio") && !ParseCapacityRatio(uri.GetParam("capacity_ratio"), sizing.capacity_ratio)) {
+    if (uri.HasParam("index_capacity_ratio") &&
+        !ParseCapacityRatio(uri.GetParam("index_capacity_ratio"), sizing.index_capacity_ratio)) {
         if (!stored || sizing.capacity_auto) {
-            error = "capacity_ratio must be a decimal in (0, 1] with at most 6 decimal places";
+            error = "index_capacity_ratio must be a decimal in (0, 1] with at most 6 decimal places";
             return std::nullopt;
         }
-        KVCM_LOG_WARN("ignoring malformed stored capacity_ratio for fixed capacity");
+        KVCM_LOG_WARN("ignoring malformed stored index_capacity_ratio for fixed capacity");
     }
     if (!sizing.capacity_auto &&
         (!ParseNumber(capacity, sizing.capacity_mib, stored, "capacity") || !sizing.capacity_mib ||
@@ -358,9 +360,9 @@ std::optional<uint64_t> CacheMemoryLimitBytes(const MetaCacheSizing &policy,
 
 std::optional<MetaCacheSizing> CalculateSizing(MetaCacheSizing sizing, uint64_t memory_bytes, std::string &error) {
     if (sizing.capacity_auto) {
-        const uint64_t budget = CapacityBytes(memory_bytes, sizing.capacity_ratio) / kCacheMiB;
+        const uint64_t budget = CapacityBytes(memory_bytes, sizing.index_capacity_ratio) / kCacheMiB;
         if (budget == 0 || budget > std::numeric_limits<size_t>::max() / kCacheMiB) {
-            error = "effective memory limit and capacity_ratio yield an invalid local cache capacity";
+            error = "effective memory limit and index_capacity_ratio yield an invalid local cache capacity";
             return std::nullopt;
         }
         sizing.capacity_mib = static_cast<size_t>(budget);
@@ -395,7 +397,7 @@ std::optional<MetaCacheSizing> ResolveMetaCacheSizing(const StandardUri &uri,
         KVCM_LOG_ERROR("%s", error.c_str());
         return std::nullopt;
     }
-    const auto allowed = CapacityBytes(*memory, kDefaultMaxTotalCapacityRatio);
+    const auto allowed = CapacityBytes(*memory, kDefaultMaxTotalIndexCapacityRatio);
     if (sizing->EffectiveCapacityBytes() > allowed) {
         KVCM_LOG_ERROR("standalone LRU capacity budget exceeded: requested=%zu MiB, allowed=%lu MiB",
                        sizing->capacity_mib,

@@ -88,7 +88,7 @@ public:
     const std::string &startup_config() const { return startup_config_; }
     int32_t GetSchedulePlanExecutorThreadCount() { return schedule_plan_executor_thread_count_; }
     uint32_t GetSchedulePlanMigrationWorkerBudget() const { return schedule_plan_migration_worker_budget_; }
-    double GetMaxTotalCapacityRatio() const { return max_total_capacity_ratio_; }
+    double GetMaxTotalIndexCapacityRatio() const { return max_total_index_capacity_ratio_; }
     uint32_t GetMetaQueryWorkerCount() const { return meta_query_worker_count_; }
     uint32_t GetMetaQueryParallelThreshold() const { return meta_query_parallel_threshold_; }
     uint32_t GetMetaQueryChunkSize() const { return meta_query_chunk_size_; }
@@ -227,7 +227,7 @@ private:
     int32_t schedule_plan_executor_thread_count_ = 0;
     uint32_t schedule_plan_migration_worker_budget_ = 0;
     // Master startup limit on the share of effective memory reserved for local indexes across all groups.
-    double max_total_capacity_ratio_ = kDefaultMaxTotalCapacityRatio;
+    double max_total_index_capacity_ratio_ = kDefaultMaxTotalIndexCapacityRatio;
     uint32_t meta_query_worker_count_ = 0;
     uint32_t meta_query_parallel_threshold_ = 0;
     uint32_t meta_query_chunk_size_ = 0;

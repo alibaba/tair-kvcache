@@ -5738,7 +5738,7 @@ TEST_F(CacheReclaimerTest, IndexRoundWaitsForLastDeleteAndBacksOffOnFailure) {
     group->set_cache_budget(budget);
     auto a = BindIndexLru(0, budget);
     auto b = BindIndexLru(1, budget);
-    const auto charge = CapacityBytes(kCacheMiB, budget->Sizing().reclaim_ratio) / 64 + 1;
+    const auto charge = CapacityBytes(kCacheMiB, budget->Sizing().index_reclaim_ratio) / 64 + 1;
     const auto populate = [&](const std::shared_ptr<Cache> &cache) {
         for (int i = 1; i <= 32; ++i) {
             ASSERT_EQ(EC_OK, cache->Insert(std::to_string(i), nullptr, &kNoopCacheItemHelper, charge));

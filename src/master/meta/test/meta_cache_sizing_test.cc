@@ -113,37 +113,37 @@ TEST_F(MetaCacheSizingTest, RejectsInvalidLimitsAndNumbers) {
 
 TEST_F(MetaCacheSizingTest, RejectsDuplicateAndEncodedPolicyKeysBeforeParsing) {
     for (const auto *arg : {"capacity=auto&capacity=128", "capacity=&capacity=auto",
-                            "capacity_ratio=1&capacity_ratio=1", "num_shard_bits=auto&num_shard_bits=0",
-                            "%63apacity=auto", "num%5Fshard_bits=3", "capacity%5fratio=0.2",
-                            "max%5Ftotal_capacity_ratio=0.8"}) {
+                            "index_capacity_ratio=1&index_capacity_ratio=1", "num_shard_bits=auto&num_shard_bits=0",
+                            "%63apacity=auto", "num%5Fshard_bits=3", "index_capacity%5fratio=0.2",
+                            "max%5Ftotal_index_capacity_ratio=0.8"}) {
         std::string error;
         EXPECT_FALSE(ValidateCapacityQuery(std::string("local://?") + arg, error)) << arg;
         EXPECT_FALSE(error.empty());
     }
     std::string error;
-    EXPECT_TRUE(
-        ValidateCapacityQuery("redis://host?capacity=auto&capacity_ratio=0.5&num_shard_bits=auto&x=1&x=2", error));
+    EXPECT_TRUE(ValidateCapacityQuery(
+        "redis://host?capacity=auto&index_capacity_ratio=0.5&num_shard_bits=auto&x=1&x=2", error));
 }
 
 TEST_F(MetaCacheSizingTest, StoredQueryAllowsDuplicateKeysButRejectsMasterSettings) {
     std::string error;
-    const std::string duplicate = "local://?capacity=1&capacity=auto&capacity_ratio=0.5&capacity_ratio=0.4"
+    const std::string duplicate = "local://?capacity=1&capacity=auto&index_capacity_ratio=0.5&index_capacity_ratio=0.4"
                                   "&num_shard_bits=0&num_shard_bits=auto";
     EXPECT_TRUE(ValidateCapacityQuery(duplicate, error, true));
     EXPECT_TRUE(error.empty());
-    EXPECT_FALSE(ValidateCapacityQuery("local://?max_total_capacity_ratio=0.8", error, true));
+    EXPECT_FALSE(ValidateCapacityQuery("local://?max_total_index_capacity_ratio=0.8", error, true));
 }
 
 TEST_F(MetaCacheSizingTest, StoredQueryIgnoresEscapedKeysWithoutOverridingLiteralKeys) {
-    const std::string escaped = "local://?%63apacity=64&num%5Fshard_bits=0&capacity%5Fratio=0.4"
-                                "&max%5Ftotal_capacity_ratio=0.8";
+    const std::string escaped = "local://?%63apacity=64&num%5Fshard_bits=0&index_capacity%5Fratio=0.4"
+                                "&max%5Ftotal_index_capacity_ratio=0.8";
     std::string error;
     ASSERT_TRUE(ValidateCapacityQuery(escaped, error, true));
     const auto defaults = ParseStoredSizingPolicy(StandardUri(escaped), error);
     ASSERT_TRUE(defaults);
     EXPECT_TRUE(defaults->capacity_auto);
     EXPECT_TRUE(defaults->num_shard_bits_auto);
-    EXPECT_DOUBLE_EQ(0.75, defaults->capacity_ratio);
+    EXPECT_DOUBLE_EQ(0.75, defaults->index_capacity_ratio);
 
     const std::string mixed = "local://?capacity=24&%63apacity=auto&num%5Fshard_bits=0&num_shard_bits=3";
     ASSERT_TRUE(ValidateCapacityQuery(mixed, error, true));
@@ -167,24 +167,26 @@ TEST_F(MetaCacheSizingTest, StoredPolicyRetainsDefaultsAndLastValuesOnlyForRecov
         EXPECT_EQ(65536u, recovered->capacity_mib);
         EXPECT_EQ(15, recovered->shard_bits);
     }
-    const StandardUri duplicate("local://?capacity=auto&capacity=24&num_shard_bits=4&num_shard_bits=0&capacity_ratio=");
+    const StandardUri duplicate(
+        "local://?capacity=auto&capacity=24&num_shard_bits=4&num_shard_bits=0&index_capacity_ratio=");
     const auto fixed = ParseStoredSizingPolicy(duplicate, error);
     ASSERT_TRUE(fixed);
     EXPECT_FALSE(fixed->capacity_auto);
     EXPECT_EQ(24u, fixed->capacity_mib);
     EXPECT_EQ(0, fixed->shard_bits);
-    const StandardUri automatic("local://?capacity=1&capacity=auto&capacity_ratio=0.4&num_shard_bits=auto");
+    const StandardUri automatic("local://?capacity=1&capacity=auto&index_capacity_ratio=0.4&num_shard_bits=auto");
     const auto policy = ParseStoredSizingPolicy(automatic, error);
     ASSERT_TRUE(policy);
     EXPECT_TRUE(policy->capacity_auto);
     EXPECT_TRUE(policy->num_shard_bits_auto);
-    EXPECT_DOUBLE_EQ(0.4, policy->capacity_ratio);
+    EXPECT_DOUBLE_EQ(0.4, policy->index_capacity_ratio);
 }
 
 TEST_F(MetaCacheSizingTest, StoredPolicyStillRejectsUnsafeNumbersAndBadAutomaticRatios) {
     for (const auto *arg : {"capacity=0", "capacity=17592186044416", "capacity=18446744073709551615",
                             "num_shard_bits=-1", "num_shard_bits=20", "num_shard_bits=2147483647",
-                            "capacity=auto&capacity_ratio=", "capacity=auto&capacity_ratio=0.4&capacity_ratio=1.1"}) {
+                            "capacity=auto&index_capacity_ratio=",
+                            "capacity=auto&index_capacity_ratio=0.4&index_capacity_ratio=1.1"}) {
         std::string error;
         EXPECT_FALSE(ParseStoredSizingPolicy(StandardUri(std::string("local://?") + arg), error)) << arg;
         EXPECT_FALSE(error.empty());
@@ -204,15 +206,15 @@ TEST_F(MetaCacheSizingTest, RatioIsRoundedDownInMiB) {
     const auto probe = []() -> std::optional<uint64_t> { return 1000 * kMiB; };
     for (const auto &[rate, expected] : {std::pair{"0.35", 350}, {"0.399999", 399}, {"0.4", 400}, {"0.8", 800}}) {
         const auto sized = ResolveMetaCacheSizing(
-            StandardUri(std::string("local://?capacity=auto&num_shard_bits=auto&capacity_ratio=") + rate), probe);
+            StandardUri(std::string("local://?capacity=auto&num_shard_bits=auto&index_capacity_ratio=") + rate), probe);
         ASSERT_TRUE(sized);
         EXPECT_EQ(expected, sized->capacity_mib);
         EXPECT_TRUE(sized->capacity_auto);
         EXPECT_TRUE(sized->num_shard_bits_auto);
-        EXPECT_DOUBLE_EQ(std::stod(rate), sized->capacity_ratio);
+        EXPECT_DOUBLE_EQ(std::stod(rate), sized->index_capacity_ratio);
     }
     const auto manual = ResolveMetaCacheSizing(
-        StandardUri("local://?capacity=300&capacity_ratio=0.35&num_shard_bits=auto"), probe);
+        StandardUri("local://?capacity=300&index_capacity_ratio=0.35&num_shard_bits=auto"), probe);
     ASSERT_TRUE(manual);
     EXPECT_FALSE(manual->capacity_auto);
     EXPECT_TRUE(manual->num_shard_bits_auto);
@@ -267,7 +269,7 @@ TEST_F(MetaCacheSizingTest, KubernetesRequiresVisibleLimitOnlyForAutomaticCapaci
 TEST_F(MetaCacheSizingTest, StandaloneIndexesRejectRatherThanClampOverBudget) {
     const auto limit = []() -> std::optional<uint64_t> { return 1000 * kMiB; };
     const auto missing = []() -> std::optional<uint64_t> { return std::nullopt; };
-    for (const auto *query : {"capacity=800", "capacity_ratio=0.8"}) {
+    for (const auto *query : {"capacity=800", "index_capacity_ratio=0.8"}) {
         const StandardUri uri(std::string("local://?") + query);
         const auto sized = ResolveMetaCacheSizing(uri, limit);
         ASSERT_TRUE(sized);
@@ -275,7 +277,7 @@ TEST_F(MetaCacheSizingTest, StandaloneIndexesRejectRatherThanClampOverBudget) {
         EXPECT_EQ(8, sized->shard_bits);
         EXPECT_FALSE(ResolveMetaCacheSizing(uri, missing));
     }
-    for (const auto *query : {"capacity=801", "capacity_ratio=0.801", "capacity=auto&capacity_ratio=1"}) {
+    for (const auto *query : {"capacity=801", "index_capacity_ratio=0.801", "capacity=auto&index_capacity_ratio=1"}) {
         const StandardUri uri(std::string("local://?") + query);
         EXPECT_FALSE(ResolveMetaCacheSizing(uri, limit));
         EXPECT_FALSE(ResolveMetaCacheSizing(uri, missing, 1000 * kMiB));
@@ -284,7 +286,7 @@ TEST_F(MetaCacheSizingTest, StandaloneIndexesRejectRatherThanClampOverBudget) {
 
 TEST_F(MetaCacheSizingTest, IndexWatermarksRequireExplicitOptIn) {
     std::string error;
-    const std::string prefix = "local://?capacity=10&reclaim_ratio=0.45";
+    const std::string prefix = "local://?capacity=10&index_reclaim_ratio=0.45";
     for (const auto parse : {ParseSizingPolicy, ParseStoredSizingPolicy}) {
         const auto legacy = parse(StandardUri(prefix), error);
         ASSERT_TRUE(legacy) << error;
@@ -307,21 +309,22 @@ TEST_F(MetaCacheSizingTest, WatermarksAreIndependentOfAutomaticSizing) {
     for (const auto *type : {"local://?capacity=10&", "redis://host?capacity=auto&"}) {
         const std::string prefix(type);
         const auto policy = ParseSizingPolicy(
-            StandardUri(prefix + "reclaim_ratio=0.45&stop_write_ratio=0.85&resume_write_ratio=0.7"), error);
+            StandardUri(prefix + "index_reclaim_ratio=0.45&index_stop_write_ratio=0.85&index_resume_write_ratio=0.7"),
+            error);
         ASSERT_TRUE(policy) << error;
-        EXPECT_DOUBLE_EQ(0.45, policy->reclaim_ratio);
-        EXPECT_DOUBLE_EQ(0.85, policy->stop_write_ratio);
-        EXPECT_DOUBLE_EQ(0.70, policy->resume_write_ratio);
-        for (const auto *option : {"reclaim_ratio=0",
-                                   "stop_write_ratio=0.8",
-                                   "resume_write_ratio=0.5",
-                                   "stop_write_ratio=1.1",
-                                   "reclaim_ratio=0.800001",
-                                   "stop_write_ratio="}) {
+        EXPECT_DOUBLE_EQ(0.45, policy->index_reclaim_ratio);
+        EXPECT_DOUBLE_EQ(0.85, policy->index_stop_write_ratio);
+        EXPECT_DOUBLE_EQ(0.70, policy->index_resume_write_ratio);
+        for (const auto *option : {"index_reclaim_ratio=0",
+                                   "index_stop_write_ratio=0.8",
+                                   "index_resume_write_ratio=0.5",
+                                   "index_stop_write_ratio=1.1",
+                                   "index_reclaim_ratio=0.800001",
+                                   "index_stop_write_ratio="}) {
             EXPECT_FALSE(ParseSizingPolicy(StandardUri(prefix + option), error)) << option;
         }
-        EXPECT_FALSE(ValidateCapacityQuery(prefix + "reclaim_ratio=1&reclaim_ratio=0.6", error));
-        EXPECT_FALSE(ValidateCapacityQuery(prefix + "stop%5fwrite_ratio=1", error));
+        EXPECT_FALSE(ValidateCapacityQuery(prefix + "index_reclaim_ratio=1&index_reclaim_ratio=0.6", error));
+        EXPECT_FALSE(ValidateCapacityQuery(prefix + "index_stop%5fwrite_ratio=1", error));
     }
 }
 

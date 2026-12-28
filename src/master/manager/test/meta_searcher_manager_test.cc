@@ -201,7 +201,7 @@ TEST_F(MetaSearcherManagerTest, FirstIndexerUsesGroupConfigAtCreation) {
 TEST_F(MetaSearcherManagerTest, DifferentInstancesInitializeConcurrentlyAndReadersStayAvailable) {
     const auto backend =
         registry_manager_->GetCacheConfig("test_group")->meta_indexer_config()->GetMetaStorageBackendConfig();
-    backend->SetStorageUri("local://?capacity_ratio=0.4");
+    backend->SetStorageUri("local://?index_capacity_ratio=0.4");
     auto indexers = UseControlledIndexerManager();
     SearcherInitializationGate gate;
     indexers->initialize = [&](const std::string &) {

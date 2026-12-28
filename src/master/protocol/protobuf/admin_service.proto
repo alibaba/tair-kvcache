@@ -431,9 +431,9 @@ message CacheSizing {
     oneof num_shard_bits_presence { int32 num_shard_bits = 4; }
     // Both ratios use the Master's effective memory limit as their base.
     // This group's share, present only for automatic capacity.
-    oneof capacity_ratio_presence { double capacity_ratio = 5; }
+    oneof index_capacity_ratio_presence { double index_capacity_ratio = 5; }
     // Maximum combined share for all groups, including groups with fixed capacity.
-    double max_total_capacity_ratio = 6;
+    double max_total_index_capacity_ratio = 6;
 }
 
 message GetInstanceGroupResponse {

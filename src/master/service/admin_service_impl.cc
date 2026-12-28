@@ -130,7 +130,7 @@ namespace kv_cache_manager {
 
 namespace {
 void FillCacheSizing(const MetaCacheSizing &sizing,
-                     double max_total_ratio,
+                     double max_total_index_capacity_ratio,
                      bool effective,
                      proto::admin::CacheSizing *out) {
     out->set_capacity_auto(sizing.capacity_auto);
@@ -142,9 +142,9 @@ void FillCacheSizing(const MetaCacheSizing &sizing,
         out->set_num_shard_bits(sizing.shard_bits);
     }
     if (sizing.capacity_auto) {
-        out->set_capacity_ratio(sizing.capacity_ratio);
+        out->set_index_capacity_ratio(sizing.index_capacity_ratio);
     }
-    out->set_max_total_capacity_ratio(max_total_ratio);
+    out->set_max_total_index_capacity_ratio(max_total_index_capacity_ratio);
 }
 
 void FillRuntimeQuota(const EffectiveGroupQuota &quota, proto::admin::InstanceGroup *group) {
@@ -504,7 +504,7 @@ void AdminServiceImpl::GetInstanceGroup(RequestContext *request_context,
         FillRuntimeQuota(ResolveEffectiveQuota(*instance_group_res, storage_manager.get()), instance_group_config);
         if (const auto sizing = registry_manager_->GetGroupCacheSizing(*instance_group_res)) {
             FillCacheSizing(*sizing,
-                            registry_manager_->GetMaxTotalCapacityRatio(),
+                            registry_manager_->GetMaxTotalIndexCapacityRatio(),
                             /*effective=*/false,
                             response->mutable_cache_sizing());
         }
@@ -817,7 +817,7 @@ void AdminServiceImpl::GetInstanceInfo(RequestContext *request_context,
         ProtoConvert::InstanceInfoToProto(*get_instance_info_res, response->mutable_instance_info());
         if (const auto sizing = registry_manager_->GetInstanceCacheSizing(*get_instance_info_res)) {
             FillCacheSizing(*sizing,
-                            registry_manager_->GetMaxTotalCapacityRatio(),
+                            registry_manager_->GetMaxTotalIndexCapacityRatio(),
                             /*effective=*/true,
                             response->mutable_cache_sizing());
         }

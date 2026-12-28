@@ -18,7 +18,7 @@ def format_cache_sizing(response):
         "cache_sizing": {
             "capacity": _format_value(capacity_auto, sizing.get("capacity_mib"), " MiB"),
             "num_shard_bits": _format_value(sizing.get("num_shard_bits_auto", False), sizing.get("num_shard_bits")),
-            "capacity_ratio": sizing.get("capacity_ratio") if capacity_auto else None,
-            "max_total_capacity_ratio": sizing.get("max_total_capacity_ratio"),
+            "index_capacity_ratio": sizing.get("index_capacity_ratio") if capacity_auto else None,
+            "max_total_index_capacity_ratio": sizing.get("max_total_index_capacity_ratio"),
         },
     }

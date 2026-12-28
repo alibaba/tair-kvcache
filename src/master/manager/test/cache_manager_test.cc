@@ -1631,7 +1631,7 @@ TEST_F(CacheManagerTest, RegisterInstanceRetriesLocalInitWithUpdatedGroup) {
     EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager()->GetMetaIndexer("retry"));
 
     // Both instances use the repaired group configuration.
-    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&capacity_ratio=0.4");
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&index_capacity_ratio=0.4");
     ASSERT_EQ(EC_OK, RegisterIndexInstance("peer"));
     ASSERT_EQ(EC_OK, RegisterIndexInstance("retry"));
     const auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), "retry");
@@ -1668,14 +1668,14 @@ TEST_F(CacheManagerTest, RecoveredRemovalChecksBudgetOnCleanupAndRetriesAfterRep
     ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
 
     // A failed recovery must not expose pending removals before the entire registry is admitted.
-    registry_manager_->SetMaxTotalCapacityRatio(0.70);
+    registry_manager_->SetMaxTotalIndexCapacityRatio(0.70);
     ASSERT_EQ(EC_CONFIG_ERROR, registry_manager_->DoRecover());
     EXPECT_FALSE(registry_manager_->IsRecoverComplete());
     EXPECT_FALSE(registry_manager_->GetInstanceGroupConfig("default"));
     EXPECT_FALSE(registry_manager_->GetRemovingInstanceInfo("pending"));
     EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager()->GetMetaIndexer("pending"));
 
-    registry_manager_->SetMaxTotalCapacityRatio(0.80);
+    registry_manager_->SetMaxTotalIndexCapacityRatio(0.80);
     ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
     ASSERT_TRUE(registry_manager_->GetRemovingInstanceInfo("pending"));
     ASSERT_EQ(EC_OK, cache_manager_->DoRecoverOnce());
@@ -1690,7 +1690,7 @@ TEST_F(CacheManagerTest, RegisterInstanceSharesGroupBudgetAfterRedisInitFailure)
     ASSERT_NE(EC_OK, RegisterIndexInstance("retry"));
     ASSERT_TRUE(registry_manager_->GetInstanceInfo(request_context_.get(), "retry"));
 
-    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&capacity_ratio=0.5");
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&index_capacity_ratio=0.5");
     ASSERT_EQ(EC_OK, RegisterIndexInstance("peer"));
     // The second instance shares the 500 MiB group limit, even with only 300 MiB unassigned.
     ASSERT_EQ(EC_OK, RegisterIndexInstance("retry"));
@@ -1700,7 +1700,7 @@ TEST_F(CacheManagerTest, RegisterInstanceSharesGroupBudgetAfterRedisInitFailure)
     ASSERT_TRUE(sizing);
     EXPECT_EQ(500u, sizing->capacity_mib);
     EXPECT_EQ(7, sizing->shard_bits);
-    EXPECT_DOUBLE_EQ(0.5, sizing->capacity_ratio);
+    EXPECT_DOUBLE_EQ(0.5, sizing->index_capacity_ratio);
 }
 
 TEST_F(CacheManagerTest, TestRegisterInstanceRejectsDifferentInstanceGroup) {
@@ -2482,8 +2482,8 @@ TEST_F(CacheManagerTest, IndexWatermarkStopsNewAllocationsAcrossInstancesButPres
     ASSERT_EQ(1u, write.locations().cache_locations_view().size());
 
     // A real index entry exceeds the tiny watermark. The online policy change applies to both live indexes.
-    const std::string policy =
-        "local://?capacity=1&reclaim_ratio=0.00001&resume_write_ratio=0.00002&stop_write_ratio=0.00003";
+    const std::string policy = "local://?capacity=1&index_reclaim_ratio=0.00001"
+                               "&index_resume_write_ratio=0.00002&index_stop_write_ratio=0.00003";
     UpdateIndexBackend("local", policy + "&enable_index_watermarks=true");
     const auto group = registry_manager_->GetInstanceGroupConfig("default");
     ASSERT_TRUE(group && group->cache_budget() && group->cache_budget()->WriteStopped());
@@ -16573,8 +16573,8 @@ protected:
     void StopIndexWrites() {
         cache_manager_->PauseReclaimer();
         UpdateIndexBackend("local",
-                           "local://?capacity=1&enable_index_watermarks=true&reclaim_ratio=0.00001"
-                           "&resume_write_ratio=0.00002&stop_write_ratio=0.00003");
+                           "local://?capacity=1&enable_index_watermarks=true&index_reclaim_ratio=0.00001"
+                           "&index_resume_write_ratio=0.00002&index_stop_write_ratio=0.00003");
         const auto group = registry_manager_->GetInstanceGroupConfig("default");
         ASSERT_TRUE(group && group->cache_budget() && group->cache_budget()->WriteStopped());
     }

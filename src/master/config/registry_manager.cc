@@ -195,7 +195,7 @@ std::string WithoutCapacityParams(const std::string &uri, std::string *capacity_
     char separator = '?';
     for (const auto &field : StringUtil::Split(uri.substr(query + 1), "&")) {
         const auto key = field.substr(0, field.find('='));
-        if (key != "capacity" && key != "capacity_ratio") {
+        if (key != "capacity" && key != "index_capacity_ratio") {
             result += separator;
             result += field;
             separator = '&';
@@ -335,7 +335,7 @@ bool RegistryManager::ValidateCacheSizingUnsafe(const InstanceGroup &group,
     if (!sizing) {
         return false;
     }
-    const auto allowed = CapacityBytes(*memory, max_total_capacity_ratio_);
+    const auto allowed = CapacityBytes(*memory, max_total_index_capacity_ratio_);
     // Restore validates a private snapshot, never the live map from a previous term.
     uint64_t existing = restored_bytes.value_or(0);
     if (!restored_bytes) {
@@ -356,8 +356,8 @@ bool RegistryManager::ValidateCacheSizingUnsafe(const InstanceGroup &group,
         if (host_bytes && (!limit || host_bytes < *limit)) {
             message << ", MemTotal=" << host_bytes / kCacheMiB << " MiB";
         }
-        message << ", max_total_capacity_ratio=" << max_total_capacity_ratio_
-                << ". Reduce group capacity_ratio or fixed capacity.";
+        message << ", max_total_index_capacity_ratio=" << max_total_index_capacity_ratio_
+                << ". Reduce group index_capacity_ratio or fixed capacity.";
         error = message.str();
         return false;
     }

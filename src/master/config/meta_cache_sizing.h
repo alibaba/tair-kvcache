@@ -21,9 +21,9 @@ class StandardUri;
 inline constexpr size_t META_LOCAL_BACKEND_DEFAULT_CAPACITY = 64ULL * 1024;
 inline constexpr int32_t META_LOCAL_BACKEND_DEFAULT_NUM_SHARD_BITS = 15;
 
-// kvcm.max_total_capacity_ratio caps the sum of fixed and automatic group capacities
+// kvcm.max_total_index_capacity_ratio caps the sum of fixed and automatic group capacities
 // as a fraction of the Master's effective memory limit. Each group counts once, even when empty.
-inline constexpr double kDefaultMaxTotalCapacityRatio = 0.80;
+inline constexpr double kDefaultMaxTotalIndexCapacityRatio = 0.80;
 inline constexpr uint64_t kCacheMiB = 1024 * 1024;
 
 struct MetaCacheSizing {
@@ -33,15 +33,15 @@ struct MetaCacheSizing {
     bool capacity_auto = false;       // Omitted or auto capacity in the group URI.
     bool num_shard_bits_auto = false; // Derive the shard count from capacity when creating the LRU.
 
-    // Auto group capacity = effective memory limit * capacity_ratio, rounded down to whole MiB.
-    // This uses the same base as max_total_capacity_ratio. Fixed capacities ignore capacity_ratio.
-    double capacity_ratio = 0.75;
+    // Auto group capacity = effective memory limit * index_capacity_ratio, rounded down to whole MiB.
+    // This uses the same base as max_total_index_capacity_ratio. Fixed capacities ignore index_capacity_ratio.
+    double index_capacity_ratio = 0.75;
 
     // Compare the sum of all instance LRU usage in this group with each ratio times the group capacity.
-    // The URI must satisfy reclaim_ratio <= resume_write_ratio < stop_write_ratio.
-    double reclaim_ratio = 0.60;      // At or above this level, request index reclamation.
-    double stop_write_ratio = 0.90;   // At or above this level, pause new allocations across the group.
-    double resume_write_ratio = 0.80; // At or below this level, resume writes even if reclamation continues.
+    // The URI must satisfy index_reclaim_ratio <= index_resume_write_ratio < index_stop_write_ratio.
+    double index_reclaim_ratio = 0.60;      // At or above this level, request index reclamation.
+    double index_stop_write_ratio = 0.90;   // At or above this level, pause new allocations across the group.
+    double index_resume_write_ratio = 0.80; // At or below this level, resume writes even if reclamation continues.
 
     // Enables all three index watermarks. Usage sampling, budget checks and storage quotas remain active when off.
     bool enable_index_watermarks = false;

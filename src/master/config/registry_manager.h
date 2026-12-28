@@ -39,8 +39,8 @@ public:
     RegistryManager(const std::string &registry_uri, std::shared_ptr<MetricsRegistry> metrics_registry);
     ~RegistryManager();
     // Server startup only, before any recovery or registration.
-    void SetMaxTotalCapacityRatio(double ratio) { max_total_capacity_ratio_ = ratio; }
-    double GetMaxTotalCapacityRatio() const { return max_total_capacity_ratio_; }
+    void SetMaxTotalIndexCapacityRatio(double ratio) { max_total_index_capacity_ratio_ = ratio; }
+    double GetMaxTotalIndexCapacityRatio() const { return max_total_index_capacity_ratio_; }
     bool Init();
     ErrorCode DoRecover(LeaseTerm lease = {}, const std::optional<std::string> &startup_file = std::nullopt);
     bool IsRecoverComplete() const;
@@ -172,7 +172,7 @@ private:
     // 无需清理 - 共享引用，且RegistryManager本身没有根据动态信息添加Metrics
     std::shared_ptr<MetricsRegistry> metrics_registry_;
     // Group creation, updates and recovery cap the sum of configured capacities at this share of effective memory.
-    double max_total_capacity_ratio_ = kDefaultMaxTotalCapacityRatio;
+    double max_total_index_capacity_ratio_ = kDefaultMaxTotalIndexCapacityRatio;
     // Process settings survive leadership changes. Tests can inject a finite limit.
     MemoryLimitProbe memory_limit_probe_ = nullptr;
     uint64_t (*system_memory_probe_)() = nullptr;

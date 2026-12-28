@@ -1070,9 +1070,9 @@ TEST_F(ServerConfigTest, TestSchedulePlanMigrationWorkerBudget) {
     }
 }
 
-TEST_F(ServerConfigTest, MaxTotalCapacityRatio) {
-    const std::string key = "kvcm.max_total_capacity_ratio";
-    const std::string config_file = GetPrivateTestRuntimeDataPath() + "/max_total_capacity_ratio.conf";
+TEST_F(ServerConfigTest, MaxTotalIndexCapacityRatio) {
+    const std::string key = "kvcm.max_total_index_capacity_ratio";
+    const std::string config_file = GetPrivateTestRuntimeDataPath() + "/max_total_index_capacity_ratio.conf";
     {
         std::ofstream out(config_file);
         ASSERT_TRUE(out.is_open());
@@ -1081,16 +1081,16 @@ TEST_F(ServerConfigTest, MaxTotalCapacityRatio) {
 
     ServerConfig config;
     ASSERT_TRUE(config.Parse(config_file, {}));
-    EXPECT_DOUBLE_EQ(0.70, config.GetMaxTotalCapacityRatio());
+    EXPECT_DOUBLE_EQ(0.70, config.GetMaxTotalIndexCapacityRatio());
     ASSERT_TRUE(config.Parse(config_file, {{key, "1"}}));
-    EXPECT_DOUBLE_EQ(1.0, config.GetMaxTotalCapacityRatio());
+    EXPECT_DOUBLE_EQ(1.0, config.GetMaxTotalIndexCapacityRatio());
     {
-        ScopedEnv env("kvcm_max_total_capacity_ratio", "0.65");
+        ScopedEnv env("kvcm_max_total_index_capacity_ratio", "0.65");
         ASSERT_TRUE(config.Parse(config_file, {{key, "0.75"}}));
-        EXPECT_DOUBLE_EQ(0.65, config.GetMaxTotalCapacityRatio());
+        EXPECT_DOUBLE_EQ(0.65, config.GetMaxTotalIndexCapacityRatio());
     }
     ASSERT_TRUE(config.Parse("", {}));
-    EXPECT_DOUBLE_EQ(0.80, config.GetMaxTotalCapacityRatio());
+    EXPECT_DOUBLE_EQ(0.80, config.GetMaxTotalIndexCapacityRatio());
 
     for (const auto *value : {"", "0", "-0.1", "1.01", "NaN", "inf", "0.8x", "80%"}) {
         SCOPED_TRACE(value);
