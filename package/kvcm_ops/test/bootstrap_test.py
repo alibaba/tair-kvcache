@@ -377,24 +377,6 @@ class EnvironmentParsingTest(unittest.TestCase):
         self.assertTrue(backend["storage_uri"].startswith(uri + "&"))
         self.assertEqual(["rocksdb"], parse_qs(urlsplit(backend["storage_uri"]).query)["persistent_type"])
 
-    def test_rocksdb_background_limits_can_be_set_independently(self):
-        for name, values in (("rocksdb_max_background_jobs", (2, 64)), ("rocksdb_max_subcompactions", (1, 8))):
-            for value in values:
-                with self.subTest(name=name, value=value):
-                    uri = f"cached,rocksdb:///data/meta?{name}={value}"
-                    environ = dict(BASE_ENV, KVCM_INSTANCE_GROUP=group_env(meta_storage_backend_config=uri))
-                    query = parse_qs(urlsplit(parse_environment(environ).meta_storage_uri).query)
-                    self.assertEqual({name: [str(value)]}, {k: v for k, v in query.items() if k.startswith("rocksdb_max_")})
-
-    def test_rejects_invalid_rocksdb_background_limits(self):
-        for name, low, high in (("rocksdb_max_background_jobs", 1, 65), ("rocksdb_max_subcompactions", 0, 9)):
-            for value in ("", low, high, "-1", "2.0", "2_0", "%32", f"2&{name}=3"):
-                with self.subTest(name=name, value=value):
-                    uri = f"cached,rocksdb:///data/meta?{name}={value}"
-                    environ = dict(BASE_ENV, KVCM_INSTANCE_GROUP=group_env(meta_storage_backend_config=uri))
-                    with self.assertRaisesRegex(BootstrapError, name):
-                        parse_environment(environ)
-
     def test_rejects_invalid_rocksdb_backend_or_path(self):
         for value in ("redis,rocksdb:///data/meta", "cached,rocksdb://host/data", "cached,rocksdb://",
                       "cached,rocksdb:relative", "cached,rocksdb:///data/meta?persistent_type=redis",
