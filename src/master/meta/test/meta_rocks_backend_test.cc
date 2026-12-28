@@ -204,8 +204,8 @@ TEST_F(MetaRocksBackendTest, StorageStatsIncludeFlushedSstFilesAndDefaultJobLimi
     ASSERT_EQ(EC_OK, backend.Open());
     MetaRocksBackend::StorageStats stats;
     ASSERT_TRUE(backend.GetStorageStats(stats));
-    EXPECT_EQ(static_cast<uint64_t>(options.max_background_jobs), stats.max_background_jobs);
-    EXPECT_EQ(1u, stats.max_subcompactions);
+    EXPECT_EQ(16u, stats.max_background_jobs);
+    EXPECT_EQ(4u, stats.max_subcompactions);
     EXPECT_GT(stats.level0_files, 0u);
     EXPECT_GT(stats.live_sst_bytes, 0u);
     EXPECT_GE(stats.total_sst_bytes, stats.live_sst_bytes);
@@ -981,21 +981,21 @@ TEST_F(MetaRocksBackendTest, QueueCountAndCapacityParametersMustBeValid) {
     }
 }
 
-TEST_F(MetaRocksBackendTest, MultiQueueBackgroundLimitsRespectWriterCountAndExplicitOptions) {
-    for (const auto *params : {"", "&rocksdb_max_background_jobs=3"}) {
+TEST_F(MetaRocksBackendTest, MultiQueueBackgroundLimitsCanBeOverriddenIndependently) {
+    const auto check = [&](const std::string &params, uint64_t jobs, uint64_t subcompactions) {
+        SCOPED_TRACE(params);
         MetaRocksBackend backend;
-        ASSERT_EQ(EC_OK, backend.Init("instance", Config(root, std::string("&async_queue_count=6") + params)));
+        ASSERT_EQ(EC_OK, backend.Init("instance", Config(root, "&async_queue_count=6" + params)));
         ASSERT_EQ(EC_OK, backend.Open());
         MetaRocksBackend::StorageStats stats;
         ASSERT_TRUE(backend.GetStorageStats(stats));
-        EXPECT_GE(stats.max_background_jobs, 2u);
-        EXPECT_LE(stats.max_background_jobs, 6u);
-        if (*params) {
-            EXPECT_EQ(3u, stats.max_background_jobs);
-        }
-        EXPECT_EQ(stats.max_background_jobs >= 4 ? 2u : 1u, stats.max_subcompactions);
+        EXPECT_EQ(jobs, stats.max_background_jobs);
+        EXPECT_EQ(subcompactions, stats.max_subcompactions);
         ASSERT_EQ(EC_OK, backend.Close());
-    }
+    };
+    check("", 16, 4);
+    check("&rocksdb_max_background_jobs=3", 3, 4);
+    check("&rocksdb_max_subcompactions=1", 16, 1);
 }
 
 TEST_F(MetaRocksBackendTest, BackgroundJobLimitIsBoundedAndStrictlyParsed) {

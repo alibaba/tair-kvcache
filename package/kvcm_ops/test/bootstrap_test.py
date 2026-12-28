@@ -364,7 +364,8 @@ class EnvironmentParsingTest(unittest.TestCase):
         self.assertIn("rocksdb at /var/lib/kvcm/meta", logs.output[-1])
 
     def test_reconcile_preserves_explicit_rocksdb_options(self):
-        uri = "rocksdb:///data/meta?persistent_type=rocksdb&rocksdb_async=false&async_queue_count=2"
+        uri = ("rocksdb:///data/meta?persistent_type=rocksdb&rocksdb_async=false&async_queue_count=2"
+               "&rocksdb_max_background_jobs=8&rocksdb_max_subcompactions=2")
         environ = dict(BASE_ENV)
         environ["KVCM_INSTANCE_GROUP"] = group_env(meta_storage_backend_config="cached,{},true".format(uri))
         client = FakeAdminClient()

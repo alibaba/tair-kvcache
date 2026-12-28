@@ -150,6 +150,8 @@ export KVCM_INSTANCE_GROUP='{"name":"group_test","meta_storage_backend_config":"
 
 例如，`"meta_storage_backend_config":"cached,rocksdb:///var/lib/kvcm/meta?capacity=4096"` 使用本地内存索引和 [RocksDB 持久化](local_rocksdb_metadata.md)。Bootstrap 自动补齐 `persistent_type=rocksdb` 和 `cache_type=local`，不添加 Redis 连接和队列参数。RocksDB 默认异步写入，设置 `rocksdb_async=false` 可等待 WAL 写入完成。重启恢复需要复用同一数据卷，切换后端不会迁移 Redis 中的元数据。
 
+RocksDB 后台 Flush 和 Compaction 的任务总上限 `rocksdb_max_background_jobs` 默认为 16（范围 2～64），单次 Compaction 的子任务并行度上限 `rocksdb_max_subcompactions` 默认为 4（范围 1～8）。可在 `KVCM_INSTANCE_GROUP` 中单独覆盖任一项，例如 `"meta_storage_backend_config":"cached,rocksdb:///var/lib/kvcm/meta?rocksdb_max_background_jobs=8&rocksdb_max_subcompactions=2"`。省略的参数由后端在开库时采用默认值。
+
 | URI 参数 | 代码默认值 | 适用类型 |
 |---|---:|---|
 | `timeout_ms` | 1000 | Redis URI |

@@ -24,11 +24,11 @@ The URI path selects the database root. `capacity` is the existing Local capacit
 | `async_max_size` | `102400` | Queued/in-flight Key operations allowed per queue |
 | `async_max_batch` | `204800` | Maximum Key entries grouped into one background write |
 | `async_sync_timeout_ms` | `30000` | Timeout for explicit Sync / SyncAll |
-| `rocksdb_max_background_jobs` | Automatic | Per-database limit on background flush and compaction jobs. Explicit values range from 2 to 64. |
-| `rocksdb_max_subcompactions` | Automatic | Maximum parallel parts of one eligible compaction. Explicit values range from 1 to 8. |
+| `rocksdb_max_background_jobs` | `16` | Per-database limit on background flush and compaction jobs. Explicit values range from 2 to 64. |
+| `rocksdb_max_subcompactions` | `4` | Maximum parallel parts of one eligible compaction. Explicit values range from 1 to 8. |
 | `rocksdb_async` | `true` | Return after enqueueing; `false` waits for the corresponding WAL write |
 
-One writer keeps the RocksDB default job limit. With multiple writers the automatic limit is the smaller of the writer count and the available CPU count divided by eight, rounded down and clamped to 2–8. On Linux the estimate uses CPU affinity and the CPU quota when available. Automatic limits of four or more jobs enable two subcompactions. All other configurations, including explicit job limits, default to one subcompaction. Set the two options independently on primary and replica storage URIs. Shared thread pools, available CPU and disk throughput may reduce actual concurrency.
+The defaults apply regardless of writer count or CPU quota. Each limit can be overridden independently on primary and replica storage URIs. The backend applies them when opening the database. Shared thread pools, available CPU and disk throughput may reduce actual concurrency. On resource-constrained hosts, lower these limits if background work competes with foreground requests.
 
 One Key operation consumes one slot, including repeated updates to the same Key. Empty location-deletion lists consume no slots. Auxiliary metadata jobs consume a slot. Capacity is released after a writer finishes the job. Each queue receives the full `async_max_size` Key capacity, matching async Redis; the total Key capacity is `async_queue_count * async_max_size`. The legacy `rocksdb_queue_bytes` option is ignored when reading existing URIs.
 
