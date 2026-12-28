@@ -2400,6 +2400,9 @@ void SchedulePlanExecutor::DoCopyTask(const std::shared_ptr<std::promise<PlanExe
     for (size_t i = 0; i < copy_results.size(); ++i) {
         if (copy_results[i] != ErrorCode::EC_OK) {
             result.status = ErrorCode::EC_PARTIAL_OK;
+            if (result.error_message.empty()) {
+                result.error_message = StringUtil::FormatString("copy_failed:%d", copy_results[i]);
+            }
             // ErrorCode alone is not a proof that a remote writer drained.
             result.terminal = false;
             result.safe_to_reuse_dst = false;
@@ -2457,6 +2460,7 @@ std::vector<std::future<PlanExecuteResult>> SchedulePlanExecutor::SubmitCopyBatc
     struct Member {
         size_t begin;
         size_t count;
+        int64_t block_key;
         std::shared_ptr<std::promise<PlanExecuteResult>> promise;
     };
     for (size_t i = 0; i < tasks.size();) {
@@ -2481,7 +2485,7 @@ std::vector<std::future<PlanExecuteResult>> SchedulePlanExecutor::SubmitCopyBatc
                 break;
             auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
             futures[i] = promise->get_future();
-            members.push_back({batch.src_uris.size(), task.src_uris.size(), promise});
+            members.push_back({batch.src_uris.size(), task.src_uris.size(), task.block_key, promise});
             batch.src_uris.insert(batch.src_uris.end(), task.src_uris.begin(), task.src_uris.end());
             batch.dst_uris.insert(batch.dst_uris.end(), task.dst_uris.begin(), task.dst_uris.end());
             bytes += task.total_bytes;
@@ -2513,10 +2517,15 @@ std::vector<std::future<PlanExecuteResult>> SchedulePlanExecutor::SubmitCopyBatc
                     for (size_t j = member.begin; j < member.begin + member.count; ++j) {
                         if (results[j] != EC_OK) {
                             result.status = EC_PARTIAL_OK;
+                            if (result.error_message.empty()) {
+                                result.error_message = StringUtil::FormatString("copy_failed:%d", results[j]);
+                            }
                             KVCM_LOG_WARN(
-                                "Copy batch item failed: instance %s storage %s URI index %zu src %s dst %s ec %d",
+                                "Copy batch item failed: instance %s storage %s block_key %ld URI index %zu "
+                                "src %s dst %s ec %d",
                                 batch.instance_id.c_str(),
                                 batch.exec_storage_name.c_str(),
+                                member.block_key,
                                 j,
                                 batch.src_uris[j].ToUriString().c_str(),
                                 batch.dst_uris[j].ToUriString().c_str(),

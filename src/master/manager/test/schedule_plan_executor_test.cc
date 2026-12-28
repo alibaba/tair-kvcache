@@ -5323,8 +5323,25 @@ TEST_F(SchedulePlanExecutorTest, CopyBatchFailureDoesNotFailSuccessfulNeighbour)
     EXPECT_EQ(EC_OK, futures[0].get().status);
     auto failed = futures[1].get();
     EXPECT_NE(EC_OK, failed.status);
+    EXPECT_EQ("copy_failed:" + std::to_string(EC_ERROR), failed.error_message);
+    EXPECT_FALSE(failed.terminal);
     EXPECT_FALSE(failed.safe_to_reuse_dst);
     EXPECT_EQ((std::vector<size_t>{2}), copy_batch_test_sizes);
+}
+
+TEST_F(SchedulePlanExecutorTest, SingleCopyFailurePreservesBackendError) {
+    Stub stub;
+    stub.set(ADDR(DataStorageManager, Copy), CopyBatchTestBackend);
+    copy_batch_test_short = false;
+    copy_batch_test_sizes.clear();
+    SchedulePlanExecutor executor(2, meta_manager_, data_storage_manager_, metrics_registry_, 1);
+    auto request = MakeCopyBatchTestRequest(1);
+    request.src_uris = {DataStorageUri("file:///failed")};
+    auto result = executor.Submit(request).get();
+    EXPECT_NE(EC_OK, result.status);
+    EXPECT_EQ("copy_failed:" + std::to_string(EC_ERROR), result.error_message);
+    EXPECT_FALSE(result.terminal);
+    EXPECT_FALSE(result.safe_to_reuse_dst);
 }
 
 TEST_F(SchedulePlanExecutorTest, CopyBatchShortReplyIsUnknownAndStoppedBatchCompletes) {
