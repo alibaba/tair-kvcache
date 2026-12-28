@@ -19,6 +19,8 @@
 
 例如，三个兼容的 location 分别包含 2、1 和 2 个源 URI。如果 URI 上限设为 3，且字节上限不构成限制，执行器会发出两个调用：第一个包含前两个 location 的 3 对 URI，第二个包含第三个 location 的 2 对 URI。
 
+按默认字节上限，两个各为 4 MiB 的 location 恰好能合入一批，9 MiB 的 location 会单独提交。计算时使用该 location 中所有待复制 spec 的字节总量，而不是单个 spec 的大小。是否调大上限取决于实际 location 大小分布及存储后端的请求限制。
+
 ## 结果与失败边界
 
 如果后端返回的结果数与请求的 URI 对数一致，执行器按下标将结果分配给各 location。对于每个 location，只有其全部 URI 均复制成功，执行器才返回成功。某一 URI 的失败不影响同批中其他 location 的明确成功结果。

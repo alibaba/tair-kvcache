@@ -5276,6 +5276,25 @@ TEST_F(SchedulePlanExecutorTest, CopyBatchIsolatesInstancesAndHonoursBytes) {
     EXPECT_EQ((std::vector<size_t>{1, 2, 2}), copy_batch_test_sizes);
 }
 
+TEST_F(SchedulePlanExecutorTest, CopyBatchDefaultByteLimitFitsTwoFourMiBLocations) {
+    Stub stub;
+    stub.set(ADDR(DataStorageManager, Copy), CopyBatchTestBackend);
+    copy_batch_test_short = false;
+    copy_batch_test_sizes.clear();
+    SchedulePlanExecutor executor(2, meta_manager_, data_storage_manager_, metrics_registry_, 1);
+    auto first = MakeCopyBatchTestRequest(1);
+    auto second = MakeCopyBatchTestRequest(2);
+    auto oversized = MakeCopyBatchTestRequest(3);
+    first.total_bytes = second.total_bytes = 4ULL * 1024 * 1024;
+    oversized.total_bytes = 9ULL * 1024 * 1024;
+    auto futures = executor.SubmitCopyBatch({first, second, oversized});
+    for (auto &future : futures) {
+        EXPECT_EQ(EC_OK, future.get().status);
+    }
+    std::sort(copy_batch_test_sizes.begin(), copy_batch_test_sizes.end());
+    EXPECT_EQ((std::vector<size_t>{1, 2}), copy_batch_test_sizes);
+}
+
 TEST_F(SchedulePlanExecutorTest, CopyBatchDoesNotCrossInstanceOrStorageBoundaries) {
     Stub stub;
     stub.set(ADDR(DataStorageManager, Copy), CopyBatchTestBackend);
