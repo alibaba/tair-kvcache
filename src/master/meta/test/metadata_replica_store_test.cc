@@ -106,6 +106,69 @@ TEST_F(MetadataReplicaStoreTest, AppliesHotMemoryAndDurablyPersistsSourcePositio
     EXPECT_EQ("second", properties[0].at("BP#value"));
 }
 
+TEST_F(MetadataReplicaStoreTest, RebindKeepsTheHotIndexButResetsMemoryAndDiskSequences) {
+    MetadataReplicaStore store(Options());
+    origin.registration_fingerprint = "schema";
+    origin.local_copy_id = "copy";
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 1, {Upsert(1, "kept"), Upsert(2, "old")}));
+    auto next = origin;
+    next.source_id = "new-source";
+    next.history_id = "next";
+    next.instance_generation = "next:instance";
+    next.leader_epoch = 3;
+    ASSERT_EQ(EC_OK, store.RebindHotReplica({next}));
+    EXPECT_EQ(EC_MISMATCH, store.OpenInstance(origin));
+    EXPECT_EQ(EC_OK, store.OpenInstance(next));
+    EXPECT_EQ((std::vector<uint64_t>{0}), store.GetProgress("instance").first);
+    EXPECT_EQ((std::vector<uint64_t>{0}), store.GetProgress("instance").second);
+    EXPECT_EQ(MetadataBackupQuality::kGap, store.GetBackupStatus("instance").quality);
+    ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 1, {Upsert(2, "new")}));
+    ASSERT_TRUE(WaitDurable(store, {1}));
+    CacheLocationMapVector locations;
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, store.Get("instance", {1, 2}, locations, properties));
+    EXPECT_EQ("kept", properties[0].at("BP#value"));
+    EXPECT_EQ("new", properties[1].at("BP#value"));
+    MetadataStoreRuntime runtime;
+    ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", runtime));
+    EXPECT_EQ(2, runtime.key_count);
+    ASSERT_TRUE(runtime.rocks);
+    std::string history;
+    uint64_t sequence = 0;
+    ASSERT_EQ(EC_OK, runtime.rocks->GetReplicationProgress(0, history, sequence));
+    EXPECT_EQ("next", history);
+    EXPECT_EQ(1, sequence);
+}
+
+TEST_F(MetadataReplicaStoreTest, RebindRejectsPartialOrIncompatibleCatalogWithoutChangingThePreviousCopy) {
+    MetadataReplicaStore store(Options());
+    origin.registration_fingerprint = "schema";
+    origin.local_copy_id = "copy";
+    auto second = origin;
+    second.instance_id = "second";
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    ASSERT_EQ(EC_OK, store.OpenInstance(second));
+    ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 1, {Upsert(1, "kept")}));
+    auto first = origin;
+    first.source_id = "new-source";
+    first.leader_epoch = 2;
+    first.history_id = "new";
+    first.instance_generation = "new:instance";
+    EXPECT_EQ(EC_MISMATCH, store.RebindHotReplica({first}));
+    auto another = first;
+    another.instance_id = second.instance_id;
+    another.instance_generation = "new:second";
+    another.registration_fingerprint = "incompatible";
+    EXPECT_EQ(EC_MISMATCH, store.RebindHotReplica({first, another}));
+    EXPECT_EQ(EC_OK, store.OpenInstance(origin));
+    EXPECT_EQ(EC_OK, store.OpenInstance(second));
+    EXPECT_EQ((std::vector<uint64_t>{1}), store.GetProgress("instance").first);
+    another.registration_fingerprint = "schema";
+    ASSERT_EQ(EC_OK, store.RebindHotReplica({first, another}));
+    EXPECT_EQ(EC_MISMATCH, store.RebindHotReplica({first, another}));
+}
+
 TEST_F(MetadataReplicaStoreTest, DeduplicatesLostRepliesAndRejectsGapsWithoutChangingMemory) {
     MetadataReplicaStore store(Options());
     ASSERT_EQ(EC_OK, store.OpenInstance(origin));

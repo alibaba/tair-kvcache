@@ -1019,11 +1019,12 @@ bool ServerConfig::Check() {
         }
         const StandardUri coordination_uri(coordination_uri_);
         const StandardUri replica_uri(meta_replication_storage_uri_);
-        if (coordination_uri.GetProtocol() != "redis" || (!MetaReplicationMulti() && meta_replication_peer_endpoint_.empty()) ||
+        if ((!nacos && coordination_uri.GetProtocol() != "redis") ||
+            (!MetaReplicationMulti() && meta_replication_peer_endpoint_.empty()) ||
             meta_replication_group_id_.empty() || meta_replication_baseline_id_.empty() ||
             replica_uri.GetProtocol() != "rocksdb" || replica_uri.GetParam("persistent_type") != "rocksdb") {
             fprintf(stderr,
-                    "Metadata replication requires Redis coordination, peer, group, "
+                    "Metadata replication requires Redis or Nacos coordination, peer, group, "
                     "explicit baseline and a local cached RocksDB replica URI\n");
             return false;
         }

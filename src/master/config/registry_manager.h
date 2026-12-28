@@ -47,6 +47,7 @@ public:
     bool HasRedisRegistry() const;
     // Standby observation must not complete a pending seed or a retired deletion.
     ErrorCode LoadStandbyRegistry();
+    bool ValidateStartupGroupBudget(const InstanceGroup &group, std::string &error) const;
     ErrorCode ActivateReplica(LeaseTerm lease, const StartupConfig *seed = nullptr);
     using InstanceCatalog = std::map<std::string, std::shared_ptr<const InstanceInfo>>;
     using GroupCatalog = std::map<std::string, std::shared_ptr<const InstanceGroup>>;
@@ -137,7 +138,7 @@ public:
 
 private:
     using Startup = RegistryStorageBackend::Startup;
-    ErrorCode ReadReplicaSnapshot(LeaseTerm lease, RegistryStorageBackend::Snapshot &snapshot) const;
+    ErrorCode ReadReplicaSnapshot(RegistryStorageBackend::Snapshot &snapshot) const;
     ErrorCode Bootstrap(const RegistryStorageBackend::Snapshot &snapshot, const std::string &file);
     ErrorCode InstallSeed(const StartupConfig &config, bool resume);
     ErrorCode CommitStorage(RequestContext *ctx, const StorageConfig &config, const StartupConfig *seed = nullptr);

@@ -80,17 +80,37 @@ ErrorCode RegistryNacosBackend::Read(size_t slot, Bucket &bucket, std::string &v
 }
 
 ErrorCode RegistryNacosBackend::LoadAll(LeaseTerm lease, Snapshot &out) {
+    return LoadSnapshot(Access::Recover, std::move(lease), out);
+}
+
+ErrorCode RegistryNacosBackend::ClaimExisting(LeaseTerm lease, Snapshot &out) {
+    if (!lease.IsBound() || !lease.IsValid()) {
+        return EC_MISMATCH;
+    }
+    return LoadSnapshot(Access::TakeOver, std::move(lease), out);
+}
+
+ErrorCode RegistryNacosBackend::ReadSnapshot(Snapshot &out) { return LoadSnapshot(Access::Observe, {}, out); }
+
+ErrorCode RegistryNacosBackend::LoadSnapshot(Access access, LeaseTerm lease, Snapshot &out) {
     std::lock_guard guard(mutex_);
-    lease_ = std::move(lease);
+    const bool claim = access != Access::Observe;
+    if (claim) {
+        lease_ = std::move(lease);
+        confirmed_.clear();
+        pending_versions_.clear();
+        uncertain_instances_.clear();
+        uncertain_groups_.clear();
+        writer_ = StringUtil::GenerateRandomString(32);
+    }
     out = {};
-    confirmed_.clear();
-    pending_versions_.clear();
-    uncertain_instances_.clear();
-    uncertain_groups_.clear();
-    writer_ = StringUtil::GenerateRandomString(32);
+    Table metadata;
     NacosConfigClient::Record layout;
     auto ec = client_.Read(kLayout, layout);
     const bool bootstrap = ec == EC_NOENT;
+    if (bootstrap && access == Access::TakeOver) {
+        return EC_MISMATCH;
+    }
     if (!bootstrap && ec != EC_OK) {
         return ec;
     }
@@ -98,13 +118,27 @@ ErrorCode RegistryNacosBackend::LoadAll(LeaseTerm lease, Snapshot &out) {
         KVCM_LOG_ERROR("Unsupported Nacos registry layout expected=%s", kFormat);
         return EC_CONFIG_ERROR;
     }
-    // Claim each bucket before using its data. A previous writer's
+    // A primary claims each bucket before using its data. A previous writer's
     // delayed CAS cannot overwrite the new owner's revision. Never physically
     // delete a bucket: Nacos can insert a missing row even with a stale MD5.
     for (size_t slot = 0; slot < kSlots; ++slot) {
         Table table;
-        ec = Update(slot, {}, &table);
-        if (ec == EC_NOENT && bootstrap && lease_.IsValid()) {
+        if (claim) {
+            ec = Update(slot, {}, &table);
+        } else {
+            Bucket bucket;
+            std::string version;
+            ec = Read(slot, bucket, version);
+            if (bootstrap) {
+                // Empty before first publication. A partial layout cannot authorize a fresh cluster.
+                if (ec == EC_NOENT) {
+                    continue;
+                }
+                return ec == EC_OK ? EC_MISMATCH : ec;
+            }
+            table = std::move(bucket.table);
+        }
+        if (access == Access::Recover && ec == EC_NOENT && bootstrap && lease_.IsValid()) {
             Bucket empty;
             empty.writer = writer_;
             empty.revision = StringUtil::GenerateRandomString(32);
@@ -116,8 +150,7 @@ ErrorCode RegistryNacosBackend::LoadAll(LeaseTerm lease, Snapshot &out) {
             }
             return ec;
         }
-        // The successful CAS returns this bucket's exact contents. Decode
-        // the index and details together, without per-instance network reads.
+        // Decode the index and details together, without per-instance network reads.
         if (auto index = table.extract(kIndex); index) {
             for (const auto &[id, entry] : index.mapped()) {
                 if (!ValidId(id) || Slot(id) != slot) {
@@ -145,23 +178,29 @@ ErrorCode RegistryNacosBackend::LoadAll(LeaseTerm lease, Snapshot &out) {
                 KVCM_LOG_ERROR("Unexpected registry record bucket=%zu key=[%s]", slot, key.c_str());
                 return EC_CONFIG_ERROR;
             }
-            confirmed_.emplace(key, std::move(fields));
+            metadata.emplace(key, std::move(fields));
         }
     }
-    if (!lease_.IsValid()) {
+    if (claim && !lease_.IsValid()) {
         return EC_MISMATCH;
     }
-    if (bootstrap) {
+    if (access == Access::Recover && bootstrap) {
         ec = client_.CompareExchange(kLayout, "", kFormat);
         if (ec != EC_OK) {
             return ec;
         }
     }
-    out.storages = confirmed_["storage"];
-    out.accounts = confirmed_["account"];
-    out.groups = confirmed_["instance_group"];
-    if (auto marker = confirmed_.extract(kStartup); marker) {
-        return out.startup.Decode(marker.mapped());
+    out.storages = metadata["storage"];
+    out.accounts = metadata["account"];
+    out.groups = metadata["instance_group"];
+    if (auto marker = metadata.extract(kStartup); marker) {
+        ec = out.startup.Decode(marker.mapped());
+        if (ec != EC_OK) {
+            return ec;
+        }
+    }
+    if (claim) {
+        confirmed_.swap(metadata);
     }
     return EC_OK;
 }

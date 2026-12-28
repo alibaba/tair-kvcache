@@ -239,6 +239,86 @@ ErrorCode MetadataReplicaStore::ReadLocalOrigin(const std::string &instance_id,
     }
 }
 
+ErrorCode MetadataReplicaStore::RebindHotReplica(const std::vector<MetadataReplicationOrigin> &origins) noexcept {
+    try {
+        if (origins.empty()) {
+            return EC_BADARGS;
+        }
+        std::lock_guard opening(impl_->open_mutex);
+        // Fresh lane objects isolate delayed disk completions and old recovery tokens.
+        std::map<std::string, std::shared_ptr<Impl::Instance>> replacements;
+        std::vector<std::shared_ptr<Impl::Instance>> current;
+        std::vector<std::unique_lock<std::shared_mutex>> locks;
+        for (const auto &origin : origins) {
+            const auto &base = origins.front();
+            if (origin.source_id.empty() || origin.history_id.empty() || origin.registration_fingerprint.empty() ||
+                origin.instance_generation != origin.history_id + ":" + origin.instance_id ||
+                origin.local_copy_id.empty() || origin.local_copy_id != base.local_copy_id ||
+                origin.history_id != base.history_id || origin.source_id != base.source_id ||
+                origin.leader_epoch != base.leader_epoch || origin.group_id != base.group_id ||
+                origin.baseline_id != base.baseline_id || !origin.lane_count || origin.lane_count > 2048) {
+                return EC_BADARGS;
+            }
+            auto next = std::make_shared<Impl::Instance>();
+            next->origin = origin;
+            next->recovery_start.resize(origin.lane_count, 0);
+            if (!replacements.emplace(origin.instance_id, next).second) {
+                return EC_BADARGS;
+            }
+            const auto old = impl_->Find(origin.instance_id);
+            if (!old) {
+                return EC_MISMATCH;
+            }
+            current.push_back(old);
+            locks.emplace_back(old->lifecycle);
+            const auto &a = old->origin;
+            if (!old->local || old->failed.load() || old->recovering.load() || old->admission_closed.load() ||
+                old->taken || origin.leader_epoch <= a.leader_epoch || origin.history_id == a.history_id ||
+                a.local_copy_id != origin.local_copy_id || a.group_id != origin.group_id ||
+                a.baseline_id != origin.baseline_id || a.lane_count != origin.lane_count ||
+                a.hash_version != origin.hash_version ||
+                a.registration_fingerprint != origin.registration_fingerprint) {
+                return EC_MISMATCH;
+            }
+            next->config = old->config;
+            for (const auto &lane : old->lanes) {
+                auto fresh = std::make_shared<Impl::Lane>();
+                fresh->key_count = lane->key_count;
+                fresh->location_count = lane->location_count;
+                fresh->usage = lane->usage;
+                next->lanes.push_back(std::move(fresh));
+            }
+        }
+        {
+            std::lock_guard lock(impl_->mutex);
+            if (impl_->stopped || impl_->instances.size() != replacements.size()) {
+                return EC_MISMATCH;
+            }
+        }
+        for (const auto &old : current) {
+            const auto &next = replacements.at(old->origin.instance_id);
+            if (old->rocks && old->rocks->SyncAll() &&
+                old->rocks->RebaseReplication(next->origin, next->recovery_start) == EC_OK) {
+                next->rocks = std::move(old->rocks);
+            }
+            next->backup->quality.store(next->rocks ? MetadataBackupQuality::kGap
+                                                    : MetadataBackupQuality::kUnavailable);
+        }
+        std::lock_guard lock(impl_->mutex);
+        if (impl_->stopped) {
+            return EC_ERROR;
+        }
+        for (const auto &old : current) {
+            old->admission_closed.store(true);
+            replacements.at(old->origin.instance_id)->local = std::move(old->local);
+        }
+        impl_->instances.swap(replacements);
+        return EC_OK;
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
 void MetadataReplicaStore::ResetForRecovery() noexcept {
     try {
         std::lock_guard opening(impl_->open_mutex);

@@ -292,3 +292,20 @@ py_test(
         "//integration_test/testlib:test_base",
     ],
 )
+
+py_test(
+    name = "server_nacos_failover_test",
+    size = "large",
+    srcs = [
+        "server_nacos_failover_test.py",
+        "server_replication_test.py",
+    ],
+    args = ["$(location //src/master:kv_cache_manager_bin)"],
+    data = ["//src/master:kv_cache_manager_bin"],
+    tags = [
+        "manual",
+        "nacos",
+        "no-remote-exec",
+    ],
+    deps = ["//integration_test/testlib:test_base"],
+)

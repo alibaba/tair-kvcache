@@ -21,6 +21,7 @@
 #include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/node_endpoint_info.h"
 #include "src/master/config/registry_manager.h"
+#include "src/master/config/registry_nacos_backend.h"
 #include "src/master/manager/cache_manager.h"
 #include "src/master/manager/schedule_plan_executor.h"
 #include "src/master/meta/meta_indexer.h"
@@ -38,6 +39,20 @@ namespace {
 
 class ActivationBackend : public CoordinationMemoryBackend {
 public:
+    bool SupportsDegradedTakeover() const override { return allow_degraded; }
+    ErrorCode PreferReplicaCandidate(const std::string &,
+                                     uint64_t epoch,
+                                     uint32_t slot,
+                                     const ReplicaMember &member,
+                                     uint64_t applied,
+                                     uint32_t,
+                                     bool &preferred) override {
+        preferred = epoch == roster.epoch && slot == 1 && member.owner == "candidate-B";
+        observed_progress = applied;
+        return EC_OK;
+    }
+    bool allow_degraded = false;
+    uint64_t observed_progress = 0;
     ErrorCode ValidateEpochLease(const std::string &, const std::string &owner, uint64_t epoch) override {
         return owner == last_owner && epoch == last_epoch ? EC_OK : EC_MISMATCH;
     }
@@ -240,6 +255,7 @@ protected:
 
 class ServerHotStandbyTest : public ServerHotRetryTest {
 protected:
+    std::string old_session_;
     void SetUp() override { SetUpStandby(false); }
     void SetUpStandby(bool multi) {
         SetUpHotCopy(false, multi);
@@ -262,6 +278,7 @@ protected:
         proto::replication::OpenSessionResponse response;
         server_->metadata_replication_->OpenSession(request, response);
         ASSERT_EQ(proto::replication::OK, response.status().code());
+        old_session_ = response.session_id();
         ASSERT_TRUE(server_->metadata_replication_->AwaitingSourceConfirmation());
         server_->RefreshMetadataRole();
         ASSERT_FALSE(server_->ReadReady());
@@ -335,6 +352,101 @@ protected:
 
     std::string barrier_;
 };
+
+TEST_F(MultiStandbyHotRetryTest, NacosFallbackRebindFencesOldPacketsAndRetainsEligibilityBeforeRegistration) {
+    PrepareFallback();
+    backend_->allow_degraded = true;
+    auto &roster = backend_->roster;
+    roster.remaining_ttl_ms = 10000;
+    roster.fallback->origins[1] = {origin_.source_id, origin_.leader_epoch, origin_.history_id};
+    roster.fallback->barrier = "higher-position";
+    backend_->last_owner = roster.owner;
+    backend_->last_epoch = roster.epoch;
+    server_->RefreshMetadataRole();
+    server_->metadata_next_recovery_ = {};
+    server_->RefreshMetadataRecovery();
+    ASSERT_FALSE(server_->ReadReady());
+    ASSERT_FALSE(server_->metadata_recovery_attempt_active_.load());
+    auto &store = *server_->metadata_replica_store_;
+    std::vector<MetadataReplicationOrigin> copies;
+    ASSERT_EQ(EC_OK, store.GetHotOrigins(copies));
+    ASSERT_EQ(1, copies.size());
+    const auto &copy = copies.front();
+    EXPECT_EQ(origin_.local_copy_id, copy.local_copy_id);
+    ASSERT_EQ(roster.epoch, copy.leader_epoch);
+    ASSERT_EQ("history-C", copy.history_id);
+    ASSERT_EQ((std::vector<uint64_t>{0}), store.GetProgress(copy.instance_id).first);
+    proto::replication::ApplyBatchRequest batch;
+    batch.set_instance_id(copy.instance_id);
+    batch.set_session_id(old_session_);
+    batch.set_first_sequence(1);
+    metadata_replication_detail::EncodeMutation({MetadataMutationKind::kUpsert, 8, {{"BP#value", "new"}}},
+                                                *batch.add_mutations());
+    proto::replication::ApplyBatchResponse rejected;
+    server_->metadata_replication_->ApplyBatch(batch, rejected);
+    EXPECT_EQ(proto::replication::STALE_SESSION, rejected.status().code());
+    proto::replication::OpenSessionRequest open;
+    metadata_replication_detail::EncodeOrigin(copy, *open.mutable_origin());
+    open.mutable_target()->set_slot(1);
+    open.mutable_target()->set_topology_id(roster.topology);
+    proto::replication::OpenSessionResponse response;
+    server_->metadata_replication_->OpenSession(open, response);
+    ASSERT_EQ(proto::replication::OK, response.status().code());
+    ASSERT_NE(response.session_id(), old_session_);
+    batch.set_session_id(response.session_id());
+    metadata_replication_detail::EncodeMutation({MetadataMutationKind::kUpsert, 9, {{"BP#value", "newer"}}},
+                                                *batch.add_mutations());
+    proto::replication::ApplyBatchResponse accepted;
+    server_->metadata_replication_->ApplyBatch(batch, accepted);
+    ASSERT_EQ(proto::replication::OK, accepted.status().code());
+    CacheLocationMapVector locations;
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, store.Get(copy.instance_id, {7, 8, 9}, locations, properties));
+    EXPECT_EQ("retained-memory", properties[0].at("BP#value"));
+    EXPECT_EQ("new", properties[1].at("BP#value"));
+    EXPECT_EQ("newer", properties[2].at("BP#value"));
+
+    // C dies before registering the replacement. Rank against the original history only.
+    roster.remaining_ttl_ms = 0;
+    server_->RefreshMetadataRole();
+    ASSERT_TRUE(server_->metadata_campaign_eligible_.load());
+    EXPECT_TRUE(server_->PreferMetadataCandidate());
+    EXPECT_EQ(1, backend_->observed_progress);
+    roster.fallback->members[1].revision = "revoked";
+    EXPECT_FALSE(server_->PreferMetadataCandidate());
+}
+
+TEST_F(MultiStandbyHotRetryTest, NacosFallbackPromotionAllowsLagButRequiresTheRegisteredOrigin) {
+    PrepareFallback();
+    auto &roster = backend_->roster;
+    roster.epoch = 4;
+    roster.fallback->origins[1] = {origin_.source_id, origin_.leader_epoch, origin_.history_id};
+    roster.fallback->barrier = "different";
+    EXPECT_FALSE(server_->MatchesReplicaFallback({origin_}, roster));
+    backend_->allow_degraded = true;
+    ASSERT_TRUE(server_->MatchesReplicaFallback({origin_}, roster));
+    roster.fallback->origins[1].history = "wrong-history";
+    EXPECT_FALSE(server_->MatchesReplicaFallback({origin_}, roster));
+    roster.fallback->origins[1].history = origin_.history_id;
+    server_->RefreshMetadataRole();
+    ASSERT_TRUE(server_->metadata_campaign_eligible_.load());
+    SetPromotionLease(5);
+    backend_->fail_publication = false;
+    ASSERT_TRUE(server_->PromoteMetadataPrimary());
+    EXPECT_TRUE(backend_->last_activation.use_fallback);
+    EXPECT_EQ(origin_.local_copy_id, backend_->last_activation.copy_id);
+    EXPECT_EQ(barrier_, backend_->last_activation.barrier);
+}
+
+TEST_F(MultiStandbyHotRetryTest, RegisteredDegradedCopyCanCampaignButCannotServeReadsOrAcceptHandoff) {
+    backend_->allow_degraded = true;
+    backend_->roster.remaining_ttl_ms = 10000;
+    backend_->roster.members[1].degraded = true;
+    server_->RefreshMetadataRole();
+    EXPECT_TRUE(server_->metadata_campaign_eligible_.load());
+    EXPECT_FALSE(server_->ReadReady());
+    EXPECT_FALSE(server_->ValidateMetadataHandoff(origin_));
+}
 
 TEST_F(MultiStandbyHotRetryTest, RetryPreservesFrozenPositionsForTheNextTakeover) {
     FailPublication();
@@ -482,6 +594,25 @@ TEST_F(ServerHotStandbyTest, ReplacementWithdrawsReadsEvenWhileRecoveryIsBusy) {
 TEST_F(ServerHotStandbyTest, PromotionClosesReadsBeforeTheNewLeaderIsReady) {
     SetPromotionLease(2);
     EXPECT_FALSE(server_->ReadReady());
+}
+
+TEST_F(ServerHotStandbyTest, FailedNacosRegistryClaimPreservesUnadoptedReplica) {
+    // The in-memory elector has no bound Nacos lease, so claiming the registry must fail.
+    server_->config_.registry_storage_uri_ = "nacos://127.0.0.1:8848";
+    server_->registry_manager_->storage_ = std::make_unique<RegistryNacosBackend>();
+    SetPromotionLease(2);
+    ASSERT_FALSE(server_->PromoteMetadataPrimary());
+    EXPECT_EQ(0, backend_->publications);
+    EXPECT_FALSE(std::atomic_load(&server_->metadata_adopted_replica_));
+    server_->OnNoLongerLeader();
+    EXPECT_FALSE(server_->metadata_cleanup_required_.load());
+    EXPECT_EQ(Server::MetadataRole::kHotStandby, server_->metadata_role_.load());
+    EXPECT_FALSE(server_->ReadReady());
+    server_->leader_elector_->lock_acquired_.store(false);
+    server_->leader_elector_->role_state_.store(RoleState::FOLLOWER);
+    server_->metadata_campaign_eligible_.store(false);
+    server_->RefreshMetadataRole();
+    EXPECT_TRUE(server_->metadata_campaign_eligible_.load());
 }
 
 TEST_F(ServerHotStandbyTest, UnselectedHealthyCopyStartsRecoveryRatherThanCampaigning) {

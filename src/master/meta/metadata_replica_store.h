@@ -44,6 +44,8 @@ public:
         bool failed = false;
     };
     ErrorCode ReadLocalOrigin(const std::string &instance_id, MetadataReplicationOrigin &out) noexcept;
+    // Called after freezing incoming sessions. Keep all indexes and counters, but install new cursors.
+    ErrorCode RebindHotReplica(const std::vector<MetadataReplicationOrigin> &origins) noexcept;
     void ResetForRecovery() noexcept;
     ErrorCode BeginRecovery(const MetadataReplicationOrigin &origin,
                             const std::vector<uint64_t> &start,

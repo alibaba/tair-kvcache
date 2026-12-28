@@ -191,6 +191,49 @@ void Server::RefreshMetadataRecovery() {
     }
 }
 
+bool Server::RebindMetadataReplica(const std::vector<MetadataReplicationOrigin> &copies,
+                                   const CoordinationBackend::ReplicaReady &ready) {
+    const auto separator = ready.payload.find('\n');
+    if (separator == std::string::npos || separator == 0 ||
+        ready.payload.substr(separator + 1) != config_.MetaReplicationBaselineId() ||
+        ready.epoch <= copies.front().leader_epoch || ready.owner == leader_elector_->GetSelfNodeID() ||
+        !PauseMetadataCampaignForRecovery()) {
+        return false;
+    }
+    auto replacement = copies;
+    const auto history = ready.payload.substr(0, separator);
+    for (auto &origin : replacement) {
+        origin.source_id = ready.owner;
+        origin.leader_epoch = ready.epoch;
+        origin.history_id = history;
+        origin.instance_generation = history + ":" + origin.instance_id;
+        if (!ValidateRecoverySource(origin)) {
+            return false;
+        }
+    }
+    const auto slot = *config_.MetaReplicationLocalSlot();
+    const auto &source = ready.fallback->origins[slot];
+    const auto &member = ready.fallback->members[slot];
+    metadata_read_generation_.store(0);
+    return metadata_replication_->RebindReceiver(replacement, [&] {
+        if (!metadata_replication_->HasHealthyReceiverStreams(copies) ||
+            !ValidateReplicationStream(replacement.front())) {
+            return false;
+        }
+        if (copies.front().leader_epoch == source.epoch) {
+            uint64_t applied = 0;
+            if (!GetAppliedCount(copies, applied)) {
+                return false;
+            }
+            // The new primary can fail before admitting this slot into its own roster.
+            // Preserve the frozen source position and revision for that election.
+            std::atomic_store(&inherited_replica_,
+                              std::make_shared<const InheritedReplica>(InheritedReplica{source, member, applied}));
+        }
+        return metadata_replica_store_->RebindHotReplica(replacement) == EC_OK;
+    });
+}
+
 void Server::TryRecoverMetadata() {
     std::unique_lock recovery_lock(metadata_recovery_mutex_, std::try_to_lock);
     if (!recovery_lock.owns_lock() || stop_.load() || !config_.MetaRecoveryEnabled() || !metadata_replication_ ||
@@ -310,6 +353,14 @@ void Server::TryRecoverMetadata() {
             return;
         }
         if (ready == EC_OK) {
+            if (healthy && coordination_backend_->SupportsDegradedTakeover() && MatchesReplicaFallback(hot, roster)) {
+                // Never reset this copy just because the new primary is slow to open or register the stream.
+                if (!MatchesActivation(hot.front(), owner, epoch, payload) && RebindMetadataReplica(hot, roster)) {
+                    KVCM_LOG_INFO("rebound degraded metadata replica to epoch=%llu",
+                                  static_cast<unsigned long long>(epoch));
+                }
+                return;
+            }
             if (owner == leader_elector_->GetSelfNodeID() || !PauseMetadataCampaignForRecovery()) {
                 return;
             }
