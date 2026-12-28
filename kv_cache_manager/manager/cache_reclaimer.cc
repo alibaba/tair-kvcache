@@ -1731,18 +1731,12 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                 if (is_pending_location(block_key, loc.id())) {
                     continue;
                 }
-                const bool is_active_copy_target = loc.status() == CacheLocationStatus::CLS_WRITING &&
-                                                   copy_fence != copy_fences.end() &&
-                                                   copy_fence->second.ProtectsTarget(loc.id());
-                const bool is_orphaned_writing =
-                    loc.status() == CacheLocationStatus::CLS_WRITING && write_location_manager_ != nullptr &&
-                    !write_location_manager_->HasLocationId(loc.id()) && !is_active_copy_target;
-                if (loc.status() != CacheLocationStatus::CLS_SERVING && !is_orphaned_writing) {
+                if (loc.status() != CacheLocationStatus::CLS_SERVING) {
                     continue;
                 }
-                if (loc.status() == CacheLocationStatus::CLS_SERVING && loc_on_cold_storage(loc)) {
+                if (loc_on_cold_storage(loc)) {
                     has_cold = true;
-                } else if (loc.status() == CacheLocationStatus::CLS_SERVING) {
+                } else {
                     has_hot = true;
                 }
             }
@@ -1769,17 +1763,16 @@ bool CacheReclaimer::FilterLocIDImpl(RequestContext *request_context,
                 METRICS_(cache_reclaimer, duplicate_pending_location_filtered_count) += 1;
                 continue;
             }
-            // a location is eligible for eviction if:
-            // 1. it is in CLS_SERVING status, OR
-            // 2. it is in CLS_WRITING status but its write session is
-            //    no longer active (orphaned after a server restart) and
-            //    it is not an active migration copy target.
+            // A new leader has no record of the previous leader's in-flight writes.
+            // Honor the same creation-time grace as GC before treating them as orphans.
             const bool is_active_copy_target = loc.status() == CacheLocationStatus::CLS_WRITING &&
                                                copy_fence != copy_fences.end() &&
                                                copy_fence->second.ProtectsTarget(loc.id());
             const bool is_orphaned_writing =
-                loc.status() == CacheLocationStatus::CLS_WRITING && write_location_manager_ != nullptr &&
-                !write_location_manager_->HasLocationId(loc.id()) && !is_active_copy_target;
+                loc.status() == CacheLocationStatus::CLS_WRITING && !is_active_copy_target && loc.create_time() > 0 &&
+                now_us >= loc.create_time() &&
+                (now_us - loc.create_time()) / 1000 >= async_delete_config_.orphan_writing_grace_period_ms &&
+                write_location_manager_ != nullptr && !write_location_manager_->HasLocationId(loc.id());
             if (loc.status() == CacheLocationStatus::CLS_SERVING && copy_fence != copy_fences.end() &&
                 copy_fence->second.ProtectsSource(loc.id())) {
                 continue;

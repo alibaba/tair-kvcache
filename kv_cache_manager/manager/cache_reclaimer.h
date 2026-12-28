@@ -80,6 +80,7 @@ struct CacheReclaimerAsyncDeleteConfig {
     std::uint64_t pending_bytes_limit{4ULL * 1024 * 1024 * 1024 * 1024};
     uint64_t free_busy_initial_backoff_ms{50};
     uint64_t free_busy_retry_memory_limit_bytes{DeleteLimits::kDefaultRetryMemoryLimitBytes};
+    int64_t orphan_writing_grace_period_ms{60LL * 60 * 1000};
 };
 
 struct CacheReclaimerGroupLruConfig {

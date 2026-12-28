@@ -904,6 +904,9 @@ bool CacheManager::Init(int32_t schedule_plan_executor_thread_count,
     replication_trigger_ = std::make_shared<ReplicationTrigger>(
         migration_manager_, registry_manager_->data_storage_manager(), metrics_registry_);
 
+    // GC skips config validation when disabled. Watermark eviction still needs the minimum grace.
+    cache_reclaimer_async_delete_config.orphan_writing_grace_period_ms =
+        std::max(kMinCacheGcOrphanWritingGracePeriodMs, cache_gc_config.orphan_writing_grace_period_ms);
     cache_garbage_collector_ = std::make_shared<CacheGarbageCollector>(std::move(cache_gc_config),
                                                                        registry_manager_,
                                                                        meta_indexer_manager_,
