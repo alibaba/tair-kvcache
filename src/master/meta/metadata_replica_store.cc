@@ -319,6 +319,19 @@ ErrorCode MetadataReplicaStore::RebindHotReplica(const std::vector<MetadataRepli
     }
 }
 
+void MetadataReplicaStore::DiscardRetired(const std::vector<std::string> &ids) {
+    std::map<std::string, std::shared_ptr<Impl::Instance>> retired;
+    std::lock_guard opening(impl_->open_mutex);
+    std::lock_guard lock(impl_->mutex);
+    for (const auto &id : ids) {
+        auto entry = impl_->instances.extract(id);
+        if (!entry.empty()) {
+            entry.mapped()->admission_closed.store(true);
+            retired.insert(std::move(entry));
+        }
+    }
+}
+
 void MetadataReplicaStore::ResetForRecovery() noexcept {
     try {
         std::lock_guard opening(impl_->open_mutex);

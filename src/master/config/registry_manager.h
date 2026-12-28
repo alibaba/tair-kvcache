@@ -48,13 +48,18 @@ public:
     // Standby observation must not complete a pending seed or a retired deletion.
     ErrorCode LoadStandbyRegistry();
     bool ValidateStartupGroupBudget(const InstanceGroup &group, std::string &error) const;
-    ErrorCode ActivateReplica(LeaseTerm lease, const StartupConfig *seed = nullptr);
+    ErrorCode ActivateReplica(LeaseTerm lease,
+                              const StartupConfig *seed = nullptr,
+                              std::vector<std::string> *retired = nullptr);
+    void DiscardRetired(const std::vector<std::string> &retired);
+    ErrorCode FinishReplicaRetirements(LeaseTerm lease, const std::vector<std::string> &retired);
     using InstanceCatalog = std::map<std::string, std::shared_ptr<const InstanceInfo>>;
     using GroupCatalog = std::map<std::string, std::shared_ptr<const InstanceGroup>>;
     // Read current persisted configuration without changing loaded objects or running storage lifecycle.
     ErrorCode ReadPersistentInstanceCatalog(InstanceCatalog &instances,
                                             GroupCatalog &groups,
-                                            std::map<std::string, StorageConfig> *storages = nullptr) const;
+                                            std::map<std::string, StorageConfig> *storages = nullptr,
+                                            std::vector<std::string> *retired = nullptr) const;
     ErrorCode DoCleanup();
 
 public:

@@ -92,6 +92,29 @@ ErrorCode RegistryNacosBackend::ClaimExisting(LeaseTerm lease, Snapshot &out) {
 
 ErrorCode RegistryNacosBackend::ReadSnapshot(Snapshot &out) { return LoadSnapshot(Access::Observe, {}, out); }
 
+ErrorCode RegistryNacosBackend::ClearRetired(const std::string &id) {
+    std::lock_guard guard(mutex_);
+    if (!lease_.IsBound() || !lease_.IsValid() || !ValidId(id)) {
+        return EC_MISMATCH;
+    }
+    // Recheck the marker on each CAS attempt. Never erase a replacement registration.
+    return Update(Slot(id), [&](Table &table) {
+        auto index = table.find(kIndex);
+        if (index == table.end() || !index->second.count(id)) {
+            return EC_EXIST;
+        }
+        if (index->second.at(id) != id + ":retired") {
+            return EC_MISMATCH;
+        }
+        table.erase(id);
+        index->second.erase(id);
+        if (index->second.empty()) {
+            table.erase(index);
+        }
+        return EC_OK;
+    });
+}
+
 ErrorCode RegistryNacosBackend::LoadSnapshot(Access access, LeaseTerm lease, Snapshot &out) {
     std::lock_guard guard(mutex_);
     const bool claim = access != Access::Observe;

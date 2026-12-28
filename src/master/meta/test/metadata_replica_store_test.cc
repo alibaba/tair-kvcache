@@ -80,6 +80,26 @@ TEST_F(MetadataReplicaStoreTest, StandbyReadsRejectUnloadedRecoveryAndRetiredSto
     EXPECT_EQ(EC_SERVICE_NOT_LEADER, store.ReadLocations("instance", {7}, locations, errors));
 }
 
+TEST_F(MetadataReplicaStoreTest, DiscardRetiredPreservesTheOtherHotRuntimeAndItsProgress) {
+    MetadataReplicaStore store(Options());
+    auto removed = origin;
+    removed.instance_id = "old";
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    ASSERT_EQ(EC_OK, store.OpenInstance(removed));
+    ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 1, {Upsert(7, "live")}));
+    ASSERT_EQ(EC_OK, store.ApplyBatch("old", 0, 1, {Upsert(8, "retired")}));
+    store.DiscardRetired({"old", "absent"});
+    std::vector<MetadataReplicationOrigin> hot;
+    ASSERT_EQ(EC_OK, store.GetHotOrigins(hot));
+    ASSERT_EQ(1u, hot.size());
+    EXPECT_EQ("instance", hot.front().instance_id);
+    MetadataStoreRuntime runtime;
+    EXPECT_EQ(EC_NOENT, store.TakeHotRuntime("old", runtime));
+    ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", runtime));
+    EXPECT_EQ((std::vector<uint64_t>{1}), runtime.memory_progress);
+    EXPECT_EQ(1u, runtime.key_count);
+}
+
 TEST_F(MetadataReplicaStoreTest, AppliesHotMemoryAndDurablyPersistsSourcePosition) {
     {
         MetadataReplicaStore store(Options());

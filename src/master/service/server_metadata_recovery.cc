@@ -142,7 +142,8 @@ bool Server::RefreshRecoveryRegistry() {
     RegistryManager::InstanceCatalog persisted;
     RegistryManager::GroupCatalog groups;
     std::map<std::string, StorageConfig> storages;
-    if (registry_manager_->ReadPersistentInstanceCatalog(persisted, groups, &storages) != EC_OK) {
+    std::vector<std::string> retired;
+    if (registry_manager_->ReadPersistentInstanceCatalog(persisted, groups, &storages, &retired) != EC_OK) {
         return false;
     }
     RequestContext context("metadata-recovery-catalog");
@@ -152,6 +153,12 @@ bool Server::RefreshRecoveryRegistry() {
         return false;
     }
     bool changed = local_groups.size() != groups.size() || local_storages.size() != storages.size();
+    // A standby that started during deletion tracks the instance outside the serving catalog.
+    // Reload it once the registry confirms that the deletion has completed.
+    for (const auto &id : retired) {
+        changed = changed || registry_manager_->GetRemovingInstanceInfo(id) != nullptr;
+    }
+    bool has_retired_copy = false;
     size_t instance_count = 0;
     for (const auto &group : local_groups) {
         const auto found = groups.find(group->name());
@@ -160,8 +167,12 @@ bool Server::RefreshRecoveryRegistry() {
         if (ec != EC_OK) {
             return false;
         }
-        instance_count += instances.size();
         for (const auto &instance : instances) {
+            if (std::find(retired.begin(), retired.end(), instance->instance_id()) != retired.end()) {
+                has_retired_copy = true;
+                continue;
+            }
+            ++instance_count;
             const auto entry = persisted.find(instance->instance_id());
             changed = changed || entry == persisted.end() || entry->second->ToJsonString() != instance->ToJsonString();
         }
@@ -171,7 +182,16 @@ bool Server::RefreshRecoveryRegistry() {
         const auto found = storages.find(storage.global_unique_name());
         changed = changed || found == storages.end() || found->second.ToJsonString() != storage.ToJsonString();
     }
-    if (changed) {
+    if (!changed && has_retired_copy) {
+        // Keep the only eligible hot copy intact until promotion can fence the registry.
+        // An invalidated stream must still go through normal recovery.
+        std::vector<MetadataReplicationOrigin> hot;
+        if (metadata_replica_store_->GetHotOrigins(hot) == EC_OK &&
+            (metadata_local_recovered_.load() || metadata_replication_->HasHealthyReceiverStreams(hot))) {
+            return false;
+        }
+    }
+    if (changed || has_retired_copy) {
         if (!PauseMetadataCampaignForRecovery()) {
             return false;
         }

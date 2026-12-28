@@ -452,6 +452,71 @@ TEST_F(NacosBackendTest, ReplicaBootstrapRequiresExplicitSeedAndCurrentTerm) {
     EXPECT_EQ(EC_MISMATCH, registry.ActivateReplica(LeaseTerm(lease), &seed));
 }
 
+TEST_F(NacosBackendTest, ReplicaRetirementWaitsForFencedPromotionAndNeverDeletesAReplacement) {
+    RegistryManager primary(uri, std::make_shared<MetricsRegistry>());
+    RegistryManager standby(uri, std::make_shared<MetricsRegistry>());
+    RegistryManager cold(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(primary.Init());
+    ASSERT_TRUE(standby.Init());
+    ASSERT_TRUE(cold.Init());
+    ASSERT_EQ(EC_OK, primary.DoRecover());
+    RequestContext context("retirement");
+    ASSERT_EQ(EC_OK, primary.CreateInstanceGroup(&context, Group(1)));
+    for (const auto *id : {"old", "live"}) {
+        ASSERT_EQ(EC_OK, primary.RegisterInstance(&context, "group", id, 16, {}, {}, {}, 0));
+    }
+    ASSERT_EQ(EC_OK, standby.LoadStandbyRegistry());
+    const auto live = standby.GetInstanceInfo(&context, "live");
+    ASSERT_TRUE(live);
+    RegistryManager::InstanceCatalog instances;
+    RegistryManager::GroupCatalog groups;
+    std::vector<std::string> retired;
+    ASSERT_EQ(EC_OK, primary.BeginRemoveInstance(&context, "old"));
+    EXPECT_EQ(EC_MISMATCH, standby.ReadPersistentInstanceCatalog(instances, groups, nullptr, &retired));
+    fail_at = 2; // Physical cleanup is complete, but the final index deletion failed.
+    ASSERT_NE(EC_OK, primary.CompleteRemoveInstance("old"));
+    const auto before = posts.load();
+    ASSERT_EQ(EC_OK, standby.ReadPersistentInstanceCatalog(instances, groups, nullptr, &retired));
+    EXPECT_EQ((std::vector<std::string>{"old"}), retired);
+    ASSERT_EQ(1u, instances.size());
+    EXPECT_EQ(1u, instances.count("live"));
+    ASSERT_EQ(EC_OK, cold.LoadStandbyRegistry());
+    EXPECT_FALSE(cold.GetInstanceInfo(&context, "old"));
+    EXPECT_TRUE(cold.GetInstanceInfo(&context, "live"));
+    EXPECT_EQ(EC_MISMATCH, standby.FinishReplicaRetirements({}, retired));
+    EXPECT_TRUE(standby.GetInstanceInfo(&context, "old"));
+    EXPECT_EQ(before, posts.load());
+
+    auto lease = std::make_shared<Lease>([this] { return now.load(); });
+    lease->Grant(2, now + 1000);
+    const LeaseTerm term(lease);
+    ASSERT_EQ(EC_OK, standby.ActivateReplica(term, nullptr, &retired));
+    EXPECT_TRUE(standby.GetInstanceInfo(&context, "old"));
+    standby.DiscardRetired(retired);
+    EXPECT_FALSE(standby.GetInstanceInfo(&context, "old"));
+    EXPECT_EQ(live, standby.GetInstanceInfo(&context, "live"));
+    ASSERT_EQ(EC_OK, MakeRegistry()->ReadSnapshot(snapshot));
+    ASSERT_EQ((std::vector<std::string>{"old"}), snapshot.retired);
+    ASSERT_EQ(snapshot.retired, retired);
+    fail_at = 1;
+    EXPECT_NE(EC_OK, standby.FinishReplicaRetirements(term, retired));
+    lease->Revoke();
+    EXPECT_EQ(EC_MISMATCH, standby.FinishReplicaRetirements(term, retired));
+    ASSERT_EQ(EC_OK, MakeRegistry()->ReadSnapshot(snapshot));
+    EXPECT_EQ(retired, snapshot.retired);
+
+    lease->Grant(3, now + 1000);
+    const LeaseTerm next(lease);
+    ASSERT_EQ(EC_OK, cold.ActivateReplica(next, nullptr, &retired));
+    ASSERT_EQ(EC_OK, cold.FinishReplicaRetirements(next, retired));
+    EXPECT_EQ(EC_OK, cold.FinishReplicaRetirements(next, retired));
+    ASSERT_EQ(EC_OK, cold.RegisterInstance(&context, "group", "old", 16, {}, {}, {}, 0));
+    EXPECT_EQ(EC_MISMATCH, cold.FinishReplicaRetirements(next, retired));
+    ASSERT_EQ(EC_OK, MakeRegistry()->ReadSnapshot(snapshot));
+    EXPECT_TRUE(snapshot.retired.empty());
+    EXPECT_EQ(2u, snapshot.instances.size());
+}
+
 TEST_F(NacosBackendTest, RegistryKeysSurviveEmbeddedNullAndColdStart) {
     RegistryManager manager(uri, std::make_shared<MetricsRegistry>());
     ASSERT_TRUE(manager.Init());

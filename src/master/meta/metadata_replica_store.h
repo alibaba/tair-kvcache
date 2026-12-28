@@ -46,6 +46,8 @@ public:
     ErrorCode ReadLocalOrigin(const std::string &instance_id, MetadataReplicationOrigin &out) noexcept;
     // Called after freezing incoming sessions. Keep all indexes and counters, but install new cursors.
     ErrorCode RebindHotReplica(const std::vector<MetadataReplicationOrigin> &origins) noexcept;
+    // After freezing the receiver, drop only instances retired by the fenced registry.
+    void DiscardRetired(const std::vector<std::string> &ids);
     void ResetForRecovery() noexcept;
     ErrorCode BeginRecovery(const MetadataReplicationOrigin &origin,
                             const std::vector<uint64_t> &start,

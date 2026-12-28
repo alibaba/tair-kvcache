@@ -461,7 +461,9 @@ bool Server::CheckMetadataBootstrap(StartupConfig &startup) const {
     RegistryManager::InstanceCatalog instances;
     RegistryManager::GroupCatalog groups;
     std::map<std::string, StorageConfig> storages;
-    if (registry_manager_->ReadPersistentInstanceCatalog(instances, groups, &storages) != EC_OK) {
+    std::vector<std::string> retired;
+    if (registry_manager_->ReadPersistentInstanceCatalog(instances, groups, &storages, &retired) != EC_OK ||
+        !retired.empty()) {
         return false;
     }
     if (!groups.empty()) {
@@ -1073,6 +1075,7 @@ bool Server::PromoteMetadataPrimary() {
     metadata_replication_->FreezeReceiver();
     CoordinationBackend::ReplicaActivation activation;
     activation.slot = config_.MetaReplicationLocalSlot().value_or(0);
+    std::vector<std::string> retired;
     if (hot) {
         const auto adopted = std::atomic_load(&metadata_adopted_replica_);
         std::vector<MetadataReplicationOrigin> origins;
@@ -1142,8 +1145,15 @@ bool Server::PromoteMetadataPrimary() {
                 activation.handoff_id = roster.handoff->id;
             }
         }
-        if (registry_manager_->ActivateReplica(term) != EC_OK || leader_elector_->CurrentLeaseEpoch() != epoch) {
+        if (registry_manager_->ActivateReplica(term, nullptr, &retired) != EC_OK ||
+            leader_elector_->CurrentLeaseEpoch() != epoch) {
             return fail();
+        }
+        if (!retired.empty() && !adopted) {
+            origins.erase(std::remove_if(origins.begin(), origins.end(), [&](const auto &origin) {
+                              return std::find(retired.begin(), retired.end(), origin.instance_id) != retired.end();
+                          }),
+                          origins.end());
         }
         if (adopted) {
             const auto validation = cache_manager_->ValidateHotReplica(origins, true);
@@ -1156,7 +1166,8 @@ bool Server::PromoteMetadataPrimary() {
         } else {
             auto identity = std::make_shared<const AdoptedReplica>(AdoptedReplica{origins, activation});
             bool fully_adopted = false;
-            const auto adoption = cache_manager_->AdoptHotReplica(*metadata_replica_store_, origins, &fully_adopted);
+            const auto adoption =
+                cache_manager_->AdoptHotReplica(*metadata_replica_store_, origins, &fully_adopted, retired);
             if (fully_adopted) {
                 std::atomic_store(&metadata_adopted_replica_, std::move(identity));
                 metadata_retry_adopted_.store(adoption != EC_MISMATCH && adoption != EC_CONFIG_ERROR);
@@ -1220,6 +1231,10 @@ bool Server::PromoteMetadataPrimary() {
     }
     if (published == EC_OK) {
         cache_manager_->meta_indexer_manager()->RecordReplicationRecoveryOrigins();
+        // Keep the marker for other candidates until this primary has published Ready.
+        if (!retired.empty() && registry_manager_->FinishReplicaRetirements(term, retired) != EC_OK) {
+            return fail();
+        }
     }
     if (published != EC_OK || !leader_elector_->RunIfCurrentPromotionValid([this, &term] {
             metadata_background_paused_->store(false, std::memory_order_release);

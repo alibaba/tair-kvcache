@@ -17,6 +17,7 @@ import unittest
 import urllib.parse
 import urllib.request
 import uuid
+from unittest.mock import patch
 
 from integration_test.meta_replication.server_replication_test import MultiStandbyReplicationTestBase
 from integration_test.testlib.ranged_port_util import RangedPortUtil
@@ -25,6 +26,7 @@ from integration_test.testlib.ranged_port_util import RangedPortUtil
 class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
     lease_ms = 30000
     loop_interval_ms = 100
+    RETIRED_INSTANCE = "replication-instance-retired"
 
     def setUp(self):
         # The shared fixture normally starts Redis and preloads its tables. Use
@@ -37,12 +39,9 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
             self.fail("Invalid KVCM_NACOS_NAMESPACE_ID")
         group = "kvcm_ha_" + uuid.uuid4().hex
         self.uri = f"nacos://{endpoint}?namespace_id={namespace}&group={group}&cluster_name=failover"
-        # NacosConfigClient escapes "/" in the lock for the column-0 replication group.
-        query = urllib.parse.urlencode({
-            "show": "all", "group": group, "tenant": "" if namespace == "public" else namespace,
-            "dataId": "kvcm-8-failover-lease-_TAIR_KVCM_LEADER_KEY.2fcolumn-0",
-        })
-        self.lease_url = f"http://{endpoint}/nacos/v1/cs/configs?{query}"
+        self.nacos = f"http://{endpoint}/nacos"
+        self.nacos_group = group
+        self.tenant = "" if namespace == "public" else namespace
         self.root = Path(tempfile.mkdtemp(prefix="kvcm-ha-", dir=os.environ.get("TEST_TMPDIR"))).resolve()
         print(f"Nacos group={group}, logs={self.root}", flush=True)
         self.processes = {}
@@ -50,6 +49,44 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
         self.ports = []
         self.replica_uris = []
         self._seed_registry(from_startup=True)
+
+    def _nacos_get(self, key):
+        query = urllib.parse.urlencode({"show": "all", "group": self.nacos_group, "tenant": self.tenant,
+                                        "dataId": "kvcm-8-failover-" + key})
+        with urllib.request.urlopen(f"{self.nacos}/v1/cs/configs?{query}", timeout=3) as response:
+            return json.load(response)
+
+    def _nacos_cas(self, key, content, md5="0" * 32):
+        data = urllib.parse.urlencode({"group": self.nacos_group, "namespaceId": self.tenant, "type": "text",
+                                       "dataId": "kvcm-8-failover-" + key, "content": content})
+        request = urllib.request.Request(f"{self.nacos}/v2/cs/config", data=data.encode(), headers={"casMd5": md5})
+        with urllib.request.urlopen(request, timeout=3) as response:
+            result = json.load(response)
+        self.assertEqual(0, result["code"], result)
+        self.assertIs(result["data"], True, result)
+
+    @staticmethod
+    def _bucket_key(key):
+        # RegistryNacosBackend v1 co-locates each instance's index and detail.
+        value = 2166136261
+        for byte in key.encode():
+            value = ((value ^ byte) * 16777619) & 0xffffffff
+        return f"registry-v1-{value % 16}"
+
+    def _seed_two_instances(self):
+        # Both instances must be present before the first replication history starts.
+        seed = json.loads(self.startup.read_text())
+        tables = {f"registry-v1-{slot}": {} for slot in range(16)}
+        storage = seed["storage_config"]
+        tables[self._bucket_key("storage")]["storage"] = {storage["global_unique_name"]: json.dumps(storage)}
+        tables[self._bucket_key("instance_group")]["instance_group"] = {self.GROUP: json.dumps(seed["instance_group"])}
+        for name in (self.INSTANCE, self.RETIRED_INSTANCE):
+            table = tables[self._bucket_key(name)]
+            table.setdefault("instance", {})[name] = name
+            table[name] = {name: json.dumps(dict(seed["bootstrap_instance"], instance_id=name))}
+        for key, table in tables.items():
+            self._nacos_cas(key, json.dumps({"writer": "", "revision": uuid.uuid4().hex, "table": table}))
+        self._nacos_cas("registry-layout", "v1-16")
 
     def _start_member(self, node, extra_settings=None):
         if getattr(self, "single_peer", False):
@@ -110,8 +147,8 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
         self.assertEqual(-signal.SIGKILL, process.wait(timeout=5))
 
     def _ready(self, primary):
-        with urllib.request.urlopen(self.lease_url, timeout=3) as response:
-            lease = json.loads(json.load(response)["content"])
+        # NacosConfigClient escapes "/" in the lock for the column-0 replication group.
+        lease = json.loads(self._nacos_get("lease-_TAIR_KVCM_LEADER_KEY.2fcolumn-0")["content"])
         ready = lease["ready"]
         self.assertEqual(primary, ready["primary_slot"])
         self.assertEqual(lease["owner"], ready["owner"])
@@ -144,6 +181,61 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
         self._expect_promotion(1, {self.KEY: initial})
         self.assertEqual(standby["owner"], self._ready(1)["owner"])
         self._write(1, self.KEY + 1)
+
+    def test_takeover_after_instance_retirement(self):
+        self._check_retirement_takeover(restart=False)
+
+    def test_cold_takeover_after_instance_retirement(self):
+        self._check_retirement_takeover(restart=True)
+
+    def _check_retirement_takeover(self, restart):
+        self._seed_two_instances()
+        initial = self._boot(2)
+        removed = self.RETIRED_INSTANCE
+        with patch.object(self, "INSTANCE", removed):
+            self._write_replicated(0, self.KEY + 1)
+            if restart:
+                self._wait(lambda: self._progress(0, peer_slot=1))
+        if restart:
+            self._wait(lambda: self._progress(0, peer_slot=1))
+        standby = self._ready(0)["members"][1]
+        key = self._bucket_key(removed)
+        with self._paused(1):
+            self._crash(0)
+            if restart:
+                self._crash(1)
+            # Reproduce the committed registry state between the two writes of
+            # CompleteRemoveInstance. Both instances are still in the replica.
+            row = self._nacos_get(key)
+            bucket = json.loads(row["content"])
+            table = bucket["table"]
+            self.assertEqual(removed, table["instance"][removed])
+            del table[removed]
+            table["instance"][removed] = removed + ":retired"
+            bucket["revision"] = uuid.uuid4().hex
+            self._nacos_cas(key, json.dumps(bucket), row["md5"])
+
+        if restart:
+            self._start_member(1)
+        # Loss of contact closes standby reads before the old lease expires.
+        # During this interval the standby must leave the registry untouched.
+        self._wait(lambda: not self._post(1, "checkHealth")["read_ready"])
+        self.assertEqual("SERVER_NOT_LEADER", self._status(self._post(1, "listStorage")))
+        self.assertEqual(bucket, json.loads(self._nacos_get(key)["content"]))
+
+        self._expect_promotion(1, {self.KEY: initial})
+        if restart:
+            self.assertNotEqual(standby["owner"], self._ready(1)["owner"])
+        else:
+            self.assertEqual(standby["owner"], self._ready(1)["owner"])
+        current = json.loads(self._nacos_get(key)["content"])
+        self.assertNotEqual(bucket["writer"], current["writer"])
+        self.assertNotIn(removed, current["table"].get("instance", {}))
+        self.assertNotIn(removed, current["table"])
+        result = self._post(1, "listInstanceInfo", {"instance_group_name": self.GROUP})
+        self.assertEqual("OK", self._status(result), result)
+        self.assertEqual([self.INSTANCE], [info["instance_id"] for info in result["instance_info"]])
+        self._write(1, self.KEY + 2)
 
     def test_invalid_startup_budget_does_not_consume_bootstrap(self):
         self._prepare_nodes(2)

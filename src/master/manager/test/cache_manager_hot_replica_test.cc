@@ -356,6 +356,32 @@ TEST_F(CacheManagerHotReplicaTest, ConfigurationFailureLeavesReplicaOwnershipUnt
     EXPECT_EQ(0, manager->meta_indexer_manager()->GetIndexerSize());
 }
 
+TEST_F(CacheManagerHotReplicaTest, RetirementRequiresMatchingDurableProofBeforeTransferringAnyRuntime) {
+    MetadataReplicaStore store({Uri(), 8});
+    auto old = origin;
+    old.instance_id = "old";
+    auto extra = std::make_shared<InstanceInfo>(*instance);
+    extra->set_instance_id(old.instance_id);
+    registry->instance_infos_[old.instance_id] = extra;
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    ASSERT_EQ(EC_OK, store.OpenInstance(old));
+    auto fail = std::make_shared<std::atomic<bool>>(true);
+    registry->storage_ =
+        std::make_unique<DelayedCatalogFailure>(std::move(registry->storage_), [fail] { return fail->load(); });
+    bool adopted = false;
+    EXPECT_EQ(EC_TIMEOUT, manager->AdoptHotReplica(store, {origin}, &adopted, {"old"}));
+    EXPECT_FALSE(adopted);
+    fail->store(false);
+    // Absence alone is not a terminal marker.
+    EXPECT_EQ(EC_MISMATCH, manager->AdoptHotReplica(store, {origin}, &adopted, {"old"}));
+    EXPECT_FALSE(adopted);
+    EXPECT_EQ(0, manager->meta_indexer_manager()->GetIndexerSize());
+    EXPECT_EQ(2u, registry->instance_infos_.size());
+    std::vector<MetadataReplicationOrigin> hot;
+    ASSERT_EQ(EC_OK, store.GetHotOrigins(hot));
+    EXPECT_EQ(2u, hot.size());
+}
+
 TEST_F(CacheManagerHotReplicaTest, FinalCatalogTimeoutReportsThatTheHotMemoryWasFullyInstalled) {
     std::ofstream(root) << "not a directory";
     MetadataReplicaStore store({Uri(), 8});

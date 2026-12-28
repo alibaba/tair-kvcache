@@ -17,6 +17,7 @@ public:
     ErrorCode LoadAll(LeaseTerm lease, Snapshot &out) override;
     // Hot promotion must never create a missing registry.
     ErrorCode ClaimExisting(LeaseTerm lease, Snapshot &out);
+    ErrorCode ClearRetired(const std::string &id);
     // Standby observation does not claim the writer or repair missing buckets.
     ErrorCode ReadSnapshot(Snapshot &out);
     ErrorCode Load(const std::string &key, Fields &out) noexcept override;

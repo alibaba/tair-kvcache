@@ -1163,8 +1163,9 @@ ErrorCode RegistryManager::Restore(const RegistryStorageBackend::Snapshot &snaps
     return EC_OK;
 }
 
-static bool ReplicaSnapshotReady(const RegistryStorageBackend::Snapshot &snapshot) {
-    return snapshot.startup.state != RegistryStorageBackend::Startup::Pending && snapshot.retired.empty();
+static bool ReplicaSnapshotReady(const RegistryStorageBackend::Snapshot &snapshot, bool allow_retired) {
+    return snapshot.startup.state != RegistryStorageBackend::Startup::Pending &&
+           (snapshot.retired.empty() || (allow_retired && !snapshot.instances.empty()));
 }
 
 ErrorCode RegistryManager::ReadReplicaSnapshot(RegistryStorageBackend::Snapshot &snapshot) const {
@@ -1175,7 +1176,7 @@ ErrorCode RegistryManager::ReadReplicaSnapshot(RegistryStorageBackend::Snapshot 
     auto *nacos = dynamic_cast<RegistryNacosBackend *>(storage_.get());
     const auto ec = nacos ? nacos->ReadSnapshot(snapshot) : storage_->LoadAll({}, snapshot);
     RETURN_IF_EC_NOT_OK(ec);
-    return ReplicaSnapshotReady(snapshot) ? EC_OK : EC_MISMATCH;
+    return ReplicaSnapshotReady(snapshot, nacos != nullptr) ? EC_OK : EC_MISMATCH;
 }
 
 ErrorCode RegistryManager::LoadStandbyRegistry() {
@@ -1193,12 +1194,20 @@ ErrorCode RegistryManager::LoadStandbyRegistry() {
         const auto cleaned = data_storage_manager_->DoCleanup();
         RETURN_IF_EC_NOT_OK(cleaned);
     }
+    // Retired entries are already excluded from the Nacos instance catalog. A standby
+    // can load the survivors, but must never perform Restore's writer-only cleanup.
+    snapshot.retired.clear();
     ec = Restore(snapshot);
     recover_complete_.store(ec == EC_OK);
     return ec;
 }
 
-ErrorCode RegistryManager::ActivateReplica(LeaseTerm lease, const StartupConfig *seed) {
+ErrorCode RegistryManager::ActivateReplica(LeaseTerm lease,
+                                           const StartupConfig *seed,
+                                           std::vector<std::string> *retired) {
+    if (retired) {
+        retired->clear();
+    }
     auto *nacos = dynamic_cast<RegistryNacosBackend *>(storage_.get());
     if (!IsRecoverComplete() || !lease.IsValid() || (nacos && !lease.IsBound())) {
         return EC_MISMATCH;
@@ -1212,7 +1221,7 @@ ErrorCode RegistryManager::ActivateReplica(LeaseTerm lease, const StartupConfig 
     // fence delayed writes from the previous owner before validating the replica.
     auto ec = seed ? storage_->LoadAll(lease, snapshot) : nacos->ClaimExisting(lease, snapshot);
     RETURN_IF_EC_NOT_OK(ec);
-    if (!lease.IsValid() || !ReplicaSnapshotReady(snapshot)) {
+    if (!lease.IsValid() || !ReplicaSnapshotReady(snapshot, nacos && !seed && retired)) {
         return EC_MISMATCH;
     }
     if (seed) {
@@ -1228,16 +1237,42 @@ ErrorCode RegistryManager::ActivateReplica(LeaseTerm lease, const StartupConfig 
         ec = DecodeAccounts(snapshot.accounts, users);
         RETURN_IF_EC_NOT_OK(ec);
         std::unique_lock lock(mutex_);
+        if (retired) {
+            retired->swap(snapshot.retired);
+        }
         accounts_.swap(users);
+    }
+    return lease.IsValid() ? EC_OK : EC_MISMATCH;
+}
+
+void RegistryManager::DiscardRetired(const std::vector<std::string> &retired) {
+    std::unique_lock lock(mutex_);
+    for (const auto &id : retired) {
+        instance_infos_.erase(id);
+    }
+}
+
+ErrorCode RegistryManager::FinishReplicaRetirements(LeaseTerm lease, const std::vector<std::string> &retired) {
+    auto *nacos = dynamic_cast<RegistryNacosBackend *>(storage_.get());
+    if (!nacos || !lease.IsBound() || !lease.IsValid()) {
+        return EC_MISMATCH;
+    }
+    for (const auto &id : retired) {
+        const auto ec = nacos->ClearRetired(id);
+        RETURN_IF_EC_NOT_OK(ec);
     }
     return lease.IsValid() ? EC_OK : EC_MISMATCH;
 }
 
 ErrorCode RegistryManager::ReadPersistentInstanceCatalog(InstanceCatalog &instances,
                                                          GroupCatalog &groups,
-                                                         std::map<std::string, StorageConfig> *storages) const {
+                                                         std::map<std::string, StorageConfig> *storages,
+                                                         std::vector<std::string> *retired) const {
     instances.clear();
     groups.clear();
+    if (retired) {
+        retired->clear();
+    }
     if (storages) {
         storages->clear();
     }
@@ -1277,6 +1312,9 @@ ErrorCode RegistryManager::ReadPersistentInstanceCatalog(InstanceCatalog &instan
     groups.swap(fresh_groups);
     if (storages) {
         storages->swap(fresh_storages);
+    }
+    if (retired) {
+        retired->swap(snapshot.retired);
     }
     return EC_OK;
 }

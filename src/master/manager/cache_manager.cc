@@ -6503,7 +6503,8 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
 }
 
 ErrorCode CacheManager::ValidateHotReplica(const std::vector<MetadataReplicationOrigin> &origins,
-                                           bool verify_persistent_catalog) const {
+                                           bool verify_persistent_catalog,
+                                           const std::vector<std::string> &retired) const {
     if (!registry_manager_ || !registry_manager_->IsRecoverComplete()) {
         return EC_TIMEOUT;
     }
@@ -6527,17 +6528,23 @@ ErrorCode CacheManager::ValidateHotReplica(const std::vector<MetadataReplication
             }
         }
     }
-    if (instances.size() != origins.size()) {
-        return EC_MISMATCH;
-    }
     if (verify_persistent_catalog) {
         RegistryManager::InstanceCatalog persisted_instances;
         RegistryManager::GroupCatalog persisted_groups;
         std::map<std::string, StorageConfig> persisted_storages;
+        std::vector<std::string> observed;
         const auto ec = registry_manager_->ReadPersistentInstanceCatalog(
-            persisted_instances, persisted_groups, &persisted_storages);
+            persisted_instances, persisted_groups, &persisted_storages, &observed);
         if (ec != EC_OK) {
             return ec;
+        }
+        if (!retired.empty()) {
+            if (observed != retired) {
+                return EC_MISMATCH;
+            }
+            for (const auto &id : retired) {
+                instances.erase(id);
+            }
         }
         if (persisted_instances.size() != instances.size() || persisted_groups.size() != groups.size()) {
             return EC_MISMATCH;
@@ -6564,6 +6571,9 @@ ErrorCode CacheManager::ValidateHotReplica(const std::vector<MetadataReplication
                 return EC_MISMATCH;
             }
         }
+    }
+    if (instances.size() != origins.size()) {
+        return EC_MISMATCH;
     }
     std::unordered_set<std::string> seen;
     const auto &source = origins.front();
@@ -6598,12 +6608,13 @@ ErrorCode CacheManager::ValidateHotReplica(const std::vector<MetadataReplication
 
 ErrorCode CacheManager::AdoptHotReplica(MetadataReplicaStore &store,
                                         const std::vector<MetadataReplicationOrigin> &origins,
-                                        bool *fully_adopted) {
+                                        bool *fully_adopted,
+                                        const std::vector<std::string> &retired) {
     if (fully_adopted) {
         *fully_adopted = false;
     }
     std::lock_guard recover_guard(recover_run_mutex_);
-    auto ec = ValidateHotReplica(origins, true);
+    auto ec = ValidateHotReplica(origins, true, retired);
     if (ec != EC_OK) {
         return ec;
     }
@@ -6612,6 +6623,12 @@ ErrorCode CacheManager::AdoptHotReplica(MetadataReplicaStore &store,
     }
     std::vector<MetadataReplicationOrigin> current;
     ec = store.GetHotOrigins(current);
+    if (!retired.empty()) {
+        current.erase(std::remove_if(current.begin(), current.end(), [&](const auto &origin) {
+                          return std::find(retired.begin(), retired.end(), origin.instance_id) != retired.end();
+                      }),
+                      current.end());
+    }
     if (ec != EC_OK || current.size() != origins.size()) {
         return ec == EC_OK ? EC_MISMATCH : ec;
     }
@@ -6661,6 +6678,11 @@ ErrorCode CacheManager::AdoptHotReplica(MetadataReplicaStore &store,
         if (ec != EC_OK) {
             return ec;
         }
+    }
+    // A failed catalog read before transfer must leave the entire frozen copy eligible for retry.
+    if (!retired.empty()) {
+        registry_manager_->DiscardRetired(retired);
+        store.DiscardRetired(retired);
     }
     // Sample once per group before serving, including data received while on standby.
     for (const auto &budget : budgets) {

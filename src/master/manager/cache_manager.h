@@ -129,10 +129,12 @@ public:
               WriteLocationManager::Config write_location_manager_config = {},
               std::optional<DeleteLimits> delete_limits = std::nullopt);
     ErrorCode ValidateHotReplica(const std::vector<MetadataReplicationOrigin> &origins,
-                                 bool verify_persistent_catalog = false) const;
+                                 bool verify_persistent_catalog = false,
+                                 const std::vector<std::string> &retired = {}) const;
     ErrorCode AdoptHotReplica(MetadataReplicaStore &store,
                               const std::vector<MetadataReplicationOrigin> &origins,
-                              bool *fully_adopted = nullptr);
+                              bool *fully_adopted = nullptr,
+                              const std::vector<std::string> &retired = {});
     ErrorCode DoRecover();
     ErrorCode DoRecoverOnce();
     void StartRecoverRetryLoop();
