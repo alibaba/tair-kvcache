@@ -18,6 +18,7 @@
 #include "src/master/common/error_code.h"
 #include "src/master/common/loop_thread.h"
 #include "src/master/data_storage/event_report_backend.h"
+#include "src/master/manager/primary_epoch_guard.h"
 #include "src/master/manager/schedule_plan_executor.h"
 #include "src/master/meta/common.h"
 #include "src/master/meta/types.h"
@@ -80,6 +81,9 @@ public:
                           std::shared_ptr<MetricsRegistry> metrics_registry,
                           std::shared_ptr<MigrationManager> migration_manager);
     ~CacheGarbageCollector();
+    void SetPrimaryEpochProvider(PrimaryEpochGuard::Provider provider) {
+        primary_epoch_guard_.SetProvider(std::move(provider));
+    }
 
     CacheGarbageCollector(const CacheGarbageCollector &) = delete;
     CacheGarbageCollector(CacheGarbageCollector &&) = delete;
@@ -98,6 +102,7 @@ public:
     }
 
 private:
+    PrimaryEpochGuard primary_epoch_guard_;
     using Clock = std::chrono::steady_clock;
     static constexpr size_t kMaxScanFailuresPerInstancePerRound = 3;
 

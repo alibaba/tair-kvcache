@@ -61,7 +61,11 @@ public:
     using CallBack = std::function<void(std::unique_ptr<WriteLocationInfo>)>;
     void Start();
     void Stop();
+    // Pause before the next scan. A scan already invoking callbacks must finish first.
+    bool SetExpirationPaused(bool paused);
     void DoCleanup();
+    // The caller stops expiration and drains requests before dropping obsolete sessions.
+    void ClearSessionsWithoutCallbacks();
     void Put(const std::string &write_session_id,
              std::vector<int64_t> &&keys,
              std::vector<std::string> &&location_ids,
@@ -132,6 +136,7 @@ private:
         bool IsLocationIndexEmpty() const;
         int64_t DropByExpirePoint(int64_t cur_point); // drop by cur_point, return next expire_point
         void DropAll();
+        void Clear();
         void Put(ExpireUnitPtr unit);
         bool GetAndDelete(const std::string &write_session_id, WriteLocationInfo &location_info);
         TakeResult GetAndDeleteForFinish(const std::string &write_session_id,
@@ -181,12 +186,15 @@ private:
     };
 
     SessionIdMap session_id_map_;
+    std::mutex lifecycle_mutex_;
     std::thread expire_thread_;
     bool started_ = false;
     std::atomic_bool stop_ = false;
     alignas(64) std::atomic_int64_t next_sleep_time_us_;
     std::mutex stop_mutex_;
     std::condition_variable stop_cond_;
+    bool expiration_paused_ = false;
+    bool expiring_ = false;
 };
 
 } // namespace kv_cache_manager

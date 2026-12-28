@@ -28,6 +28,7 @@
 #include "src/master/data_storage/storage_config.h"
 #include "src/master/manager/delete_admission.h"
 #include "src/master/manager/delete_limits.h"
+#include "src/master/manager/primary_epoch_guard.h"
 #include "src/master/manager/schedule_plan_executor.h"
 #include "src/master/meta/cache_location.h"
 #include "src/master/meta/types.h"
@@ -218,6 +219,9 @@ public:
      * This will stop the reclaimer thread if it is running.
      */
     ~CacheReclaimer();
+    void SetPrimaryEpochProvider(PrimaryEpochGuard::Provider provider) {
+        primary_epoch_guard_.SetProvider(std::move(provider));
+    }
 
     /**
      * @brief Start the execution of the working thread that performs
@@ -330,6 +334,7 @@ public:
     void SetSleepIntervalMs(const RequestContext *request_context, std::uint32_t sleep_interval_ms) noexcept;
 
 private:
+    PrimaryEpochGuard primary_epoch_guard_;
     static constexpr double kEpsilon = 1e-9;
     static constexpr std::size_t kSizeLimit = 1 << 16;
     // timeout for key sampling worker futures to prevent indefinite blocking
@@ -1089,7 +1094,8 @@ private:
                       const CacheLocationDelRequest &req,
                       const BytesByStorageType &bytes_by_type,
                       const CountsByStorageType &location_counts_by_type,
-                      std::uint64_t predicted_deleted_keys) noexcept;
+                      std::uint64_t predicted_deleted_keys,
+                      std::optional<std::uint64_t> selection_epoch = std::nullopt) noexcept;
 
     static std::uint64_t SaturatingSub(std::uint64_t lhs, std::uint64_t rhs) noexcept;
     static std::uint64_t SaturatingAdd(std::uint64_t lhs, std::uint64_t rhs) noexcept;

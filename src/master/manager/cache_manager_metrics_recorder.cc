@@ -156,7 +156,10 @@ void CacheManagerMetricsRecorder::RecorderLoop() {
                                    write_stats.dropped_key_count,
                                    write_stats.dropped_metadata_count,
                                    meta_indexer->GetMemUsage(),
-                                   meta_indexer->GetLocationCount()};
+                                   meta_indexer->GetLocationCount(),
+                                   write_stats.flush_batch_count,
+                                   write_stats.flush_batch_bytes,
+                                   write_stats.db_write_time_us};
             }
             const auto &quota = quota_metric.quota;
             const auto limit = quota.configured_capacity == -1 ? quota.reference_capacity : quota.configured_capacity;

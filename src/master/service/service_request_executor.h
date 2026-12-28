@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -112,6 +113,10 @@ public:
     // A successful check reserves nothing; TrySubmit still decides admission.
     std::optional<SubmitResult> RejectIfUnavailable(bool over_protocol_limit = false,
                                                     Admission admission = Admission::kRegular);
+
+    // A slow request alone is not a stall. All workers must be occupied,
+    // with queued demand and no dequeue progress for the entire timeout.
+    bool IsStalled(std::chrono::milliseconds timeout) const;
 
     // First close wins. Pending discard callbacks run on the calling shutdown
     // coordinator, outside the queue mutex; already-dequeued tasks keep running.

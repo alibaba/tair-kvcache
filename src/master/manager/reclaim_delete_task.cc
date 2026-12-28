@@ -178,8 +178,10 @@ struct Batch : std::enable_shared_from_this<Batch> {
         Finish(false);
     }
 
+    bool IsActive() const { return task->Active() && executor.TaskEpochIsCurrent(); }
+
     void Stop(const char *reason, const char *detail) {
-        if (!task->Active()) {
+        if (!IsActive()) {
             Retain("cancelled");
             return;
         }
@@ -199,7 +201,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
     }
 
     bool StopIfCancelledOrExpired(bool expired, const char *deadline_reason) {
-        if (!task->Active()) {
+        if (!IsActive()) {
             Retain("cancelled");
             return true;
         }
@@ -348,7 +350,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
         RequestContext ctx("reclaim_free_cad");
         MetaSearcher searcher(idx);
         std::vector<std::vector<ErrorCode>> results;
-        if (!task->Active()) {
+        if (!IsActive()) {
             RecordRetained(*task->resources, "cancelled", targets.size());
             return false;
         }
@@ -454,7 +456,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
         }
 
         const auto stop_reason = [&]() -> const char * {
-            if (!task->Active()) {
+            if (!IsActive()) {
                 return "cancelled";
             }
             return retry && Clock::now() >= deadline ? "dispatch_deadline" : nullptr;
@@ -571,7 +573,7 @@ struct Batch : std::enable_shared_from_this<Batch> {
                          uint64_t wait,
                          const char *deadline_reason,
                          bool stop = false) {
-        if (!task->Active()) {
+        if (!IsActive()) {
             Retain("cancelled");
             return;
         }

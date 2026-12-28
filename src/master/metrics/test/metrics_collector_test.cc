@@ -364,12 +364,21 @@ TEST_F(MetricsCollectorTest, CacheManagerInstanceMetricsCollectorTest) {
 
     // Test async write stats gauge metrics
     EXPECT_DOUBLE_EQ(GET(p, cache_manager_instance, async_flush_key_count), 0.);
+    EXPECT_DOUBLE_EQ(GET(p, cache_manager_instance, async_flush_batch_count), 0.);
+    EXPECT_DOUBLE_EQ(GET(p, cache_manager_instance, async_flush_batch_bytes), 0.);
+    EXPECT_DOUBLE_EQ(GET(p, cache_manager_instance, async_db_write_time_us), 0.);
     EXPECT_DOUBLE_EQ(GET(p, cache_manager_instance, async_batch_flush_time_us), 0.);
     EXPECT_DOUBLE_EQ(GET(p, cache_manager_instance, async_pipeline_error_count), 0.);
     SET_METRICS_(p, cache_manager_instance, async_flush_key_count, 1000.);
+    SET_METRICS_(p, cache_manager_instance, async_flush_batch_count, 5.);
+    SET_METRICS_(p, cache_manager_instance, async_flush_batch_bytes, 8192.);
+    SET_METRICS_(p, cache_manager_instance, async_db_write_time_us, 42.);
     SET_METRICS_(p, cache_manager_instance, async_batch_flush_time_us, 500.);
     SET_METRICS_(p, cache_manager_instance, async_pipeline_error_count, 2.);
     EXPECT_DOUBLE_EQ(GET(p, cache_manager_instance, async_flush_key_count), 1000.);
+    EXPECT_DOUBLE_EQ(GET(p, cache_manager_instance, async_flush_batch_count), 5.);
+    EXPECT_DOUBLE_EQ(GET(p, cache_manager_instance, async_flush_batch_bytes), 8192.);
+    EXPECT_DOUBLE_EQ(GET(p, cache_manager_instance, async_db_write_time_us), 42.);
     EXPECT_DOUBLE_EQ(GET(p, cache_manager_instance, async_batch_flush_time_us), 500.);
     EXPECT_DOUBLE_EQ(GET(p, cache_manager_instance, async_pipeline_error_count), 2.);
 }

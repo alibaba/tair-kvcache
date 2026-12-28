@@ -1,7 +1,7 @@
 # Prometheus Metrics Endpoint
 
 KVCacheManager exposes a Prometheus-compatible metrics scrape endpoint
-at `GET /metrics` on the Admin HTTP service port (default 6492).
+at `GET /metrics` on the Admin HTTP service port (set by `kvcm.service.admin_http_port`, shown as 6492 in examples).
 
 Per storage backend, `data_storage.total_capacity_bytes` reports logical capacity in bytes (−1 before the first valid sample). For each group and storage type, `cache_manager_group_storage.usage_bytes`, `effective_quota` and `usage_ratio` expose usage, the current budget and their ratio. Automatic quotas also report `refresh_success` and `last_success_time_s`. With an unlimited group byte budget the group usage ratio uses the sum of effective type quotas.
 
@@ -240,7 +240,7 @@ business APIs are ready. Reporting only observes role state and does not alter
 request admission. Offline tools without a leader-state provider do not export it.
 
 `role_state` observes `LeaderElector::GetRoleState()` on a separate lightweight thread at
-`kvcm.metrics.report_interval_ms` (20 seconds by default). It performs no network I/O and
+`kvcm.metrics.report_interval_ms` (20 seconds by default, capped at one second for role sampling with metadata replication). It performs no network I/O and
 holds no business/lifecycle lock, so a blocked recovery, cleanup or ordinary metrics report
 cannot prevent phase sampling. All four fixed series are refreshed each interval; old
 phases are reset to 0. A phase shorter than the reporting/scraping interval may not be observed.
@@ -287,6 +287,27 @@ the indexer/projection/reduction phases are inside `manager.prefix_match_time_us
 Progressive local queries pipeline backend reads with projection, so these
 intervals can overlap and must not be added together. `get_io_time_us` is a
 historical name; with `storage_type=local` it contains no Redis network operation.
+
+## Primary and standby monitoring
+
+When `kvcm.meta_replication.enabled` is on, scrape the Admin HTTP port on **both** nodes directly. A scrape through the Ready address misses the standby. The examples assume the default `kvcm` metric prefix and a `kvcm-meta` job with unique replication groups within the job. Adjust names and grouping for your deployment.
+
+```yaml
+scrape_configs:
+  - job_name: kvcm-meta
+    scrape_interval: 15s
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["meta-a:6492", "meta-b:6492"]
+rule_files:
+  - /etc/prometheus/rules/kvcm_meta_alerts.yml
+```
+
+Check `up{job="kvcm-meta"}` and `kvcm_meta_replication_node_phase{job="kvcm-meta"}` for two targets per column. A serving node has phase 3, a positive `serving_epoch` and `accepting_requests=1`. A hot standby has phase 1 and `campaign_eligible=1`. Admission can pause while the leader still holds the lease. A busy single-threaded Admin endpoint can delay scrapes. Initial activation counts as an activation, and a killed process cannot report a demotion.
+
+Use `kvcm_meta_replication_read_ready` to check query admission independently. A readable standby has `read_ready=1` and `accepting_requests=0`.
+
+Import the [Grafana dashboard](examples/kvcm_meta_dashboard.json) and select the data source, job and group. Load the [rules](examples/kvcm_meta_alerts.yml) separately and configure notification routing. Start with the example thresholds and adjust them for the largest checkpoint and the expected recovery time. In `docs/examples`, run `promtool check rules kvcm_meta_alerts.yml` and `promtool test rules kvcm_meta_alerts_test.yml`. Verify deployment with a [planned handoff](api/admin_service.md#leader-demote) in a test group. See [recovery and disk metrics](design/metadata_failover_recovery.md#主备监控) for codes and units.
 
 ## QPS-style metrics
 

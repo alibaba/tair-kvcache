@@ -1,0 +1,143 @@
+# Scrape both nodes directly. Use a distinct job per cluster or add a cluster
+# label to every grouping and join below. Group names must be unique per job.
+groups:
+  - name: kvcm-meta
+    interval: 30s
+    rules:
+      - alert: KvcmMetaScrapeDown
+        expr: up{job="kvcm-meta"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: 'Cannot scrape KVS-Meta at {{ $labels.instance }}'
+
+      - alert: KvcmMetaRoleMetricsMissing
+        expr: |
+          (up{job="kvcm-meta"} == 1)
+          unless on (job, instance) (
+            kvcm_meta_replication_node_phase{job="kvcm-meta"}
+            and on (job, instance, replication_group)
+              kvcm_meta_replication_serving_epoch{job="kvcm-meta"}
+            and on (job, instance, replication_group)
+              kvcm_meta_replication_accepting_requests{job="kvcm-meta"}
+          )
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Missing replication role metrics on {{ $labels.instance }}'
+
+      # up has no replication_group. Count only observable nodes and retain
+      # zero for a visible group with no serving node. A fully unreachable
+      # pair triggers the per-target scrape alert, not a guessed role count.
+      - record: job_replication_group:kvcm_meta_serving:count
+        expr: |
+          count by (job, replication_group) (
+            (kvcm_meta_replication_node_phase{job="kvcm-meta"} == 3)
+            and on (job, instance, replication_group)
+              (kvcm_meta_replication_serving_epoch{job="kvcm-meta"} > 0)
+            and on (job, instance, replication_group)
+              (kvcm_meta_replication_accepting_requests{job="kvcm-meta"} == 1)
+            and on (job, instance) (up{job="kvcm-meta"} == 1)
+          )
+          or
+          0 * count by (job, replication_group) (
+            kvcm_meta_replication_node_phase{job="kvcm-meta"}
+            and on (job, instance) (up{job="kvcm-meta"} == 1)
+          )
+
+      - alert: KvcmMetaUnexpectedLeaderCount
+        expr: job_replication_group:kvcm_meta_serving:count != 1
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: 'Observed {{ $value }} serving leaders in {{ $labels.replication_group }}'
+
+      - alert: KvcmMetaNoHotStandby
+        expr: |
+          (job_replication_group:kvcm_meta_serving:count == 1)
+          unless on (job, replication_group) (
+            (kvcm_meta_replication_node_phase{job="kvcm-meta"} == 1)
+            and on (job, instance, replication_group)
+              (kvcm_meta_replication_campaign_eligible{job="kvcm-meta"} == 1)
+            and on (job, instance) (up{job="kvcm-meta"} == 1)
+          )
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: 'No eligible hot standby in {{ $labels.replication_group }}'
+
+      # Count activations on each process before aggregating across restarts.
+      - alert: KvcmMetaFrequentLeaderActivations
+        expr: |
+          sum by (job, replication_group) (
+            increase(kvcm_meta_replication_leader_activations_total{job="kvcm-meta"}[15m])
+          ) >= 3
+        labels: {severity: warning}
+        annotations:
+          summary: 'Frequent leader activations in {{ $labels.replication_group }}'
+
+      - alert: KvcmMetaRecoveryFailing
+        expr: kvcm_meta_replication_recovery_consecutive_failures{job="kvcm-meta"} >= 3
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Repeated recovery failures on {{ $labels.instance }}'
+
+      - alert: KvcmMetaDiskProbeFailed
+        expr: kvcm_meta_replication_disk_probe_ok{job="kvcm-meta"} == 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Cannot sample disk space on {{ $labels.instance }} ({{ $labels.area }})'
+
+      # Keep the area label so database, replica and staging filesystems can be
+      # investigated separately. Tune thresholds for the largest snapshot.
+      - alert: KvcmMetaDiskHigh
+        expr: |
+          (kvcm_meta_replication_disk_usage_ratio{job="kvcm-meta"} >= 0.85)
+          and (kvcm_meta_replication_disk_usage_ratio{job="kvcm-meta"} < 0.90)
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: 'High disk usage on {{ $labels.instance }} ({{ $labels.area }})'
+
+      - alert: KvcmMetaDiskCritical
+        expr: kvcm_meta_replication_disk_usage_ratio{job="kvcm-meta"} >= 0.90
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: 'Critical disk usage on {{ $labels.instance }} ({{ $labels.area }})'
+
+      - alert: KvcmMetaRocksDBWriteStopped
+        expr: kvcm_meta_rocksdb_write_stopped{job="kvcm-meta"} == 1
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: 'RocksDB writes stopped on {{ $labels.instance }} ({{ $labels.instance_id }})'
+
+      - alert: KvcmMetaRocksDBCompactionBacklog
+        expr: |
+          (kvcm_meta_rocksdb_pending_compaction_bytes{job="kvcm-meta"} >= 1073741824)
+          and (deriv(kvcm_meta_rocksdb_pending_compaction_bytes{job="kvcm-meta"}[10m]) > 0)
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Growing RocksDB compaction backlog on {{ $labels.instance }} ({{ $labels.instance_id }})'
+
+      # This is a gauge of errors since DB open. A reset to zero on reopen
+      # must not page, and a historical error must not fire indefinitely.
+      - alert: KvcmMetaRocksDBBackgroundErrors
+        expr: |
+          (kvcm_meta_rocksdb_background_errors{job="kvcm-meta"} > 0)
+          and (kvcm_meta_rocksdb_background_errors{job="kvcm-meta"}
+            > min_over_time(kvcm_meta_rocksdb_background_errors{job="kvcm-meta"}[15m]))
+        labels: {severity: warning}
+        annotations:
+          summary: 'New RocksDB background errors on {{ $labels.instance }} ({{ $labels.instance_id }})'
+
+      - alert: KvcmMetaRocksDBPersistenceFailed
+        expr: kvcm_meta_rocksdb_persistent_failure{job="kvcm-meta"} == 1
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: 'RocksDB persistence failed on {{ $labels.instance }} ({{ $labels.instance_id }})'

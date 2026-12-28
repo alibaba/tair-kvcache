@@ -27,6 +27,35 @@
 
 namespace kv_cache_manager {
 
+thread_local const SchedulePlanExecutor *SchedulePlanExecutor::current_executor_ = nullptr;
+thread_local uint64_t SchedulePlanExecutor::current_primary_epoch_ = 0;
+
+class SchedulePlanExecutor::EpochScope {
+public:
+    explicit EpochScope(const SchedulePlanExecutor &executor) : EpochScope(executor, executor.CaptureTaskEpoch()) {}
+    EpochScope(const SchedulePlanExecutor &executor, uint64_t epoch)
+        : previous_(current_executor_), previous_epoch_(current_primary_epoch_) {
+        current_executor_ = &executor;
+        current_primary_epoch_ = epoch;
+    }
+    ~EpochScope() {
+        current_executor_ = previous_;
+        current_primary_epoch_ = previous_epoch_;
+    }
+
+private:
+    const SchedulePlanExecutor *previous_;
+    uint64_t previous_epoch_;
+};
+
+uint64_t SchedulePlanExecutor::CaptureTaskEpoch() const noexcept {
+    return current_executor_ == this ? current_primary_epoch_ : primary_epoch_guard_->Capture();
+}
+
+bool SchedulePlanExecutor::TaskEpochIsCurrent() const noexcept {
+    return primary_epoch_guard_->IsCurrent(CaptureTaskEpoch());
+}
+
 #define DEFINE_METRICS_NAME_FOR_SCHEDULE_PLAN_EXECUTOR(name)                                                           \
     DEFINE_METRICS_NAME_(SchedulePlanExecutor, schedule_plan_executor, name)
 
@@ -273,14 +302,26 @@ std::size_t SchedulePlanExecutor::WaitingTaskCountLocked() const {
     return total;
 }
 
+bool SchedulePlanExecutor::SetWorkersPaused(bool paused) {
+    std::lock_guard lock(queue_mutex_);
+    workers_paused_ = paused;
+    if (!paused) {
+        condition_.notify_all();
+    }
+    return running_tasks_.load() == 0;
+}
+
 void SchedulePlanExecutor::WorkerRoutine() {
     while (true) {
         std::function<void()> task;
+        std::function<void()> cancel_task;
+        uint64_t primary_epoch = 0;
         bool is_migration_task = false;
 
         {
             auto wait_until_time = std::chrono::steady_clock::time_point::max();
             std::unique_lock<std::mutex> lock(queue_mutex_);
+            condition_.wait(lock, [this] { return stop_ || !workers_paused_; });
             if (stop_) {
                 return;
             }
@@ -304,6 +345,8 @@ void SchedulePlanExecutor::WorkerRoutine() {
                     continue;
                 }
                 task = earliest_task->task;
+                cancel_task = earliest_task->cancel_task;
+                primary_epoch = earliest_task->primary_epoch;
                 is_migration_task = migration_class;
                 queue.erase(earliest_task);
                 if (is_migration_task) {
@@ -322,6 +365,7 @@ void SchedulePlanExecutor::WorkerRoutine() {
                 }
                 continue;
             }
+            ++running_tasks_;
         }
 
         if (task) {
@@ -332,12 +376,18 @@ void SchedulePlanExecutor::WorkerRoutine() {
                 METRICS_(schedule_plan_executor, executing_migration_task_count) += 1;
             }
             try {
-                task();
+                EpochScope scope(*this, primary_epoch);
+                if (TaskEpochIsCurrent()) {
+                    task();
+                } else if (cancel_task) {
+                    cancel_task();
+                }
             } catch (const std::exception &e) {
                 KVCM_LOG_ERROR("schedule plan executor task threw exception: %s", e.what());
             } catch (...) {
                 KVCM_LOG_ERROR("schedule plan executor task threw unknown exception");
             }
+            --running_tasks_;
             METRICS_(schedule_plan_executor, executing_task_count) -= 1;
             if (is_migration_task) {
                 METRICS_(schedule_plan_executor, executing_migration_task_count) -= 1;
@@ -363,8 +413,9 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
         return MakeErrorResult(EC_SERVICE_NOT_LEADER, "KVMeta delete cancelled after leader change");
     }
     const auto current = [&] {
-        return !task.generation ||
-               (Deletes().Accepting(*task.generation) && meta_manager_->GetMetaIndexer(task.instance_id) == indexer);
+        return TaskEpochIsCurrent() &&
+               (!task.generation ||
+                (Deletes().Accepting(*task.generation) && meta_manager_->GetMetaIndexer(task.instance_id) == indexer));
     };
     if (!current()) {
         return MakeErrorResult(EC_SERVICE_NOT_LEADER, "Delete owner changed before execution");
@@ -866,6 +917,10 @@ bool SchedulePlanExecutor::SubmitRaw(std::function<void()> task,
                                      std::chrono::microseconds delay,
                                      std::function<void()> cancel_task,
                                      ScheduleTaskClass task_class) {
+    const auto primary_epoch = CaptureTaskEpoch();
+    if (!primary_epoch_guard_->IsCurrent(primary_epoch)) {
+        return false;
+    }
     const auto task_class_index = TaskClassIndex(task_class);
     if (task_class_index >= task_queues_.size()) {
         return false;
@@ -880,7 +935,7 @@ bool SchedulePlanExecutor::SubmitRaw(std::function<void()> task,
             auto execute_time = std::chrono::steady_clock::now() + delay;
             uint64_t sequence_id = sequence_counter_.fetch_add(1, std::memory_order_relaxed);
             task_queues_[task_class_index].emplace(
-                ScheduledTask{std::move(task), std::move(cancel_task), execute_time, sequence_id});
+                ScheduledTask{std::move(task), std::move(cancel_task), execute_time, sequence_id, primary_epoch});
             METRICS_(schedule_plan_executor, waiting_task_count) += 1;
             if (IsMigrationTaskClass(task_class)) {
                 METRICS_(schedule_plan_executor, waiting_migration_task_count) += 1;
@@ -978,6 +1033,7 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
 
     auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
     std::future<PlanExecuteResult> future = promise->get_future();
+    EpochScope lease(*this);
     if (admission_ec) {
         *admission_ec = EC_OK;
     }
@@ -993,7 +1049,7 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
     if (stop_) {
         return fail_admission(EC_ERROR, "SchedulePlanExecutor stopped.");
     }
-    if (generation && !Deletes().Accepting(*generation)) {
+    if (!TaskEpochIsCurrent() || (generation && !Deletes().Accepting(*generation))) {
         return fail_admission(EC_SERVICE_NOT_LEADER, "Delete admission paused or leader changed");
     }
     if (!indexer) {
@@ -1034,6 +1090,9 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
         for (const CacheLocationMap::value_type &loc_kv : location_maps[block_key_idx]) {
             if (!loc_kv.second) {
                 continue;
+            }
+            if (!indexer->CanSyncBeforeRelease() && !IsEventReportStorageType(loc_kv.second->type())) {
+                return fail_admission(EC_ERROR, "Cannot persist deletion before physical release");
             }
             storage_not_ready = storage_not_ready || ShouldDeferDelete(*loc_kv.second, deferred_by_storage, true);
             cas_tasks.push_back({loc_kv.first, loc_kv.second->status(), CLS_DELETING});
@@ -1077,11 +1136,11 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
         completion->Complete(EC_OK, "");
         return future;
     }
-    if (generation &&
-        (meta_manager_->GetMetaIndexer(task.instance_id) != indexer || !Deletes().Accepting(*generation))) {
+    if (!TaskEpochIsCurrent() ||
+        (generation &&
+         (meta_manager_->GetMetaIndexer(task.instance_id) != indexer || !Deletes().Accepting(*generation)))) {
         return fail_admission(EC_SERVICE_NOT_LEADER, "Delete owner changed before CAS");
     }
-
     std::vector<std::vector<ErrorCode>> cas_results;
     const auto delete_check = reject_fenced ? LocationDeleteCheck::kAdmission : LocationDeleteCheck::kNone;
     ErrorCode update_ec = meta_searcher.BatchCASLocationStatus(
@@ -1290,7 +1349,7 @@ bool SchedulePlanExecutor::ShouldDeferDelete(const CacheLocation &location,
 
 SchedulePlanExecutor::LocationDelAdmissionResult
 SchedulePlanExecutor::PrepareDeleteTask(const CacheMetaDelRequest &task, uint64_t generation) {
-    return PrepareDeleteTaskImpl(task.instance_id, task.block_keys, nullptr, nullptr, task.delay, generation);
+    return PrepareDeleteTaskImpl(task.instance_id, task.block_keys, nullptr, nullptr, task.delay, generation, nullptr);
 }
 
 SchedulePlanExecutor::LocationDelAdmissionResult
@@ -1353,8 +1412,10 @@ SchedulePlanExecutor::PrepareDeleteTask(const CacheLocationDelRequest &task, con
                                         expected_location_values,
                                         task.delay,
                                         task.reservation ? std::optional(task.reservation->generation) : std::nullopt,
+                                        nullptr,
                                         task.replay_deleting,
                                         task.authoritative_read,
+                                        task.metadata_only,
                                         task.free_busy.get(),
                                         task.reservation.get(),
                                         trim_batch,
@@ -1377,8 +1438,10 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                                             const std::vector<std::vector<std::string>> *expected_location_values,
                                             std::chrono::microseconds delay,
                                             std::optional<uint64_t> generation,
+                                            const MetaIndexer *deferred_rollback_indexer,
                                             bool replay_deleting,
                                             bool authoritative_read,
+                                            bool metadata_only,
                                             const FreeBusyTask *free_busy,
                                             const DeleteReservation *reservation,
                                             const TrimBatch *trim_batch,
@@ -1403,7 +1466,8 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
         return admission_result;
     }
     std::shared_ptr<MetaIndexer> indexer = meta_manager_->GetMetaIndexer(instance_id);
-    if (!indexer || (trim_batch && trim_batch->indexer != indexer)) {
+    if (!indexer || (trim_batch && trim_batch->indexer != indexer) ||
+        (deferred_rollback_indexer && deferred_rollback_indexer != indexer.get())) {
         admission_result.result = MakeErrorResult(
             ErrorCode::EC_NOENT, StringUtil::FormatString("MetaIndexer %s not found", instance_id.c_str()));
         return admission_result;
@@ -1521,6 +1585,10 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                 }
                 expected_location_value = expected->second;
             }
+            if (!metadata_only && !indexer->CanSyncBeforeRelease() && !IsEventReportStorageType(location.type())) {
+                admission_result.result = MakeErrorResult(EC_ERROR, "Cannot persist deletion before physical release");
+                return admission_result;
+            }
             location_cas_tasks.push_back({location.id(),
                                           location.status(),
                                           CacheLocationStatus::CLS_DELETING,
@@ -1585,7 +1653,8 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
             return admission_result;
         }
     }
-    if (generation && (!Deletes().Accepting(*generation) || meta_manager_->GetMetaIndexer(instance_id) != indexer)) {
+    if (!TaskEpochIsCurrent() ||
+        (generation && (!Deletes().Accepting(*generation) || meta_manager_->GetMetaIndexer(instance_id) != indexer))) {
         admission_result.result = MakeErrorResult(EC_SERVICE_NOT_LEADER, "Delete owner changed before CAS");
         return admission_result;
     }
@@ -1630,7 +1699,7 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
     }
 
     const auto &actual = admission_result.actual_task;
-    if (!indexer->Sync(actual.block_keys)) {
+    if (!deferred_rollback_indexer && !indexer->Sync(actual.block_keys)) {
         if (replay_deleting) {
             size_t affected = 0;
             for (const auto &ids : actual.location_ids) {
@@ -1657,6 +1726,12 @@ void SchedulePlanExecutor::RunDeleteAdmission(const std::shared_ptr<PromiseCompl
                                               std::chrono::microseconds delay,
                                               const std::function<LocationDelAdmissionResult()> &prepare,
                                               ScheduleTaskClass task_class) {
+    EpochScope lease(*this);
+    if (!TaskEpochIsCurrent()) {
+        completion->Complete(EC_ERROR, "primary authority revoked before delete admission");
+        return;
+    }
+
     try {
         auto admission_result = prepare();
         completion->lease = std::move(admission_result.lease);
@@ -1710,6 +1785,53 @@ void SchedulePlanExecutor::RunDeleteAdmission(const std::shared_ptr<PromiseCompl
     }
 }
 
+bool SchedulePlanExecutor::SubmitWriteRollback(uint64_t primary_epoch,
+                                               const std::shared_ptr<MetaIndexer> &indexer,
+                                               const CacheLocationDelRequest &request,
+                                               std::function<void()> cleanup) {
+    EpochScope scope(*this, primary_epoch);
+    if (!TaskEpochIsCurrent() || !indexer || request.block_keys.size() != request.location_ids.size()) {
+        return false;
+    }
+    auto admission = std::make_shared<LocationDelAdmissionResult>();
+    if (!request.block_keys.empty()) {
+        *admission = PrepareDeleteTaskImpl(request.instance_id,
+                                           request.block_keys,
+                                           &request.location_ids,
+                                           nullptr,
+                                           {},
+                                           Deletes().Generation(),
+                                           indexer.get());
+        if (admission->result.status != EC_OK) {
+            KVCM_LOG_WARN("write rollback admission failed: %s", admission->result.error_message.c_str());
+        }
+    }
+    return SubmitTask([this, admission, indexer, instance_id = request.instance_id, cleanup = std::move(cleanup)] {
+        const auto still_current = [&] {
+            return TaskEpochIsCurrent() && meta_manager_->GetMetaIndexer(instance_id) == indexer;
+        };
+        if (!still_current()) {
+            return;
+        }
+        if (admission->needs_physical_delete) {
+            const auto &task = admission->actual_task;
+            if (!indexer->CanSyncBeforeRelease() || !indexer->Sync(task.block_keys)) {
+                KVCM_LOG_WARN("write rollback sync failed, retaining URIs, instance[%s]", task.instance_id.c_str());
+            } else if (still_current()) {
+                const auto result = DoLocationDelTask(task, indexer);
+                if (result.status != EC_OK && !result.error_logged) {
+                    KVCM_LOG_WARN("write rollback failed, instance[%s]: %s",
+                                  task.instance_id.c_str(),
+                                  result.error_message.c_str());
+                }
+            }
+        }
+        if (still_current()) {
+            cleanup();
+        }
+    });
+}
+
 std::future<PlanExecuteResult> SchedulePlanExecutor::Submit(const CacheLocationDelRequest &task) {
     return SubmitLocationDelete(task, ScheduleTaskClass::kSystem);
 }
@@ -1739,7 +1861,8 @@ ErrorCode SchedulePlanExecutor::SubmitTrimPage(RequestContext *ctx,
                                                const std::function<bool(std::future<PlanExecuteResult>)> &on_submit,
                                                ReclaimScale scale,
                                                bool adaptive) {
-    if (!Deletes().Accepting(generation)) {
+    EpochScope lease(*this);
+    if (!TaskEpochIsCurrent() || !Deletes().Accepting(generation)) {
         return EC_SERVICE_NOT_LEADER;
     }
     MetaSearcher searcher(indexer);
@@ -2009,6 +2132,9 @@ PlanExecuteResult SchedulePlanExecutor::DoEventReportMetadataDelTask(const Event
         }
         std::vector<std::vector<ErrorCode>> per_location_ec;
         RequestContext context("event_report_metadata_delete");
+        if (!TaskEpochIsCurrent()) {
+            return MakeErrorResult(EC_ERROR, "primary authority revoked before metadata deletion");
+        }
         const ErrorCode ec = meta_searcher.BatchDeleteLocations(&context,
                                                                 {task.block_keys[key_index]},
                                                                 location_ids,
@@ -2114,6 +2240,10 @@ bool SchedulePlanExecutor::SubmitTask(ScheduleTaskClass task_class,
 
 void SchedulePlanExecutor::DoCopyTask(const std::shared_ptr<std::promise<PlanExecuteResult>> &promise,
                                       const CacheLocationCopyRequest &task) {
+    if (!TaskEpochIsCurrent()) {
+        HandleErrorPromise(promise, EC_ERROR, "primary authority revoked before copy");
+        return;
+    }
     PlanExecuteResult result;
     result.status = ErrorCode::EC_OK;
 
@@ -2200,6 +2330,16 @@ AsyncCopyExecuteSubmitResult SchedulePlanExecutor::SubmitAsyncCopy(const CacheLo
     auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
     result.future = promise->get_future();
     auto completion = std::make_shared<PromiseCompletion>(promise);
+    EpochScope lease(*this);
+    const auto primary_epoch = CaptureTaskEpoch();
+    const auto authority = primary_epoch_guard_;
+    if (!authority->IsCurrent(primary_epoch)) {
+        result.submit_result.status = EC_ERROR;
+        result.submit_result.operation_id = operation_id;
+        result.submit_result.detail = "primary authority revoked before asynchronous copy";
+        completion->Complete(EC_ERROR, result.submit_result.detail);
+        return result;
+    }
     if (stop_) {
         result.submit_result.status = EC_ERROR;
         result.submit_result.operation_id = operation_id;
@@ -2223,7 +2363,8 @@ AsyncCopyExecuteSubmitResult SchedulePlanExecutor::SubmitAsyncCopy(const CacheLo
         task.dst_uris,
         operation_id,
         options,
-        [completion, expected_items = task.src_uris.size()](AsyncCopyBatchResult batch_result) mutable {
+        [completion, authority, primary_epoch, expected_items = task.src_uris.size()](
+            AsyncCopyBatchResult batch_result) mutable {
             PlanExecuteResult plan_result;
             plan_result.status = batch_result.status;
             plan_result.error_message = std::move(batch_result.detail);
@@ -2251,6 +2392,11 @@ AsyncCopyExecuteSubmitResult SchedulePlanExecutor::SubmitAsyncCopy(const CacheLo
                 plan_result.status = EC_PARTIAL_OK;
             } else {
                 plan_result.status = EC_ERROR;
+            }
+            if (!authority->IsCurrent(primary_epoch)) {
+                plan_result.status = EC_ERROR;
+                plan_result.safe_to_reuse_dst = false;
+                plan_result.error_message = "primary authority revoked before asynchronous copy completion";
             }
             completion->Complete(std::move(plan_result));
         });

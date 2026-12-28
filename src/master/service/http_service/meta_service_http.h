@@ -31,6 +31,7 @@ public:
     void Init() override;
     void SetHandler(std::shared_ptr<AsyncMetaHandler> handler) { handler_ = std::move(handler); }
     void SetFilter(std::shared_ptr<MetaRequestFilter> filter) { filter_ = std::move(filter); }
+    void SetLeaderGuardBeforeRegistryBinding(bool enabled) { leader_guard_before_registry_binding_ = enabled; }
     void RegisterHandler() override;
 
     async_simple::coro::Lazy<HttpDispatchResult> RegisterInstance(coro_http::coro_http_connection *http_conn,
@@ -96,6 +97,7 @@ private:
     std::shared_ptr<MetaServiceImpl> meta_service_impl_;
     std::shared_ptr<AsyncMetaHandler> handler_;
     std::shared_ptr<MetaRequestFilter> filter_;
+    bool leader_guard_before_registry_binding_ = false;
     std::shared_ptr<ServiceRequestExecutor> executor_;
     std::shared_ptr<ReportEventBodyBudget> report_event_body_budget_;
     std::function<void()> report_body_budget_rejection_;

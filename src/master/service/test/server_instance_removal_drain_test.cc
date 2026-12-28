@@ -162,6 +162,8 @@ public:
         return true;
     }
 
+    void CheckRemovalDuringDemotion(proto::admin::ErrorCode expected_status);
+
     Stub clock_stub_;
     Server server_;
     const std::string kGroup = "test_group";
@@ -170,6 +172,15 @@ public:
 };
 
 TEST_F(ServerInstanceRemovalDrainTest, DemotionDrainsRemoveTimeoutAndResponseBeforeCleanup) {
+    CheckRemovalDuringDemotion(proto::admin::INTERNAL_ERROR);
+}
+
+TEST_F(ServerInstanceRemovalDrainTest, EpochFencedDemotionDrainsRevokedResponseBeforeCleanup) {
+    server_.admin_impl_->SetLeaderRequestEpochProvider([] { return uint64_t{7}; });
+    CheckRemovalDuringDemotion(proto::admin::SERVER_NOT_LEADER);
+}
+
+void ServerInstanceRemovalDrainTest::CheckRemovalDuringDemotion(proto::admin::ErrorCode expected_status) {
     auto searchers = server_.cache_manager_->meta_searcher_manager_;
     auto other_owner = searchers->GetMetaSearcher(kInstance);
     ASSERT_NE(nullptr, other_owner);
@@ -204,7 +215,11 @@ TEST_F(ServerInstanceRemovalDrainTest, DemotionDrainsRemoveTimeoutAndResponseBef
     EXPECT_EQ(1, server_.admin_impl_->active_leader_only_request_count_.load());
 
     control.owner_wait.Release();
-    EXPECT_TRUE(control.response_materialization.WaitForEntered());
+    const bool materializing = control.response_materialization.WaitForEntered();
+    EXPECT_TRUE(materializing);
+    if (materializing) {
+        EXPECT_EQ(expected_status, response.header().status().code());
+    }
     // The actual timeout branch has restored the old searcher, but the Admin
     // guard has not completed admission accounting during response generation.
     EXPECT_EQ(1, server_.admin_impl_->active_leader_only_request_count_.load());
@@ -222,7 +237,7 @@ TEST_F(ServerInstanceRemovalDrainTest, DemotionDrainsRemoveTimeoutAndResponseBef
     control.response_materialization.Release();
     removal.get();
     demotion.get();
-    EXPECT_EQ(proto::admin::INTERNAL_ERROR, response.header().status().code());
+    EXPECT_EQ(expected_status, response.header().status().code());
     EXPECT_EQ(0, server_.admin_impl_->active_leader_only_request_count_.load());
     {
         std::shared_lock lock(searchers->mutex_);

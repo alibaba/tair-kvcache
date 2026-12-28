@@ -26,6 +26,11 @@
 #include "src/master/event/optimizer_stream/subscription_event_sink.h"
 #include "src/master/manager/cache_manager.h"
 #include "src/master/manager/kv_meta_manager.h"
+#include "src/master/meta/common.h"
+#include "src/master/meta/meta_indexer.h"
+#include "src/master/meta/meta_indexer_manager.h"
+#include "src/master/meta/metadata_replica_store.h"
+#include "src/master/meta/metadata_replication.h"
 #include "src/master/metrics/metrics_lifecycle.h"
 #include "src/master/metrics/metrics_registry.h"
 #include "src/master/metrics/metrics_reporter.h"
@@ -46,6 +51,7 @@
 #include "src/master/service/http_service/meta_service_http.h"
 #include "src/master/service/kv_meta_service_impl.h"
 #include "src/master/service/meta_service_impl.h"
+#include "src/master/service/replication/metadata_replication.h"
 #include "src/master/service/service_request_executor.h"
 #include "src/master/service/util/report_event_body_budget.h"
 
@@ -89,7 +95,9 @@ bool Server::Init(const ServerConfig &config) {
     }
 
     cache_manager_.reset(new CacheManager(metrics_registry_, registry_manager_, metrics_lifecycle_));
-    if (dynamic_cast<CoordinationRedisBackend *>(coordination_backend_.get()) != nullptr &&
+    // Hot replicas require a stable instance catalog until catalog changes are replicated.
+    if (!config_.MetaReplicationEnabled() &&
+        dynamic_cast<CoordinationRedisBackend *>(coordination_backend_.get()) != nullptr &&
         registry_manager_->HasRedisRegistry()) {
         // Use the same local renewal margin as LeaderElector::CheckLeaseLocked.
         const int64_t margin_us = config_.GetLeaderElectorLoopIntervalMs() * 1000;
@@ -97,7 +105,8 @@ bool Server::Init(const ServerConfig &config) {
             return elector->IsLeader() && elector->GetRoleState() == RoleState::LEADER &&
                    TimestampUtil::GetCurrentTimeUs() <= elector->GetLeaseExpirationTime() - margin_us;
         });
-    } else if (dynamic_cast<CoordinationMemoryBackend *>(coordination_backend_.get()) != nullptr) {
+    } else if (!config_.MetaReplicationEnabled() &&
+               dynamic_cast<CoordinationMemoryBackend *>(coordination_backend_.get()) != nullptr) {
         cache_manager_->EnableIdleInstanceReclaim();
     }
     CacheReclaimerAsyncDeleteConfig async_delete_config;
@@ -190,11 +199,18 @@ bool Server::Init(const ServerConfig &config) {
     meta_impl_->DisableLeaderOnlyRequests();
     admin_impl_->DisableLeaderOnlyRequests();
 
+    if (config_.MetaReplicationEnabled() && !InitMetadataReplication()) {
+        return false;
+    }
+
     KVCM_LOG_INFO("server init success.");
     return true;
 }
 
 bool Server::OnBecomeLeader() {
+    if (metadata_replication_) {
+        return PromoteMetadataPrimary();
+    }
     KVCM_LOG_INFO("Server promoted to leader, starting recover...");
     const auto term = leader_elector_->CurrentTerm();
     ErrorCode ec = registry_manager_->DoRecover(term, config_.startup_config());
@@ -249,6 +265,12 @@ bool Server::OnBecomeLeader() {
 
 void Server::OnNoLongerLeader() {
     KVCM_LOG_INFO("Server demoted to standby, starting cleanup...");
+    std::unique_lock<std::mutex> background_lock(metadata_background_mutex_, std::defer_lock);
+    if (metadata_replication_) {
+        background_lock.lock();
+        metadata_background_epoch_ = 0;
+    }
+
     if (optimizer_event_service_) {
         optimizer_event_service_->DisableSubscriptions();
     }
@@ -277,6 +299,19 @@ void Server::OnNoLongerLeader() {
     if (kv_meta_manager_) {
         kv_meta_impl_->WaitForAllLeaderOnlyRequestsToComplete();
         kv_meta_manager_->DoCleanup();
+    }
+    if (metadata_replication_) {
+        metadata_replication_->StopSource();
+        cache_manager_->StopPrimaryCallbacks();
+        std::atomic_load(&metadata_replication_buffer_)->Stop();
+        if (!stop_.load() && !metadata_ever_served_.load() && metadata_retry_adopted_.load() &&
+            std::atomic_load(&metadata_adopted_replica_)) {
+            metadata_role_.store(MetadataRole::kHotStandby);
+        } else if (!stop_.load()) {
+            metadata_cleanup_required_.store(true);
+            metadata_role_.store(MetadataRole::kNeedsRecovery);
+        }
+        return;
     }
 
     ErrorCode ec = cache_manager_->DoCleanup();
@@ -339,6 +374,9 @@ bool Server::Start() {
         return false;
     }
 
+    if (metadata_replication_ && !StartMetadataRoleMonitor()) {
+        return false;
+    }
     if (!StartElection()) {
         KVCM_LOG_ERROR("leader_elector start failed");
         return false;
@@ -377,6 +415,7 @@ bool Server::StartRpcServer() {
 
     meta_service_ = std::make_shared<MetaServiceGRpc>(
         metrics_registry_, meta_impl_, registry_manager_, request_executor_, metrics_lifecycle_);
+    meta_service_->SetLeaderGuardBeforeRegistryBinding(config_.MetaReplicationEnabled());
     ConfigureIngress(*meta_service_);
     admin_service_.reset(new AdminServiceGRpc(metrics_registry_, admin_impl_));
     debug_service_.reset(new DebugServiceGRpc(metrics_registry_, debug_impl_));
@@ -406,6 +445,9 @@ bool Server::StartRpcServer() {
                             metrics_reporter_,
                             optimizer_event_service_ ? optimizer_event_service_->MaxSubscribers() : 0);
     builder.AddListeningPort(server_address, grpc::InsecureServerCredentials());
+    if (metadata_replication_) {
+        builder.RegisterService(metadata_replication_->grpc_service());
+    }
     if (optimizer_event_service_) {
         builder.RegisterService(optimizer_event_service_.get());
     }
@@ -488,6 +530,7 @@ bool Server::StartHttpServer() {
         metrics_lifecycle_,
         report_event_body_budget_,
         [reporter = metrics_reporter_]() { reporter->ReportEventBodyBudgetRejections(1); });
+    meta_http_service_->SetLeaderGuardBeforeRegistryBinding(config_.MetaReplicationEnabled());
     admin_http_service_ = std::make_shared<AdminServiceHttp>(metrics_registry_,
                                                              admin_impl_,
                                                              config_.enable_prometheus(),
@@ -615,6 +658,7 @@ void Server::RegisterEventPublishers(const std::shared_ptr<EventManager> &event_
         std::make_shared<OptimizerEventServiceGRpc>(sink, registry_manager_, leader_elector_, cache_manager_);
     KVCM_LOG_INFO("create and register optimizer gRPC event publisher OK, rpc_port=%d", config_.GetServiceRpcPort());
 }
+
 bool Server::CreateLeaderElector() {
     std::string node_id = config_.GetLeaderElectorNodeId();
     const auto host = config_.GetAdvertisedHost().empty() ? NetUtil::GetLocalIp() : config_.GetAdvertisedHost();
@@ -629,11 +673,35 @@ bool Server::CreateLeaderElector() {
         return false;
     }
 
+    replication_lock_key_ =
+        config_.MetaReplicationEnabled() ? kLeaderLockKey + "/" + config_.MetaReplicationGroupId() : kLeaderLockKey;
     leader_elector_ = std::make_shared<LeaderElector>(coordination_backend_,
-                                                      kLeaderLockKey,
+                                                      replication_lock_key_,
                                                       node_id,
                                                       config_.GetLeaderElectorLeaseMs(),
                                                       config_.GetLeaderElectorLoopIntervalMs());
+    if (config_.MetaReplicationEnabled()) {
+        leader_elector_->EnableBootTimeLeaseClock();
+        leader_elector_->SetCampaignEnabled(false);
+        if (config_.MetaReplicationMulti()) {
+            leader_elector_->SetCampaignPreference([this] { return PreferMetadataCandidate(); });
+        }
+        leader_elector_->SetCampaignEligibility([this] {
+            const auto role = metadata_role_.load();
+            const auto campaign_after = restart_campaign_after_us_.load();
+            return !stop_.load() && metadata_campaign_eligible_.load() &&
+                   (role == MetadataRole::kPreparing || role == MetadataRole::kHotStandby) &&
+                   (campaign_after == 0 || leader_elector_->GetLeaseClockTimeUs() >= campaign_after);
+        });
+        const auto &restart_file = config_.MetaRestartLeaseFile();
+        if (!restart_file.empty()) {
+            if (restart_lease_file_.Open(restart_file)) {
+                ReleaseRestartedMetadataLease(replication_lock_key_);
+            } else {
+                KVCM_LOG_WARN("metadata restart lease file unavailable, using Redis lease expiration");
+            }
+        }
+    }
     ConfigurePromotion();
     leader_elector_->SetNoLongerLeaderHandler([this]() { OnNoLongerLeader(); });
     leader_elector_->SetLeadershipLostHandler([this]() {
@@ -642,6 +710,13 @@ bool Server::CreateLeaderElector() {
         admin_impl_->DisableLeaderOnlyRequests();
         if (kv_meta_impl_) {
             kv_meta_impl_->DisableLeaderOnlyRequests();
+        }
+        if (metadata_replication_) {
+            metadata_campaign_eligible_.store(false);
+            metadata_role_.store(MetadataRole::kNeedsRecovery);
+            metadata_recovery_attempt_active_.store(false);
+            metadata_replication_->RevokeReceiver();
+            metadata_replication_->ClearPrimary();
         }
     });
 
@@ -672,7 +747,17 @@ Server::CreateCoordination(const ServerConfig &config, const std::string &, std:
 }
 
 void Server::ConfigurePromotion() {
-    leader_elector_->ConfigurePromotion([this] { return OnBecomeLeader(); });
+    auto promote = [this] { return OnBecomeLeader(); };
+    if (!config_.MetaReplicationEnabled()) {
+        leader_elector_->ConfigurePromotion(promote);
+        return;
+    }
+    leader_elector_->ConfigurePromotion(promote, [this](uint64_t epoch, bool ready) {
+        if (ready) {
+            metadata_ever_served_.store(true);
+        }
+        ObserveMetadataEpoch(epoch, ready);
+    });
 }
 
 bool Server::StartElection() { return leader_elector_->Start(); }
@@ -687,15 +772,19 @@ bool Server::StartMetricsReportThread() {
         return false;
     }
     std::weak_ptr<LeaderElector> weak_role_elector = leader_elector_;
-    // Phase reporting must remain live while recovery, cleanup or capacity
-    // collection is waiting. GetRoleState only loads an existing atomic.
+    // Keep role and request admission observable even when capacity probes or cleanup are waiting.
     role_state_metrics_thread_ = LoopThread::CreateLoopThread(
-        [registry = metrics_registry_, weak_role_elector]() {
+        [this, registry = metrics_registry_, weak_role_elector]() {
             if (const auto elector = weak_role_elector.lock()) {
                 NodeStatusMetrics::PublishRoleState(registry, elector->GetRoleState());
+                if (metadata_replication_) {
+                    ReportMetadataRole();
+                }
             }
         },
-        config_.metrics_report_interval_ms() * 1000,
+        (metadata_replication_ ? std::min<int64_t>(config_.metrics_report_interval_ms(), 1000)
+                               : config_.metrics_report_interval_ms()) *
+            1000,
         "role_state",
         true);
     if (leader_elector_) {
@@ -743,6 +832,10 @@ bool Server::StartMetricsReportThread() {
 }
 
 void Server::ReportMetrics(bool final_snapshot) {
+    // Shutdown has already closed the replica store and the scrape endpoint.
+    if (!final_snapshot && metadata_replication_ && metrics_registry_ && metrics_lifecycle_) {
+        ReportMetadataMetrics();
+    }
     if (metrics_registry_ && report_event_body_budget_) {
         metrics_registry_->GetGauge("service.report_event_body_budget_bytes") = report_event_body_budget_->Limit();
         metrics_registry_->GetGauge("service.report_event_body_in_flight_bytes") = report_event_body_budget_->InUse();
@@ -815,6 +908,23 @@ void Server::Stop() {
     if (stop_.exchange(true)) {
         return;
     }
+    if (metadata_replication_) {
+        meta_impl_->DisableLeaderOnlyRequests();
+        admin_impl_->DisableLeaderOnlyRequests();
+        if (kv_meta_impl_) {
+            kv_meta_impl_->DisableLeaderOnlyRequests();
+            kv_meta_manager_->CancelMaintenance();
+        }
+        metadata_replication_->RevokeReceiver();
+        metadata_replication_->ClearPrimary();
+        metadata_replication_->CancelRecovery();
+        if (metadata_role_thread_) {
+            metadata_role_thread_->Stop();
+        }
+        if (metadata_recovery_thread_) {
+            metadata_recovery_thread_->Stop();
+        }
+    }
     KVCM_LOG_INFO("server stopping...");
     if (redis_health_thread_) {
         redis_health_metrics_->RequestStop();
@@ -826,6 +936,9 @@ void Server::Stop() {
     // potentially slow cleanup, requests must still reach the original
     // SERVER_NOT_LEADER gate and GetClusterInfo must remain callable.
     StopElection();
+    if (metadata_replication_) {
+        metadata_replication_->Stop();
+    }
     if (request_executor_) {
         request_executor_->CloseAdmission(config_.GetServiceWorkerShutdownMode() == "drain"
                                               ? ServiceRequestExecutor::ShutdownMode::kDrain
@@ -857,6 +970,9 @@ void Server::Stop() {
     // have finished handing their results back to the transport.
     if (request_executor_) {
         request_executor_->Drain();
+    }
+    if (metadata_replica_store_) {
+        metadata_replica_store_->Stop();
     }
     if (meta_service_) {
         meta_service_->WaitForCalls();
