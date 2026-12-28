@@ -200,6 +200,7 @@ curl -g -vvv -X POST http://localhost:6492/api/createInstanceGroup \
             "reclaim_strategy": {
                 "storage_unique_name": "3fs_01",
                 "reclaim_policy": "POLICY_LRU",
+                "max_slices_per_group": 8,
                 "trigger_strategy": {
                     "used_size": 107374182400,
                     "used_percentage": 0.8
@@ -234,7 +235,14 @@ curl -g -vvv -X POST http://localhost:6492/api/createInstanceGroup \
 
 调整本地索引时修改 `cache_config.meta_indexer_config.meta_storage_backend_config.storage_uri`，保留其他参数。如果更新后所有组的总额度超出预算，或缩容后的组额度低于该组当前 LRU 总用量，更新返回 `INVALID_ARGUMENT`，原配置继续生效。更新成功后，已有实例共用新额度和水位，无需重新注册。
 
-`GROUP_LRU` 支持在 `instance_group.cache_config.reclaim_strategy` 下设置 `"group_lru_location_read_batch_size": 1024`。这是该组按全局冷序划分的初筛窗口大小，单位为 key，范围为 1 到 65536。提交完整配置时，省略或设为 `0` 恢复默认值 256。更新从下一轮回收生效。使用 [kvcm_ops](../configuration.md) 更新时，省略 `--group_lru_location_read_batch_size` 保留现值。
+创建或更新 InstanceGroup 时，可以在 `instance_group.cache_config.reclaim_strategy` 下设置以下字段。
+
+| 字段 | 默认值 | 取值范围 | 作用 |
+|---|---:|---|---|
+| `max_slices_per_group` | 32 | 1–64 | 限制单个 Local 实例的采样分区数（含迁移采样）和 `GROUP_LRU` 并行初筛路数。实际并行度受可用 worker 数和活跃组数限制，向下取 2 的幂。 |
+| `group_lru_location_read_batch_size` | 256 | 1–65536 | `GROUP_LRU` 按全局冷序划分的初筛窗口大小，单位为 key。 |
+
+HTTP 和 gRPC 的 `UpdateInstanceGroup` 都提交完整配置，省略上述字段或传 `0` 会恢复相应默认值。使用 [kvcm_ops](../configuration.md) 更新时，省略 `--max_slices_per_group` 或 `--group_lru_location_read_batch_size` 保留现值，传 `0` 恢复默认值。回收调度器刷新组快照后，新轮次使用新配置，已排队和执行中的轮次沿用原快照。
 
 可在 `instance_group` 顶层设置布尔字段 `adaptive_reclaim_enabled`。设为 `true`（省略时默认开启）开启自适应回收，`false` 恢复原有删除上限。更新前先获取完整组配置，保留其余字段，`current_version` 填原版本，`version` 加一。已接纳的批次和执行中的 Trim 沿用原模式。[生效范围](../design/free_busy_backpressure.md#按实例组在线切换)
 

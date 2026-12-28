@@ -33,7 +33,8 @@ inline int32_t GetShardIndex(KeyType key, size_t shard_mask) noexcept {
 }
 
 inline int32_t GetRedisClientMaxPoolSize(const StandardUri &uri) {
-    constexpr int32_t kDefaultMaxPoolSize = 16;
+    // A default GROUP_LRU wave can issue 32 parallel reads. Recovery shares this pool.
+    constexpr int32_t kDefaultMaxPoolSize = 32;
     int32_t size = 0;
     uri.GetParamAs("client_max_pool_size", size);
     return size > 0 ? size : kDefaultMaxPoolSize;

@@ -212,13 +212,15 @@ public:
                                       int64_t count,
                                       ReclaimCandidateVector &out_candidates,
                                       bool require_read_success,
-                                      bool index_only = false) const noexcept;
+                                      bool index_only = false,
+                                      ReclaimShardPartition partition = {}) const noexcept;
     ErrorCode SamplePersistentReclaimCandidates(RequestContext *request_context,
                                                 int64_t count,
                                                 ReclaimCandidateVector &out_candidates,
                                                 bool require_read_success = false) const noexcept;
     // Local sampling does not need parallel I/O fragments.
     bool PreferSingleTaskReclaimSampling(bool index_only = false) const noexcept;
+    bool SupportsParallelReclaimSampling(bool index_only = false) const noexcept;
     size_t TouchKeysForMaintenance(const KeyVector &keys, bool index_only = false) const noexcept;
 
     // Reuses the same bounded executor for CPU-only query projection/reduction.

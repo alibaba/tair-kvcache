@@ -222,13 +222,15 @@ public:
                                       int64_t count,
                                       ReclaimCandidateVector &out_candidates,
                                       bool require_read_success = false,
-                                      bool index_only = false) noexcept;
+                                      bool index_only = false,
+                                      ReclaimShardPartition partition = {}) noexcept;
     ErrorCode SamplePersistentReclaimCandidates(RequestContext *request_context,
                                                 int64_t count,
                                                 ReclaimCandidateVector &out_candidates,
                                                 bool require_read_success = false) noexcept;
     // During recovery only index reclamation samples the incomplete local cache.
     bool PreferSingleTaskReclaimSampling(bool index_only = false) const noexcept;
+    bool SupportsParallelReclaimSampling(bool index_only = false) const noexcept;
     // Apply the maintenance yield only to the local sampling source.
     size_t TouchKeysForMaintenance(const KeyTypeVec &keys, bool index_only = false) noexcept;
 

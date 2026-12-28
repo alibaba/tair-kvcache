@@ -118,7 +118,7 @@ public:
               uint64_t cache_reclaimer_key_sampling_size_per_task = 1000,
               uint64_t cache_reclaimer_del_batch_size = 1000,
               uint32_t cache_reclaimer_idle_interval_ms = 100,
-              uint32_t cache_reclaimer_worker_size = 16,
+              uint32_t cache_reclaimer_worker_size = 32,
               CacheReclaimerAsyncDeleteConfig cache_reclaimer_async_delete_config = {},
               uint32_t schedule_plan_migration_worker_budget = DEFAULT_SCHEDULE_PLAN_MIGRATION_WORKER_BUDGET,
               uint32_t meta_query_worker_count = DEFAULT_META_QUERY_WORKER_COUNT,
@@ -311,6 +311,7 @@ public:
 
     static constexpr int64_t kDefaultCleanupDrainTimeoutMs = 2000;
     void PauseReclaimer();
+    void WaitReclaimerIdle();
     void ResumeReclaimer();
     void SetCleanupDrainTimeoutMs(int64_t timeout_ms) noexcept;
     int64_t GetCleanupDrainTimeoutMs() const noexcept;

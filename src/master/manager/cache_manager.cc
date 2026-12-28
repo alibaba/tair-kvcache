@@ -2871,6 +2871,8 @@ void CacheManager::PauseReclaimer() {
         write_location_manager_->SetExpirationPaused(true);
     }
 }
+void CacheManager::WaitReclaimerIdle() { cache_reclaimer_->WaitForIdle(); }
+
 void CacheManager::ResumeReclaimer() {
     if (schedule_plan_executor_) {
         schedule_plan_executor_->Deletes().SetPaused(false);
@@ -6858,6 +6860,9 @@ void CacheManager::SuspendEventCleanupCallbacks(bool suspended) {
 
 ErrorCode CacheManager::DoCleanup() {
     PauseReclaimer();
+    if (cache_reclaimer_) {
+        WaitReclaimerIdle();
+    }
     if (cache_garbage_collector_) {
         cache_garbage_collector_->Stop();
     }

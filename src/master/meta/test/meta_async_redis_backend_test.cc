@@ -493,6 +493,7 @@ TEST_F(MetaAsyncRedisBackendTest, TestOpenAndClose) {
     ASSERT_EQ(2, (int)backend_->queues_.size());
     ASSERT_EQ(2, (int)backend_->consumer_clients_.size());
     ASSERT_TRUE(backend_->read_client_pool_ != nullptr);
+    EXPECT_EQ(32, backend_->read_client_pool_->max_pool_size_);
 
     ASSERT_EQ(EC_OK, backend_->Close());
     ASSERT_FALSE(backend_->is_running_.load());
