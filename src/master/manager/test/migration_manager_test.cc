@@ -574,6 +574,8 @@ bool cancel_on_submit = false;
 bool acceptance_unknown = false;
 bool accepted = false;
 size_t calls = 0;
+size_t expected_active = 1;
+AsyncCopyCompletion *defer_completion = nullptr;
 
 AsyncCopySubmitResult CopyAsync(void *,
                                 RequestContext *,
@@ -584,8 +586,8 @@ AsyncCopySubmitResult CopyAsync(void *,
                                 const AsyncCopyOptions &,
                                 AsyncCopyCompletion completion) {
     ++calls;
-    EXPECT_EQ(1u, manager->ActiveTaskCount());
-    EXPECT_EQ(1u, manager->GetStats().async_copy_inflight_operations);
+    EXPECT_EQ(expected_active, manager->ActiveTaskCount());
+    EXPECT_EQ(expected_active, manager->GetStats().async_copy_inflight_operations);
     if (cancel_on_submit) {
         EXPECT_EQ(EC_OK, manager->Cancel(instance, block_key));
     }
@@ -595,7 +597,9 @@ AsyncCopySubmitResult CopyAsync(void *,
     result.accepted = accepted;
     result.acceptance_unknown = acceptance_unknown;
     result.detail = "local coordinator admission";
-    if (accepted) {
+    if (accepted && defer_completion) {
+        *defer_completion = std::move(completion);
+    } else if (accepted) {
         AsyncCopyBatchResult failure;
         failure.status = EC_ERROR;
         completion(std::move(failure));
@@ -1816,13 +1820,18 @@ TEST_F(MigrationManagerTest, TestMarkExpiresByBackgroundCleanup) {
     ASSERT_TRUE(CreateDummyStorage("hot_01", GetPrivateTestRuntimeDataPath() + "mark_bg_expire_hot/"));
     ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "mark_bg_expire_cold/"));
     CreateSourceLocation(6, "hot_01", false, "f");
+    CreateSourceLocation(60, "hot_01", false, "later");
 
-    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
+    ASSERT_EQ(EC_OK, mgr.MarkForTieredWrite(kInstance, {60}, "cold_01", 60000));
     mgr.Start();
-    ASSERT_EQ(ErrorCode::EC_OK, mgr.MarkForTieredWrite(kInstance, {6}, "cold_01", /*timeout_ms*/ 10));
-    ASSERT_TRUE(WaitFor([&]() { return GetRawTieredWriteTarget(6).empty(); }, 1000));
-    ASSERT_FALSE(mgr.IsMarkedForTieredWrite(kInstance, 6));
+    ASSERT_EQ(EC_OK, mgr.MarkForTieredWrite(kInstance, {6}, "cold_01", 10));
+    ASSERT_TRUE(WaitFor([&]() { return GetRawTieredWriteTarget(6).empty(); }));
     mgr.Stop();
+    EXPECT_EQ("cold_01", GetRawTieredWriteTarget(60));
+    EXPECT_EQ(1u, mgr.GetStats().marks_cleared);
+    EXPECT_EQ(1u, metrics_registry_->GetCounter("migration.marks_expired_total").Get());
+    EXPECT_EQ(0u, metrics_registry_->GetCounter("migration.marks_consumed_total").Get());
 }
 
 TEST_F(MigrationManagerTest, TestExpiredCleanupDoesNotClearRefreshedMark) {
@@ -1958,6 +1967,61 @@ TEST_F(MigrationManagerTest, TestAsyncRejectedSubmissionCleansUpWithoutTerminalA
         EXPECT_EQ(1u, metrics->GetCounter("migration.tasks_completed_total", {{"status", "failed"}}).Get());
         ASSERT_TRUE(WaitFor([&]() { return LocationCount(request.block_key) == 1; }));
     }
+}
+
+TEST_F(MigrationManagerTest, TestNativeCopyCompletionWakesMonitorWithoutWaitingForEarlierCopy) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("hot_01", GetPrivateTestRuntimeDataPath() + "ready_async_hot/"));
+    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "ready_async_cold/"));
+    auto event_manager = std::make_shared<EventManager>();
+    ASSERT_TRUE(event_manager->Init());
+    auto publisher = std::make_shared<CaptureEventPublisher>();
+    ASSERT_TRUE(event_manager->RegisterPublisher("capture", publisher));
+    Stub stub;
+    stub.set(ADDR(DataStorageManager, SupportsAsyncCopy), async_admission_stub::SupportsAsyncCopy_stub);
+    stub.set(ADDR(DataStorageManager, CopyAsync), async_submission_accounting_stub::CopyAsync);
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_, nullptr, event_manager);
+    mgr.Start();
+
+    const auto first = MakeSizedAsyncMigrationRequest(37, 7);
+    const auto second = MakeSizedAsyncMigrationRequest(38, 7);
+    AsyncCopyCompletion complete_first;
+    using namespace async_submission_accounting_stub;
+    manager = &mgr;
+    instance = kInstance;
+    block_key = first.block_key;
+    cancel_on_submit = false;
+    acceptance_unknown = false;
+    accepted = true;
+    defer_completion = &complete_first;
+    const auto first_ec = mgr.Submit("deferred", first);
+    defer_completion = nullptr;
+    ASSERT_EQ(EC_OK, first_ec);
+    ASSERT_TRUE(complete_first);
+    EXPECT_EQ(0u, mgr.GetStats().copy_failed);
+
+    block_key = second.block_key;
+    expected_active = 2;
+    const auto second_ec = mgr.Submit("inline", second);
+    expected_active = 1;
+    ASSERT_EQ(EC_OK, second_ec);
+    ASSERT_TRUE(WaitFor([&]() { return mgr.GetStats().copy_failed == 1; }));
+    EXPECT_TRUE(mgr.HasMigrationTask(kInstance, first.block_key));
+    EXPECT_FALSE(mgr.HasMigrationTask(kInstance, second.block_key));
+    EXPECT_EQ(7u, mgr.GetStats().async_copy_inflight_bytes);
+
+    // The only work left is pending completion. No new submission wakes the monitor.
+    AsyncCopyBatchResult failure;
+    failure.status = EC_ERROR;
+    complete_first(std::move(failure));
+    ASSERT_TRUE(WaitFor([&]() { return mgr.GetStats().copy_failed == 2; }));
+    mgr.Stop();
+    EXPECT_EQ(0u, mgr.GetStats().async_copy_inflight_bytes);
+    ASSERT_EQ(4u, publisher->events.size());
+    EXPECT_EQ("MigrationSubmitted", publisher->events[0]->event_type());
+    EXPECT_EQ("MigrationSubmitted", publisher->events[1]->event_type());
+    EXPECT_EQ("MigrationCompleted", publisher->events[2]->event_type());
+    EXPECT_EQ("MigrationCompleted", publisher->events[3]->event_type());
 }
 
 TEST_F(MigrationManagerTest, TestAsyncAcceptedMissingFutureAccounting) {
@@ -5568,15 +5632,18 @@ TEST_F(MigrationManagerTest, TestPromotionSyncFailureEndsMonitorTaskAndPreserves
     credit.copy_max_inflight_bytes = ctx.total_bytes;
     ASSERT_TRUE(mgr.ReserveAsyncCopyCredit(credit, ctx.total_bytes));
 
-    mgr.RecordCopySubmission(ctx, "promotion_sync_failure");
+    CacheLocationCopyRequest copy_request;
+    const auto ready = mgr.AttachCopyReadiness(copy_request);
     std::promise<PlanExecuteResult> completion;
-    mgr.pending_copies_.push_back({kInstance, block_key, 1, completion.get_future(), true});
     Stub stub;
     cleanup_submission_stub::Install(stub);
     g_promotion_sync_call_count.store(0, std::memory_order_release);
     stub.set(ADDR(MetaIndexer, Sync), FailFirstPromotionSyncStub);
     mgr.Start();
+    mgr.RecordCopySubmission(ctx, "promotion_sync_failure");
+    mgr.RegisterCopyCompletion(ready, ctx, completion.get_future());
     completion.set_value(PlanExecuteResult{EC_OK, ""});
+    copy_request.on_ready();
     const bool completed = WaitFor([&]() { return mgr.GetStats().copy_failed == 1; });
     // Leave the monitor running beyond the former promotion retry interval.
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -5584,13 +5651,13 @@ TEST_F(MigrationManagerTest, TestPromotionSyncFailureEndsMonitorTaskAndPreserves
     EXPECT_EQ(0u, mgr.GetStats().async_copy_inflight_operations);
     EXPECT_EQ(0u, mgr.GetStats().async_copy_inflight_bytes);
     {
-        std::lock_guard<std::mutex> lock(mgr.pending_mutex_);
-        EXPECT_TRUE(mgr.pending_copies_.empty());
+        std::lock_guard lock(mgr.monitor_->mutex);
+        EXPECT_TRUE(mgr.monitor_->pending_copies.empty());
+        EXPECT_TRUE(mgr.monitor_->ready_copies.empty());
     }
     mgr.Stop();
     ASSERT_TRUE(completed);
     EXPECT_EQ(1, g_promotion_sync_call_count.load());
-    EXPECT_TRUE(mgr.pending_copies_.empty());
     EXPECT_FALSE(mgr.HasMigrationTask(kInstance, block_key));
     EXPECT_EQ(CLS_SERVING, GetLocationStatus(block_key, target_ids[0]));
     EXPECT_EQ(CLS_SERVING, GetLocationStatus(block_key, source_id));
@@ -5713,22 +5780,31 @@ TEST_F(MigrationManagerTest, TestStopDiscardsOldCompletionWithoutRecoveryOrPromo
     credit.copy_execution_mode = MigrationCopyExecutionMode::ASYNC_REQUIRED;
     credit.copy_max_inflight_bytes = ctx.total_bytes;
     ASSERT_TRUE(mgr.ReserveAsyncCopyCredit(credit, ctx.total_bytes));
+    CacheLocationCopyRequest copy_request;
+    const auto ready = mgr.AttachCopyReadiness(copy_request);
     std::promise<PlanExecuteResult> completion;
-    {
-        std::lock_guard<std::mutex> lock(mgr.pending_mutex_);
-        mgr.pending_copies_.push_back(
-            MigrationManager::PendingCopy{kInstance, block_key, 1, completion.get_future(), true});
-    }
+    mgr.RegisterCopyCompletion(ready, ctx, completion.get_future());
     mgr.Stop();
-    completion.set_value(PlanExecuteResult{.status = EC_OK, .terminal = true, .safe_to_reuse_dst = true});
-    EXPECT_TRUE(mgr.pending_copies_.empty());
     EXPECT_EQ(0u, mgr.GetStats().async_copy_inflight_operations);
     EXPECT_EQ(CLS_WRITING, GetLocationStatus(block_key, target_ids[0]));
     mgr.Start();
     EXPECT_FALSE(mgr.HasMigrationTask(kInstance, block_key));
-    EXPECT_EQ(0u, mgr.GetStats().copy_completed);
-    EXPECT_EQ(CLS_WRITING, GetLocationStatus(block_key, target_ids[0]));
+    {
+        std::lock_guard lock(mgr.task_mutex_);
+        ASSERT_TRUE(mgr.InsertActiveTaskLocked(ctx));
+    }
+    completion.set_value(PlanExecuteResult{EC_OK, ""});
+    copy_request.on_ready();
+    {
+        std::lock_guard lock(mgr.monitor_->mutex);
+        EXPECT_TRUE(mgr.monitor_->pending_copies.empty());
+        EXPECT_TRUE(mgr.monitor_->ready_copies.empty());
+    }
+    EXPECT_TRUE(mgr.HasMigrationTask(kInstance, block_key));
     mgr.Stop();
+    EXPECT_EQ(0u, mgr.GetStats().copy_completed);
+    EXPECT_EQ(0u, mgr.GetStats().copy_failed);
+    EXPECT_EQ(CLS_WRITING, GetLocationStatus(block_key, target_ids[0]));
 }
 
 TEST_F(MigrationManagerTest, TestCheckCopyAdmissionUnionCoverage) {

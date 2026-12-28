@@ -38,9 +38,6 @@ static_assert(MigrationConfig::kMinCopyHttpTimeoutWindowsPerDeadline ==
               "async Copy HTTP timeout ratio defaults must remain aligned");
 
 namespace {
-constexpr auto kIdlePollInterval = std::chrono::milliseconds(50);
-constexpr auto kFutureWaitTime = std::chrono::microseconds(200);
-
 uint64_t ReadCopyBatchLimit(const char *key, const char *fallback, uint64_t default_value, uint64_t max_value) {
     const char *raw = EnvUtil::GetEnvRaw(key);
     if (raw == nullptr) {
@@ -488,9 +485,12 @@ void MigrationManager::ReleaseAsyncCopyCredit(const CopyTaskContext &ctx) {
 
 void MigrationManager::Start() {
     std::unique_lock<std::shared_mutex> lifecycle_lock(copy_submission_lifecycle_mutex_);
-    bool expected = false;
-    if (!running_.compare_exchange_strong(expected, true)) {
-        return; // already running
+    {
+        std::lock_guard lock(monitor_->mutex);
+        if (monitor_->running) {
+            return;
+        }
+        monitor_->running = true;
     }
     copy_submission_generation_.fetch_add(1, std::memory_order_acq_rel);
     accepting_copy_submissions_.store(false, std::memory_order_release);
@@ -510,18 +510,20 @@ void MigrationManager::Stop() {
     }
     std::unique_lock<std::shared_mutex> lifecycle_lock(copy_submission_lifecycle_mutex_);
 
-    bool expected = true;
-    if (!running_.compare_exchange_strong(expected, false)) {
-        return; // not running
+    {
+        std::lock_guard lock(monitor_->mutex);
+        if (!monitor_->running) {
+            return;
+        }
+        monitor_->running = false;
+        // Completion channels belong to this Leader only. Keep mark deadlines
+        // across Stop; expiry still checks the epoch that wrote each mark.
+        monitor_->pending_copies.clear();
+        monitor_->ready_copies.clear();
     }
-    pending_cv_.notify_all();
+    monitor_->cv.notify_one();
     if (monitor_thread_.joinable()) {
         monitor_thread_.join();
-    }
-    // Completion channels belong to this Leader only. Never resume/publish them after Stop.
-    {
-        std::lock_guard<std::mutex> lock(pending_mutex_);
-        pending_copies_.clear();
     }
     std::vector<CopyTaskContext> dropped;
     {
@@ -888,7 +890,8 @@ ErrorCode MigrationManager::Submit(const std::string &trace_id, MigrationRequest
     copy_req.src_uris = std::move(src_uris);
     copy_req.dst_uris = std::move(dst_uris);
 
-    std::future<PlanExecuteResult> future = schedule_plan_executor_->Submit(copy_req);
+    const auto ready = AttachCopyReadiness(copy_req);
+    auto future = schedule_plan_executor_->Submit(copy_req);
     if (!future.valid()) {
         KVCM_LOG_WARN("[%s] submit copy task failed for block_key %ld", trace_id.c_str(), ctx.block_key);
         SubmitTargetLocationDelete(ctx);
@@ -900,12 +903,7 @@ ErrorCode MigrationManager::Submit(const std::string &trace_id, MigrationRequest
     }
 
     RecordCopySubmission(ctx, trace_id);
-    {
-        std::lock_guard<std::mutex> lock(pending_mutex_);
-        PendingCopy pending{ctx.instance_id, ctx.block_key, 0, std::move(future)};
-        pending_copies_.push_back(std::move(pending));
-    }
-    pending_cv_.notify_one();
+    RegisterCopyCompletion(ready, ctx, std::move(future));
 
     KVCM_LOG_INFO("[%s] migration copy submitted: instance %s block_key %ld src_loc %s -> dst_storage %s (dst_loc %s)",
                   trace_id.c_str(),
@@ -1648,7 +1646,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         }
 
         std::vector<CacheLocationCopyRequest> sync_requests;
-        std::vector<BatchCopyItem *> sync_items;
+        std::vector<std::pair<BatchCopyItem *, std::shared_ptr<CopyReady>>> sync_items;
         // ---- phase 3b: 逐项补齐提交快照、转 kRunning、提交 executor ----
         for (auto *item : bind_items) {
             if (!item->eligible || !item->target_bound) {
@@ -1706,11 +1704,12 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             copy_req.exec_storage_name = ctx.src_storage_name;
             copy_req.src_uris = std::move(item->src_uris);
             copy_req.dst_uris = std::move(item->dst_uris);
+            auto ready = AttachCopyReadiness(copy_req);
 
             if (ctx.copy_execution_mode != MigrationCopyExecutionMode::ASYNC_REQUIRED) {
                 copy_req.total_bytes = ctx.total_bytes;
                 sync_requests.push_back(std::move(copy_req));
-                sync_items.push_back(item);
+                sync_items.emplace_back(item, std::move(ready));
                 continue;
             }
             auto async_submit =
@@ -1740,19 +1739,15 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                 item->MarkFailed(EC_ERROR);
                 continue;
             }
-            {
-                std::lock_guard<std::mutex> lock(pending_mutex_);
-                pending_copies_.push_back(
-                    {ctx.instance_id, ctx.block_key, copy_req.src_uris.size(), std::move(future), true});
-            }
-            pending_cv_.notify_one();
+            RegisterCopyCompletion(ready, ctx, std::move(future));
 
             item->result = EC_OK;
         }
         auto sync_futures =
             schedule_plan_executor_->SubmitCopyBatch(sync_requests, copy_batch_max_uris_, copy_batch_max_bytes_);
         for (size_t i = 0; i < sync_items.size(); ++i) {
-            auto &item = *sync_items[i];
+            auto &[item_ptr, ready] = sync_items[i];
+            auto &item = *item_ptr;
             auto &ctx = item.context;
             if (!sync_futures[i].valid()) {
                 CompleteCopyTaskAsFailed(ctx, "copy_batch_invalid_future", false);
@@ -1760,15 +1755,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                 continue;
             }
             RecordCopySubmission(ctx, trace_id);
-            {
-                std::lock_guard<std::mutex> lock(pending_mutex_);
-                pending_copies_.push_back({ctx.instance_id,
-                                           ctx.block_key,
-                                           sync_requests[i].src_uris.size(),
-                                           std::move(sync_futures[i]),
-                                           false});
-            }
-            pending_cv_.notify_one();
+            RegisterCopyCompletion(ready, ctx, std::move(sync_futures[i]));
             item.result = EC_OK;
         }
     } // if (!add_block_keys.empty())
@@ -2463,7 +2450,8 @@ void MigrationManager::CompleteCopyTaskAsSucceeded(const CopyTaskContext &ctx) {
         SubmitSourceLocationDelete(ctx);
     }
     if (!ctx.mark_target.empty()) {
-        ClearTieredWriteMarkIfMatchInternal(ctx.instance_id, ctx.block_key, ctx.mark_target, ctx.mark_deadline_ms);
+        ClearTieredWriteMarkIfMatchInternal(
+            ctx.instance_id, ctx.block_key, ctx.mark_target, ctx.mark_deadline_ms, false, ctx.primary_epoch);
     }
 
     ReleaseAsyncCopyCredit(ctx);
@@ -2542,10 +2530,13 @@ void MigrationManager::OnTaskSuccess(const std::string &instance_id, int64_t blo
         return CompleteCancelledTask(ctx);
     }
     // kClaimedRunning：状态已在锁内置 kCompleting，并发 Cancel 会走 busy 分支。
+    CompleteCopyTaskAfterSourceCheck(ctx);
+}
 
+void MigrationManager::CompleteCopyTaskAfterSourceCheck(const CopyTaskContext &ctx) {
     if (!IsSourceLocationServing(ctx)) {
         KVCM_LOG_WARN("migration source lost, block_key %ld src_loc %s, discard dst_loc %s",
-                      block_key,
+                      ctx.block_key,
                       ctx.src_location_id.c_str(),
                       ctx.dst_location_id.c_str());
         return CompleteCopyTaskAsFailed(ctx, "source_lost");
@@ -2652,65 +2643,124 @@ void MigrationManager::SubmitSourceLocationDelete(const CopyTaskContext &ctx) {
     }
 }
 
-void MigrationManager::MonitorLoop() {
-    std::size_t not_ready_scans = 0;
-    while (running_.load(std::memory_order_relaxed)) {
-        ProcessExpiredMarks();
-
-        PendingCopy cell;
-        bool has_cell = false;
+std::shared_ptr<MigrationManager::CopyReady> MigrationManager::AttachCopyReadiness(CacheLocationCopyRequest &request) {
+    auto ready = std::make_shared<CopyReady>();
+    request.on_ready = [state = std::weak_ptr<MonitorState>(monitor_), ready]() {
+        auto monitor = state.lock();
+        if (!monitor) {
+            return;
+        }
         {
-            std::unique_lock<std::mutex> lock(pending_mutex_);
-            if (pending_copies_.empty()) {
-                pending_cv_.wait_for(lock, kIdlePollInterval, [this]() {
-                    return !running_.load(std::memory_order_relaxed) || !pending_copies_.empty();
-                });
+            std::lock_guard lock(monitor->mutex);
+            ready->ready = true;
+            auto it = monitor->pending_copies.find(ready);
+            if (it == monitor->pending_copies.end()) {
+                // Submission has not been registered, was rejected, or was stopped.
+                return;
             }
-            if (!pending_copies_.empty()) {
-                cell = std::move(pending_copies_.front());
-                pending_copies_.pop_front();
-                has_cell = true;
+            monitor->ready_copies.push_back(std::move(it->second));
+            monitor->pending_copies.erase(it);
+        }
+        monitor->cv.notify_one();
+    };
+    return ready;
+}
+
+void MigrationManager::RegisterCopyCompletion(const std::shared_ptr<CopyReady> &ready,
+                                              const CopyTaskContext &ctx,
+                                              std::future<PlanExecuteResult> future) {
+    // The submitter still holds the lifecycle lock. Register only after it has
+    // accepted the copy and recorded submission, even if the callback ran inline.
+    {
+        std::lock_guard lock(monitor_->mutex);
+        if (!monitor_->running) {
+            return;
+        }
+        PendingCopy copy{ctx.instance_id, ctx.block_key, ctx.copy_task_id, std::move(future)};
+        if (!ready->ready) {
+            monitor_->pending_copies.emplace(ready, std::move(copy));
+            return;
+        }
+        monitor_->ready_copies.push_back(std::move(copy));
+    }
+    monitor_->cv.notify_one();
+}
+
+void MigrationManager::MonitorLoop() {
+    using Clock = std::chrono::system_clock;
+    using Milliseconds = std::chrono::milliseconds;
+    constexpr auto max_deadline_ms = std::chrono::duration_cast<Milliseconds>(Clock::duration::max()).count();
+    auto &monitor = *monitor_;
+    std::unique_lock lock(monitor.mutex);
+    while (monitor.running) {
+        std::vector<ExpiringMark> expired;
+        if (!monitor.marks.empty()) {
+            const auto now_ms = TimestampUtil::GetCurrentTimeMs();
+            while (!monitor.marks.empty() && monitor.marks.top().deadline_ms <= now_ms) {
+                expired.push_back(monitor.marks.top());
+                monitor.marks.pop();
             }
         }
-        if (!has_cell) {
-            continue;
-        }
-        auto status = cell.future.wait_for(std::chrono::microseconds(0));
-        if (status != std::future_status::ready) {
-            // 尚未完成，放回队尾稍后再查。
-            std::unique_lock<std::mutex> lock(pending_mutex_);
-            pending_copies_.push_back(std::move(cell));
-            // Poll each pending future without blocking on an earlier slow copy.
-            // Only back off after a full scan made no completion progress.
-            if (++not_ready_scans >= pending_copies_.size()) {
-                not_ready_scans = 0;
-                pending_cv_.wait_for(lock, kFutureWaitTime);
+
+        PendingCopy copy;
+        if (!monitor.ready_copies.empty()) {
+            copy = std::move(monitor.ready_copies.front());
+            monitor.ready_copies.pop_front();
+        } else if (expired.empty()) {
+            if (monitor.marks.empty() || monitor.marks.top().deadline_ms > max_deadline_ms) {
+                monitor.cv.wait(lock);
+            } else {
+                const auto deadline = Clock::time_point(Milliseconds(monitor.marks.top().deadline_ms));
+                monitor.cv.wait_until(lock, deadline);
             }
-            continue;
+            continue; // Recheck after Stop, Copy completion, or a change in the earliest deadline.
         }
-        not_ready_scans = 0;
-        PlanExecuteResult result;
-        try {
-            result = cell.future.get();
-        } catch (const std::exception &e) {
-            result = PlanExecuteResult{
-                .status = EC_ERROR, .error_message = e.what(), .terminal = false, .safe_to_reuse_dst = false};
-        } catch (...) {
-            result = PlanExecuteResult{.status = EC_ERROR,
-                                       .error_message = "Copy completion exception",
-                                       .terminal = false,
-                                       .safe_to_reuse_dst = false};
+
+        lock.unlock();
+        for (const auto &mark : expired) {
+            ClearTieredWriteMarkIfMatchInternal(
+                mark.instance_id, mark.block_key, mark.target_storage, mark.deadline_ms, true, mark.primary_epoch);
         }
-        if (result.status == EC_OK && result.terminal && result.safe_to_reuse_dst) {
-            OnTaskSuccess(cell.instance_id, cell.block_key);
-        } else if (!result.terminal || !result.safe_to_reuse_dst) {
-            OnTaskUnknown(cell.instance_id, cell.block_key, result.error_message);
-        } else {
-            OnTaskFailed(cell.instance_id, cell.block_key, result.status);
+        if (copy.future.valid()) {
+            ProcessReadyCopy(std::move(copy));
         }
+        lock.lock();
+    }
+}
+
+void MigrationManager::ProcessReadyCopy(PendingCopy copy) {
+    CopyTaskContext ctx;
+    ClaimResult claim;
+    {
+        std::lock_guard lock(task_mutex_);
+        claim = ClaimForCompletionLocked(copy.instance_id, copy.block_key, ctx, copy.copy_task_id);
+    }
+    if (claim != ClaimResult::kClaimedRunning && claim != ClaimResult::kWasCancelling) {
+        return;
+    }
+    if (!primary_epoch_guard_.IsCurrent(ctx.primary_epoch)) {
+        return FinishCopyTaskAsFailed(ctx, "primary_authority_revoked", false);
+    }
+    if (claim == ClaimResult::kWasCancelling) {
+        return CompleteCancelledTask(ctx);
     }
 
-    // Stop discards these Leader-local completion channels; no task recovery.
+    PlanExecuteResult result;
+    try {
+        // Readiness is published only after set_value or destruction of the promise.
+        result = copy.future.get();
+    } catch (const std::exception &e) {
+        return CompleteCopyTaskAsUnknown(ctx, e.what());
+    } catch (...) {
+        return CompleteCopyTaskAsUnknown(ctx, "Copy completion exception");
+    }
+    if (!result.terminal || !result.safe_to_reuse_dst) {
+        CompleteCopyTaskAsUnknown(ctx, result.error_message.empty() ? "copy_completion_unknown" : result.error_message);
+    } else if (result.status == EC_OK) {
+        CompleteCopyTaskAfterSourceCheck(ctx);
+    } else {
+        CompleteCopyTaskAsFailed(ctx, "copy_failed:" + std::to_string(static_cast<int>(result.status)));
+    }
 }
 
 std::shared_ptr<MetaIndexer> MigrationManager::GetIndexer(const std::string &instance_id) const {
@@ -2792,7 +2842,7 @@ ErrorCode MigrationManager::MarkForTieredWrite(const std::string &instance_id,
         if (!mark_succeeded[i]) {
             continue;
         }
-        EnqueueMarkExpiry(instance_id, block_keys[i], dst_storage_name, deadline_ms);
+        EnqueueMarkExpiry({deadline_ms, instance_id, block_keys[i], dst_storage_name, primary_epoch});
         if (event_manager_ != nullptr) {
             auto ev = std::make_shared<MigrationMarkAddEvent>(instance_id);
             ev->SetEventTriggerTime();
@@ -2832,8 +2882,9 @@ bool MigrationManager::ClearTieredWriteMarkIfMatchInternal(const std::string &in
                                                            int64_t block_key,
                                                            const std::string &expected_target,
                                                            int64_t expected_deadline_ms,
-                                                           bool is_expiry) {
-    const auto primary_epoch = primary_epoch_guard_.Capture();
+                                                           bool is_expiry,
+                                                           std::optional<uint64_t> expected_epoch) {
+    const auto primary_epoch = expected_epoch ? *expected_epoch : primary_epoch_guard_.Capture();
     if (!primary_epoch_guard_.IsCurrent(primary_epoch)) {
         return false;
     }
@@ -3018,37 +3069,15 @@ ErrorCode MigrationManager::BatchGetTieredWriteTargets(const std::string &instan
     return read_error_count == block_keys.size() ? EC_ERROR : EC_PARTIAL_OK;
 }
 
-void MigrationManager::EnqueueMarkExpiry(const std::string &instance_id,
-                                         int64_t block_key,
-                                         const std::string &target_storage,
-                                         int64_t deadline_ms) {
-    if (deadline_ms <= 0 || target_storage.empty()) {
-        return;
-    }
+void MigrationManager::EnqueueMarkExpiry(ExpiringMark mark) {
+    bool earlier_deadline;
     {
-        std::lock_guard<std::mutex> lock(mark_expiry_mutex_);
-        mark_expiry_queue_.push(
-            ExpiringMark{deadline_ms, instance_id, block_key, target_storage, primary_epoch_guard_.Capture()});
+        std::lock_guard lock(monitor_->mutex);
+        earlier_deadline = monitor_->marks.empty() || mark.deadline_ms < monitor_->marks.top().deadline_ms;
+        monitor_->marks.push(std::move(mark));
     }
-    pending_cv_.notify_one();
-}
-
-void MigrationManager::ProcessExpiredMarks() {
-    const int64_t now_ms = TimestampUtil::GetCurrentTimeMs();
-    std::vector<ExpiringMark> expired_marks;
-    {
-        std::lock_guard<std::mutex> lock(mark_expiry_mutex_);
-        while (!mark_expiry_queue_.empty() && mark_expiry_queue_.top().deadline_ms <= now_ms) {
-            expired_marks.push_back(mark_expiry_queue_.top());
-            mark_expiry_queue_.pop();
-        }
-    }
-    for (const auto &mark : expired_marks) {
-        if (!primary_epoch_guard_.IsCurrent(mark.primary_epoch)) {
-            continue;
-        }
-        ClearTieredWriteMarkIfMatchInternal(
-            mark.instance_id, mark.block_key, mark.target_storage, mark.deadline_ms, true);
+    if (earlier_deadline) {
+        monitor_->cv.notify_one();
     }
 }
 
@@ -3277,13 +3306,14 @@ bool MigrationManager::HasActiveTaskLocked(const std::string &instance_id, int64
 
 MigrationManager::ClaimResult MigrationManager::ClaimForCompletionLocked(const std::string &instance_id,
                                                                          int64_t block_key,
-                                                                         CopyTaskContext &out_ctx) {
+                                                                         CopyTaskContext &out_ctx,
+                                                                         uint64_t copy_task_id) {
     auto instance_iter = active_tasks_by_instance_.find(instance_id);
     if (instance_iter == active_tasks_by_instance_.end()) {
         return ClaimResult::kNotFound;
     }
     auto task_iter = instance_iter->second.find(block_key);
-    if (task_iter == instance_iter->second.end()) {
+    if (task_iter == instance_iter->second.end() || (copy_task_id != 0 && task_iter->second.copy_task_id != copy_task_id)) {
         return ClaimResult::kNotFound;
     }
     CopyTaskContext &task = task_iter->second;

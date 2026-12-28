@@ -174,6 +174,9 @@ struct CacheLocationCopyRequest {
     std::vector<DataStorageUri> dst_uris; // 目标端各 spec 预分配的 uri（与 src_uris 一一对应）
     std::chrono::microseconds delay{std::chrono::seconds(0)};
     uint64_t total_bytes{0}; // prepared migration size; zero uses the single-task path
+    // Called once after this member's future becomes ready, including on failure or promise drop.
+    // May run before Submit returns. The callback must not wait for submission to finish.
+    std::function<void()> on_ready{};
 };
 
 struct AsyncCopyExecuteSubmitResult {
@@ -410,8 +413,7 @@ private:
                               const std::shared_ptr<MetaIndexer> &indexer,
                               std::function<void(PlanExecuteResult)> complete);
     PlanExecuteResult DoEventReportMetadataDelTask(const EventReportMetadataDelRequest &task);
-    void DoCopyTask(const std::shared_ptr<std::promise<PlanExecuteResult>> &promise,
-                    const CacheLocationCopyRequest &task);
+    PlanExecuteResult DoCopyTask(const CacheLocationCopyRequest &task);
 
     KVCM_GAUGE_METRICS_FOR_SCHEDULE_PLAN_EXECUTOR(waiting_task_count)
     KVCM_GAUGE_METRICS_FOR_SCHEDULE_PLAN_EXECUTOR(executing_task_count)

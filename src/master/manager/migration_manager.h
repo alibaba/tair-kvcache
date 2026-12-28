@@ -11,6 +11,7 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <shared_mutex>
 #include <string>
@@ -69,7 +70,7 @@ private:
  * MigrationManager 维护一个活跃任务集合（instance_id + block_key）用于防重复迁移与并发预算统计。
  *
  * 线程模型：Reclaimer 的 Prepare 与所有 Copy/迁移 cleanup 在共享 SchedulePlanExecutor 中执行，
- * Admin Prepare 保持调用线程同步语义；MigrationManager 监控线程轮询 copy future 并驱动状态流转。
+ * Admin Prepare 保持调用线程同步语义；MigrationManager 监控线程处理已就绪的 Copy 和到期的 Mark。
  */
 class MigrationManager : public std::enable_shared_from_this<MigrationManager> {
 public:
@@ -469,13 +470,15 @@ private:
         }
     };
 
-    // 监控线程待处理的 copy future。
     struct PendingCopy {
         std::string instance_id;
         int64_t block_key = 0;
-        size_t expected_items = 0;
+        uint64_t copy_task_id = 0;
         std::future<PlanExecuteResult> future;
-        bool native_async = false;
+    };
+
+    struct CopyReady {
+        bool ready = false; // guarded by MonitorState::mutex
     };
 
     struct ExpiringMark {
@@ -530,7 +533,13 @@ private:
     bool ReserveAsyncCopyCredit(const MigrationRequest &request, uint64_t total_bytes);
     void ReleaseAsyncCopyCredit(const CopyTaskContext &ctx);
 
+    std::shared_ptr<CopyReady> AttachCopyReadiness(CacheLocationCopyRequest &request);
+    void RegisterCopyCompletion(const std::shared_ptr<CopyReady> &ready,
+                                const CopyTaskContext &ctx,
+                                std::future<PlanExecuteResult> future);
     void MonitorLoop();
+    void ProcessReadyCopy(PendingCopy copy);
+    void CompleteCopyTaskAfterSourceCheck(const CopyTaskContext &ctx);
 
     // 取指定 instance 的 MetaIndexer（可能为 nullptr）。
     std::shared_ptr<MetaIndexer> GetIndexer(const std::string &instance_id) const;
@@ -545,12 +554,9 @@ private:
                                              int64_t block_key,
                                              const std::string &expected_target,
                                              int64_t expected_deadline_ms,
-                                             bool is_expiry = false);
-    void EnqueueMarkExpiry(const std::string &instance_id,
-                           int64_t block_key,
-                           const std::string &target_storage,
-                           int64_t deadline_ms);
-    void ProcessExpiredMarks();
+                                             bool is_expiry = false,
+                                             std::optional<uint64_t> expected_epoch = std::nullopt);
+    void EnqueueMarkExpiry(ExpiringMark mark);
     size_t ActiveTaskCountUnsafe() const; // 调用方持有 task_mutex_
     size_t ActiveTaskCountForGroupUnsafe(const std::string &instance_group_name) const; // 调用方持有 task_mutex_
     // 副本复制专用计数：只统计 is_replica_request 的活跃任务，且要求 group 名相等。
@@ -588,7 +594,10 @@ private:
     };
     // monitor 完成路径认领：kRunning→置 kCompleting 并拷 ctx（kClaimedRunning）；
     // kCancelling→置 kCompleting 返回 kWasCancelling。
-    ClaimResult ClaimForCompletionLocked(const std::string &instance_id, int64_t block_key, CopyTaskContext &out_ctx);
+    ClaimResult ClaimForCompletionLocked(const std::string &instance_id,
+                                         int64_t block_key,
+                                         CopyTaskContext &out_ctx,
+                                         uint64_t copy_task_id = 0);
     enum class CancelResult { kMarked, kMarkedPreparing, kAlreadyCancelling, kBusyCompleting, kNotFound };
     // 外部 Cancel 认领：kPreparing→kPrepareCancelling（由提交线程清理）；
     // kRunning→kCancelling（future 完成后清理）；两个 cancelling 状态均幂等；kCompleting→太晚。
@@ -711,17 +720,20 @@ private:
     std::unordered_set<std::string> async_copy_inflight_operation_ids_;
     std::unordered_map<std::string, AsyncCopyGroupUsage> async_copy_usage_by_group_;
 
-    // 监控线程待处理队列。
-    std::mutex pending_mutex_;
-    std::condition_variable pending_cv_;
-    std::deque<PendingCopy> pending_copies_;
-
-    std::mutex mark_expiry_mutex_;
-    std::priority_queue<ExpiringMark, std::vector<ExpiringMark>, ExpiringMarkGreater> mark_expiry_queue_;
+    struct MonitorState {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool running = false;
+        // Each submission has a distinct token. Stop drops both queues; a late
+        // callback cannot find an entry for its token in a subsequent run.
+        std::unordered_map<std::shared_ptr<CopyReady>, PendingCopy> pending_copies;
+        std::deque<PendingCopy> ready_copies;
+        std::priority_queue<ExpiringMark, std::vector<ExpiringMark>, ExpiringMarkGreater> marks;
+    };
+    const std::shared_ptr<MonitorState> monitor_ = std::make_shared<MonitorState>();
 
     // 线程与生命周期。
     std::thread monitor_thread_;
-    std::atomic<bool> running_{false};
     std::atomic<bool> accepting_copy_submissions_{false};
     // Lock order: lifecycle, prepared target quota shard, copy submission, active tasks.
     std::shared_mutex copy_submission_lifecycle_mutex_;
