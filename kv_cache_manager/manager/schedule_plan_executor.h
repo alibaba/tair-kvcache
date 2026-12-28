@@ -10,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -81,6 +82,8 @@ struct CacheLocationDelRequest {
     // ShouldSkipConfirmedMissingBackendDelete policy determines whether to
     // omit Delete for these URIs; remaining specs are deleted normally.
     std::set<std::string> confirmed_missing_uris;
+    // Write and migration callbacks can bind the request to their original term.
+    std::optional<uint64_t> generation;
 };
 
 struct EventReportMetadataDeleteTarget {
@@ -135,6 +138,7 @@ struct ScheduledTask {
     std::function<void()> cancel_task;
     std::chrono::steady_clock::time_point execute_time;
     uint64_t sequence_id;
+    std::optional<uint64_t> generation;
 
     bool operator<(const ScheduledTask &other) const {
         if (execute_time != other.execute_time) {
@@ -147,6 +151,28 @@ struct ScheduledTask {
 
 class SchedulePlanExecutor {
 public:
+    // Store pause state and generation together so a worker never observes a
+    // new term with the old admission state. Odd generations reject all deletes.
+    class DeleteAdmission {
+    public:
+        uint64_t Generation() const { return generation_.load(); }
+        bool Accepting(uint64_t generation) const { return !(generation & 1) && generation == Generation(); }
+        void SetPaused(bool paused) {
+            auto current = Generation();
+            while (static_cast<bool>(current & 1) != paused) {
+                if (generation_.compare_exchange_weak(current, current + 1)) {
+                    break;
+                }
+            }
+        }
+
+    private:
+        std::atomic<uint64_t> generation_{0};
+    };
+
+    DeleteAdmission &Deletes() { return delete_admission_; }
+    bool CancelPendingDeletesAndDrain(std::chrono::milliseconds drain_timeout);
+
     explicit SchedulePlanExecutor(unsigned int thread_count,
                                   const std::shared_ptr<MetaIndexerManager> &meta_manager,
                                   const std::shared_ptr<DataStorageManager> &storage_manager,
@@ -198,6 +224,9 @@ private:
     std::array<std::multiset<ScheduledTask>, kTaskClassCount> task_queues_;
     std::size_t migration_worker_budget_{0};
     std::size_t running_migration_tasks_{0};
+    DeleteAdmission delete_admission_;
+    std::size_t running_generation_tasks_{0};
+    std::condition_variable drain_cv_;
     std::mutex queue_mutex_;
     std::condition_variable condition_;
     std::atomic<uint64_t> sequence_counter_{0};
@@ -208,7 +237,13 @@ private:
     bool SubmitRaw(std::function<void()> task,
                    std::chrono::microseconds delay,
                    std::function<void()> cancel_task = {},
-                   ScheduleTaskClass task_class = ScheduleTaskClass::kSystem);
+                   ScheduleTaskClass task_class = ScheduleTaskClass::kSystem,
+                   std::optional<uint64_t> generation = std::nullopt);
+    bool IsCurrentDelete(const std::string &instance_id,
+                         const std::shared_ptr<MetaIndexer> &indexer,
+                         std::optional<uint64_t> generation,
+                         bool admitted = false) const;
+    PlanExecuteResult CancelledDelete(std::optional<uint64_t> generation, const char *reason) const;
     static bool IsMigrationTaskClass(ScheduleTaskClass task_class);
     static std::size_t TaskClassIndex(ScheduleTaskClass task_class);
     std::size_t WaitingTaskCountLocked() const;
@@ -226,29 +261,33 @@ private:
     // DataStorageManager lock for every spec of every location.
     bool IsLocationBlockedByReadOnlyStorage(const CacheLocation &location,
                                             std::unordered_map<std::string, bool> &read_only_by_storage) const;
-    LocationDelAdmissionResult PrepareDeleteTask(const CacheMetaDelRequest &task);
-    LocationDelAdmissionResult PrepareDeleteTask(const CacheLocationDelRequest &task);
+    LocationDelAdmissionResult PrepareDeleteTask(const CacheMetaDelRequest &task, uint64_t generation);
+    LocationDelAdmissionResult PrepareDeleteTask(const CacheLocationDelRequest &task,
+                                                 std::optional<uint64_t> generation = std::nullopt);
     LocationDelAdmissionResult
     PrepareDeleteTaskImpl(const std::string &instance_id,
                           const std::vector<int64_t> &block_keys,
                           const std::vector<std::vector<std::string>> *target_location_ids,
                           const std::vector<std::vector<std::string>> *expected_location_values,
                           std::chrono::microseconds delay,
+                          uint64_t generation,
                           bool authoritative_read = false);
     void RunDeleteAdmission(const std::shared_ptr<PromiseCompletion> &completion,
                             std::chrono::microseconds delay,
                             const std::function<LocationDelAdmissionResult()> &prepare,
                             ScheduleTaskClass task_class);
     AsyncDeleteSubmitResult SubmitDeleteTaskAsync(std::chrono::microseconds delay,
-                                                  std::function<LocationDelAdmissionResult()> prepare);
+                                                  std::function<LocationDelAdmissionResult()> prepare,
+                                                  uint64_t generation);
     std::future<PlanExecuteResult> SubmitMetaDelete(const CacheMetaDelRequest &task,
                                                     ScheduleTaskClass task_class,
-                                                    std::shared_ptr<MetaIndexer> indexer);
-    std::future<PlanExecuteResult> SubmitLocationDelete(const CacheLocationDelRequest &task,
-                                                        ScheduleTaskClass task_class);
+                                                    std::shared_ptr<MetaIndexer> indexer,
+                                                    std::optional<uint64_t> generation);
+    std::future<PlanExecuteResult>
+    SubmitLocationDelete(const CacheLocationDelRequest &task, ScheduleTaskClass task_class, uint64_t generation);
     PlanExecuteResult DoLocationDelTask(const CacheLocationDelRequest &task,
                                         const std::shared_ptr<MetaIndexer> &indexer);
-    PlanExecuteResult DoEventReportMetadataDelTask(const EventReportMetadataDelRequest &task);
+    PlanExecuteResult DoEventReportMetadataDelTask(const EventReportMetadataDelRequest &task, uint64_t generation);
     void DoCopyTask(const std::shared_ptr<std::promise<PlanExecuteResult>> &promise,
                     const CacheLocationCopyRequest &task);
 

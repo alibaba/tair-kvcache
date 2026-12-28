@@ -68,11 +68,22 @@ void LeaderElector::Stop() {
 
     KVCM_LOG_INFO("stopping LeaderElector...");
 
+    bool owns_release = false;
+    auto release_deadline = std::chrono::steady_clock::time_point{};
     // Revoke readiness before waiting for an outstanding coordination request.
     {
         std::lock_guard guard(transition_mutex_);
         stop_flag_ = true;
-        LoseLeaseLocked(TimestampUtil::GetCurrentTimeUs());
+        const int64_t now = TimestampUtil::GetCurrentTimeUs();
+        if (!release_in_progress_) {
+            owns_release = true;
+            release_in_progress_ = true;
+            const int64_t wait_us = ComputeGracefulReleaseWaitUsLocked(now);
+            if (wait_us > 0) {
+                release_deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(wait_us);
+            }
+        }
+        LoseLeaseLocked(now);
     }
 
     // 停止选主线程
@@ -86,8 +97,30 @@ void LeaderElector::Stop() {
         lease_check_thread_ptr_.reset();
     }
 
-    // 释放锁
-    ReleaseLock();
+    if (owns_release) {
+        if (release_deadline != std::chrono::steady_clock::time_point{}) {
+            std::unique_lock<std::mutex> lock(transition_mutex_);
+            const bool cleaned = transition_cv_.wait_until(
+                lock, release_deadline, [this] { return role_state_.load() == RoleState::FOLLOWER; });
+            if (!cleaned) {
+                KVCM_LOG_WARN("LeaderElector::Stop timed out waiting for cleanup before releasing lock, role=%s",
+                              RoleStateToString(role_state_.load()));
+            }
+        }
+        // 释放锁
+        try {
+            ReleaseLock();
+        } catch (const std::exception &error) {
+            KVCM_LOG_ERROR("release lock failed during Stop: %s", error.what());
+        } catch (...) {
+            KVCM_LOG_ERROR("release lock failed during Stop");
+        }
+        {
+            std::lock_guard guard(transition_mutex_);
+            release_in_progress_ = false;
+            transition_cv_.notify_all();
+        }
+    }
 
     // 停止状态转换线程
     // The worker exits only after any started recovery and its cleanup return.
@@ -96,6 +129,11 @@ void LeaderElector::Stop() {
         state_transition_thread_->join();
     }
     state_transition_thread_.reset();
+
+    if (!owns_release) {
+        std::unique_lock<std::mutex> lock(transition_mutex_);
+        transition_cv_.wait(lock, [this] { return !release_in_progress_; });
+    }
 
     KVCM_LOG_INFO("LeaderElector stopped");
 }
@@ -210,9 +248,10 @@ void LeaderElector::HoldLeader(int64_t current_time) {
     std::unique_lock<std::mutex> lock(transition_mutex_);
     int64_t now = std::max(current_time, TimestampUtil::GetCurrentTimeUs());
     if (request_epoch != lock_epoch_ || !CheckLeaseLocked(now)) {
-        // A successful late renewal must not resurrect a revoked lease.
+        // A late renewal must not unlock while the release owner waits for cleanup.
+        const bool releasing = release_in_progress_;
         lock.unlock();
-        if (ec == EC_OK) {
+        if (ec == EC_OK && !releasing) {
             ReleaseLock();
         }
         return;
@@ -260,6 +299,26 @@ bool LeaderElector::CheckLeaseLocked(int64_t current_time) {
     return true;
 }
 
+int64_t LeaderElector::ComputeGracefulReleaseWaitUsLocked(int64_t current_time) const {
+    const int64_t configured_wait_us = graceful_release_wait_us_.load(std::memory_order_relaxed);
+    if (configured_wait_us <= 0 || !state_transition_thread_ || !lock_acquired_.load()) {
+        return 0;
+    }
+    if (role_state_.load() == RoleState::FOLLOWER) {
+        return 0;
+    }
+    const int64_t lease_expiration_us = lease_expiration_time_us_.load();
+    if (current_time < 0 || lease_expiration_us < 0) {
+        return 0;
+    }
+    const int64_t safe_deadline_us = lease_expiration_us - loop_interval_us_;
+    if (current_time >= safe_deadline_us) {
+        return 0;
+    }
+    const int64_t remaining_safe_lease_us = safe_deadline_us - current_time;
+    return std::min({configured_wait_us, lease_timeout_us_ / 2, remaining_safe_lease_us});
+}
+
 void LeaderElector::Demote() {
     int64_t current_time = TimestampUtil::GetCurrentTimeUs();
     DoDemote(current_time);
@@ -267,13 +326,24 @@ void LeaderElector::Demote() {
 
 void LeaderElector::DoDemote(int64_t current_time) {
     {
-        std::lock_guard guard(transition_mutex_);
-        if (release_in_progress_) {
+        std::unique_lock lock(transition_mutex_);
+        if (release_in_progress_ || stop_flag_) {
             return;
         }
         release_in_progress_ = true;
+        const int64_t wait_us = ComputeGracefulReleaseWaitUsLocked(current_time);
         // Invalidate even an acquisition which has not returned yet.
         LoseLeaseLocked(current_time);
+        if (wait_us > 0) {
+            const bool cleaned = transition_cv_.wait_for(
+                lock, std::chrono::microseconds(wait_us), [this] { return role_state_.load() == RoleState::FOLLOWER; });
+            if (!cleaned) {
+                KVCM_LOG_WARN("LeaderElector::DoDemote timed out waiting %ld us for cleanup before releasing lock, "
+                              "role=%s",
+                              wait_us,
+                              RoleStateToString(role_state_.load()));
+            }
+        }
     }
 
     // 释放锁
@@ -557,6 +627,14 @@ bool LeaderElector::RunIfCurrentPromotionValid(const HandlerFuncType &handler) {
 void LeaderElector::SetForbidCampaignLeaderTimeMs(int64_t forbid_time) { forbid_campaign_time_ms_ = forbid_time; }
 
 int64_t LeaderElector::GetForbidCampaignLeaderTimeMs() const { return forbid_campaign_time_ms_; }
+
+void LeaderElector::SetGracefulReleaseWaitMs(int64_t wait_ms) {
+    graceful_release_wait_us_.store(std::max<int64_t>(0, wait_ms) * 1000, std::memory_order_relaxed);
+}
+
+int64_t LeaderElector::GetGracefulReleaseWaitMs() const {
+    return graceful_release_wait_us_.load(std::memory_order_relaxed) / 1000;
+}
 
 int64_t LeaderElector::GetLastLoopTimeUs() const { return last_loop_time_; }
 

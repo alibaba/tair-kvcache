@@ -93,6 +93,9 @@ void RollbackAddedLocations(RequestContext *request_context,
     if (!plan.pipeline_keys.empty()) {
         CacheLocationDelRequest known_success_request;
         known_success_request.instance_id = instance_id;
+        if (schedule_plan_executor) {
+            known_success_request.generation = schedule_plan_executor->Deletes().Generation();
+        }
         known_success_request.block_keys = plan.pipeline_keys;
         known_success_request.location_ids.reserve(plan.pipeline_location_ids.size());
         for (const auto &location_id : plan.pipeline_location_ids) {
@@ -1666,6 +1669,7 @@ void MigrationManager::SubmitTargetLocationDelete(const CopyTaskContext &ctx) {
     // 再删存储和元数据。调用方不能把本函数返回理解为目标已经删除完成。
     CacheLocationDelRequest del_req;
     del_req.instance_id = ctx.instance_id;
+    del_req.generation = schedule_plan_executor_->Deletes().Generation();
     del_req.block_keys = {ctx.block_key};
     del_req.location_ids = {{ctx.dst_location_id}};
     if (!schedule_plan_executor_->SubmitNonBlocking(del_req, ScheduleTaskClass::kMigrationContinuation)) {
@@ -1682,6 +1686,7 @@ void MigrationManager::SubmitSourceLocationDelete(const CopyTaskContext &ctx) {
     }
     CacheLocationDelRequest del_req;
     del_req.instance_id = ctx.instance_id;
+    del_req.generation = schedule_plan_executor_->Deletes().Generation();
     del_req.block_keys = {ctx.block_key};
     del_req.location_ids = {{ctx.src_location_id}};
     if (!schedule_plan_executor_->SubmitNonBlocking(del_req, ScheduleTaskClass::kMigrationContinuation)) {

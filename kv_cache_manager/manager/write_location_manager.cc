@@ -82,6 +82,13 @@ void WriteLocationManager::SessionIdMap::DropAll() {
     }
 }
 
+void WriteLocationManager::SessionIdMap::Clear() {
+    std::lock_guard lock(mux_);
+    unit_map_.clear();
+    session_id_map_impl_.clear();
+    location_id_index_.clear();
+}
+
 void WriteLocationManager::SessionIdMap::Put(ExpireUnitPtr unit) {
     std::unique_lock lock(mux_);
     while (unit_map_.find(unit->expire_point) != unit_map_.end()) {
@@ -152,10 +159,16 @@ WriteLocationManager::WriteLocationManager() {
 WriteLocationManager::~WriteLocationManager() { Stop(); }
 
 void WriteLocationManager::Start() {
+    std::lock_guard lifecycle(lifecycle_mutex_);
+    if (expire_thread_.joinable()) {
+        return;
+    }
+    stop_.store(false, std::memory_order_relaxed);
     expire_thread_ = std::thread([this]() { this->ExpireLoop(); });
 }
 
 void WriteLocationManager::Stop() {
+    std::lock_guard lifecycle(lifecycle_mutex_);
     {
         std::lock_guard<std::mutex> lock(stop_mutex_);
         stop_.store(true, std::memory_order_relaxed);
@@ -173,6 +186,11 @@ void WriteLocationManager::DoCleanup() {
     next_sleep_time_us_.store(kDefaultExpireLoopSleepTimeUs, std::memory_order_relaxed);
 }
 
+void WriteLocationManager::ClearSessionsWithoutCallbacks() {
+    session_id_map_.Clear();
+    next_sleep_time_us_.store(kDefaultExpireLoopSleepTimeUs, std::memory_order_relaxed);
+}
+
 void WriteLocationManager::StoreMinNextSleepTimeUs(int64_t next_sleep_time_us) {
     int64_t expected = next_sleep_time_us_.load(std::memory_order_relaxed);
     int64_t desired = std::min(expected, next_sleep_time_us);
@@ -181,29 +199,54 @@ void WriteLocationManager::StoreMinNextSleepTimeUs(int64_t next_sleep_time_us) {
     }
 }
 
+bool WriteLocationManager::SetExpirationPaused(bool paused) {
+    std::lock_guard lock(stop_mutex_);
+    if (expiration_paused_ != paused) {
+        expiration_paused_ = paused;
+        stop_cond_.notify_all();
+    }
+    return !expiring_;
+}
+
+bool WriteLocationManager::DrainExpiration(std::chrono::milliseconds timeout) {
+    std::unique_lock lock(stop_mutex_);
+    if (!expiration_paused_) {
+        expiration_paused_ = true;
+        stop_cond_.notify_all();
+    }
+    if (timeout.count() < 0) {
+        stop_cond_.wait(lock, [this] { return !expiring_; });
+        return true;
+    }
+    return stop_cond_.wait_for(lock, timeout, [this] { return !expiring_; });
+}
+
 void WriteLocationManager::ExpireLoop() {
     KVCM_LOG_INFO("ExpireLoop started");
+    std::unique_lock lock(stop_mutex_);
     while (!stop_.load(std::memory_order_relaxed)) {
-        ExpireUnitPtr unit_ptr_to_expire;
-        {
-            {
-                std::unique_lock lock(stop_mutex_);
-                stop_cond_.wait_for(lock, std::chrono::microseconds(next_sleep_time_us_), [this]() {
-                    return stop_.load(std::memory_order_relaxed);
-                });
-            }
-
-            if (session_id_map_.Empty()) {
-                KVCM_INTERVAL_LOG_DEBUG(100, "expire queue empty");
-                continue;
-            }
-            int64_t cur_point = TimestampUtil::GetSteadyTimeUs();
-            if (int64_t next_point = session_id_map_.DropByExpirePoint(cur_point); next_point > 0) {
-                StoreMinNextSleepTimeUs(next_point - cur_point);
-            } else {
-                next_sleep_time_us_.store(kDefaultExpireLoopSleepTimeUs, std::memory_order_relaxed);
-            }
+        stop_cond_.wait_for(lock, std::chrono::microseconds(next_sleep_time_us_), [this] {
+            return stop_.load(std::memory_order_relaxed) || expiration_paused_;
+        });
+        stop_cond_.wait(lock, [this] { return stop_.load(std::memory_order_relaxed) || !expiration_paused_; });
+        if (stop_.load(std::memory_order_relaxed)) {
+            return;
         }
+        if (session_id_map_.Empty()) {
+            KVCM_INTERVAL_LOG_DEBUG(100, "expire queue empty");
+            continue;
+        }
+        expiring_ = true;
+        lock.unlock();
+        const int64_t cur_point = TimestampUtil::GetSteadyTimeUs();
+        if (int64_t next_point = session_id_map_.DropByExpirePoint(cur_point); next_point > 0) {
+            StoreMinNextSleepTimeUs(next_point - cur_point);
+        } else {
+            next_sleep_time_us_.store(kDefaultExpireLoopSleepTimeUs, std::memory_order_relaxed);
+        }
+        lock.lock();
+        expiring_ = false;
+        stop_cond_.notify_all();
     }
 }
 

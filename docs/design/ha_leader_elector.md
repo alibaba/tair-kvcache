@@ -157,22 +157,22 @@ Server::Init()
 1. Registry 数据恢复（从持久化存储加载配置）
 2. 启动配置加载（首次启动时加载 startup_config）
 3. CacheManager 数据恢复（重建缓存索引）
-4. 恢复 CacheReclaimer（缓存回收线程）
-5. 通过 RunIfCurrentPromotionValid 校验持锁轮次与租约后，启用业务请求
+4. 启动 GC 和 MigrationManager
+5. 通过 `RunIfCurrentPromotionValid` 校验持锁轮次与租约后，恢复删除、回收和写超时处理，开放业务请求
 
 **OnNoLongerLeader（降级为 Follower）：**
 
-1. 暂停 CacheReclaimer
-2. 禁用数据面请求
-3. 等待所有进行中的数据面请求完成（优雅关闭）
-4. CacheManager 清理
-5. Registry 清理
+1. 失锁回调立即关闭业务入口，暂停删除、回收和写超时处理
+2. 通知 GC 停止，等待已接收的请求结束
+3. 等待 GC 结束并停止 MigrationManager
+4. 清理 CacheManager，取消旧主排队的删除任务，限时等待写超时回调和在途删除
+5. 清理 Registry
 
 失锁时业务入口已经由快速回调关闭；OnNoLongerLeader 再次关闭入口并等待已有请求结束。`ServiceImplBase` 在需要主资格的请求完成时取得请求状态锁的 shared lock，递减计数并在归零时通知；排空等待取得同一把锁的 unique lock，保证谓词检查与进入等待之间不会丢失最后一次完成通知。
 
 恢复与清理串行执行，清理回调返回后才恢复本节点竞选。Server::Stop 在服务与管理组件销毁之前停止 LeaderElector，等待生命周期回调完成。
 
-优雅退出也会完成降级清理，将尚未完成的写会话按失败处理。模拟进程崩溃后孤立 WRITING 的集成测试使用 SIGKILL，并在崩溃前确认所需元数据已持久化；SIGTERM 用例单独验证退出前完成未完成写入的清理。
+降级和优雅退出时，旧主清空本地写会话，不触发远端回滚。新主在写入宽限期结束后才可回收遗留的 `WRITING`。已发给存储后端的删除无法撤回，旧主会在后续派发和清理元数据前再次检查任期。
 
 ## 5. Leader 发现
 
@@ -283,8 +283,8 @@ Redis选主key通过`cluster_name`区分：`kvcm_<cluster_name>_lock:`/`kvcm_<cl
 
 ### 7.2 Leader 主动降级（Demote）
 
-1. 调用 `LeaderDemote` 接口，立即撤销业务资格、通知状态处理线程并释放分布式锁。
-2. StateTransition 线程执行 OnNoLongerLeader 回调（优雅清理）。
+1. 调用 `LeaderDemote` 接口，立即撤销业务资格并通知状态处理线程。
+2. StateTransition 线程执行 `OnNoLongerLeader`。主动降级和停机在释放分布式锁前限时等待清理，最多等待 3 秒，且不超过租期的一半和扣除一次选主循环间隔后的剩余租期。
 3. 可选配置 `forbid_campaign_time_ms` 防止原 Leader 立即重新竞选。
 4. Follower 竞选成功后成为新 Leader。
 
@@ -321,7 +321,7 @@ Redis选主key通过`cluster_name`区分：`kvcm_<cluster_name>_lock:`/`kvcm_<cl
 | 恢复/清理异常、租约内普通续约错误 | 保留既有回调失败策略及续约容错行为 | 同上 |
 | 最后一个请求完成与排空等待并发 | 不丢完成通知；两类服务请求排空前不重新竞选 | `service/test/service_impl_base_test.cc` |
 | 本地失锁、角色仍为 LEADER 且尚未关闭订阅 | Optimizer 配置与订阅 gRPC 接口拒绝新请求 | `service/test/optimizer_event_service_grpc_test.cc` |
-| 优雅退出与进程崩溃后的未完成写入 | SIGTERM 等待写会话清理；SIGKILL 后孤立 WRITING 可由 GC/Reclaimer 回收 | `integration_test/cache_garbage_collector/cache_garbage_collector_test.py`、`integration_test/reclaimer/reclaiming_test.py` |
+| 优雅退出与进程崩溃后的未完成写入 | SIGTERM 和 SIGKILL 都保留持久化的 WRITING，宽限期结束后可由 GC/Reclaimer 回收 | `integration_test/cache_garbage_collector/cache_garbage_collector_test.py`、`integration_test/reclaimer/reclaiming_test.py` |
 | 单节点主动降级后重新服务、双节点竞争与切主 | 通过 HTTP/gRPC 验证门禁和选主的装配行为 | `integration_test/admin_service/admin_interface_cases.py` |
 | 真实 Redis 锁 key 在恢复期间被外部删除 | 真实续约返回 `EC_NOENT`；恢复和清理期间各 100 次锁循环均刷新发现但不抢锁；清理阻塞时可解析其他节点的新主端点；清理后重新恢复为 LEADER 并发布门禁 | `integration_test/redis_coordination/leader_lock_deletion_test_driver.cc`，由下述 Python 集成目标启动 |
 | 外部连续删除真实 Redis 锁 key | 至少 10 次实际删除；停止注入后重新获锁、恢复 Meta/Admin 入口，并持续跨过 3 次后续续约 | `integration_test/redis_coordination/redis_leader_recovery_test.py` |

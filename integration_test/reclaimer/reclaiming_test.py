@@ -234,8 +234,8 @@ class ReclaimingTest(abc.ABC, TestBase, unittest.TestCase):
         else:
             self.fail("key count was not persisted before the crash")
 
-        # Graceful shutdown aborts pending writes. Crash instead so keys 0-7
-        # survive in CLS_WRITING without their in-memory write sessions.
+        # Simulate a crash so keys 0-7 survive in CLS_WRITING without any
+        # in-memory write sessions or graceful shutdown callbacks.
         self.worker_manager.stop_worker(0, force=True)
         self.assertTrue(
             self.worker_manager.start_worker(

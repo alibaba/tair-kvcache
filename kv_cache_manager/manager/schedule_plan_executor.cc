@@ -190,9 +190,62 @@ std::size_t SchedulePlanExecutor::WaitingTaskCountLocked() const {
     return total;
 }
 
+bool SchedulePlanExecutor::CancelPendingDeletesAndDrain(std::chrono::milliseconds drain_timeout) {
+    delete_admission_.SetPaused(true);
+    std::vector<std::function<void()>> cancel_tasks;
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        std::size_t removed_total = 0;
+        std::size_t removed_migration = 0;
+        for (std::size_t class_idx = 0; class_idx < task_queues_.size(); ++class_idx) {
+            auto &queue = task_queues_[class_idx];
+            const bool is_migration = IsMigrationTaskClass(static_cast<ScheduleTaskClass>(class_idx));
+            for (auto it = queue.begin(); it != queue.end();) {
+                if (it->generation && !delete_admission_.Accepting(*it->generation)) {
+                    if (it->cancel_task) {
+                        cancel_tasks.emplace_back(it->cancel_task);
+                    }
+                    it = queue.erase(it);
+                    ++removed_total;
+                    if (is_migration) {
+                        ++removed_migration;
+                    }
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (removed_total > 0) {
+            METRICS_(schedule_plan_executor, waiting_task_count) -= removed_total;
+        }
+        if (removed_migration > 0) {
+            METRICS_(schedule_plan_executor, waiting_migration_task_count) -= removed_migration;
+        }
+    }
+
+    for (auto &cancel_task : cancel_tasks) {
+        try {
+            cancel_task();
+        } catch (const std::exception &e) {
+            KVCM_LOG_ERROR("cancel schedule plan executor delete task failed: %s", e.what());
+        } catch (...) {
+            KVCM_LOG_ERROR("cancel schedule plan executor delete task failed with unknown exception");
+        }
+    }
+
+    std::unique_lock<std::mutex> lock(queue_mutex_);
+    if (drain_timeout.count() < 0) {
+        drain_cv_.wait(lock, [this] { return running_generation_tasks_ == 0; });
+        return true;
+    }
+    return drain_cv_.wait_for(lock, drain_timeout, [this] { return running_generation_tasks_ == 0; });
+}
+
 void SchedulePlanExecutor::WorkerRoutine() {
     while (true) {
         std::function<void()> task;
+        std::function<void()> cancel_task;
+        std::optional<uint64_t> task_generation;
         bool is_migration_task = false;
 
         {
@@ -221,10 +274,15 @@ void SchedulePlanExecutor::WorkerRoutine() {
                     continue;
                 }
                 task = earliest_task->task;
+                cancel_task = earliest_task->cancel_task;
+                task_generation = earliest_task->generation;
                 is_migration_task = migration_class;
                 queue.erase(earliest_task);
                 if (is_migration_task) {
                     ++running_migration_tasks_;
+                }
+                if (task_generation.has_value()) {
+                    ++running_generation_tasks_;
                 }
                 break;
             }
@@ -249,26 +307,72 @@ void SchedulePlanExecutor::WorkerRoutine() {
                 METRICS_(schedule_plan_executor, executing_migration_task_count) += 1;
             }
             try {
-                task();
+                const bool generation_valid = !task_generation || delete_admission_.Accepting(*task_generation);
+                if (generation_valid) {
+                    task();
+                } else if (cancel_task) {
+                    cancel_task();
+                }
             } catch (const std::exception &e) {
                 KVCM_LOG_ERROR("schedule plan executor task threw exception: %s", e.what());
-            } catch (...) { KVCM_LOG_ERROR("schedule plan executor task threw unknown exception"); }
+            } catch (...) {
+                KVCM_LOG_ERROR("schedule plan executor task threw unknown exception");
+            }
             METRICS_(schedule_plan_executor, executing_task_count) -= 1;
             if (is_migration_task) {
                 METRICS_(schedule_plan_executor, executing_migration_task_count) -= 1;
+            }
+            if (is_migration_task || task_generation.has_value()) {
+                bool notify_drain = false;
                 {
                     std::lock_guard<std::mutex> lock(queue_mutex_);
-                    assert(running_migration_tasks_ > 0);
-                    --running_migration_tasks_;
+                    if (is_migration_task) {
+                        assert(running_migration_tasks_ > 0);
+                        --running_migration_tasks_;
+                    }
+                    if (task_generation.has_value()) {
+                        assert(running_generation_tasks_ > 0);
+                        notify_drain = (--running_generation_tasks_ == 0);
+                    }
                 }
-                condition_.notify_one();
+                if (is_migration_task) {
+                    condition_.notify_one();
+                }
+                if (notify_drain) {
+                    drain_cv_.notify_all();
+                }
             }
         }
     }
 }
 
+bool SchedulePlanExecutor::IsCurrentDelete(const std::string &instance_id,
+                                           const std::shared_ptr<MetaIndexer> &indexer,
+                                           std::optional<uint64_t> generation,
+                                           bool admitted) const {
+    if (!generation) {
+        // RemoveInstance supplies its own detached indexer.
+        return true;
+    }
+    // In v9 an admitted delete retains its indexer while RemoveInstance detaches it.
+    // A replacement indexer or a leadership change invalidates that ownership.
+    const auto current = meta_manager_->GetMetaIndexer(instance_id);
+    return (current == indexer || (admitted && !current)) && delete_admission_.Accepting(*generation);
+}
+
+PlanExecuteResult SchedulePlanExecutor::CancelledDelete(std::optional<uint64_t> generation, const char *reason) const {
+    if (!stop_ && generation && !delete_admission_.Accepting(*generation)) {
+        return MakeErrorResult(EC_SERVICE_NOT_LEADER, "Delete cancelled after leadership change");
+    }
+    return MakeErrorResult(EC_ERROR, reason);
+}
+
 PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDelRequest &task,
                                                           const std::shared_ptr<MetaIndexer> &indexer) {
+    const auto current = [&] { return IsCurrentDelete(task.instance_id, indexer, task.generation, /*admitted=*/true); };
+    if (!current()) {
+        return MakeErrorResult(EC_SERVICE_NOT_LEADER, "Delete owner changed before execution");
+    }
     PlanExecuteResult result;
     result.status = ErrorCode::EC_OK;
 
@@ -354,6 +458,9 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
         if (storage_uris.empty()) {
             continue;
         }
+        if (!current()) {
+            return MakeErrorResult(EC_SERVICE_NOT_LEADER, "Delete owner changed before dispatch");
+        }
         KVCM_LOG_DEBUG("Deleting %zu entries from storage: %s", storage_uris.size(), storage_unique_name.c_str());
         std::vector<ErrorCode> delete_results =
             data_storage_manager_->Delete(request_context.get(), storage_unique_name, storage_uris, nullptr);
@@ -402,6 +509,9 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
     // delete locations
     if (!batch_cad_tasks.empty()) {
         std::vector<std::vector<ErrorCode>> delete_meta_results;
+        if (!current()) {
+            return MakeErrorResult(EC_SERVICE_NOT_LEADER, "Delete owner changed before CAD");
+        }
         ErrorCode delete_meta_ec =
             meta_searcher.BatchCADLocationStatus(ctx.get(), block_keys_to_delete, batch_cad_tasks, delete_meta_results);
         if (delete_meta_ec != ErrorCode::EC_OK || delete_meta_results.size() != batch_cad_tasks.size()) {
@@ -447,7 +557,8 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
 bool SchedulePlanExecutor::SubmitRaw(std::function<void()> task,
                                      std::chrono::microseconds delay,
                                      std::function<void()> cancel_task,
-                                     ScheduleTaskClass task_class) {
+                                     ScheduleTaskClass task_class,
+                                     std::optional<uint64_t> generation) {
     const auto task_class_index = TaskClassIndex(task_class);
     if (task_class_index >= task_queues_.size()) {
         return false;
@@ -458,11 +569,16 @@ bool SchedulePlanExecutor::SubmitRaw(std::function<void()> task,
             if (stop_) {
                 return false;
             }
+            // Recheck generation under queue_mutex_ so CancelPendingDeletesAndDrain
+            // cannot miss a task whose admission ran concurrently with the queue scan.
+            if (generation && !delete_admission_.Accepting(*generation)) {
+                return false;
+            }
 
             auto execute_time = std::chrono::steady_clock::now() + delay;
             uint64_t sequence_id = sequence_counter_.fetch_add(1, std::memory_order_relaxed);
             task_queues_[task_class_index].emplace(
-                ScheduledTask{std::move(task), std::move(cancel_task), execute_time, sequence_id});
+                ScheduledTask{std::move(task), std::move(cancel_task), execute_time, sequence_id, generation});
             METRICS_(schedule_plan_executor, waiting_task_count) += 1;
             if (IsMigrationTaskClass(task_class)) {
                 METRICS_(schedule_plan_executor, waiting_migration_task_count) += 1;
@@ -480,17 +596,20 @@ bool SchedulePlanExecutor::SubmitRaw(std::function<void()> task,
 }
 
 std::future<PlanExecuteResult> SchedulePlanExecutor::Submit(const CacheMetaDelRequest &task) {
-    return SubmitMetaDelete(task, ScheduleTaskClass::kSystem, meta_manager_->GetMetaIndexer(task.instance_id));
+    const auto generation = Deletes().Generation();
+    return SubmitMetaDelete(
+        task, ScheduleTaskClass::kSystem, meta_manager_->GetMetaIndexer(task.instance_id), generation);
 }
 
 std::future<PlanExecuteResult> SchedulePlanExecutor::Submit(const CacheMetaDelRequest &task,
                                                             std::shared_ptr<MetaIndexer> indexer) {
-    return SubmitMetaDelete(task, ScheduleTaskClass::kSystem, std::move(indexer));
+    return SubmitMetaDelete(task, ScheduleTaskClass::kSystem, std::move(indexer), std::nullopt);
 }
 
 std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const CacheMetaDelRequest &task,
                                                                       ScheduleTaskClass task_class,
-                                                                      std::shared_ptr<MetaIndexer> indexer) {
+                                                                      std::shared_ptr<MetaIndexer> indexer,
+                                                                      std::optional<uint64_t> generation) {
     KVCM_LOG_DEBUG("Submitting meta delete task for instance_id: %s, block_keys count: %zu",
                    task.instance_id.c_str(),
                    task.block_keys.size());
@@ -500,6 +619,11 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
 
     if (stop_) {
         HandleErrorPromise(promise, ErrorCode::EC_ERROR, "SchedulePlanExecutor stopped.");
+        return future;
+    }
+
+    if (generation && !Deletes().Accepting(*generation)) {
+        promise->set_value(CancelledDelete(generation, "SchedulePlanExecutor stopped before delete admission."));
         return future;
     }
 
@@ -543,6 +667,10 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
         return future;
     }
 
+    if (!IsCurrentDelete(task.instance_id, indexer, generation)) {
+        promise->set_value(MakeErrorResult(EC_SERVICE_NOT_LEADER, "Delete owner changed before CAS"));
+        return future;
+    }
     std::vector<std::vector<ErrorCode>> cas_results;
     ErrorCode update_ec =
         meta_searcher.BatchCASLocationStatus(request_context.get(), batch_cas_block_keys, batch_cas_tasks, cas_results);
@@ -552,6 +680,7 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
 
     std::string error_message;
     CacheLocationDelRequest actual_task{task.instance_id, {}, {}, task.delay};
+    actual_task.generation = generation;
     if (!FillActualTask(batch_cas_block_keys, batch_cas_tasks, cas_results, actual_task, error_message)) {
         HandleErrorPromise(promise, ErrorCode::EC_ERROR, "FillActualTask error: %s", error_message.c_str());
         return future;
@@ -589,13 +718,11 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
             HandleErrorPromise(promise, ErrorCode::EC_ERROR, "location delete task threw unknown exception");
         }
     };
-    auto cancel_task = [promise]() {
-        HandleErrorPromise(promise, ErrorCode::EC_ERROR, "SchedulePlanExecutor stopped before task execution.");
+    auto cancel_task = [this, promise, generation]() {
+        promise->set_value(CancelledDelete(generation, "SchedulePlanExecutor stopped before task execution."));
     };
-    bool submit_result = this->SubmitRaw(execute_task, task.delay, cancel_task, task_class);
-    if (!submit_result) {
-        HandleErrorPromise(promise, ErrorCode::EC_ERROR, "submit task failed");
-        return future;
+    if (!SubmitRaw(execute_task, task.delay, cancel_task, task_class, generation)) {
+        cancel_task();
     }
     return future;
 }
@@ -676,12 +803,12 @@ bool SchedulePlanExecutor::IsLocationBlockedByReadOnlyStorage(
 }
 
 SchedulePlanExecutor::LocationDelAdmissionResult
-SchedulePlanExecutor::PrepareDeleteTask(const CacheMetaDelRequest &task) {
-    return PrepareDeleteTaskImpl(task.instance_id, task.block_keys, nullptr, nullptr, task.delay, false);
+SchedulePlanExecutor::PrepareDeleteTask(const CacheMetaDelRequest &task, uint64_t generation) {
+    return PrepareDeleteTaskImpl(task.instance_id, task.block_keys, nullptr, nullptr, task.delay, generation, false);
 }
 
 SchedulePlanExecutor::LocationDelAdmissionResult
-SchedulePlanExecutor::PrepareDeleteTask(const CacheLocationDelRequest &task) {
+SchedulePlanExecutor::PrepareDeleteTask(const CacheLocationDelRequest &task, std::optional<uint64_t> generation) {
     if (task.block_keys.size() != task.location_ids.size() ||
         (!task.expected_location_values.empty() && task.block_keys.size() != task.expected_location_values.size())) {
         LocationDelAdmissionResult admission_result;
@@ -708,6 +835,7 @@ SchedulePlanExecutor::PrepareDeleteTask(const CacheLocationDelRequest &task) {
                                         &task.location_ids,
                                         expected_location_values,
                                         task.delay,
+                                        generation.value_or(Deletes().Generation()),
                                         task.authoritative_read);
     result.actual_task.metadata_only = task.metadata_only;
     result.actual_task.confirmed_missing_uris = task.confirmed_missing_uris;
@@ -720,9 +848,15 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
                                             const std::vector<std::vector<std::string>> *target_location_ids,
                                             const std::vector<std::vector<std::string>> *expected_location_values,
                                             std::chrono::microseconds delay,
+                                            uint64_t generation,
                                             bool authoritative_read) {
     LocationDelAdmissionResult admission_result;
     admission_result.actual_task = CacheLocationDelRequest{instance_id, {}, {}, delay};
+    admission_result.actual_task.generation = generation;
+    if (!Deletes().Accepting(generation)) {
+        admission_result.result = CancelledDelete(generation, "SchedulePlanExecutor stopped before delete admission.");
+        return admission_result;
+    }
 
     if (stop_) {
         admission_result.result = MakeErrorResult(ErrorCode::EC_ERROR, "SchedulePlanExecutor stopped.");
@@ -838,6 +972,10 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
     }
 
     std::vector<std::vector<ErrorCode>> batch_results;
+    if (!IsCurrentDelete(instance_id, indexer, generation)) {
+        admission_result.result = MakeErrorResult(EC_SERVICE_NOT_LEADER, "Delete owner changed before CAS");
+        return admission_result;
+    }
     ErrorCode update_ec = meta_searcher.BatchCASLocationStatus(
         request_context.get(), batch_cas_block_keys, batch_cas_tasks, batch_results, authoritative_read);
     if (update_ec != ErrorCode::EC_OK) {
@@ -897,11 +1035,12 @@ void SchedulePlanExecutor::RunDeleteAdmission(const std::shared_ptr<PromiseCompl
                                      StringUtil::FormatString("location delete task threw exception: %s", e.what()));
             } catch (...) { completion->Complete(ErrorCode::EC_ERROR, "location delete task threw unknown exception"); }
         };
-        auto cancel_task = [completion]() {
-            completion->Complete(ErrorCode::EC_ERROR, "SchedulePlanExecutor stopped before physical delete.");
+        const auto generation = actual_task.generation;
+        auto cancel_task = [this, completion, generation]() {
+            completion->Complete(CancelledDelete(generation, "Failed to submit physical delete task."));
         };
-        if (!SubmitRaw(execute_task, delay, cancel_task, task_class)) {
-            completion->Complete(ErrorCode::EC_ERROR, "submit physical delete task failed");
+        if (!SubmitRaw(execute_task, delay, cancel_task, task_class, generation)) {
+            cancel_task();
         }
     } catch (const std::exception &e) {
         completion->Complete(ErrorCode::EC_ERROR,
@@ -910,11 +1049,12 @@ void SchedulePlanExecutor::RunDeleteAdmission(const std::shared_ptr<PromiseCompl
 }
 
 std::future<PlanExecuteResult> SchedulePlanExecutor::Submit(const CacheLocationDelRequest &task) {
-    return SubmitLocationDelete(task, ScheduleTaskClass::kSystem);
+    return SubmitLocationDelete(task, ScheduleTaskClass::kSystem, task.generation.value_or(Deletes().Generation()));
 }
 
 std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitLocationDelete(const CacheLocationDelRequest &task,
-                                                                          ScheduleTaskClass task_class) {
+                                                                          ScheduleTaskClass task_class,
+                                                                          uint64_t generation) {
     KVCM_LOG_DEBUG("Submitting location delete task for instance_id: %s, block_keys count: %zu",
                    task.instance_id.c_str(),
                    task.block_keys.size());
@@ -923,7 +1063,10 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitLocationDelete(const 
     auto future = promise->get_future();
     auto completion = std::make_shared<PromiseCompletion>(promise);
     RunDeleteAdmission(
-        completion, task.delay, [this, &task]() { return PrepareDeleteTask(task); }, task_class);
+        completion,
+        task.delay,
+        [this, &task, generation]() { return PrepareDeleteTask(task, generation); },
+        task_class);
     return future;
 }
 
@@ -931,7 +1074,9 @@ AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const CacheMetaDelRequ
     KVCM_LOG_DEBUG("Submitting async meta delete task for instance_id: %s, block_keys count: %zu",
                    task.instance_id.c_str(),
                    task.block_keys.size());
-    return SubmitDeleteTaskAsync(task.delay, [this, task]() { return PrepareDeleteTask(task); });
+    const auto generation = Deletes().Generation();
+    return SubmitDeleteTaskAsync(
+        task.delay, [this, task, generation]() { return PrepareDeleteTask(task, generation); }, generation);
 }
 
 AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const CacheLocationDelRequest &task) {
@@ -939,10 +1084,13 @@ AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const CacheLocationDel
                    task.instance_id.c_str(),
                    task.block_keys.size());
 
-    return SubmitDeleteTaskAsync(task.delay, [this, task]() { return PrepareDeleteTask(task); });
+    const auto generation = task.generation.value_or(Deletes().Generation());
+    return SubmitDeleteTaskAsync(
+        task.delay, [this, task, generation]() { return PrepareDeleteTask(task, generation); }, generation);
 }
 
 AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const EventReportMetadataDelRequest &task) {
+    const auto generation = Deletes().Generation();
     if (task.instance_id.empty() || task.block_keys.empty() || task.block_keys.size() != task.targets.size()) {
         return {};
     }
@@ -972,25 +1120,29 @@ AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitAsync(const EventReportMetad
     auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
     auto future = promise->get_future();
     auto completion = std::make_shared<PromiseCompletion>(promise);
-    auto execute_task = [this, completion, task]() {
+    auto execute_task = [this, completion, task, generation]() {
         try {
-            completion->Complete(DoEventReportMetadataDelTask(task));
+            completion->Complete(DoEventReportMetadataDelTask(task, generation));
         } catch (const std::exception &e) {
             completion->Complete(
                 EC_ERROR, StringUtil::FormatString("EventReport metadata delete threw exception: %s", e.what()));
-        } catch (...) { completion->Complete(EC_ERROR, "EventReport metadata delete threw unknown exception"); }
+        } catch (...) {
+            completion->Complete(EC_ERROR, "EventReport metadata delete threw unknown exception");
+        }
     };
-    auto cancel_task = [completion]() {
-        completion->Complete(EC_ERROR, "SchedulePlanExecutor stopped before EventReport metadata delete.");
+    auto cancel_task = [this, completion, generation]() {
+        completion->Complete(
+            CancelledDelete(generation, "SchedulePlanExecutor stopped before EventReport metadata delete."));
     };
-    if (!SubmitRaw(execute_task, std::chrono::microseconds::zero(), cancel_task, ScheduleTaskClass::kReclaim)) {
+    if (!SubmitRaw(
+            execute_task, std::chrono::microseconds::zero(), cancel_task, ScheduleTaskClass::kReclaim, generation)) {
         return {};
     }
     return AsyncDeleteSubmitResult{true, std::move(future)};
 }
 
-PlanExecuteResult
-SchedulePlanExecutor::DoEventReportMetadataDelTask(const EventReportMetadataDelRequest &task) {
+PlanExecuteResult SchedulePlanExecutor::DoEventReportMetadataDelTask(const EventReportMetadataDelRequest &task,
+                                                                     uint64_t generation) {
     auto indexer = meta_manager_ ? meta_manager_->GetMetaIndexer(task.instance_id) : nullptr;
     if (!indexer) {
         return MakeErrorResult(EC_NOENT,
@@ -1124,6 +1276,9 @@ SchedulePlanExecutor::DoEventReportMetadataDelTask(const EventReportMetadataDelR
             expected_values.front().push_back(target.expected_location_value);
         }
         std::vector<std::vector<ErrorCode>> per_location_ec;
+        if (!IsCurrentDelete(task.instance_id, indexer, generation)) {
+            return MakeErrorResult(EC_SERVICE_NOT_LEADER, "Delete owner changed before event metadata cleanup");
+        }
         RequestContext context("event_report_metadata_delete");
         const ErrorCode ec = meta_searcher.BatchDeleteLocations(&context,
                                                                  {task.block_keys[key_index]},
@@ -1169,39 +1324,44 @@ SchedulePlanExecutor::DoEventReportMetadataDelTask(const EventReportMetadataDelR
                                                     hard_error_targets));
 }
 
-AsyncDeleteSubmitResult
-SchedulePlanExecutor::SubmitDeleteTaskAsync(std::chrono::microseconds delay,
-                                            std::function<LocationDelAdmissionResult()> prepare) {
+AsyncDeleteSubmitResult SchedulePlanExecutor::SubmitDeleteTaskAsync(std::chrono::microseconds delay,
+                                                                    std::function<LocationDelAdmissionResult()> prepare,
+                                                                    uint64_t generation) {
     auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
     auto future = promise->get_future();
     auto completion = std::make_shared<PromiseCompletion>(promise);
     auto admission_task = [this, completion, delay, prepare = std::move(prepare)]() {
         RunDeleteAdmission(completion, delay, prepare, ScheduleTaskClass::kReclaim);
     };
-    auto cancel_task = [completion]() {
-        completion->Complete(ErrorCode::EC_ERROR, "SchedulePlanExecutor stopped before delete admission.");
+    auto cancel_task = [this, completion, generation]() {
+        completion->Complete(CancelledDelete(generation, "SchedulePlanExecutor stopped before delete admission."));
     };
-    if (!SubmitRaw(admission_task, std::chrono::microseconds::zero(), cancel_task, ScheduleTaskClass::kReclaim)) {
+    if (!SubmitRaw(
+            admission_task, std::chrono::microseconds::zero(), cancel_task, ScheduleTaskClass::kReclaim, generation)) {
         return AsyncDeleteSubmitResult{};
     }
     return AsyncDeleteSubmitResult{true, std::move(future)};
 }
 
 bool SchedulePlanExecutor::SubmitNonBlocking(const CacheMetaDelRequest &req, ScheduleTaskClass task_class) {
+    const auto generation = Deletes().Generation();
     return SubmitRaw(
-        [this, req, task_class]() {
-            SubmitMetaDelete(req, task_class, meta_manager_->GetMetaIndexer(req.instance_id));
+        [this, req, task_class, generation]() {
+            SubmitMetaDelete(req, task_class, meta_manager_->GetMetaIndexer(req.instance_id), generation);
         },
         std::chrono::microseconds{0},
         {},
-        task_class);
+        task_class,
+        generation);
 }
 
 bool SchedulePlanExecutor::SubmitNonBlocking(const CacheLocationDelRequest &req, ScheduleTaskClass task_class) {
-    return SubmitRaw([this, req, task_class]() { SubmitLocationDelete(req, task_class); },
+    const auto generation = req.generation.value_or(Deletes().Generation());
+    return SubmitRaw([this, req, task_class, generation]() { SubmitLocationDelete(req, task_class, generation); },
                      std::chrono::microseconds{0},
                      {},
-                     task_class);
+                     task_class,
+                     generation);
 }
 
 bool SchedulePlanExecutor::SubmitTask(std::function<void()> task, std::chrono::microseconds delay) {

@@ -160,10 +160,10 @@ void Server::OnBecomeLeader() {
         KVCM_LOG_ERROR("cache garbage collector start failed, ec[%d]", static_cast<int>(ec));
         return;
     }
-    cache_manager_->ResumeReclaimer();
     cache_manager_->StartMigrationManager();
 
     if (leader_elector_->RunIfCurrentPromotionValid([this]() {
+            cache_manager_->ResumeReclaimer();
             meta_impl_->EnableLeaderOnlyRequests();
             admin_impl_->EnableLeaderOnlyRequests();
             if (optimizer_event_service_) {
@@ -515,6 +515,9 @@ bool Server::CreateLeaderElector() {
     leader_elector_->SetLeadershipLostHandler([this]() {
         meta_impl_->DisableLeaderOnlyRequests();
         admin_impl_->DisableLeaderOnlyRequests();
+        if (cache_manager_) {
+            cache_manager_->PauseReclaimer();
+        }
     });
 
     // 写入本节点的连接信息到协调后端

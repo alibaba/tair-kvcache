@@ -1665,6 +1665,60 @@ TEST_F(CacheManagerTest, TestCleanupStopsActiveCacheGarbageCollector) {
     EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager_->GetMetaIndexer("test_instance"));
 }
 
+TEST_F(CacheManagerTest, TestDoCleanupDiscardsWriteSessionsWithoutRemoteAbortAndFencesTimeoutCallback) {
+    const auto storage = registry_manager_->data_storage_manager();
+    auto original = storage->GetDataStorageBackend("hot_01");
+    ASSERT_NE(nullptr, original);
+    auto recorder = std::make_shared<DeleteRecordingBackend>(original);
+    {
+        std::unique_lock lock(storage->rw_lock_);
+        storage->storage_map_["hot_01"] = recorder;
+    }
+
+    auto *ctx = request_context_.get();
+    auto [ec, write_info] = cache_manager_->StartWriteCache(ctx, "test_instance", {701, 702}, {}, {}, 60);
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(2u, write_info.locations().cache_locations_view().size());
+    ASSERT_EQ(1u, cache_manager_->write_location_manager_->ExpireSize());
+
+    auto indexer = cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance");
+    ASSERT_NE(nullptr, indexer);
+
+    // DoCleanup() discards write sessions locally without triggering FinishWriteCache(0)
+    // or deleting storage URIs.
+    ASSERT_EQ(EC_OK, cache_manager_->DoCleanup());
+    EXPECT_EQ(0u, cache_manager_->write_location_manager_->ExpireSize());
+    EXPECT_EQ(0u, recorder->DeletedUriCount());
+
+    // Persisted CLS_WRITING metadata remains intact for the next leader's GC.
+    CacheLocationMapVector persisted;
+    ASSERT_EQ(EC_OK, indexer->GetLocations(ctx, {701, 702}, persisted).ec);
+    ASSERT_EQ(2u, persisted.size());
+    EXPECT_EQ(1u, persisted[0].size());
+    EXPECT_EQ(1u, persisted[1].size());
+    EXPECT_EQ(CLS_WRITING, persisted[0].begin()->second->status());
+    EXPECT_EQ(CLS_WRITING, persisted[1].begin()->second->status());
+
+    // Recover and resume, then verify a timeout callback from an older generation is fenced.
+    ASSERT_EQ(EC_OK, cache_manager_->DoRecoverOnce());
+    cache_manager_->ResumeReclaimer();
+    auto [ec2, write_info2] = cache_manager_->StartWriteCache(ctx, "test_instance", {703}, {}, {}, 0);
+    ASSERT_EQ(EC_OK, ec2);
+    ASSERT_EQ(1u, write_info2.locations().cache_locations_view().size());
+    cache_manager_->PauseReclaimer();
+    // Manually invoke DropAll on WriteLocationManager to simulate an already-dequeued
+    // timeout callback firing right after leadership loss.
+    cache_manager_->write_location_manager_->DoCleanup();
+    EXPECT_EQ(0u, recorder->DeletedUriCount());
+    CacheLocationMapVector after_fenced;
+    auto recovered_indexer = cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance");
+    ASSERT_NE(nullptr, recovered_indexer);
+    ASSERT_EQ(EC_OK, recovered_indexer->GetLocations(ctx, {703}, after_fenced).ec);
+    ASSERT_EQ(1u, after_fenced.size());
+    ASSERT_EQ(1u, after_fenced[0].size());
+    EXPECT_EQ(CLS_WRITING, after_fenced[0].begin()->second->status());
+}
+
 TEST_F(CacheManagerTest, TestStartWriteCache) {
     auto expected = std::pair<ErrorCode, std::string>(EC_OK, default_storage_configs);
     ASSERT_EQ(expected,

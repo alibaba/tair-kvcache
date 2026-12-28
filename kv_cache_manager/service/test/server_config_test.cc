@@ -1,5 +1,10 @@
 #include "kv_cache_manager/common/env_util.h"
 #include "kv_cache_manager/common/unittest.h"
+#include "kv_cache_manager/config/leader_elector.h"
+#include "kv_cache_manager/manager/cache_manager.h"
+#include "kv_cache_manager/manager/cache_reclaimer.h"
+#include "kv_cache_manager/manager/schedule_plan_executor.h"
+#include "kv_cache_manager/service/server.h"
 #include "kv_cache_manager/service/server_config.h"
 
 using namespace kv_cache_manager;
@@ -595,4 +600,60 @@ TEST_F(ServerConfigTest, RedisHealthProbeSwitch) {
     for (const auto &invalid : {"", "1", "TRUE", "invalid"}) {
         EXPECT_FALSE(config.Parse("", {{"kvcm.metrics.redis_health_probe_enabled", invalid}}));
     }
+}
+
+TEST_F(ServerConfigTest, LeadershipLossImmediatelyPausesDeleteAdmissionReclaimerAndWriteExpiration) {
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("", {}));
+    Server server;
+    ASSERT_TRUE(server.Init(config));
+    server.cache_manager_->ResumeReclaimer();
+    const uint64_t gen_before = server.cache_manager_->schedule_plan_executor()->Deletes().Generation();
+    ASSERT_TRUE(server.cache_manager_->schedule_plan_executor()->Deletes().Accepting(gen_before));
+    ASSERT_FALSE(server.cache_manager_->cache_reclaimer()->IsPaused());
+
+    ASSERT_TRUE(server.leader_elector_->leadership_lost_handler_);
+    server.leader_elector_->leadership_lost_handler_();
+
+    EXPECT_FALSE(server.cache_manager_->schedule_plan_executor()->Deletes().Accepting(gen_before));
+    EXPECT_TRUE(server.cache_manager_->cache_reclaimer()->IsPaused());
+    {
+        std::lock_guard lock(server.cache_manager_->write_location_manager_->stop_mutex_);
+        EXPECT_TRUE(server.cache_manager_->write_location_manager_->expiration_paused_);
+    }
+    server.Stop();
+}
+
+TEST_F(ServerConfigTest, StaleOnBecomeLeaderAndDoRecoverOnceDoNotReopenPausedAdmissionOrExpiration) {
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("", {}));
+    Server server;
+    ASSERT_TRUE(server.Init(config));
+    const uint64_t gen_paused = server.cache_manager_->schedule_plan_executor()->Deletes().Generation();
+    ASSERT_FALSE(server.cache_manager_->schedule_plan_executor()->Deletes().Accepting(gen_paused));
+    ASSERT_TRUE(server.cache_manager_->cache_reclaimer()->IsPaused());
+    {
+        std::lock_guard lock(server.cache_manager_->write_location_manager_->stop_mutex_);
+        ASSERT_TRUE(server.cache_manager_->write_location_manager_->expiration_paused_);
+    }
+
+    // Calling OnBecomeLeader() when no promotion is valid must not reopen admission,
+    // reclaimer, or write expiration (RunIfCurrentPromotionValid returns false).
+    server.OnBecomeLeader();
+    EXPECT_FALSE(server.cache_manager_->schedule_plan_executor()->Deletes().Accepting(gen_paused));
+    EXPECT_TRUE(server.cache_manager_->cache_reclaimer()->IsPaused());
+    {
+        std::lock_guard lock(server.cache_manager_->write_location_manager_->stop_mutex_);
+        EXPECT_TRUE(server.cache_manager_->write_location_manager_->expiration_paused_);
+    }
+
+    // Background DoRecoverOnce() retries must never unpause write expiration or delete admission.
+    EXPECT_EQ(EC_OK, server.cache_manager_->DoRecoverOnce());
+    EXPECT_FALSE(server.cache_manager_->schedule_plan_executor()->Deletes().Accepting(gen_paused));
+    EXPECT_TRUE(server.cache_manager_->cache_reclaimer()->IsPaused());
+    {
+        std::lock_guard lock(server.cache_manager_->write_location_manager_->stop_mutex_);
+        EXPECT_TRUE(server.cache_manager_->write_location_manager_->expiration_paused_);
+    }
+    server.Stop();
 }

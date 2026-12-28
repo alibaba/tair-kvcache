@@ -274,8 +274,11 @@ public:
                         std::int32_t begin_ts = -1,
                         std::int32_t end_ts = -1) const noexcept;
 
+    static constexpr int64_t kDefaultCleanupDrainTimeoutMs = 2000;
     void PauseReclaimer();
     void ResumeReclaimer();
+    void SetCleanupDrainTimeoutMs(int64_t timeout_ms) noexcept;
+    int64_t GetCleanupDrainTimeoutMs() const noexcept;
     ErrorCode StartCacheGarbageCollector();
     void RequestStopCacheGarbageCollector();
     void JoinCacheGarbageCollector();
@@ -475,9 +478,9 @@ private:
     std::shared_ptr<MetricsRegistry> metrics_registry_;
     // 无需清理 - RegistryManager单独进行了清理，不由CacheManager负责
     std::shared_ptr<RegistryManager> registry_manager_;
-    // 无需清理 - 让遗留的Plan自行跑完
+    // 需要清理 - 在DoCleanup()中取消旧主排队的删除任务，限时等待在途删除
     std::shared_ptr<SchedulePlanExecutor> schedule_plan_executor_;
-    // leader demotion 和析构时先停止 GC 线程；已接受的删除任务由 Executor best effort 继续执行
+    // 降级和析构时先停止 GC 线程
     std::shared_ptr<CacheGarbageCollector> cache_garbage_collector_;
     // 无需清理 - 仅需要暂停
     std::shared_ptr<CacheReclaimer> cache_reclaimer_;
@@ -501,6 +504,8 @@ private:
     // 需要清理 - recover 重试线程相关，在DoCleanup()中StopRecoverRetryLoop()
     std::thread recover_retry_thread_;
     std::atomic<bool> recover_retry_stop_{false};
+    // 无需清理 - DoCleanup() 共享有界排空超时配置
+    std::atomic<int64_t> cleanup_drain_timeout_ms_{kDefaultCleanupDrainTimeoutMs};
 };
 
 } // namespace kv_cache_manager
