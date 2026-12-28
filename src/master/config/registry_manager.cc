@@ -1352,6 +1352,11 @@ ErrorCode RegistryManager::Bootstrap(const RegistryStorageBackend::Snapshot &sna
     return InstallSeed(config, resume);
 }
 
+bool RegistryManager::ValidateReplicaSeed(const StartupConfig &seed) const {
+    return !dynamic_cast<const RegistryNacosBackend *>(storage_.get()) ||
+           RegistryNacosBackend::CheckSeed(seed.ToJsonString(), seed.bootstrap_instance()) == EC_OK;
+}
+
 bool RegistryManager::ValidateStartupGroupBudget(const InstanceGroup &group, std::string &error) const {
     std::shared_lock lock(mutex_);
     std::optional<MetaCacheSizing> sizing;

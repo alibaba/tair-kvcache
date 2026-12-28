@@ -681,6 +681,43 @@ TEST_F(NacosBackendTest, RejectedSeedCanBeCorrectedBeforeColdStart) {
     EXPECT_TRUE(next.GetInstanceGroupConfig("group"));
 }
 
+TEST_F(NacosBackendTest, ReplicaSeedChecksPendingEscapingBeforeWriting) {
+    RegistryManager registry(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(registry.Init());
+    StartupConfig seed;
+    // The two records fit in their own buckets, but their escaped JSON shares the pending bucket.
+    const std::string quoted(13 * 1024, '"');
+    seed.set_storage_config(FileConfig(quoted));
+    seed.set_instance_group(Group(1, quoted));
+    ASSERT_LT(seed.ToJsonString().size(), NacosConfigClient::kMaxContentBytes);
+    const int before = posts;
+    EXPECT_FALSE(registry.ValidateReplicaSeed(seed));
+    EXPECT_EQ(before, posts);
+}
+
+TEST_F(NacosBackendTest, ReplicaSeedSizesInstanceIndexAndDetailWithExistingRecords) {
+    RegistryManager registry(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(registry.Init());
+    StartupConfig seed;
+    seed.set_storage_config(FileConfig("original"));
+    seed.set_instance_group(Group(1, std::string(70 * 1024, 'x')));
+    auto check = [&](char suffix) {
+        InstanceInfo instance("quota", "group", std::string(8 * 1024, 'x') + suffix, 16, {}, {});
+        auto json = seed.ToJsonString();
+        json.pop_back();
+        json += R"(,"bootstrap_instance":)" + instance.ToJsonString() + "}";
+        StartupConfig startup;
+        EXPECT_TRUE(startup.FromJsonString(json));
+        return registry.ValidateReplicaSeed(startup);
+    };
+    // Same lengths and pending size. Only the final instance bucket differs.
+    const int before = posts;
+    EXPECT_TRUE(check('f'));  // v1 bucket 9 is empty.
+    EXPECT_TRUE(check('b'));  // Bucket 5 has replaced the pending seed with a completion marker.
+    EXPECT_FALSE(check('o')); // Bucket 14 already contains the group.
+    EXPECT_EQ(before, posts);
+}
+
 TEST_F(NacosBackendTest, SeedChecksFinalSerializedGroupAtExactLimit) {
     auto registry = MakeRegistry();
     ASSERT_EQ(EC_OK, registry->LoadAll({}, snapshot));

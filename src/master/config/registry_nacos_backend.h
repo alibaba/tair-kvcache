@@ -17,6 +17,8 @@ public:
     ErrorCode LoadAll(LeaseTerm lease, Snapshot &out) override;
     // Hot promotion must never create a missing registry.
     ErrorCode ClaimExisting(LeaseTerm lease, Snapshot &out);
+    // Size the writes of a fresh registry without claiming its buckets.
+    static ErrorCode CheckSeed(const std::string &seed, const InstanceInfo *instance = nullptr);
     ErrorCode ClearRetired(const std::string &id);
     // Standby observation does not claim the writer or repair missing buckets.
     ErrorCode ReadSnapshot(Snapshot &out);
@@ -49,7 +51,6 @@ private:
     std::map<std::string, Registration> uncertain_instances_;
     std::set<std::string> uncertain_groups_;
     ErrorCode CheckRegistrations(const std::string &group, const InstanceInfo *incoming);
-    ErrorCode CheckSeed(const std::string &seed) const;
     ErrorCode Read(size_t slot, Bucket &bucket, std::string &version);
     ErrorCode Update(size_t slot,
                      const std::function<ErrorCode(Table &)> &change,

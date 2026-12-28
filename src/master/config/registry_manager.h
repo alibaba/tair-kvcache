@@ -47,6 +47,7 @@ public:
     bool HasRedisRegistry() const;
     // Standby observation must not complete a pending seed or a retired deletion.
     ErrorCode LoadStandbyRegistry();
+    bool ValidateReplicaSeed(const StartupConfig &seed) const;
     bool ValidateStartupGroupBudget(const InstanceGroup &group, std::string &error) const;
     ErrorCode ActivateReplica(LeaseTerm lease,
                               const StartupConfig *seed = nullptr,

@@ -506,6 +506,9 @@ bool Server::CheckMetadataBootstrap(StartupConfig &startup) const {
             100, "Invalid startup group budget=[%s] error=[%s]", group.name().c_str(), invalid.c_str());
         return false;
     }
+    if (!registry_manager_->ValidateReplicaSeed(startup)) {
+        return false;
+    }
     MetaRocksBackend probe;
     const auto &backend = group.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig();
     return probe.Init(instance->instance_id(), backend) == EC_OK && probe.IsMemoryPrimaryBackup();

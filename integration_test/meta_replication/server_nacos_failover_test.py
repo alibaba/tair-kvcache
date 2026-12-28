@@ -241,12 +241,29 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
         self._prepare_nodes(2)
         # Reject the fixed 32 MiB seed before publishing the one-time bootstrap marker.
         self._start_member(0, {"kvcm.max_total_index_capacity_ratio": "0.000001"})
+        self._retry_bootstrap("LRU capacity budget exceeded", self.startup.read_text())
+
+    def test_oversized_startup_does_not_consume_bootstrap(self):
+        self._prepare_nodes(2)
+        original = self.startup.read_text()
+        seed = json.loads(original)
+        # The file and both individual records fit. Only the combined, escaped pending record is too large.
+        quoted = '"' * (13 * 1024)
+        seed["instance_group"]["user_data"] = quoted
+        seed["bootstrap_instance"]["model_deployment"]["user_data"] = quoted
+        self.startup.write_text(json.dumps(seed))
+        self.assertLess(self.startup.stat().st_size, 100 * 1024)
+        self._start_member(0)
+        self._retry_bootstrap("Nacos startup pending exceeds capacity", original)
+
+    def _retry_bootstrap(self, rejection, corrected_seed):
         log = self.root / "logs" / "kv_cache_manager.log"
-        self._wait(lambda: "LRU capacity budget exceeded" in log.read_text(errors="replace"))
+        self._wait(lambda: rejection in log.read_text(errors="replace"))
         self._wait(lambda: self._node_values(0).get("serving_epoch") == 0)
         self._stop(0, require_clean=True)
 
-        # Keep the same Nacos group, baseline and storage directories. Only correct the budget.
+        # Keep the same Nacos group, baseline and storage directories.
+        self.startup.write_text(corrected_seed)
         self._boot_group()
         self.assertEqual(0, self._wait_leader())
         self.epoch = self._wait(lambda: self._node_values(0).get("serving_epoch"))
