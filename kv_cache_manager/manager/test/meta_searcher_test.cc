@@ -712,8 +712,11 @@ public:
         return backend_raw;
     }
 
-    RollbackFaultBackend *ReplaceWithRollbackFaultBackend() {
+    RollbackFaultBackend *ReplaceWithRollbackFaultBackend(const std::string &storage_uri = {}) {
         auto backend_config = ConstructMetaStorageBackendConfig();
+        if (!storage_uri.empty()) {
+            backend_config->SetStorageUri(storage_uri);
+        }
         auto backend = std::make_unique<RollbackFaultBackend>();
         EXPECT_EQ(EC_OK, backend->Init("test", backend_config));
         EXPECT_EQ(EC_OK, backend->Open());
@@ -4831,7 +4834,8 @@ TEST_F(MetaSearcherTest, TestReconcileAddLocationRollbackClassifiesStates) {
 }
 
 TEST_F(MetaSearcherTest, TestMemoryPrimaryFailedAddFollowsPhaseWriteOrder) {
-    auto *backup = ReplaceWithRollbackFaultBackend();
+    // Only the 1 MiB cache should reject the 2 MiB payload and its metadata.
+    auto *backup = ReplaceWithRollbackFaultBackend("local://backup?capacity=4&num_shard_bits=0");
     auto local = std::make_unique<MetaLocalBackend>();
     auto config = ConstructMetaStorageBackendConfig();
     config->SetStorageUri("local://cache?capacity=1&num_shard_bits=0");
