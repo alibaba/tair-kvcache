@@ -1036,3 +1036,224 @@ TEST_F(LeaderReconcileTest, ServingSnapshotRejectsMixedEpochsAndInProgressUpdate
     elector->lease_snapshot_version_.fetch_add(1);
     EXPECT_EQ(103u, elector->ServingEpoch());
 }
+
+TEST_F(LeaderReconcileTest, StopWaitsForCleanupBeforeReleasingLock) {
+    BlockingPoint cleanup;
+    elector->SetGracefulReleaseWaitMs(3000);
+    elector->SetNoLongerLeaderHandler([&] {
+        ++cleanups;
+        cleanup.Block();
+    });
+    ASSERT_TRUE(elector->Start());
+    {
+        std::unique_lock lock(elector->transition_mutex_);
+        ASSERT_TRUE(elector->transition_cv_.wait_for(
+            lock, std::chrono::seconds(5), [&] { return elector->GetRoleState() == RoleState::LEADER && ready; }));
+    }
+
+    auto stopped = std::async(std::launch::async, [&] { elector->Stop(); });
+    ASSERT_TRUE(cleanup.WaitEntered());
+
+    std::string holder;
+    int64_t expiration = 0;
+    EXPECT_EQ(EC_OK, backend->GetLockHolder("lock", holder, expiration));
+    EXPECT_EQ("self", holder);
+    EXPECT_EQ(std::future_status::timeout, stopped.wait_for(std::chrono::milliseconds(50)));
+
+    cleanup.Release();
+    stopped.get();
+    EXPECT_EQ(1, cleanups);
+    EXPECT_EQ(RoleState::FOLLOWER, elector->GetRoleState());
+    ExpectBackendUnlocked();
+}
+
+TEST_F(LeaderReconcileTest, DemoteWaitsForCleanupBeforeReleasingLock) {
+    BlockingPoint cleanup;
+    elector->SetGracefulReleaseWaitMs(3000);
+    elector->SetForbidCampaignLeaderTimeMs(60000);
+    elector->SetNoLongerLeaderHandler([&] {
+        ++cleanups;
+        cleanup.Block();
+    });
+    ASSERT_TRUE(elector->Start());
+    {
+        std::unique_lock lock(elector->transition_mutex_);
+        ASSERT_TRUE(elector->transition_cv_.wait_for(
+            lock, std::chrono::seconds(5), [&] { return elector->GetRoleState() == RoleState::LEADER && ready; }));
+    }
+
+    auto demote = std::async(std::launch::async, [&] { elector->Demote(); });
+    ASSERT_TRUE(cleanup.WaitEntered());
+
+    std::string holder;
+    int64_t expiration = 0;
+    EXPECT_EQ(EC_OK, backend->GetLockHolder("lock", holder, expiration));
+    EXPECT_EQ("self", holder);
+    EXPECT_EQ(std::future_status::timeout, demote.wait_for(std::chrono::milliseconds(50)));
+
+    cleanup.Release();
+    demote.get();
+    EXPECT_EQ(1, cleanups);
+    EXPECT_EQ(RoleState::FOLLOWER, elector->GetRoleState());
+    ExpectBackendUnlocked();
+}
+
+TEST_F(LeaderReconcileTest, ConcurrentDemoteThenStopDoesNotReleaseLockEarly) {
+    BlockingPoint cleanup;
+    elector->SetGracefulReleaseWaitMs(3000);
+    elector->SetForbidCampaignLeaderTimeMs(60000);
+    elector->SetNoLongerLeaderHandler([&] {
+        ++cleanups;
+        cleanup.Block();
+    });
+    ASSERT_TRUE(elector->Start());
+    {
+        std::unique_lock lock(elector->transition_mutex_);
+        ASSERT_TRUE(elector->transition_cv_.wait_for(
+            lock, std::chrono::seconds(5), [&] { return elector->GetRoleState() == RoleState::LEADER && ready; }));
+    }
+
+    auto demote = std::async(std::launch::async, [&] { elector->Demote(); });
+    ASSERT_TRUE(cleanup.WaitEntered());
+
+    auto stopped = std::async(std::launch::async, [&] { elector->Stop(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+    // Concurrent Stop() must not bypass Demote()'s cleanup wait and unlock early.
+    std::string holder;
+    int64_t expiration = 0;
+    EXPECT_EQ(EC_OK, backend->GetLockHolder("lock", holder, expiration));
+    EXPECT_EQ("self", holder);
+    EXPECT_EQ(std::future_status::timeout, demote.wait_for(std::chrono::milliseconds(0)));
+    EXPECT_EQ(std::future_status::timeout, stopped.wait_for(std::chrono::milliseconds(0)));
+
+    cleanup.Release();
+    demote.get();
+    stopped.get();
+    EXPECT_EQ(1, cleanups);
+    EXPECT_EQ(RoleState::FOLLOWER, elector->GetRoleState());
+    ExpectBackendUnlocked();
+}
+
+TEST_F(LeaderReconcileTest, ConcurrentStopThenDemoteDoesNotReleaseLockEarly) {
+    BlockingPoint cleanup;
+    elector->SetGracefulReleaseWaitMs(3000);
+    elector->SetForbidCampaignLeaderTimeMs(60000);
+    elector->SetNoLongerLeaderHandler([&] {
+        ++cleanups;
+        cleanup.Block();
+    });
+    ASSERT_TRUE(elector->Start());
+    {
+        std::unique_lock lock(elector->transition_mutex_);
+        ASSERT_TRUE(elector->transition_cv_.wait_for(
+            lock, std::chrono::seconds(5), [&] { return elector->GetRoleState() == RoleState::LEADER && ready; }));
+    }
+
+    auto stopped = std::async(std::launch::async, [&] { elector->Stop(); });
+    ASSERT_TRUE(cleanup.WaitEntered());
+
+    // Concurrent Demote() while Stop() owns graceful release must return without unlocking.
+    elector->Demote();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+    std::string holder;
+    int64_t expiration = 0;
+    EXPECT_EQ(EC_OK, backend->GetLockHolder("lock", holder, expiration));
+    EXPECT_EQ("self", holder);
+    EXPECT_EQ(std::future_status::timeout, stopped.wait_for(std::chrono::milliseconds(0)));
+
+    cleanup.Release();
+    stopped.get();
+    EXPECT_EQ(1, cleanups);
+    EXPECT_EQ(RoleState::FOLLOWER, elector->GetRoleState());
+    ExpectBackendUnlocked();
+}
+
+TEST_F(LeaderReconcileTest, StalledCleanupReleasesLockAfterGracefulWaitBudget) {
+    BlockingPoint cleanup;
+    elector->SetGracefulReleaseWaitMs(100);
+    elector->SetForbidCampaignLeaderTimeMs(60000);
+    elector->SetNoLongerLeaderHandler([&] {
+        ++cleanups;
+        cleanup.Block();
+    });
+    ASSERT_TRUE(elector->Start());
+    {
+        std::unique_lock lock(elector->transition_mutex_);
+        ASSERT_TRUE(elector->transition_cv_.wait_for(
+            lock, std::chrono::seconds(5), [&] { return elector->GetRoleState() == RoleState::LEADER && ready; }));
+    }
+
+    auto demote = std::async(std::launch::async, [&] { elector->Demote(); });
+    ASSERT_TRUE(cleanup.WaitEntered());
+    EXPECT_EQ(std::future_status::ready, demote.wait_for(std::chrono::seconds(2)));
+    demote.get();
+
+    // Even though cleanup is still stalled, the lock was released after the bounded budget.
+    ExpectBackendUnlocked();
+    cleanup.Release();
+    EXPECT_TRUE(elector->WaitForStableState(5000));
+    EXPECT_EQ(1, cleanups);
+}
+
+TEST_F(LeaderReconcileTest, LateRenewalDuringGracefulDemoteDoesNotUnlockBeforeCleanup) {
+    BlockingPoint renewal;
+    BlockingPoint cleanup;
+    std::atomic<bool> trap_next_renew{false};
+    backend->after_renew = [&] {
+        if (trap_next_renew.exchange(false)) {
+            renewal.Block();
+        }
+    };
+    elector->SetGracefulReleaseWaitMs(3000);
+    elector->SetForbidCampaignLeaderTimeMs(60000);
+    elector->SetNoLongerLeaderHandler([&] {
+        ++cleanups;
+        cleanup.Block();
+    });
+    ASSERT_TRUE(elector->Start());
+    {
+        std::unique_lock lock(elector->transition_mutex_);
+        ASSERT_TRUE(elector->transition_cv_.wait_for(
+            lock, std::chrono::seconds(5), [&] { return elector->GetRoleState() == RoleState::LEADER && ready; }));
+    }
+
+    trap_next_renew.store(true);
+    ASSERT_TRUE(renewal.WaitEntered());
+
+    auto demote = std::async(std::launch::async, [&] { elector->Demote(); });
+    ASSERT_TRUE(cleanup.WaitEntered());
+
+    // Release the late renewal while Demote() is waiting for cleanup; it must not unlock early.
+    renewal.Release();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+    std::string holder;
+    int64_t expiration = 0;
+    EXPECT_EQ(EC_OK, backend->GetLockHolder("lock", holder, expiration));
+    EXPECT_EQ("self", holder);
+
+    cleanup.Release();
+    demote.get();
+    ExpectBackendUnlocked();
+}
+
+TEST_F(LeaderReconcileTest, FailedPromotionReleasesLockImmediatelyEvenWhenCleanupStalls) {
+    BlockingPoint cleanup;
+    elector->SetGracefulReleaseWaitMs(3000);
+    elector->ConfigurePromotion([] { return false; });
+    elector->SetNoLongerLeaderHandler([&] {
+        ++cleanups;
+        cleanup.Block();
+    });
+    ASSERT_TRUE(elector->Start());
+    ASSERT_TRUE(cleanup.WaitEntered());
+
+    // Failed promotion releases the lock before running cleanup so a stalled cleanup
+    // does not delay failover for the full lease duration.
+    ExpectBackendUnlocked();
+    cleanup.Release();
+    elector->Stop();
+    EXPECT_EQ(1, cleanups);
+}

@@ -230,7 +230,6 @@ bool Server::OnBecomeLeader() {
         KVCM_LOG_ERROR("cache garbage collector start failed, ec[%d]", static_cast<int>(ec));
         return false;
     }
-    cache_manager_->ResumeReclaimer();
     cache_manager_->StartMigrationManager();
     // 副本复制通过 MigrationManager 提交，必须在它之后启动。
     cache_manager_->StartReplicationTrigger();
@@ -243,6 +242,7 @@ bool Server::OnBecomeLeader() {
         KVCM_LOG_ERROR("KVMeta maintenance start failed; service remains disabled");
     }
     if (leader_elector_->RunIfCurrentPromotionValid([this, kv_meta_ready, &term]() {
+            cache_manager_->ResumeReclaimer();
             cache_manager_->AllowIdleInstanceReclaim();
             meta_impl_->EnableLeaderOnlyRequests(term);
             if (kv_meta_manager_ && kv_meta_ready) {
@@ -706,11 +706,14 @@ bool Server::CreateLeaderElector() {
     ConfigurePromotion();
     leader_elector_->SetNoLongerLeaderHandler([this]() { OnNoLongerLeader(); });
     leader_elector_->SetLeadershipLostHandler([this]() {
-        cache_manager_->RequestStopIdleInstanceReclaim();
         meta_impl_->DisableLeaderOnlyRequests();
         admin_impl_->DisableLeaderOnlyRequests();
         if (kv_meta_impl_) {
             kv_meta_impl_->DisableLeaderOnlyRequests();
+        }
+        if (cache_manager_) {
+            cache_manager_->RequestStopIdleInstanceReclaim();
+            cache_manager_->PauseReclaimer();
         }
         if (metadata_replication_) {
             metadata_campaign_eligible_.store(false);

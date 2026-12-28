@@ -2292,6 +2292,7 @@ CacheManager::StartWriteCache(RequestContext *request_context,
     if (!PrimaryEpochIsCurrent(primary_epoch)) {
         return {EC_SERVICE_NOT_LEADER, StartWriteCacheInfo{}};
     }
+    const uint64_t write_generation = schedule_plan_executor_->Deletes().Generation();
     write_location_manager_->Put(
         write_session_id,
         instance_id,
@@ -2299,9 +2300,10 @@ CacheManager::StartWriteCache(RequestContext *request_context,
         std::move(location_ids),
         std::move(write_location_spec_names),
         std::min(kMaxWriteTimeoutSeconds, write_timeout_seconds),
-        [this, trace_id, instance_id, write_session_id, primary_epoch](
+        [this, trace_id, instance_id, write_session_id, primary_epoch, write_generation](
             std::unique_ptr<WriteLocationManager::WriteLocationInfo> write_location_info) {
-            if (!PrimaryEpochIsCurrent(primary_epoch)) {
+            if (!PrimaryEpochIsCurrent(primary_epoch) ||
+                !schedule_plan_executor_->Deletes().Accepting(write_generation)) {
                 return;
             }
             RequestContext temp_request_context(trace_id + "_timeout_callback");
@@ -2378,6 +2380,9 @@ void CacheManager::RollbackAddLocations(RequestContext *request_context,
     rollback.location_ids.reserve(plan.pipeline_location_ids.size());
     for (const auto &location_id : plan.pipeline_location_ids) {
         rollback.location_ids.push_back({location_id});
+    }
+    if (schedule_plan_executor_) {
+        rollback.generation = schedule_plan_executor_->Deletes().Generation();
     }
 
     const auto storage = registry_manager_->data_storage_manager();
@@ -2590,6 +2595,9 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
     std::vector<std::string> success_batch_location_ids;
     std::vector<std::vector<MetaSearcher::LocationUpdateTask>> success_batch_update_tasks;
     CacheLocationDelRequest failed_del_request{.instance_id = instance_id, .delay = std::chrono::seconds(0)};
+    if (schedule_plan_executor_) {
+        failed_del_request.generation = schedule_plan_executor_->Deletes().Generation();
+    }
 
     for (size_t block_key_idx = 0; block_key_idx < location_info.keys.size(); block_key_idx++) {
         if (IsIndexInMaskRange(success_block_mask, block_key_idx)) {
@@ -2850,12 +2858,34 @@ ErrorCode CacheManager::TrimCacheWithIndexer(RequestContext *request_context,
     return meta_indexer->TrimResidues(request_context, limit);
 }
 void CacheManager::PauseReclaimer() {
-    schedule_plan_executor_->Deletes().SetPaused(true);
-    cache_reclaimer_->Pause();
+    if (schedule_plan_executor_) {
+        schedule_plan_executor_->Deletes().SetPaused(true);
+    }
+    if (cache_reclaimer_) {
+        cache_reclaimer_->Pause();
+    }
+    if (write_location_manager_) {
+        write_location_manager_->SetExpirationPaused(true);
+    }
 }
 void CacheManager::ResumeReclaimer() {
-    schedule_plan_executor_->Deletes().SetPaused(false);
-    cache_reclaimer_->Resume();
+    if (schedule_plan_executor_) {
+        schedule_plan_executor_->Deletes().SetPaused(false);
+    }
+    if (cache_reclaimer_) {
+        cache_reclaimer_->Resume();
+    }
+    if (write_location_manager_) {
+        write_location_manager_->SetExpirationPaused(false);
+    }
+}
+
+void CacheManager::SetCleanupDrainTimeoutMs(int64_t timeout_ms) noexcept {
+    cleanup_drain_timeout_ms_.store(std::max<int64_t>(0, timeout_ms), std::memory_order_relaxed);
+}
+
+int64_t CacheManager::GetCleanupDrainTimeoutMs() const noexcept {
+    return cleanup_drain_timeout_ms_.load(std::memory_order_relaxed);
 }
 
 ErrorCode CacheManager::StartCacheGarbageCollector() {
@@ -6824,21 +6854,44 @@ void CacheManager::SuspendEventCleanupCallbacks(bool suspended) {
 }
 
 ErrorCode CacheManager::DoCleanup() {
+    PauseReclaimer();
     if (cache_garbage_collector_) {
         cache_garbage_collector_->Stop();
     }
     StopRecoverRetryLoop();
+
+    const auto drain_budget = std::chrono::milliseconds(cleanup_drain_timeout_ms_.load(std::memory_order_relaxed));
+    const auto drain_deadline = std::chrono::steady_clock::now() + drain_budget;
+    auto remaining_drain_budget = [&]() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= drain_deadline) {
+            return std::chrono::milliseconds::zero();
+        }
+        return std::chrono::duration_cast<std::chrono::milliseconds>(drain_deadline - now);
+    };
+
+    // Pause and drain in-flight write-timeout callbacks before dropping local
+    // write sessions. Do not invoke remote abort callbacks during demotion;
+    // orphaned CLS_WRITING entries are collected by CacheGarbageCollector on
+    // the new leader after the grace period.
+    if (write_location_manager_) {
+        if (!write_location_manager_->DrainExpiration(remaining_drain_budget())) {
+            KVCM_LOG_WARN("Timed out draining write expiration callbacks during CacheManager::DoCleanup");
+        }
+        write_location_manager_->ClearSessionsWithoutCallbacks();
+    }
     if (schedule_plan_executor_) {
-        schedule_plan_executor_->DrainDeferredPrunes();
+        if (!schedule_plan_executor_->CancelPendingDeletesAndDrain(remaining_drain_budget())) {
+            KVCM_LOG_WARN("Timed out draining scheduled delete tasks during CacheManager::DoCleanup");
+        }
+        if (!schedule_plan_executor_->DrainDeferredPrunes(remaining_drain_budget())) {
+            KVCM_LOG_WARN("Timed out draining deferred prune tasks during CacheManager::DoCleanup");
+        }
     }
     // Join retry before locking: it may be waiting to enter DoRecoverOnce.
     std::lock_guard<std::mutex> recover_guard(recover_run_mutex_);
     ClearEventCleanupCallbacks();
     DeactivateEventCleanupCallbacks();
-    // aborting write session need meta indexer
-    if (write_location_manager_) {
-        write_location_manager_->DoCleanup();
-    }
     {
         std::unique_lock lifecycle_guard(metrics_lifecycle_->mut_);
         // New requests must bind fresh lifetime handles after recovery. Late

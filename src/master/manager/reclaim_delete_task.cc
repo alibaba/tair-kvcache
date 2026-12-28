@@ -233,9 +233,10 @@ struct Batch : std::enable_shared_from_this<Batch> {
             return;
         }
         auto self = shared_from_this();
-        if (!executor.SubmitTask(
+        if (!executor.SubmitGenerationScopedTask(
                 reservation && reservation->source == DeleteSource::Trim ? ScheduleTaskClass::kSystem
                                                                          : ScheduleTaskClass::kReclaim,
+                task->generation,
                 [self, deadline_reason]() {
                     try {
                         self->Retry(deadline_reason);
