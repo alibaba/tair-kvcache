@@ -70,6 +70,9 @@ public:
     // The host builds and starts the listeners after registration, before Start().
     // Omit admin_builder to serve Admin and Debug on the primary listener.
     bool RegisterGrpcServices(grpc::ServerBuilder &builder, grpc::ServerBuilder *admin_builder = nullptr);
+    // After binding, supply the selected ports if they differ from the configuration (e.g. :0).
+    bool SetBoundGrpcPorts(int rpc_port, int admin_port = 0);
+    // Optional, at most once after Init() and before Start(). Serialize all startup calls.
     bool StartHttpServer();
     bool Start() override;
 
@@ -86,6 +89,7 @@ public:
     bool ReadReady() const noexcept;
 
 private:
+    bool CanStart() const { return meta_service_ && startup_phase_ != StartupPhase::kInactive && !stop_; }
     bool InitRequestExecutor();
     bool StartHttpListeners();
     void CreateMetricsReporter();
@@ -96,6 +100,7 @@ private:
     void CreateAndRegisterEventPublisher();
     void RegisterEventPublishers(const std::shared_ptr<EventManager> &event_manager);
     bool CreateLeaderElector();
+    bool PublishNodeInfo();
     void ReleaseRestartedMetadataLease(const std::string &key);
     bool InitMetadataReplication();
     bool StartMetadataReplication();
@@ -168,6 +173,14 @@ protected:
 private:
     std::atomic<bool> stop_{false};
     std::atomic<bool> stopped_{false};
+    enum class StartupPhase {
+        kInactive,
+        kInitialized,
+        kHttpReady
+    };
+    StartupPhase startup_phase_ = StartupPhase::kInactive;
+    bool separate_admin_ = false;
+    std::string advertised_host_;
     ServerConfig config_;
     std::shared_ptr<ServiceRequestExecutor> request_executor_;
     std::shared_ptr<ReportEventBodyBudget> report_event_body_budget_;

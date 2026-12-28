@@ -211,6 +211,7 @@ bool Server::Init(const ServerConfig &config) {
     if (!InitRequestExecutor()) {
         return false;
     }
+    startup_phase_ = StartupPhase::kInitialized;
     KVCM_LOG_INFO("server init success.");
     return true;
 }
@@ -347,7 +348,22 @@ bool Server::InitRequestExecutor() {
     return true;
 }
 
+bool Server::SetBoundGrpcPorts(int rpc_port, int admin_port) {
+    if (!CanStart()) {
+        return false;
+    }
+    if (!admin_port) {
+        admin_port = config_.GetServiceAdminRpcPort();
+    }
+    config_.SetServicePorts(rpc_port, config_.GetServiceHttpPort(), admin_port, config_.GetServiceAdminHttpPort());
+    return true;
+}
+
 bool Server::StartHttpServer() {
+    if (startup_phase_ != StartupPhase::kInitialized || stop_) {
+        return false;
+    }
+    startup_phase_ = StartupPhase::kInactive;
     const size_t configured_body_budget = config_.GetHttpReportEventBodyBudgetBytes();
     report_event_body_budget_ = std::make_shared<ReportEventBodyBudget>(configured_body_budget);
     last_body_budget_report_ = std::chrono::steady_clock::now();
@@ -372,12 +388,20 @@ bool Server::StartHttpServer() {
             return false;
         }
     }
-    return StartHttpListeners();
+    if (!StartHttpListeners()) {
+        return false;
+    }
+    startup_phase_ = StartupPhase::kHttpReady;
+    return true;
 }
 
 bool Server::Start() {
     KVCM_LOG_INFO("server starting...");
-    if (!meta_service_ || role_state_metrics_thread_ || stop_) {
+    if (!CanStart()) {
+        return false;
+    }
+    startup_phase_ = StartupPhase::kInactive;
+    if (!PublishNodeInfo()) {
         return false;
     }
     if (!StartMetricsReportThread()) {
@@ -428,7 +452,7 @@ bool Server::Wait() {
 }
 
 bool Server::RegisterGrpcServices(grpc::ServerBuilder &builder, grpc::ServerBuilder *admin_builder) {
-    if (!request_executor_ || meta_service_ || stop_) {
+    if (startup_phase_ == StartupPhase::kInactive || meta_service_ || stop_) {
         return false;
     }
     meta_service_ = std::make_shared<MetaServiceGRpc>(
@@ -459,6 +483,7 @@ bool Server::RegisterGrpcServices(grpc::ServerBuilder &builder, grpc::ServerBuil
         builder.RegisterService(optimizer_event_service_.get());
     }
     auto &admin = admin_builder ? *admin_builder : builder;
+    separate_admin_ = &admin != &builder;
     admin.RegisterService(admin_service_.get());
     if (config_.IsEnableDebugService()) {
         admin.RegisterService(debug_service_.get());
@@ -627,14 +652,14 @@ void Server::RegisterEventPublishers(const std::shared_ptr<EventManager> &event_
 
 bool Server::CreateLeaderElector() {
     std::string node_id = config_.GetLeaderElectorNodeId();
-    const auto host = config_.GetAdvertisedHost().empty() ? NetUtil::GetLocalIp() : config_.GetAdvertisedHost();
+    advertised_host_ = config_.GetAdvertisedHost().empty() ? NetUtil::GetLocalIp() : config_.GetAdvertisedHost();
     if (node_id.empty()) {
         const int port = config_.GetServiceAdminHttpPort();
-        node_id = host + ":" + std::to_string(port ? port : config_.GetServiceRpcPort());
+        node_id = advertised_host_ + ":" + std::to_string(port ? port : config_.GetServiceRpcPort());
     }
     // A configured prefix may be shared across replicas and restarts, a lease owner must not be.
     node_id += "_" + StringUtil::GenerateRandomString(16);
-    coordination_backend_ = CreateCoordination(config_, host, node_id);
+    coordination_backend_ = CreateCoordination(config_, advertised_host_, node_id);
     if (!coordination_backend_) {
         KVCM_LOG_ERROR("coordination_backend[%s] init failed", config_.GetCoordinationUri().c_str());
         return false;
@@ -690,24 +715,30 @@ bool Server::CreateLeaderElector() {
         }
     });
 
-    // 写入本节点的连接信息到协调后端
-    {
-        NodeEndpointInfo node_info(node_id,
-                                   host,
-                                   config_.GetServiceRpcPort(),
-                                   config_.GetServiceHttpPort(),
-                                   config_.GetServiceAdminRpcPort(),
-                                   config_.GetServiceAdminHttpPort(),
-                                   config_.GetCustomInfo());
+    return true;
+}
 
-        ErrorCode ec = leader_elector_->SetSelfNodeInfo(node_info);
-        if (ec != EC_OK) {
-            KVCM_LOG_ERROR("failed to write node info for node_id[%s], ec=%d", node_id.c_str(), ec);
-            return false;
-        }
-        KVCM_LOG_INFO("node info written for node_id[%s]", node_id.c_str());
+bool Server::PublishNodeInfo() {
+    const int rpc_port = config_.GetServiceRpcPort();
+    const int admin_port = separate_admin_ ? config_.GetServiceAdminRpcPort() : rpc_port;
+    if (rpc_port <= 0 || admin_port <= 0) {
+        KVCM_LOG_ERROR("Set the bound gRPC ports before starting the server");
+        return false;
     }
-
+    const auto node_id = leader_elector_->GetSelfNodeID();
+    NodeEndpointInfo node_info(node_id,
+                               advertised_host_,
+                               rpc_port,
+                               meta_http_service_ ? config_.GetServiceHttpPort() : 0,
+                               admin_port,
+                               admin_http_service_ ? config_.GetServiceAdminHttpPort() : 0,
+                               config_.GetCustomInfo());
+    const auto ec = leader_elector_->SetSelfNodeInfo(node_info);
+    if (ec != EC_OK) {
+        KVCM_LOG_ERROR("failed to write node info for node_id[%s], ec=%d", node_id.c_str(), ec);
+        return false;
+    }
+    KVCM_LOG_INFO("node info written for node_id[%s]", node_id.c_str());
     return true;
 }
 

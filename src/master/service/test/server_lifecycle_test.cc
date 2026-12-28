@@ -35,14 +35,18 @@ protected:
         builder.SetMaxReceiveMessageSize(64);
         builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port_);
         if (!config.Parse("",
-                          {{"kvcm.service.worker_thread_num", "1"},
+                          {{"kvcm.coordination.uri", "memory://"},
+                           {"kvcm.service.worker_thread_num", "1"},
                            {"kvcm.service.grpc_cq_thread_num", "1"},
+                           {"kvcm.service.admin_rpc_port", "12346"},
+                           {"kvcm.service.http_port", "12347"},
+                           {"kvcm.service.admin_http_port", "12348"},
                            {"kvcm.kv_meta.enabled", enable_kv_meta ? "true" : "false"}}) ||
             !server_.Init(config) || !server_.RegisterGrpcServices(builder)) {
             return false;
         }
         rpc_ = builder.BuildAndStart();
-        return rpc_ && server_.Start();
+        return rpc_ && server_.SetBoundGrpcPorts(port_) && server_.Start();
     }
 
     // Keep leadership deterministic for the admission tests.
@@ -64,6 +68,8 @@ TEST_F(ServerLifecycleTest, KvMetaAndFixedBlockMetaSharePrimaryRpcListener) {
 TEST_F(ServerLifecycleTest, HostControlsTheSharedMetaAndAdminListener) {
     ASSERT_TRUE(StartRpcServer(false));
     ASSERT_GT(port_, 0);
+    EXPECT_FALSE(server_.StartHttpServer());
+    EXPECT_FALSE(server_.SetBoundGrpcPorts(port_));
     EXPECT_EQ(nullptr, server_.meta_http_service_);
     EXPECT_EQ(nullptr, server_.admin_http_service_);
 
@@ -83,6 +89,17 @@ TEST_F(ServerLifecycleTest, HostControlsTheSharedMetaAndAdminListener) {
     EXPECT_EQ(grpc::StatusCode::RESOURCE_EXHAUSTED,
               admin->CheckHealth(&oversized_context, request, &health).error_code());
 
+    ASSERT_TRUE(server_.leader_elector_->WorkLoop());
+    grpc::ClientContext discovery_context;
+    discovery_context.set_deadline(deadline);
+    proto::admin::GetManagerClusterInfoResponse cluster;
+    ASSERT_TRUE(admin->GetManagerClusterInfo(&discovery_context, {}, &cluster).ok());
+    ASSERT_TRUE(cluster.has_leader_endpoint());
+    EXPECT_EQ(port_, cluster.leader_endpoint().meta_rpc_port());
+    EXPECT_EQ(port_, cluster.leader_endpoint().admin_rpc_port());
+    EXPECT_EQ(0, cluster.leader_endpoint().meta_http_port());
+    EXPECT_EQ(0, cluster.leader_endpoint().admin_http_port());
+
     // Revoking leadership must not shut down the host's listener.
     server_.BeginShutdown();
     grpc::ClientContext admin_context;
@@ -90,25 +107,28 @@ TEST_F(ServerLifecycleTest, HostControlsTheSharedMetaAndAdminListener) {
     EXPECT_TRUE(admin->CheckHealth(&admin_context, {}, &health).ok());
 }
 
-TEST_F(ServerLifecycleTest, HostedRegistrationAdvertisesOnlyTheSharedPortAndCanBeAbandoned) {
+TEST_F(ServerLifecycleTest, AbandonedRegistrationDoesNotPublishPorts) {
     ServerConfig config;
     ASSERT_TRUE(config.Parse("",
                              {{"kvcm.coordination.uri", "memory://"},
                               {"kvcm.service.worker_thread_num", "1"},
-                              {"kvcm.service.grpc_cq_thread_num", "1"},
-                              {"kvcm.service.admin_rpc_port", "12346"}}));
-    config.SetServicePorts(12345, 0, 12345, 0);
+                              {"kvcm.service.grpc_cq_thread_num", "1"}}));
+    config.SetServicePorts(12345, 0, 12346, 0);
     grpc::ServerBuilder builder;
     ASSERT_TRUE(server_.Init(config));
     ASSERT_TRUE(server_.RegisterGrpcServices(builder));
     NodeEndpointInfo node;
     auto &elector = *server_.leader_elector_;
-    ASSERT_EQ(EC_OK, elector.GetNodeInfo(elector.GetSelfNodeID(), node));
-    EXPECT_EQ(12345, node.meta_rpc_port());
-    EXPECT_EQ(12345, node.admin_rpc_port());
-    EXPECT_EQ(0, node.meta_http_port());
-    EXPECT_EQ(0, node.admin_http_port());
-    // Leave without building a server, just like a host that failed to bind.
+    EXPECT_EQ(EC_NOENT, elector.GetNodeInfo(elector.GetSelfNodeID(), node));
+}
+
+TEST_F(ServerLifecycleTest, HttpStartsOnlyOnceBetweenInitAndStart) {
+    EXPECT_FALSE(server_.StartHttpServer());
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("", {{"kvcm.service.worker_thread_num", "1"}, {"kvcm.service.io_thread_num", "1"}}));
+    ASSERT_TRUE(server_.Init(config));
+    ASSERT_TRUE(server_.StartHttpServer());
+    EXPECT_FALSE(server_.StartHttpServer());
 }
 
 TEST_F(ServerLifecycleTest, DisabledKvMetaDoesNotAlterPrimaryMetaListener) {
