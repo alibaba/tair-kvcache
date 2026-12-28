@@ -30,7 +30,7 @@ CLS_WRITING -> CLS_SERVING -> CLS_DELETING -> metadata removed
 
 当前 metadata backend 没有按 Location 状态或创建时间查询的索引。V1 不在写入热路径维护新索引，而是按 cursor 分批扫描 maintenance view：dual-backend 模式扫描内存 cache backend，single-backend 模式扫描唯一的 persistent backend。cursor 只把一次扫描摊到多个 tick；在 dual-backend 模式下，已从内存淘汰且未再次加载的冷 metadata 可能不会被发现，这是避免周期性全量扫描 Redis 的显式精度取舍。
 
-V1 采用“以固定间隔扫完一轮，再休眠固定时间”的简单策略。WRITING grace 默认 24 小时，round cooldown 默认 5 分钟；两者分别控制删除资格和重复扫描频率。若 active round 的开销仍不可接受，再根据性能数据引入动态 pacing 或到期索引。
+V1 采用“以固定间隔扫完一轮，再休眠固定时间”的简单策略。WRITING grace 默认 1 小时，round cooldown 默认 5 分钟；两者分别控制删除资格和重复扫描频率。若 active round 的开销仍不可接受，再根据性能数据引入动态 pacing 或到期索引。
 
 ### 1.2 当前已知的异常状态
 
@@ -245,7 +245,7 @@ V1 只要求重复处理安全；仍存在于 scan view 的对象可由后续 ro
 candidate eligibility delay + S + P
 ```
 
-WRITING 的 eligibility delay 是 grace；普通 SERVING storage-missing 一旦进入扫描即具备资格。默认 WRITING grace 为 24 小时，`P` 为 5 分钟，因此该能力定位为 best-effort 后台收敛，不提供严格 SLA。cursor 并发遗漏、target 裁剪、backend/探测错误、全部在途槽位卡住，以及 dual-backend 下目标已从内存淘汰，都可能继续延长时间；最后一种情况不承诺有限时间内仅靠 GC 收敛。
+WRITING 的 eligibility delay 是 grace；普通 SERVING storage-missing 一旦进入扫描即具备资格。默认 WRITING grace 为 1 小时，`P` 为 5 分钟，因此该能力定位为 best-effort 后台收敛，不提供严格 SLA。cursor 并发遗漏、target 裁剪、backend/探测错误、全部在途槽位卡住，以及 dual-backend 下目标已从内存淘汰，都可能继续延长时间；最后一种情况不承诺有限时间内仅靠 GC 收敛。
 
 ## 4. 详细设计
 
@@ -302,14 +302,14 @@ Location 同时满足以下条件才进入请求：
 V1 不查询 `WriteLocationManager`。理由是：
 
 - 服务端 write session 硬上限为 30 分钟；
-- grace 最小为 1 小时，在 write session 硬上限之外保留 30 分钟安全余量；生产默认仍为 24 小时；
+- grace 最小为 1 小时，在 write session 硬上限之外保留 30 分钟安全余量；默认即为 1 小时；
 - 在健康进程中，超过 session 上限的 WRITING 已不再是合法活跃写入；
 - HA 后旧 session 本来也不在新 leader 的内存中；
 - 扫描后的并发 Finish 由最终条件 CAS 保护。
 
 上述推论只适用于 client write session。#209 的 Migration Copy 也会创建 `CLS_WRITING`，其合法生命周期不受 30 分钟 write-session 上限约束，因此必须额外查询活跃 Copy reservation。该查询按 `(instance_id, block_key, location_id)` 隔离；Prepare 尚未绑定 location ID 时，#209 已定义为临时保护该 block 的 WRITING 目标。GC 不复制这套状态，只消费查询结果。
 
-1 小时下限用于覆盖 write-session timeout 轮询、正常调度抖动和 AsyncRedis 的正常异步刷写窗口；若 metadata 异步写入超过 30 分钟仍未收敛，视为公共 backend 一致性故障，GC V1 不增加专用 `Sync/fence`。24 小时默认值不是为了容纳合法慢写，而是第一版自动删除路径的保守爆炸半径，为监控和人工干预留出更充足时间。
+1 小时下限用于覆盖 write-session timeout 轮询、正常调度抖动和 AsyncRedis 的正常异步刷写窗口；若 metadata 异步写入超过 30 分钟仍未收敛，视为公共 backend 一致性故障，GC V1 不增加专用 `Sync/fence`。V1 最初曾将默认值保守设为 24 小时（并非为了容纳合法慢写，而是为了给第一版自动删除路径留出更充足的监控和人工干预窗口）；后续在保留 1 小时安全下限的前提下将默认值下调至 1 小时，以缩短孤儿 WRITING（如主备切换后遗留）的默认收敛窗口。
 
 `create_time` 和 GC 的 `now` 可能来自不同机器的 wall clock。V1 假设集群 NTP 正常，秒级偏差相对至少 1 小时的 grace 可接受；时间回拨或未来时间一律跳过。若后续需要消除该假设，应让创建和判断使用同一个 authoritative time source。
 
@@ -497,7 +497,7 @@ GC 将 `MightExist` 已确认缺失的 URI 传给 Executor，由对应 Backend �
 4. maintenance scan 在 dual-backend 下只读取 cache backend，不回退 persistent；persistent-only key 不会被本轮发现，single-backend 则扫描唯一 backend。
 5. Local/Dummy maintenance scan 不改变 LRU/access/revisit；扫描不会触发 persistent-to-cache 回填。普通物理删除候选仍由 Executor 前置筛选后条件删除；cached EventReport 候选在 worker 中只对实际 hot 执行 no-touch expected-value RMW，缺 K/目标跳过，整 key 分组也只读 hot ID；single-backend 沿用唯一后端校验与原 Sync。
 6. 只有状态为 WRITING、字段有效且年龄达到 grace 的 Location 成为 orphan 候选；未来时间、解析失败和边界值 fail-closed。
-7. grace 配置不得小于 1 小时，默认值为 24 小时。
+7. grace 配置不得小于 1 小时，默认值为 1 小时。
 8. 普通 SERVING 按 storage 批量探测，任一 spec 明确 missing 时选择整个 Location；全 true、无可探测 URI、storage 缺失/type 不符、shape 错误和异常均 fail-closed，EventReport 不进入该布尔规则；单次探测不超过 512 URI。扩展测试另验证 EventReport 与普通候选共享同一次 scan。
 9. 请求保持 Instance 隔离，按 `(block_key, location_id)` 去重，优先级仅在输入小批内生效，不把后续小批中的高优先级候选提前。取 batch 时同时限制 key/Location 数、EventReport key 数和 action 类型，覆盖单 key 多 Location、单个空闲槽位和缓存等待期间 Backend 状态变化；`BuildDeleteActions` 不修改输入，空请求不调用 Executor。
 10. GC 请求携带与 target 平行的完整序列化 Location；请求排队后 Finish、URI 刷新、DELETING 或 NOENT 均因 expected value 不匹配而不做物理删除。
@@ -540,7 +540,7 @@ NFS 只用于验证物理删除控制链路；Dummy 持久化文件用于构造�
 
 1. disabled、standby 和 leader recovery 完成前不扫描、不提交。
 2. GC 能对选定的 maintenance backend 完成一轮 cursor 覆盖；dual-backend 只扫描 cache、single-backend 扫描唯一 backend，且扫描不改变业务访问统计。
-3. grace 最小 1 小时、默认 24 小时，在 30 分钟 write session 上限之外保留安全余量；判定异常时 fail-closed。
+3. grace 最小 1 小时、默认 1 小时，在 30 分钟 write session 上限之外保留安全余量；判定异常时 fail-closed。
 4. 只有长期且不属于活跃 Migration Copy 的 WRITING，或被 backend 明确判定至少一个 spec missing 的普通 SERVING 进入物理删除请求；不确定探测结果不会删除。EventReport 只有 Backend 返回明确 `DeleteMetadata` 时才产生 metadata-only action。
 5. 并发 Finish、Location 刷新、Reclaimer 或重复 SCAN 由完整 expected Location value 的条件 CAS 安全仲裁。
 6. 普通删除和 EventReport metadata action 的 GC 在途总数不超过配置上限；单个慢任务不会暂停整个 GC，全部槽位占满时形成硬反压，空请求和错误不会形成提交风暴或 CPU 空转。
