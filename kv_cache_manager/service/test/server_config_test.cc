@@ -45,7 +45,7 @@ TEST_F(ServerConfigTest, TestSimple) {
         ASSERT_EQ(100, config.GetCacheGcScanIntervalMs());
         ASSERT_EQ(300000, config.GetCacheGcRoundPauseMs());
         ASSERT_EQ(256, config.GetCacheGcScanBatchSize());
-        ASSERT_EQ(86400000, config.GetCacheGcOrphanWritingGracePeriodMs());
+        ASSERT_EQ(3600000, config.GetCacheGcOrphanWritingGracePeriodMs());
         ASSERT_EQ(32, config.GetCacheGcMaxInflightDeleteRequests());
         const DeleteLimits defaults;
         EXPECT_EQ(config.GetCacheGcMaxInflightDeleteRequests(),
@@ -758,7 +758,7 @@ TEST_F(ServerConfigTest, TestCacheGcConfig) {
         {"kvcm.cache_gc.scan_interval_ms", "123"},
         {"kvcm.cache_gc.round_pause_ms", "456"},
         {"kvcm.cache_gc.scan_batch_size", "7"},
-        {"kvcm.cache_gc.orphan_writing_grace_period_ms", "3600000"},
+        {"kvcm.cache_gc.orphan_writing_grace_period_ms", "7200000"},
         {"kvcm.cache_gc.max_inflight_delete_requests", "3"},
         {"kvcm.cache_gc.event_report_cleanup_enabled", "true"},
         {"kvcm.cache_gc.event_report_action_batch_size", "5"},
@@ -769,7 +769,7 @@ TEST_F(ServerConfigTest, TestCacheGcConfig) {
     EXPECT_EQ(123, config.GetCacheGcScanIntervalMs());
     EXPECT_EQ(456, config.GetCacheGcRoundPauseMs());
     EXPECT_EQ(7, config.GetCacheGcScanBatchSize());
-    EXPECT_EQ(3600000, config.GetCacheGcOrphanWritingGracePeriodMs());
+    EXPECT_EQ(7200000, config.GetCacheGcOrphanWritingGracePeriodMs());
     EXPECT_EQ(3, config.GetCacheGcMaxInflightDeleteRequests());
     EXPECT_TRUE(config.IsCacheGcEventReportCleanupEnabled());
     EXPECT_EQ(5, config.GetCacheGcEventReportActionBatchSize());
