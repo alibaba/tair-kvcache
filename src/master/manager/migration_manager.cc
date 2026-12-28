@@ -41,6 +41,25 @@ namespace {
 constexpr auto kIdlePollInterval = std::chrono::milliseconds(50);
 constexpr auto kFutureWaitTime = std::chrono::microseconds(200);
 
+uint64_t ReadCopyBatchLimit(const char *key, const char *fallback, uint64_t default_value, uint64_t max_value) {
+    const char *raw = EnvUtil::GetEnvRaw(key);
+    if (raw == nullptr) {
+        key = fallback;
+        raw = EnvUtil::GetEnvRaw(key);
+    }
+    if (raw == nullptr) {
+        return default_value;
+    }
+    const auto *end = raw + std::char_traits<char>::length(raw);
+    uint64_t value = 0;
+    const auto parsed = std::from_chars(raw, end, value);
+    if (parsed.ec != std::errc() || parsed.ptr != end || value == 0 || value > max_value) {
+        KVCM_LOG_WARN("invalid %s, using default %lu", key, static_cast<unsigned long>(default_value));
+        return default_value;
+    }
+    return value;
+}
+
 struct AddLocationRollbackItem {
     int64_t block_key = 0;
     std::string storage_name;
@@ -321,7 +340,13 @@ MigrationManager::MigrationManager(std::shared_ptr<SchedulePlanExecutor> schedul
     , metrics_registry_(std::move(metrics_registry))
     , event_manager_(std::move(event_manager))
     , registry_manager_(std::move(registry_manager))
-    , data_storage_selector_(std::move(data_storage_selector)) {
+    , data_storage_selector_(std::move(data_storage_selector))
+    , copy_batch_max_uris_(ReadCopyBatchLimit(
+          "kvcm.migration.copy_batch_max_uris", "KVCM_MIGRATION_COPY_BATCH_MAX_URIS", 32, 32))
+    , copy_batch_max_bytes_(ReadCopyBatchLimit("kvcm.migration.copy_batch_max_bytes",
+                                              "KVCM_MIGRATION_COPY_BATCH_MAX_BYTES",
+                                              8ULL * 1024 * 1024,
+                                              std::numeric_limits<int64_t>::max())) {
     if (metrics_registry_ != nullptr) {
         metrics_enabled_ = true;
         m_tasks_submitted_total_ = metrics_registry_->GetCounter("migration.tasks_submitted_total");
@@ -1578,11 +1603,8 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
 
             item->result = EC_OK;
         }
-        const auto batch_uris =
-            std::clamp<int32_t>(EnvUtil::GetEnv<int32_t>("KVCM_MIGRATION_COPY_BATCH_MAX_URIS", 32), 1, 32);
-        const auto batch_bytes =
-            std::max<int64_t>(1, EnvUtil::GetEnv<int64_t>("KVCM_MIGRATION_COPY_BATCH_MAX_BYTES", 8LL * 1024 * 1024));
-        auto sync_futures = schedule_plan_executor_->SubmitCopyBatch(sync_requests, batch_uris, batch_bytes);
+        auto sync_futures =
+            schedule_plan_executor_->SubmitCopyBatch(sync_requests, copy_batch_max_uris_, copy_batch_max_bytes_);
         for (size_t i = 0; i < sync_items.size(); ++i) {
             auto &item = *sync_items[i];
             auto &ctx = item.context;

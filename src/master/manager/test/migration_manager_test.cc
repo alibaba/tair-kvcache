@@ -12,6 +12,7 @@
 #include <thread>
 #include <vector>
 
+#include "src/master/common/env_util.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/string_util.h"
 #include "src/master/common/unittest.h"
@@ -36,6 +37,30 @@
 #include "stub.h"
 
 using namespace kv_cache_manager;
+
+TEST(MigrationCopyBatchConfigTest, ReadsAliasesOnceAndDefaultsInvalidLimits) {
+    const ScopedEnv uri_env("KVCM_MIGRATION_COPY_BATCH_MAX_URIS", "6");
+    const ScopedEnv bytes_env("KVCM_MIGRATION_COPY_BATCH_MAX_BYTES", "4096");
+    const ScopedEnv uri_alias("kvcm.migration.copy_batch_max_uris", nullptr);
+    const ScopedEnv bytes_alias("kvcm.migration.copy_batch_max_bytes", nullptr);
+    const MigrationManager fallback(nullptr, nullptr, nullptr);
+    EXPECT_EQ(6u, fallback.copy_batch_max_uris_);
+    EXPECT_EQ(4096u, fallback.copy_batch_max_bytes_);
+
+    const ScopedEnv uri_override("kvcm.migration.copy_batch_max_uris", "3");
+    const ScopedEnv bytes_override("kvcm.migration.copy_batch_max_bytes", "8192");
+    const MigrationManager overridden(nullptr, nullptr, nullptr);
+    EXPECT_EQ(3u, overridden.copy_batch_max_uris_);
+    EXPECT_EQ(8192u, overridden.copy_batch_max_bytes_);
+    EXPECT_EQ(6u, fallback.copy_batch_max_uris_);
+    EXPECT_EQ(4096u, fallback.copy_batch_max_bytes_);
+
+    const ScopedEnv bad_uri("kvcm.migration.copy_batch_max_uris", "33");
+    const ScopedEnv bad_bytes("kvcm.migration.copy_batch_max_bytes", "4MiB");
+    const MigrationManager invalid(nullptr, nullptr, nullptr);
+    EXPECT_EQ(32u, invalid.copy_batch_max_uris_);
+    EXPECT_EQ(8u * 1024 * 1024, invalid.copy_batch_max_bytes_);
+}
 
 namespace {
 class FaultyUpsertBackend : public MetaLocalBackend {

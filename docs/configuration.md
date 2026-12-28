@@ -368,6 +368,15 @@ KVMeta instance 应使用专用 Instance Group。group 必须配置 LRU `reclaim
 （`max_concurrency=16`、`migration_worker_budget=16`），调整时须联动，并保证 `migration_worker_budget < executor_thread_count`。
 所需并发可按「去重热块数 × 单块拷贝耗时 ÷ 排空窗口」估算（复制量由去重后的热块数决定，不随读 QPS 线性放大）。
 
+同步 Copy 合批使用以下环境变量。`MigrationManager` 构造时读取一次，不动态重载。点号形式优先；未设置时读取大写形式。非法值记录警告并使用默认值。
+
+| 优先名称 | 备用名称 | 默认值 | 有效值 |
+| --- | --- | ---: | --- |
+| `kvcm.migration.copy_batch_max_uris` | `KVCM_MIGRATION_COPY_BATCH_MAX_URIS` | 32 | 1 至 32 个源 URI |
+| `kvcm.migration.copy_batch_max_bytes` | `KVCM_MIGRATION_COPY_BATCH_MAX_BYTES` | 8 MiB | 正整数，单位为字节 |
+
+单个 location 超过任一上限时仍单独提交，不拆分该 location。详见[同步复制合批](design/copyga_batching.md)。
+
 两个参数必须满足：
 
 ```TEXT

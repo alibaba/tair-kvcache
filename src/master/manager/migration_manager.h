@@ -654,6 +654,8 @@ private:
     std::shared_ptr<EventManager> event_manager_;
     std::shared_ptr<RegistryManager> registry_manager_;
     std::shared_ptr<DataStorageSelector> data_storage_selector_;
+    const size_t copy_batch_max_uris_;
+    const uint64_t copy_batch_max_bytes_;
     bool metrics_enabled_ = false;
 
     // 活跃 Copy 任务表。

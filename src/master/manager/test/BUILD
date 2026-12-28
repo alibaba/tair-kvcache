@@ -130,6 +130,7 @@ cc_test(
     data = [],
     linkstatic = True,
     deps = [
+        "//src/master/common:env_util",
         "//src/master/common:unittest",
         "//src/master/event:event_publisher",
         "//src/master/manager:migration_manager",
