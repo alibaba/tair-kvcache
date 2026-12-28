@@ -99,6 +99,27 @@ TEST_F(WriteLocationManagerTest, FinishValidationMismatchDoesNotConsumeSession) 
     EXPECT_FALSE(manager_.HasLocationId("id1"));
 }
 
+TEST_F(WriteLocationManagerTest, ExpiredSessionCannotFinishBeforeCleanup) {
+    int cleanup_count = 0;
+    // The expiration thread is not running. A zero timeout puts the session
+    // at its deadline without relying on sleeps or thread scheduling.
+    manager_.Put("session", {1}, {"location"}, 0, [&](WriteLocationInfoPtr info) {
+        EXPECT_EQ((std::vector<int64_t>{1}), info->keys);
+        ++cleanup_count;
+    });
+    WriteLocationManager::WriteLocationInfo info;
+    EXPECT_EQ(WriteLocationManager::TakeResult::NOT_FOUND,
+              manager_.GetAndDeleteForFinish("session", "", BlockMaskOffset{1}, std::nullopt, {}, info));
+    EXPECT_TRUE(info.keys.empty());
+    EXPECT_TRUE(manager_.HasLocationId("location"));
+    EXPECT_EQ(0, cleanup_count);
+
+    manager_.DoCleanup();
+    EXPECT_EQ(1, cleanup_count);
+    EXPECT_FALSE(manager_.HasLocationId("location"));
+    EXPECT_EQ(0, manager_.ExpireSize());
+}
+
 TEST_F(WriteLocationManagerTest, ExpireLoopTest) {
     manager_.Start();
     manager_.Put("session_1", {1, 2, 3}, {"id1", "id2", "id3"}, 1, [this](WriteLocationInfoPtr info) {

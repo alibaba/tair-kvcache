@@ -2552,7 +2552,7 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
         if (take_result == WriteLocationManager::TakeResult::NOT_FOUND) {
             request_context->error_tracer()->AddErrorMsg("write_session_id has been deleted");
             RETURN_IF_EC_NOT_OK_WITH_LOG(
-                WARN, EC_ERROR, "finish write cache failed: write_session_id not found: %s", write_session_id.c_str());
+                WARN, EC_NOENT, "finish write cache failed: write_session_id not found: %s", write_session_id.c_str());
         }
         if (take_result == WriteLocationManager::TakeResult::INSTANCE_ID_MISMATCH) {
             RETURN_IF_EC_NOT_OK_WITH_LOG(

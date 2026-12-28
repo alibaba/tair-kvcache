@@ -187,6 +187,11 @@ WriteLocationManager::SessionIdMap::GetAndDeleteForFinish(const std::string &wri
         if (stored_info.instance_id != instance_id) {
             return TakeResult::INSTANCE_ID_MISMATCH;
         }
+        // The cleanup thread may not have processed the deadline yet. Keep the
+        // expired entry for its cleanup callback, but never let Finish consume it.
+        if (unit_it->second->expire_point <= TimestampUtil::GetSteadyTimeUs()) {
+            return TakeResult::NOT_FOUND;
+        }
         if (!IsBlockMaskValid(success_block_mask, stored_info.keys.size())) {
             return TakeResult::BLOCK_MASK_MISMATCH;
         }
