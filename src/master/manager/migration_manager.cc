@@ -933,6 +933,7 @@ std::vector<ErrorCode> MigrationManager::SubmitReplicaBatch(const std::string &t
 
     // The replica budget is checked and reserved atomically inside BatchSubmit.
     // Preparation may run concurrently; a snapshot of free slots is insufficient.
+    const CopyConcurrencyLimit replica_copy_limit("", copy_limit.max_concurrency);
     for (auto &group : groups) {
         const std::size_t submit_count = group.batch.size();
         std::vector<MigrationRequest> batch;
@@ -940,7 +941,7 @@ std::vector<ErrorCode> MigrationManager::SubmitReplicaBatch(const std::string &t
         for (std::size_t i = 0; i < submit_count; ++i) {
             batch.push_back(std::move(group.batch[i]));
         }
-        const auto submitted = BatchSubmit(trace_id, std::move(batch), copy_limit, false, true);
+        const auto submitted = BatchSubmit(trace_id, std::move(batch), replica_copy_limit, false, true);
         for (std::size_t i = 0; i < submit_count && i < submitted.size(); ++i) {
             results[group.slots[i]] = submitted[i];
         }

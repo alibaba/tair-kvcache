@@ -3071,11 +3071,12 @@ TEST_F(MigrationManagerTest, TestReplicaConcurrencyIsIndependentFromMigration) {
         return request;
     };
 
-    // 复制额度 2：第三个 block 按背压拒绝。
+    // 副本入口忽略调用方的组名，但仍按并发额度拒绝第三个 block。
+    const MigrationManager::CopyConcurrencyLimit replica_limit("replication_limit_group", 2);
     const auto results = mgr.SubmitReplicaBatch(
         "replication",
         {make_replication_request(910), make_replication_request(911), make_replication_request(912)},
-        MigrationManager::CopyConcurrencyLimit("", 2));
+        replica_limit);
     ASSERT_EQ(3u, results.size());
     ASSERT_EQ(ErrorCode::EC_OK, results[0]);
     ASSERT_EQ(ErrorCode::EC_OK, results[1]);
