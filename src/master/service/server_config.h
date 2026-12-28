@@ -75,6 +75,12 @@ public:
     uint32_t ResolveServiceWorkerThreadNum(unsigned int hardware_threads) const;
     uint32_t GetServiceWorkerQueueCapacity() const { return service_worker_queue_capacity_; }
     const std::string &GetServiceWorkerShutdownMode() const { return service_worker_shutdown_mode_; }
+    void SetServicePorts(int32_t rpc, int32_t http, int32_t admin_rpc, int32_t admin_http) {
+        service_rpc_port_ = rpc;
+        service_http_port_ = http;
+        service_admin_rpc_port_ = admin_rpc;
+        service_admin_http_port_ = admin_http;
+    }
     int32_t GetServiceRpcPort() const { return service_rpc_port_; }
     int32_t GetServiceHttpPort() const { return service_http_port_; }
     int32_t GetServiceAdminRpcPort() const { return service_admin_rpc_port_; }

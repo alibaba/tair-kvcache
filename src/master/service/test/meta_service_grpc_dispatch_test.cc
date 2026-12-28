@@ -835,11 +835,6 @@ TEST_P(MetaServiceGrpcDispatchTest, StopKeepsLeaderErrorsAndDiscoveryDuringLeade
     ASSERT_EQ(EC_OK, backend->Init(StandardUri("memory://")));
     auto elector = std::make_shared<LeaderElector>(backend, "stop-test", "leader-node", 10000, 20);
     Start(0, true, 1, elector);
-    Server coordinator;
-    coordinator.request_executor_ = executor_;
-    coordinator.meta_service_ = service_;
-    coordinator.rpc_server_ = std::move(server_);
-    coordinator.leader_elector_ = elector;
 
     std::promise<void> promoted, cleanup_entered, release_cleanup;
     auto cleanup = release_cleanup.get_future().share();
@@ -870,7 +865,16 @@ TEST_P(MetaServiceGrpcDispatchTest, StopKeepsLeaderErrorsAndDiscoveryDuringLeade
     BlockWorker();
     auto queued = std::async(std::launch::async, leader_request);
     EXPECT_TRUE(WaitUntil([this] { return executor_->GetSnapshot().queued == 1; }));
-    auto stopped = std::async(std::launch::async, [&] { coordinator.Stop(); });
+    auto stopped = std::async(std::launch::async, [&] {
+        Server coordinator;
+        coordinator.request_executor_ = executor_;
+        coordinator.meta_service_ = service_;
+        coordinator.leader_elector_ = elector;
+        coordinator.BeginShutdown();
+        server_->Shutdown();
+        coordinator.Stop();
+        server_->Wait();
+    });
     EXPECT_EQ(std::future_status::ready, cleanup_entered.get_future().wait_for(5s));
     ReleaseWorker();
     EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, queued.get());

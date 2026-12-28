@@ -1,59 +1,120 @@
+#include <chrono>
+#include <grpcpp/grpcpp.h>
 #include <string>
 
 #include "src/master/common/unittest.h"
 #include "src/master/config/leader_elector.h"
+#include "src/master/config/node_endpoint_info.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/manager/cache_manager.h"
 #include "src/master/manager/cache_reclaimer.h"
 #include "src/master/manager/schedule_plan_executor.h"
 #include "src/master/manager/write_location_manager.h"
+#include "src/master/protocol/protobuf/admin_service.grpc.pb.h"
+#include "src/master/protocol/protobuf/meta_service.grpc.pb.h"
 #include "src/master/service/kv_meta_service_impl.h"
 #include "src/master/service/server.h"
-#include "src/master/service/service_request_executor.h"
 
 using namespace kv_cache_manager;
 
 class ServerLifecycleTest : public TESTBASE {
 protected:
     void TearDown() override {
-        if (server_initialized_) {
-            server_.Stop();
+        server_.BeginShutdown();
+        if (rpc_) {
+            rpc_->Shutdown();
+            rpc_->Wait();
         }
+        server_.Stop();
+        server_.Wait();
     }
 
     bool StartRpcServer(bool enable_kv_meta) {
         ServerConfig config;
+        grpc::ServerBuilder builder;
+        builder.SetMaxReceiveMessageSize(64);
+        builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port_);
         if (!config.Parse("",
-                          {{"kvcm.service.rpc_port", "0"},
-                           {"kvcm.service.admin_rpc_port", "0"},
+                          {{"kvcm.service.worker_thread_num", "1"},
+                           {"kvcm.service.grpc_cq_thread_num", "1"},
                            {"kvcm.kv_meta.enabled", enable_kv_meta ? "true" : "false"}}) ||
-            !server_.Init(config)) {
+            !server_.Init(config) || !server_.RegisterGrpcServices(builder)) {
             return false;
         }
-        server_initialized_ = true;
-        // Exercise the listener without starting background leader election.
-        // The production Start() initializes its request executor first.
-        server_.request_executor_ = std::make_shared<ServiceRequestExecutor>();
-        return server_.request_executor_->Init(1, 8) && server_.StartRpcServer();
+        rpc_ = builder.BuildAndStart();
+        return rpc_ && server_.Start();
     }
 
-    Server server_;
-    bool server_initialized_ = false;
+    // Keep leadership deterministic for the admission tests.
+    struct TestServer : Server {
+        bool StartElection() override { return true; }
+    } server_;
+    std::unique_ptr<grpc::Server> rpc_;
+    int port_ = 0;
 };
 
 TEST_F(ServerLifecycleTest, KvMetaAndFixedBlockMetaSharePrimaryRpcListener) {
     ASSERT_TRUE(StartRpcServer(true));
 
-    EXPECT_NE(nullptr, server_.rpc_server_);
+    EXPECT_NE(nullptr, rpc_);
     EXPECT_NE(nullptr, server_.meta_service_);
     EXPECT_NE(nullptr, server_.kv_meta_service_);
-    EXPECT_EQ(nullptr, server_.admin_rpc_server_);
+}
+
+TEST_F(ServerLifecycleTest, HostControlsTheSharedMetaAndAdminListener) {
+    ASSERT_TRUE(StartRpcServer(false));
+    ASSERT_GT(port_, 0);
+    EXPECT_EQ(nullptr, server_.meta_http_service_);
+    EXPECT_EQ(nullptr, server_.admin_http_service_);
+
+    auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(port_), grpc::InsecureChannelCredentials());
+    const auto deadline = std::chrono::system_clock::now() + std::chrono::seconds(5);
+    grpc::ClientContext meta_context;
+    meta_context.set_deadline(deadline);
+    proto::meta::GetClusterInfoResponse info;
+    EXPECT_TRUE(proto::meta::MetaService::NewStub(channel)->GetClusterInfo(&meta_context, {}, &info).ok());
+
+    grpc::ClientContext oversized_context;
+    oversized_context.set_deadline(deadline);
+    proto::admin::CheckHealthRequest request;
+    request.set_trace_id(std::string(128, 'x'));
+    proto::admin::CheckHealthResponse health;
+    auto admin = proto::admin::AdminService::NewStub(channel);
+    EXPECT_EQ(grpc::StatusCode::RESOURCE_EXHAUSTED,
+              admin->CheckHealth(&oversized_context, request, &health).error_code());
+
+    // Revoking leadership must not shut down the host's listener.
+    server_.BeginShutdown();
+    grpc::ClientContext admin_context;
+    admin_context.set_deadline(deadline);
+    EXPECT_TRUE(admin->CheckHealth(&admin_context, {}, &health).ok());
+}
+
+TEST_F(ServerLifecycleTest, HostedRegistrationAdvertisesOnlyTheSharedPortAndCanBeAbandoned) {
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("",
+                             {{"kvcm.coordination.uri", "memory://"},
+                              {"kvcm.service.worker_thread_num", "1"},
+                              {"kvcm.service.grpc_cq_thread_num", "1"},
+                              {"kvcm.service.admin_rpc_port", "12346"}}));
+    config.SetServicePorts(12345, 0, 12345, 0);
+    grpc::ServerBuilder builder;
+    ASSERT_TRUE(server_.Init(config));
+    ASSERT_TRUE(server_.RegisterGrpcServices(builder));
+    NodeEndpointInfo node;
+    auto &elector = *server_.leader_elector_;
+    ASSERT_EQ(EC_OK, elector.GetNodeInfo(elector.GetSelfNodeID(), node));
+    EXPECT_EQ(12345, node.meta_rpc_port());
+    EXPECT_EQ(12345, node.admin_rpc_port());
+    EXPECT_EQ(0, node.meta_http_port());
+    EXPECT_EQ(0, node.admin_http_port());
+    // Leave without building a server, just like a host that failed to bind.
 }
 
 TEST_F(ServerLifecycleTest, DisabledKvMetaDoesNotAlterPrimaryMetaListener) {
     ASSERT_TRUE(StartRpcServer(false));
 
-    EXPECT_NE(nullptr, server_.rpc_server_);
+    EXPECT_NE(nullptr, rpc_);
     EXPECT_NE(nullptr, server_.meta_service_);
     EXPECT_EQ(nullptr, server_.kv_meta_service_);
     EXPECT_EQ(nullptr, server_.kv_meta_manager_);
@@ -78,7 +139,6 @@ TEST_F(ServerLifecycleTest, ServerInitPropagatesWriteLocationManagerShardConfig)
                               {"kvcm.write_location_manager.session_shard_count", "37"},
                               {"kvcm.write_location_manager.location_shard_count", "100"}}));
     ASSERT_TRUE(server_.Init(config));
-    server_initialized_ = true;
     ASSERT_NE(nullptr, server_.cache_manager_);
     ASSERT_NE(nullptr, server_.cache_manager_->write_location_manager_);
     EXPECT_EQ(64u, server_.cache_manager_->write_location_manager_->session_shard_count());

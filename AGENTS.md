@@ -14,7 +14,7 @@
 ```mermaid
 flowchart TD
     main["main.cpp"] --> service["service（接入层/装配入口/Request 工作池/请求门禁）"]
-    main --> command["CommandLine（进程生命周期）"]
+    main --> command["CommandLine / MasterWorker（进程与 gRPC Server 生命周期）"]
     command --> process_extension["ProcessExtension（可选进程扩展）"]
     service --> manager["manager（CacheManager / KvMetaManager）"]
     service --> replication["replication（可选主备异步复制 / 热接管 / 后台恢复）"]

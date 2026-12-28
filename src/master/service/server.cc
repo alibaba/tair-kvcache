@@ -68,6 +68,10 @@ Server::~Server() {
 }
 
 bool Server::Init(const ServerConfig &config) {
+    if (metrics_registry_ || stop_) {
+        KVCM_LOG_ERROR("Server has already been initialized or stopped");
+        return false;
+    }
     KVCM_LOG_INFO("begin server init...\n");
 
     metrics_registry_ = std::make_shared<MetricsRegistry>();
@@ -204,6 +208,9 @@ bool Server::Init(const ServerConfig &config) {
         return false;
     }
 
+    if (!InitRequestExecutor()) {
+        return false;
+    }
     KVCM_LOG_INFO("server init success.");
     return true;
 }
@@ -326,8 +333,7 @@ void Server::OnNoLongerLeader() {
     KVCM_LOG_INFO("Server cleanup completed");
 }
 
-bool Server::Start() {
-    KVCM_LOG_INFO("server starting...");
+bool Server::InitRequestExecutor() {
     const size_t worker_count = config_.ResolveServiceWorkerThreadNum(std::thread::hardware_concurrency());
     request_executor_ = std::make_shared<ServiceRequestExecutor>();
     if (!request_executor_->Init(worker_count, config_.GetServiceWorkerQueueCapacity())) {
@@ -338,6 +344,10 @@ bool Server::Start() {
                   worker_count,
                   config_.GetServiceWorkerQueueCapacity(),
                   config_.GetServiceWorkerShutdownMode().c_str());
+    return true;
+}
+
+bool Server::StartHttpServer() {
     const size_t configured_body_budget = config_.GetHttpReportEventBodyBudgetBytes();
     report_event_body_budget_ = std::make_shared<ReportEventBodyBudget>(configured_body_budget);
     last_body_budget_report_ = std::chrono::steady_clock::now();
@@ -362,18 +372,32 @@ bool Server::Start() {
             return false;
         }
     }
+    return StartHttpListeners();
+}
+
+bool Server::Start() {
+    KVCM_LOG_INFO("server starting...");
+    if (!meta_service_ || role_state_metrics_thread_ || stop_) {
+        return false;
+    }
     if (!StartMetricsReportThread()) {
         KVCM_LOG_ERROR("init metrics reporter failed");
         return false;
     }
-    if (!StartRpcServer()) {
-        KVCM_LOG_ERROR("init rpc server failed");
-        return false;
-    }
-    if (!StartHttpServer()) {
-        KVCM_LOG_ERROR("init http server failed");
-        return false;
-    }
+    meta_service_->StartAccepting();
+
+    // Install invalidation for every registered transport before promotion.
+    std::weak_ptr<MetaServiceGRpc> grpc_weak = meta_service_;
+    std::weak_ptr<MetaServiceHttp> http_weak = meta_http_service_;
+    cache_manager_->SetOnInstanceRemoved(
+        [grpc_weak = std::move(grpc_weak), http_weak = std::move(http_weak)](const std::string &instance_id) {
+            if (const auto grpc = grpc_weak.lock()) {
+                grpc->InvalidateCollectorCache(instance_id);
+            }
+            if (const auto http = http_weak.lock()) {
+                http->InvalidateCollectorCache(instance_id);
+            }
+        });
 
     if (metadata_replication_ && !StartMetadataRoleMonitor()) {
         return false;
@@ -391,9 +415,6 @@ bool Server::Start() {
 }
 
 bool Server::Wait() {
-    if (rpc_server_) {
-        rpc_server_->Wait();
-    }
     if (meta_http_service_) {
         meta_http_service_->WaitForExit();
     }
@@ -406,14 +427,10 @@ bool Server::Wait() {
     return true;
 }
 
-bool Server::StartRpcServer() {
-    int32_t rpc_port = config_.GetServiceRpcPort();
-    int32_t admin_rpc_port = config_.GetServiceAdminRpcPort();
-    bool use_separate_admin_server = admin_rpc_port != 0 && rpc_port != admin_rpc_port;
-    std::string server_address = "0.0.0.0:" + std::to_string(rpc_port);
-    // grpc::EnableDefaultHealthCheckService(true);
-    // grpc::reflection::InitProtoReflectionServerBuilderPlugin();
-
+bool Server::RegisterGrpcServices(grpc::ServerBuilder &builder, grpc::ServerBuilder *admin_builder) {
+    if (!request_executor_ || meta_service_ || stop_) {
+        return false;
+    }
     meta_service_ = std::make_shared<MetaServiceGRpc>(
         metrics_registry_, meta_impl_, registry_manager_, request_executor_, metrics_lifecycle_);
     meta_service_->SetLeaderGuardBeforeRegistryBinding(config_.MetaReplicationEnabled());
@@ -435,7 +452,29 @@ bool Server::StartRpcServer() {
         kv_meta_service_->Init();
     }
 
-    grpc::ServerBuilder builder;
+    if (metadata_replication_) {
+        builder.RegisterService(metadata_replication_->grpc_service());
+    }
+    if (optimizer_event_service_) {
+        builder.RegisterService(optimizer_event_service_.get());
+    }
+    auto &admin = admin_builder ? *admin_builder : builder;
+    admin.RegisterService(admin_service_.get());
+    if (config_.IsEnableDebugService()) {
+        admin.RegisterService(debug_service_.get());
+    }
+    const uint32_t grpc_cq_thread_num = config_.ResolveServiceGrpcCqThreadNum(std::thread::hardware_concurrency());
+    if (!meta_service_->RegisterAsyncServices(builder, grpc_cq_thread_num, kv_meta_service_.get())) {
+        KVCM_LOG_ERROR("Failed to register asynchronous Meta RPC services");
+        return false;
+    }
+    KVCM_LOG_INFO("Registered gRPC services, grpc_cq_thread_num=%u (configured=%u)",
+                  grpc_cq_thread_num,
+                  config_.GetServiceGrpcCqThreadNum());
+    return true;
+}
+
+void Server::ApplyGrpcOptions(grpc::ServerBuilder &builder, grpc::ServerBuilder *admin_builder) const {
     builder.SetMaxReceiveMessageSize(config_.GetServiceGrpcMaxReceiveMessageBytes());
     const int max_threads =
         ConfigureGrpcServer(builder,
@@ -445,78 +484,21 @@ bool Server::StartRpcServer() {
                             metrics_registry_,
                             metrics_reporter_,
                             optimizer_event_service_ ? optimizer_event_service_->MaxSubscribers() : 0);
-    builder.AddListeningPort(server_address, grpc::InsecureServerCredentials());
-    if (metadata_replication_) {
-        builder.RegisterService(metadata_replication_->grpc_service());
+    if (admin_builder) {
+        ConfigureGrpcServer(*admin_builder,
+                            config_.GetServiceGrpcMaxThreads(),
+                            config_.GetServiceGrpcMemoryQuotaBytes(),
+                            "admin",
+                            metrics_registry_,
+                            metrics_reporter_);
     }
-    if (optimizer_event_service_) {
-        builder.RegisterService(optimizer_event_service_.get());
-    }
-    if (!use_separate_admin_server) {
-        builder.RegisterService(admin_service_.get());
-    }
-    if (!use_separate_admin_server && config_.IsEnableDebugService()) {
-        builder.RegisterService(debug_service_.get());
-    }
-    const uint32_t grpc_cq_thread_num = config_.ResolveServiceGrpcCqThreadNum(std::thread::hardware_concurrency());
-    if (!meta_service_->RegisterAsyncServices(builder, grpc_cq_thread_num, kv_meta_service_.get())) {
-        KVCM_LOG_ERROR("Failed to register asynchronous Meta RPC services");
-        return false;
-    }
-    auto server = builder.BuildAndStart();
-    if (!server) {
-        KVCM_LOG_ERROR("Failed to start rpc server");
-        return false;
-    }
-    rpc_server_.reset(server.release());
-    meta_service_->StartAccepting();
-    const std::string thread_limit = max_threads == -1 ? "framework_default" : std::to_string(max_threads);
-    KVCM_LOG_INFO("Server listening on %s success, grpc_max_threads=%s (configured=%d), "
-                  "grpc_cq_thread_num=%u (configured=%u), grpc_memory_quota_bytes=%" PRIu64,
-                  server_address.c_str(),
-                  thread_limit.c_str(),
+    KVCM_LOG_INFO("gRPC max_threads=%d (configured=%d), memory_quota_bytes=%" PRIu64,
+                  max_threads,
                   config_.GetServiceGrpcMaxThreads(),
-                  grpc_cq_thread_num,
-                  config_.GetServiceGrpcCqThreadNum(),
                   config_.GetServiceGrpcMemoryQuotaBytes());
-    if (use_separate_admin_server) {
-        return StartSeparateAdminRpcServer();
-    }
-    return true;
 }
 
-bool Server::StartSeparateAdminRpcServer() {
-    int32_t rpc_port = config_.GetServiceAdminRpcPort();
-    std::string server_address = "0.0.0.0:" + std::to_string(rpc_port);
-    grpc::ServerBuilder builder;
-    const int max_threads = ConfigureGrpcServer(builder,
-                                                config_.GetServiceGrpcMaxThreads(),
-                                                config_.GetServiceGrpcMemoryQuotaBytes(),
-                                                "admin",
-                                                metrics_registry_,
-                                                metrics_reporter_);
-    builder.AddListeningPort(server_address, grpc::InsecureServerCredentials());
-    builder.RegisterService(admin_service_.get());
-    if (config_.IsEnableDebugService()) {
-        builder.RegisterService(debug_service_.get());
-    }
-    auto server = builder.BuildAndStart();
-    if (!server) {
-        KVCM_LOG_ERROR("Failed to start admin rpc server");
-        return false;
-    }
-    admin_rpc_server_.reset(server.release());
-    const std::string thread_limit = max_threads == -1 ? "framework_default" : std::to_string(max_threads);
-    KVCM_LOG_INFO(
-        "Admin Server listening on %s success, grpc_max_threads=%s (configured=%d), grpc_memory_quota_bytes=%" PRIu64,
-        server_address.c_str(),
-        thread_limit.c_str(),
-        config_.GetServiceGrpcMaxThreads(),
-        config_.GetServiceGrpcMemoryQuotaBytes());
-    return true;
-}
-
-bool Server::StartHttpServer() {
+bool Server::StartHttpListeners() {
     int32_t http_port = config_.GetServiceHttpPort();
     int32_t admin_http_port = config_.GetServiceAdminHttpPort();
 
@@ -551,23 +533,6 @@ bool Server::StartHttpServer() {
     if (config_.IsEnableDebugService()) {
         debug_http_service_->RegisterHandler();
     }
-
-    // wire up instance-removal callback: invalidate per-instance
-    // collector caches on both gRPC and HTTP meta services
-    // registered before leader election so no RemoveInstance can arrive
-    // before the callback is in place (API_CALL_GUARD rejects requests
-    // when not leader)
-    std::weak_ptr<MetaServiceGRpc> grpc_weak = meta_service_;
-    std::weak_ptr<MetaServiceHttp> http_weak = meta_http_service_;
-    cache_manager_->SetOnInstanceRemoved(
-        [grpc_weak = std::move(grpc_weak), http_weak = std::move(http_weak)](const std::string &instance_id) {
-            if (const auto grpc = grpc_weak.lock()) {
-                grpc->InvalidateCollectorCache(instance_id);
-            }
-            if (const auto http = http_weak.lock()) {
-                http->InvalidateCollectorCache(instance_id);
-            }
-        });
 
     // StartListening starts the I/O pool asynchronously. Publish the listeners
     // before returning so an immediate Stop cannot miss a late startup.
@@ -664,7 +629,8 @@ bool Server::CreateLeaderElector() {
     std::string node_id = config_.GetLeaderElectorNodeId();
     const auto host = config_.GetAdvertisedHost().empty() ? NetUtil::GetLocalIp() : config_.GetAdvertisedHost();
     if (node_id.empty()) {
-        node_id = host + ":" + std::to_string(config_.GetServiceAdminHttpPort());
+        const int port = config_.GetServiceAdminHttpPort();
+        node_id = host + ":" + std::to_string(port ? port : config_.GetServiceRpcPort());
     }
     // A configured prefix may be shared across replicas and restarts, a lease owner must not be.
     node_id += "_" + StringUtil::GenerateRandomString(16);
@@ -908,7 +874,7 @@ void Server::ReportMetrics(bool final_snapshot) {
     }
 }
 
-void Server::Stop() {
+void Server::BeginShutdown() {
     if (stop_.exchange(true)) {
         return;
     }
@@ -961,15 +927,13 @@ void Server::Stop() {
         kv_meta_impl_->DisableLeaderOnlyRequests();
         kv_meta_manager_->CancelMaintenance();
     }
+}
 
-    // Keep the shared Meta completion queue alive until both services finish.
-    if (rpc_server_) {
-        rpc_server_->Shutdown();
+void Server::Stop() {
+    if (stopped_.exchange(true)) {
+        return;
     }
-    if (admin_rpc_server_) {
-        admin_rpc_server_->Shutdown();
-    }
-    KVCM_LOG_INFO("rpc server stopped.");
+    BeginShutdown();
     // Workers and both network executors must stay alive until accepted requests
     // have finished handing their results back to the transport.
     if (request_executor_) {

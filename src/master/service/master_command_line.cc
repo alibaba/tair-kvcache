@@ -1,7 +1,9 @@
 #include "src/master/service/command_line.h"
 
 #include <exception>
+#include <grpcpp/grpcpp.h>
 #include <utility>
+#include <vector>
 
 #include "src/master/common/logger.h"
 #include "src/master/service/process_extension.h"
@@ -21,6 +23,8 @@ public:
             KVCM_LOG_ERROR("process extension start failed");
             return false;
         }
+        rpc_port_ = config.GetServiceRpcPort();
+        admin_port_ = config.GetServiceAdminRpcPort();
         server_ = CreateServer(config);
         if (!server_->Init(config)) {
             return false;
@@ -28,13 +32,39 @@ public:
         extension_->OnServerReady(server_->GetMetricsRegistry());
         return true;
     }
-    bool Start() override { return server_->Start(); }
-    void Stop() override {
-        if (server_) {
-            server_->Stop();
+
+    bool Start() override {
+        grpc::ServerBuilder builder;
+        grpc::ServerBuilder admin;
+        auto *admin_builder = admin_port_ != 0 && admin_port_ != rpc_port_ ? &admin : nullptr;
+        server_->ApplyGrpcOptions(builder, admin_builder);
+        if (!server_->RegisterGrpcServices(builder, admin_builder)) {
+            return false;
         }
+        if (!Listen(builder, rpc_port_) || (admin_builder && !Listen(admin, admin_port_))) {
+            return false;
+        }
+        return server_->StartHttpServer() && server_->Start();
     }
-    bool Wait() override { return !server_ || server_->Wait(); }
+
+    void Stop() override {
+        if (!server_) {
+            return;
+        }
+        server_->BeginShutdown();
+        for (auto &listener : listeners_) {
+            listener->Shutdown();
+        }
+        server_->Stop();
+    }
+
+    bool Wait() override {
+        for (auto &listener : listeners_) {
+            listener->Wait();
+        }
+        listeners_.clear();
+        return !server_ || server_->Wait();
+    }
 
     ~MasterWorker() override {
         if (server_) {
@@ -53,9 +83,25 @@ public:
     }
 
 private:
+    bool Listen(grpc::ServerBuilder &builder, int32_t port) {
+        const auto address = "0.0.0.0:" + std::to_string(port);
+        builder.AddListeningPort(address, grpc::InsecureServerCredentials());
+        auto server = builder.BuildAndStart();
+        if (!server) {
+            KVCM_LOG_ERROR("Failed to start gRPC server on %s", address.c_str());
+            return false;
+        }
+        KVCM_LOG_INFO("gRPC server listening on %s", address.c_str());
+        listeners_.push_back(std::move(server));
+        return true;
+    }
+
     std::unique_ptr<ProcessExtension> extension_;
     const CommandArgs &args_;
     std::shared_ptr<Server> server_;
+    int32_t rpc_port_ = 0;
+    int32_t admin_port_ = 0;
+    std::vector<std::unique_ptr<grpc::Server>> listeners_;
 };
 } // namespace
 

@@ -40,6 +40,8 @@ KVCache Manager 采用中心化元数据管理 + 去中心化数据搬运：KVCM
 
 ## 2. 模块职责
 
+宿主负责创建、监听、关闭和等待 gRPC Server。独立运行时宿主是 `MasterWorker`，可为 Admin 指定独立端口并按原配置启动 HTTP。`Server` 在 `Init` 后通过 `RegisterGrpcServices` 注册服务，宿主监听成功后调用 `Start`。退出时先调用 `BeginShutdown` 撤销服务就绪状态，再由宿主关闭 gRPC，最后调用 `Stop` 和 `Wait` 排空请求并回收资源。
+
 进程装配由 `CommandLine` 管理：先启动可选 `ProcessExtension`，再初始化 Server；Server 初始化成功后、Start 前经 `OnServerReady` 把 Server 的 MetricsRegistry 借给扩展（扩展自有指标与 Server 同 registry 导出），退出或启动失败时先停止、等待 Server，经 `OnServerShutdown` 让扩展释放 registry 引用后再销毁 Server，再关闭扩展，最后释放日志设施；`OnServerShutdown` 抛异常被宿主 containment 记录日志，不跳过其余 teardown。扩展接口和默认空实现均由本仓提供，使用方通过公开的 Bazel label flag 选择自己的工厂实现；公共构建不反向引用使用方仓库。此生命周期独立于分片选主与 Storage 实例，接口和失败处理约束见 [进程扩展](../develop/process_extensions.md)。
 
 以下服务端、通用支撑与客户端模块均位于 `kv_cache_manager/` 下；仿真、优化与工具链见本节末尾。
@@ -149,7 +151,7 @@ service → manager → meta → config → data_storage → common
 ```mermaid
 flowchart TD
     main["main.cpp（入口）"]
-    main --> command["CommandLine（进程生命周期）"]
+    main --> command["CommandLine / MasterWorker（进程与 gRPC Server 生命周期）"]
     command --> process_extension["ProcessExtension（可选进程扩展）"]
     process_extension -. "OnServerReady 借入 / OnServerShutdown 释放" .-> metrics
 
