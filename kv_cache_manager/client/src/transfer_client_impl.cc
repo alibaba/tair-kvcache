@@ -227,10 +227,11 @@ TransferClientImpl::SaveKvCachesWithDeadline(const UriStrVec &uri_str_vec,
                                              const BlockBuffers &block_buffers,
                                              int64_t deadline_ms,
                                              std::shared_ptr<TransferTraceInfo> trace_info) {
+    CHECK_SDK_WITH_TYPE();
+    const int64_t entry_deadline = sdk_wrapper_->PutDeadline(deadline_ms);
     KVCM_LOG_DEBUG("save kv caches with uri_str_vec %s, block_buffers %s",
                    DebugStringUtil::ToString(uri_str_vec).c_str(),
                    DebugStringUtil::ToString(block_buffers).c_str());
-    CHECK_SDK_WITH_TYPE();
 #if defined(USING_CUDA) || defined(USING_MUSA)
     auto check_ec = PrintBlockHashAndUri("put_", uri_str_vec, block_buffers, trace_info);
     if (check_ec != ER_OK) {
@@ -239,7 +240,7 @@ TransferClientImpl::SaveKvCachesWithDeadline(const UriStrVec &uri_str_vec,
 #endif
     auto remote_uris = ParseLocations(uri_str_vec);
     auto actual_remote_uris = std::make_shared<std::vector<DataStorageUri>>();
-    auto ec = sdk_wrapper_->Put(remote_uris, block_buffers, actual_remote_uris, deadline_ms);
+    auto ec = sdk_wrapper_->Put(remote_uris, block_buffers, actual_remote_uris, deadline_ms, entry_deadline);
     if (ec != ER_OK) {
         KVCM_LOG_ERROR("save kv cache failed");
         return {ec, {}};
