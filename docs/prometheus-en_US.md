@@ -217,7 +217,7 @@ and adds the configured prefix.
 | `is_leader` | gauge | Whether this node holds the leader lease (1/0), exported as `kvcm_is_leader` |
 | `role_state` | gauge | Current leader lifecycle phase, exported as `kvcm_role_state{state="..."}`. The sampled phase is 1 and the other three are 0 |
 | `meta_indexer.total_key_count` | gauge | Total keys across all indexers |
-| `meta_indexer.total_cache_usage` | gauge | Estimated local metadata memory across all indexers (LRU charge, bytes) |
+| `meta_indexer.total_cache_usage` | gauge | Estimated local metadata memory across all active indexers (bytes) |
 | `data_storage.healthy_status` | gauge | Storage backend read availability (1/0) |
 | `data_storage.writable_status` | gauge | Storage backend write availability (1/0); 0 in read-only mode |
 | `data_storage.storage_usage_ratio` | gauge | Storage usage ratio. A value of 1 means full. TairMempool reports its cached ratio, using -1 before the first sample or when a sample cannot yield a ratio. A failed Meta request preserves the previous reading. Negative readings from backends without capacity support are skipped. Followers remove this metric on the next reporting interval after demotion. Health and writability are reported independently |
@@ -225,14 +225,15 @@ and adds the configured prefix.
 | `cache_manager_group.usage_ratio` | gauge | Group KVCM quota usage ratio (excluding EventReport) |
 | `cache_manager_instance.key_count` | gauge | Per-instance key count |
 | `cache_manager_instance.byte_size` | gauge | Per-instance KVCM quota bytes (excluding EventReport) |
-| `cache_manager_instance.meta_cache_usage` | gauge | Estimated per-instance local metadata memory (LRU charge, bytes), labeled by `instance_group` and `instance_id` |
+| `cache_manager_instance.meta_cache_usage` | gauge | Estimated per-instance local metadata memory (bytes), labeled by `instance_group` and `instance_id` |
 
-`cache_manager_instance.meta_cache_usage` reuses `MetaIndexer::GetMemUsage()` and is sampled by the existing
-recorder approximately every 5 seconds. Its Prometheus name is `kvcm_cache_manager_instance_meta_cache_usage`.
-Local mode reports the instance's LRU charge, cached mode reports the local portion, and Redis-only mode reports 0.
-It uses the same accounting as `meta_indexer.total_cache_usage`, but sampling times differ, so concurrent writes
-can prevent an exact instantaneous sum. Charge is not RSS or actual container memory and does not fully account
-for fixed lock arrays, allocator overhead, and similar costs. `byte_size` measures KVCache data quota usage.
+`cache_manager_instance.meta_cache_usage` is collected about every 5 seconds and exported as
+`kvcm_cache_manager_instance_meta_cache_usage`. Both this gauge and `meta_indexer.total_cache_usage` read
+each instance's latest LRU charge from the group budget sampler. The charge is zero until the first sample.
+Caches without a group budget report live usage. Both gauges add separately measured RocksDB memory when
+enabled. This memory does not count toward group watermarks. Redis-only mode reports zero.
+The gauges update at different times, so the instance sum can temporarily differ from the total. These estimates
+exclude some lock and allocator overhead and cannot determine process RSS. `byte_size` measures KVCache data quota usage.
 
 `is_leader` is a node-level metric without storage labels. It reports ownership
 of the leader lease (1/0), including promotion/recovery, and does not imply that

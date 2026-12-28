@@ -13,6 +13,7 @@
 #include "src/master/config/instance_group.h"
 #include "src/master/config/instance_info.h"
 #include "src/master/config/kv_meta_instance.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/manager/cache_manager.h"
 #include "src/master/manager/hash_util.h"
@@ -76,6 +77,8 @@ protected:
         group->cache_config_->meta_indexer_config_ = config;
         group->cache_config_->cache_prefer_strategy_ = CachePreferStrategy::CPS_PREFER_3FS;
         group->cache_config_->reclaim_strategy_ = std::make_shared<CacheReclaimStrategy>();
+        group->set_cache_budget(std::make_shared<GroupCacheBudget>(MetaCacheSizing{16, 0}));
+        instance->set_cache_budget(std::make_shared<MetaCacheBudget>(group->cache_budget()));
         registry->instance_group_configs_["group"] = group;
         registry->instance_infos_["hot-instance"] = instance;
         registry->recover_complete_.store(true);
@@ -295,6 +298,12 @@ TEST_F(CacheManagerHotReplicaTest, NoDiskAdoptionAssemblesSearcherWithoutReopeni
     ASSERT_NE(nullptr, indexer);
     ASSERT_NE(nullptr, manager->meta_searcher_manager_->GetMetaSearcher("hot-instance"));
     EXPECT_FALSE(indexer->IsRecovering());
+    const auto sizing = instance->cache_budget()->LiveSizing();
+    ASSERT_TRUE(sizing);
+    EXPECT_EQ(16u, sizing->capacity_mib);
+    EXPECT_EQ(0, sizing->shard_bits);
+    EXPECT_GT(group->cache_budget()->UsageBytes(), 0u);
+    EXPECT_TRUE(instance->cache_budget()->HasIndexUsage());
     EXPECT_EQ(1, indexer->GetKeyCount());
     std::vector<MetadataReplicationOrigin> old;
     EXPECT_EQ(EC_MISMATCH, store.GetHotOrigins(old));
@@ -304,6 +313,35 @@ TEST_F(CacheManagerHotReplicaTest, NoDiskAdoptionAssemblesSearcherWithoutReopeni
     ASSERT_EQ(EC_OK, indexer->Get(&context, {7}, locations, properties).ec);
     ASSERT_EQ(1, properties.size());
     EXPECT_EQ("hot-memory", properties[0].at("BP#value"));
+}
+
+TEST_F(CacheManagerHotReplicaTest, AdoptionWithDiskAppliesIndexWatermarksBeforeServing) {
+    auto sizing = group->cache_budget()->Sizing();
+    sizing.enable_index_watermarks = true;
+    sizing.index_reclaim_ratio = 0.000001;
+    sizing.index_resume_write_ratio = 0.000001;
+    sizing.index_stop_write_ratio = 0.000002;
+    group->cache_budget()->Update(sizing);
+    ASSERT_FALSE(instance->cache_budget()->WriteStopped());
+
+    MetadataReplicaStore store({Uri(), 8});
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    ASSERT_TRUE(store.GetRocksStorageStats().at("hot-instance").available);
+    ASSERT_EQ(EC_OK,
+              store.ApplyBatch("hot-instance", 0, 1, {{MetadataMutationKind::kUpsert, 7, {{"BP#value", "retained"}}}}));
+    ASSERT_EQ(EC_OK, manager->AdoptHotReplica(store, {origin}));
+    EXPECT_TRUE(group->cache_budget()->ShouldReclaim());
+    EXPECT_TRUE(instance->cache_budget()->WriteStopped());
+
+    sizing.capacity_mib = 8;
+    sizing.index_stop_write_ratio = 0.90;
+    sizing.index_resume_write_ratio = 0.80;
+    group->cache_budget()->Update(sizing);
+    EXPECT_FALSE(instance->cache_budget()->WriteStopped());
+    const auto live = instance->cache_budget()->LiveSizing();
+    ASSERT_TRUE(live);
+    EXPECT_EQ(8u, live->capacity_mib);
+    EXPECT_TRUE(instance->cache_budget()->HasIndexUsage());
 }
 
 TEST_F(CacheManagerHotReplicaTest, ConfigurationFailureLeavesReplicaOwnershipUntouched) {

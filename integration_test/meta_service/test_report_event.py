@@ -321,7 +321,10 @@ class EventReportFunctionalTest(unittest.TestCase):
                         "max_key_count": 1000000,
                         "mutex_shard_num": 16,
                         "batch_key_size": 16,
-                        "meta_storage_backend_config": {"storage_type": "local", "storage_uri": ""},
+                        "meta_storage_backend_config": {
+                            "storage_type": "local",
+                            "storage_uri": "local://?capacity=64",
+                        },
                     },
                 },
                 "event_report_storage_candidates": [

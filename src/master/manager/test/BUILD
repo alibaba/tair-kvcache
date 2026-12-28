@@ -8,6 +8,7 @@ cc_test(
         "//src/master/common:request_context",
         "//src/master/common:unittest",
         "//src/master/config",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/data_storage",
         "//src/master/manager:cache_manager",
         "//src/master/manager:hash_util",
@@ -47,6 +48,8 @@ cc_test(
     data = [],
     linkstatic = True,
     deps = [
+        "//src/master/common/cache",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/common:unittest",
         "//src/master/config:instance_info",
         "//src/master/manager:cache_reclaimer",
@@ -223,6 +226,8 @@ cc_test(
     linkstatic = True,
     shard_count = 10,
     deps = [
+        "//src/master/common/cache",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/common:unittest",
         "//src/master/manager:cache_manager",
         "//src/master/meta:meta_rocks_backend",
@@ -239,6 +244,8 @@ cc_test(
     copts = ["-fno-access-control"],
     linkstatic = True,
     deps = [
+        "//src/master/common/cache",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/common:unittest",
         "//src/master/config:instance_info",
         "//src/master/data_storage",
@@ -259,9 +266,11 @@ cc_test(
         "redis",
     ],
     deps = [
-        "//src/master/common:unittest",
+        "//src/master/common/cache",
         "//src/master/common/test:redis_test_environment",
+        "//src/master/common:unittest",
         "//src/master/config:instance_info",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/data_storage",
         "//src/master/manager:cache_manager",
         "//src/master/manager:cache_manager_metrics_recorder",

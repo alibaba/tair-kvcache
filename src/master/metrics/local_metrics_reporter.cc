@@ -242,6 +242,14 @@ void LocalMetricsReporter::ReportInterval() {
             for (const auto &[name, metric] : cache_manager_metrics_recorder->group_quota_metric_map()) {
                 const MetricsTags tags{{"instance_group", name}};
                 REPORT_DYNAMIC_GAUGE_(
+                    metrics_registry_, "cache_manager_group.index_capacity_bytes", tags, metric.index_capacity_bytes);
+                REPORT_DYNAMIC_GAUGE_(
+                    metrics_registry_, "cache_manager_group.index_usage_bytes", tags, metric.index_usage_bytes);
+                REPORT_DYNAMIC_GAUGE_(metrics_registry_,
+                                      "cache_manager_group.index_write_stopped",
+                                      tags,
+                                      metric.index_write_stopped ? 1 : 0);
+                REPORT_DYNAMIC_GAUGE_(
                     metrics_registry_, "cache_manager_group.reference_capacity", tags, metric.quota.reference_capacity);
                 REPORT_DYNAMIC_GAUGE_(metrics_registry_,
                                       "cache_manager_group.total_bytes_limit_enabled",

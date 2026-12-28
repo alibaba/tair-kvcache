@@ -6,6 +6,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "src/master/common/error_code.h"
 #include "src/master/manager/meta_searcher.h"
 
 namespace kv_cache_manager {
@@ -21,7 +22,10 @@ public:
     std::shared_ptr<MetaSearcher> TryCreateMetaSearcher(RequestContext *request_context,
                                                         const std::string &instance_id,
                                                         CheckLocDataExistFunc check_loc_data_exist,
-                                                        SubmitDelReqFunc submit_del_req);
+                                                        SubmitDelReqFunc submit_del_req,
+                                                        ErrorCode *failure = nullptr);
+    // Caller serializes creation with registration or removal of this instance.
+    ErrorCode CreateRegisteredIndexer(RequestContext *request_context, const std::string &instance_id, bool removing);
     std::shared_ptr<MetaSearcher> GetMetaSearcher(const std::string &instance_id) const;
     std::shared_ptr<MetaSearcher> ExtractMetaSearcher(const std::string &instance_id);
     void RestoreMetaSearcher(const std::string &instance_id, const std::shared_ptr<MetaSearcher> &searcher);

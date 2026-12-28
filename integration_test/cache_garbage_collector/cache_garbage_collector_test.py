@@ -352,7 +352,7 @@ class CacheGarbageCollectorTest(TestBase, unittest.TestCase):
             f"file://{self.get_workdir()}/cache_gc_metadata"
         )
         if meta_storage_type == "cached":
-            metadata_uri += "?persistent_type=dummy&cache_type=local"
+            metadata_uri += "?persistent_type=dummy&cache_type=local&capacity=64"
         storage_spec = {
             "root_path": os.path.join(
                 self.get_workdir(), self._storage_name

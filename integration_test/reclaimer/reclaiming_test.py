@@ -423,7 +423,7 @@ class ReclaimingTest(abc.ABC, TestBase, unittest.TestCase):
         indexer["max_key_count"] = 128
         indexer["meta_storage_backend_config"] = {
             "storage_type": "local",
-            "storage_uri": "local://?capacity=1024&num_shard_bits=0&sample_times=1",
+            "storage_uri": "local://?capacity=16&num_shard_bits=0&sample_times=1",
         }
         strategy = group["cache_config"]["reclaim_strategy"]
         strategy["instance_reclaim_budget_policy"] = "GROUP_LRU"
