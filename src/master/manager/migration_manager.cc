@@ -1013,8 +1013,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         bool target_quota_reserved = false;
         std::vector<DataStorageUri> src_uris;
         std::vector<DataStorageUri> dst_uris;
-        // 与 src_uris/dst_uris 同序追加的分片名。create_groups 是以 size 为键的
-        // unordered_map，迭代序与请求序不同，审计必须用这份同序名称而非 request.src_specs。
+        // Size-group order can differ from spec order. Keep the names aligned with the URI pairs for audit.
         std::vector<std::string> spec_names;
         std::vector<LocationSpec> dst_specs;
         std::uint64_t total_bytes = 0;
@@ -1335,9 +1334,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         quota_lock.unlock();
     }
 
-    // ---- phase 1: batch Create (按 size 分组) ----
-    // 收集 eligible requests 的 src_specs → 构建 dst_key 列表 → 按 (dst_storage, size) 分组 batch Create。
-    // 每个 item 的 src_uris/dst_uris 按原 request 的 spec 顺序保存。
+    // ---- phase 1: allocate destination specs in size groups ----
     auto indexer = meta_indexer_manager_ ? meta_indexer_manager_->GetMetaIndexer(first_req.instance_id) : nullptr;
     if (!indexer) {
         release_all_preparing();
@@ -1358,14 +1355,15 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         return collect_results();
     }
 
-    // 按 (size) 分组：group_key=size → {(item_idx, spec_idx, dst_key, src_uri)}
     struct CreateEntry {
         std::size_t item_idx;
         std::size_t spec_idx;
-        std::string dst_key;
         DataStorageUri src_uri;
     };
-    std::unordered_map<std::uint64_t, std::vector<CreateEntry>> create_groups;
+    std::unordered_map<std::uint64_t, std::size_t> create_group_indices;
+    // Dispatch groups in first-seen order. Each request key and its entry share the same indexes.
+    std::vector<DataStorageCreateRequest> create_requests;
+    std::vector<std::vector<CreateEntry>> create_entries;
 
     for (std::size_t i = 0; i < items.size(); ++i) {
         auto &item = items[i];
@@ -1391,49 +1389,45 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                 item.MarkFailed(EC_BADARGS);
                 break;
             }
-            const std::uint64_t spec_size = *spec_size_result;
-            std::string dst_key = req.instance_id + "/" + req.src_specs[s].name() + "/" +
-                                  StringUtil::Uint64ToHex(req.block_key) + "_" + task_nonce;
-            create_groups[spec_size].push_back({i, s, std::move(dst_key), std::move(src_uri)});
+            const auto [group_it, inserted] =
+                create_group_indices.try_emplace(*spec_size_result, create_requests.size());
+            if (inserted) {
+                create_requests.push_back({{}, static_cast<std::size_t>(*spec_size_result)});
+                create_entries.emplace_back();
+            }
+            const auto group_idx = group_it->second;
+            create_requests[group_idx].keys.push_back(req.instance_id + "/" + req.src_specs[s].name() + "/" +
+                                                       StringUtil::Uint64ToHex(req.block_key) + "_" + task_nonce);
+            create_entries[group_idx].push_back({i, s, std::move(src_uri)});
         }
     }
 
-    // 执行 batch Create + 回填 per-block URI
     auto batch_ctx = std::make_shared<RequestContext>(trace_id.empty() ? "migration_batch_prepare" : trace_id);
-    // 异构 size 的 spec 分散在不同 create_group；某 group 使一个 block ineligible 后，
-    // 之后处理的 group 里同 block 的 spec 可能已被 batch Create 成功分配 URI，却在下面
-    // `!item.eligible` 分支被跳过、不进 item.dst_uris，导致后续 rollback 删不到 → 永久 orphan
-    // （无 CacheLocation meta，reclaimer 也 GC 不到）。Create 返回 shape 异常时，整组返回的
-    // 成功 URI 同样不能被采用。统一收集这些无 owner 的 URI，在 group 循环后删除。
     std::vector<DataStorageUri> unowned_created_uris;
-    for (auto &[size, entries] : create_groups) {
-        std::vector<std::string> keys;
-        keys.reserve(entries.size());
-        for (const auto &e : entries) {
-            keys.push_back(e.dst_key);
-        }
-        auto create_results =
-            data_storage_manager_->Create(batch_ctx.get(), first_req.dst_storage_name, keys, size, nullptr);
-        if (create_results.size() != entries.size()) {
-            KVCM_LOG_WARN(
-                "[%s] batch Create returned unexpected result count on storage %s for size %llu: expected %zu, got "
-                "%zu; rolling back the entire group",
-                trace_id.c_str(),
-                first_req.dst_storage_name.c_str(),
-                static_cast<unsigned long long>(size),
-                entries.size(),
-                create_results.size());
-            // 位置映射以 vector 下标为契约；shape 一旦异常，连前 min(N, M) 项也不能再可信地
-            // 绑定到 request。删除本组实际返回的全部成功 URI，并将本组 request 整体置失败。
-            for (const auto &[ec, uri] : create_results) {
-                if (ec == EC_OK) {
-                    unowned_created_uris.push_back(uri);
-                }
+    const auto collect_unowned_uris = [&](const DataStorageCreateResult &results) {
+        for (const auto &[ec, uri] : results) {
+            if (ec == EC_OK) {
+                unowned_created_uris.push_back(uri);
             }
+        }
+    };
+    const auto apply_create_group = [&](std::size_t group_idx, const DataStorageCreateResult &create_results) {
+        const auto &entries = create_entries[group_idx];
+        if (create_results.size() != entries.size()) {
+            KVCM_LOG_WARN("[%s] batch Create returned unexpected result count on storage %s for size %zu: expected "
+                          "%zu, got %zu; rolling back the entire group",
+                          trace_id.c_str(),
+                          first_req.dst_storage_name.c_str(),
+                          create_requests[group_idx].size_per_key,
+                          entries.size(),
+                          create_results.size());
+            // An empty result also covers groups skipped after a backend failure. Neither skipped groups nor a
+            // partial prefix of a malformed group can complete a destination location.
+            collect_unowned_uris(create_results);
             for (const auto &entry : entries) {
                 items[entry.item_idx].MarkFailed(EC_ERROR);
             }
-            continue;
+            return;
         }
         for (std::size_t j = 0; j < entries.size(); ++j) {
             const auto &e = entries[j];
@@ -1456,6 +1450,36 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                 item.dst_specs.push_back(std::move(dst_spec));
             } else {
                 item.MarkFailed(EC_ERROR);
+            }
+        }
+    };
+    if (create_requests.size() == 1) {
+        const auto &request = create_requests.front();
+        const auto results = data_storage_manager_->Create(
+            batch_ctx.get(), first_req.dst_storage_name, request.keys, request.size_per_key, nullptr);
+        apply_create_group(0, results);
+    } else if (!create_requests.empty()) {
+        const auto results =
+            data_storage_manager_->CreateBatch(batch_ctx.get(), first_req.dst_storage_name, create_requests, nullptr);
+        if (results.size() != create_requests.size()) {
+            KVCM_LOG_WARN("[%s] CreateBatch returned unexpected group count on storage %s: expected %zu, got %zu; "
+                          "rolling back the entire batch",
+                          trace_id.c_str(),
+                          first_req.dst_storage_name.c_str(),
+                          create_requests.size(),
+                          results.size());
+            // No group can be trusted to line up with its request, including an apparently valid prefix.
+            for (const auto &group : results) {
+                collect_unowned_uris(group);
+            }
+            for (auto &item : items) {
+                if (item.eligible) {
+                    item.MarkFailed(EC_ERROR);
+                }
+            }
+        } else {
+            for (std::size_t group_idx = 0; group_idx < results.size(); ++group_idx) {
+                apply_create_group(group_idx, results[group_idx]);
             }
         }
     }

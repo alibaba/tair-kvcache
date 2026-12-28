@@ -696,7 +696,20 @@ HTTP 超时参数配置在 `storage_spec` 中（Admin API 对应 `storage.tair_m
 分配池大小默认是可用 CPU 数的两倍；Linux 优先读取 affinity/cpuset，否则使用
 `hardware_concurrency()`，无法读取时为 2 个线程。沿用 SDK 的 autil 线程池入队和关闭语义，
 队列容量参数为 64；队列忙时提交可能等待，HTTP `timeout` 不含排队时间。
-原有单次 `Create`、健康检查和非 PACE 后端分配逻辑保持原样。
+单一大小组的迁移批次仍直接调用 `Create`，不经过该分配池。多个大小组则通过一次 `CreateBatch` 提交。
+非 PACE 后端若未覆盖 `CreateBatch`，按组串行分配，首个失败后不再分配后续组。
+
+若 `W` 个 Prepare 同时对同一 PACE 目标调用 `CreateBatch`，单批每波的任务数上限取大小组数与
+`allocate_concurrency` 实际值中的较小者。各批次相加，最坏为 `W` 乘以 `allocate_concurrency` 的实际值。
+例如，若 `kvcm.replication.prepare_workers=4`、`allocate_concurrency=8`，且四个批次各有至少 8 个大小组，
+排空 Prepare 最多有 32 个任务同时竞争分配池。
+这是任务数上界，不是后端实测并发；池内同时执行的任务数还受分配线程数限制，其余任务可能排队或等待入队。
+
+排空 Prepare 使用独立的 `kvcm.replication.prepare_workers`，默认 `1`，范围为 `1..16`；
+`kvcm.replication.max_concurrency` 另行限制已受理的副本 location 数，不直接限制分配任务数。
+后台分层迁移的 Prepare 受 `kvcm.schedule_plan_migration_worker_budget` 约束，与 Copy 和清理任务共享该预算。
+估算对同一目标的压力时，应计入两路 Prepare、同步 Admin 迁移和普通写入。降低外层 Prepare 并发或
+`allocate_concurrency` 可减少分配池竞争；设为 `1` 只使单个批次串行，不是目标后端的全局限流。
 
 Registry JSON 的 `storage_spec.allocate_concurrency` 与 Admin API 的
 `storage.tair_mem_pool.allocate_concurrency` 都允许省略或设置为 `0`，表示自动并发。

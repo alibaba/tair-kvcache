@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <limits>
 #include <mutex>
@@ -259,46 +260,57 @@ ErrorCode BatchAddLocation_stub(void * /*obj*/,
 }
 } // namespace destination_specs_capture_stub
 
-// ---- orphan cleanup 测试用 DataStorageManager::Create/Delete 存根 ----
-// 复现"异构 size spec 分散到多个 create_group、某 group 失败使 block ineligible、
-// 后处理 group 已成功分配的 URI 被跳过 → rollback 漏删 → orphan"的场景。
-namespace orphan_cleanup_stub {
-std::vector<DataStorageUri> g_created_uris;
+namespace prepared_batch_allocation_stub {
+int g_create_batch_calls = 0;
+std::vector<DataStorageCreateRequest> g_requests;
+DataStorageBatchCreateResult g_results;
 std::vector<DataStorageUri> g_deleted_uris;
-int g_create_call_count = 0;
+std::function<void(DataStorageBatchCreateResult &)> g_reply;
 
-std::vector<std::pair<ErrorCode, DataStorageUri>> Create_stub(void * /*obj*/,
-                                                              RequestContext * /*rc*/,
-                                                              const std::string & /*name*/,
-                                                              const std::vector<std::string> &keys,
-                                                              size_t size,
-                                                              std::function<void()> /*cb*/) {
-    ++g_create_call_count;
-    const bool fail = (g_create_call_count == 1); // 第一个被处理的 group 失败(与迭代序无关地触发泄漏路径)
-    std::vector<std::pair<ErrorCode, DataStorageUri>> results;
-    for (const auto &k : keys) {
-        if (fail) {
-            results.emplace_back(ErrorCode::EC_ERROR, DataStorageUri{});
-            continue;
+void Reset(std::function<void(DataStorageBatchCreateResult &)> reply) {
+    g_create_batch_calls = 0;
+    g_requests.clear();
+    g_results.clear();
+    g_deleted_uris.clear();
+    g_reply = std::move(reply);
+}
+
+DataStorageBatchCreateResult CreateBatch_stub(void * /*obj*/,
+                                               RequestContext * /*rc*/,
+                                               const std::string &name,
+                                               const std::vector<DataStorageCreateRequest> &requests,
+                                               std::function<void()> /*cb*/) {
+    EXPECT_EQ("cold_01", name);
+    ++g_create_batch_calls;
+    g_requests = requests;
+    g_results.assign(requests.size(), {});
+    for (size_t i = 0; i < requests.size(); ++i) {
+        const auto &request = requests[i];
+        for (const auto &key : request.keys) {
+            g_results[i].emplace_back(
+                EC_OK, DataStorageUri("dummy://" + name + "/" + key + "?size=" + std::to_string(request.size_per_key)));
         }
-        DataStorageUri uri("dummy://cold_01/" + k + "?size=" + std::to_string(size));
-        g_created_uris.push_back(uri);
-        results.emplace_back(ErrorCode::EC_OK, uri);
     }
-    return results;
+    g_reply(g_results);
+    return g_results;
 }
 
 std::vector<ErrorCode> Delete_stub(void * /*obj*/,
                                    RequestContext * /*rc*/,
-                                   const std::string & /*name*/,
+                                   const std::string &name,
                                    const std::vector<DataStorageUri> &uris,
                                    std::function<void()> /*cb*/) {
-    for (const auto &u : uris) {
-        g_deleted_uris.push_back(u);
-    }
-    return std::vector<ErrorCode>(uris.size(), ErrorCode::EC_OK);
+    EXPECT_EQ("cold_01", name);
+    g_deleted_uris.insert(g_deleted_uris.end(), uris.begin(), uris.end());
+    return std::vector<ErrorCode>(uris.size(), EC_OK);
 }
-} // namespace orphan_cleanup_stub
+
+bool WasDeleted(const DataStorageUri &uri) {
+    return std::any_of(g_deleted_uris.begin(), g_deleted_uris.end(), [&](const DataStorageUri &deleted) {
+        return deleted.ToUriString() == uri.ToUriString();
+    });
+}
+} // namespace prepared_batch_allocation_stub
 
 // ---- batch Create 返回 shape 测试存根 ----
 // DataStorageBackend::Create 的契约是 keys/results 按下标一一对应；这里分别制造短返回和长返回，
@@ -925,6 +937,41 @@ public:
         }
         auto it = maps[0].find(location_id);
         return (it == maps[0].end()) ? nullptr : it->second;
+    }
+
+    MigrationManager::MigrationRequest
+    MakePreparedAllocationRequest(int64_t block_key, const std::vector<size_t> &sizes) {
+        MigrationManager::MigrationRequest request;
+        request.instance_id = kInstance;
+        request.block_key = block_key;
+        request.src_storage_name = "hot_01";
+        request.dst_storage_name = "cold_01";
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            const auto spec_name = "TP" + std::to_string(i);
+            request.src_specs.emplace_back(spec_name,
+                                           "dummy://hot_01/" + std::to_string(block_key) + "/" + spec_name +
+                                               "?size=" + std::to_string(sizes[i]));
+            request.src_specs.back().set_checksum("checksum-" + spec_name);
+        }
+        // Only metadata is needed. These tests stop at allocation and Copy submission.
+        RequestContext rc("allocation_source");
+        MetaSearcher searcher(meta_manager_->GetMetaIndexer(kInstance));
+        auto source = std::make_shared<CacheLocation>(
+            DataStorageType::DATA_STORAGE_TYPE_DUMMY, sizes.size(), request.src_specs);
+        LocationIdVector ids;
+        EXPECT_EQ(EC_OK, BatchAddLocationForTest(&searcher, &rc, {block_key}, {source}, ids));
+        if (ids.size() != 1) {
+            ADD_FAILURE() << "source metadata was not created";
+            return request;
+        }
+        const MetaSearcher::LocationCASTask make_serving{ids.front(), CLS_WRITING, CLS_SERVING};
+        std::vector<std::vector<ErrorCode>> cas_results;
+        EXPECT_EQ(EC_OK, searcher.BatchCASLocationStatus(&rc, {block_key}, {{make_serving}}, cas_results));
+        request.src_location_id = ids.front();
+        if (const auto persisted = GetLocation(block_key, request.src_location_id)) {
+            request.src_create_time = persisted->create_time();
+        }
+        return request;
     }
 
     MigrationManager::MigrationRequest MakeSizedAsyncMigrationRequest(int64_t block_key, uint64_t bytes) {
@@ -4588,53 +4635,148 @@ TEST_F(MigrationManagerTest, TestBatchSubmitPartialFailure) {
     ASSERT_EQ(2u, LocationCount(902));
 }
 
-// 异构 size spec 分散到多个 create_group，某 group 的 Create 失败使 block
-// ineligible;后处理 group 里同 block 已成功分配的 URI 不能被跳过泄漏,必须 Delete。
-TEST_F(MigrationManagerTest, TestBatchSubmitHeteroSpecCreateFailNoOrphan) {
+TEST_F(MigrationManagerTest, TestBatchSubmitCreateBatchRollsBackOnlyFailedLocation) {
+    using namespace prepared_batch_allocation_stub;
     ASSERT_TRUE(CreateMetaIndexer(kInstance));
-    ASSERT_TRUE(CreateDummyStorage("hot_01", GetPrivateTestRuntimeDataPath() + "orphan_hot/"));
-    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "orphan_cold/"));
+    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "batch_allocation_cold/"));
+    const auto failed = MakePreparedAllocationRequest(700, {111, 222, 333});
+    const auto kept = MakePreparedAllocationRequest(701, {333, 111, 222});
+    ASSERT_FALSE(failed.src_location_id.empty());
+    ASSERT_FALSE(kept.src_location_id.empty());
 
-    orphan_cleanup_stub::g_created_uris.clear();
-    orphan_cleanup_stub::g_deleted_uris.clear();
-    orphan_cleanup_stub::g_create_call_count = 0;
+    Reset([](auto &results) {
+        ASSERT_EQ(3u, results.size());
+        ASSERT_EQ(2u, results[1].size());
+        results[1][0] = {EC_ERROR, DataStorageUri{}};
+    });
+    preparing_reservation_stub::Reset();
     Stub stub;
-    stub.set(ADDR(DataStorageManager, Create), orphan_cleanup_stub::Create_stub);
-    stub.set(ADDR(DataStorageManager, Delete), orphan_cleanup_stub::Delete_stub);
-
+    stub.set(ADDR(DataStorageManager, CreateBatch), CreateBatch_stub);
+    stub.set(ADDR(DataStorageManager, Delete), Delete_stub);
+    stub.set(static_cast<preparing_reservation_stub::CopySubmitLocation>(ADDR(SchedulePlanExecutor, Submit)),
+             preparing_reservation_stub::CopySubmitPending_stub);
     MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
     mgr.DebugEnableCopySubmissionsForTest();
 
-    // 单 block,两个不同 size 的 spec → 落到两个 create_group。
-    MigrationManager::MigrationRequest req;
-    req.instance_id = kInstance;
-    req.block_key = 700;
-    req.src_location_id = "src_700";
-    req.src_storage_name = "hot_01";
-    req.dst_storage_name = "cold_01";
-    req.src_specs = {
-        LocationSpec("tp0", "dummy://hot_01/src_700_tp0?size=111"),
-        LocationSpec("tp1", "dummy://hot_01/src_700_tp1?size=222"),
-    };
-    std::vector<MigrationManager::MigrationRequest> reqs;
-    reqs.push_back(std::move(req));
-
-    auto results = mgr.BatchSubmit("t", reqs);
-    ASSERT_EQ(1u, results.size());
-    ASSERT_NE(ErrorCode::EC_OK, results[0]); // 整块失败(一个 group Create 失败)
-
-    // 一个 group 失败、一个成功 → 恰好 1 个 URI 被成功 Create。
-    ASSERT_EQ(1u, orphan_cleanup_stub::g_created_uris.size());
-    // 关键: 成功 Create 的 URI 必须被 Delete,不能 orphan(修复前会被跳过泄漏)。
-    for (const auto &created : orphan_cleanup_stub::g_created_uris) {
-        const bool deleted =
-            std::any_of(orphan_cleanup_stub::g_deleted_uris.begin(),
-                        orphan_cleanup_stub::g_deleted_uris.end(),
-                        [&](const DataStorageUri &d) { return d.ToUriString() == created.ToUriString(); });
-        ASSERT_TRUE(deleted) << "created URI leaked (not deleted): " << created.ToUriString();
+    EXPECT_EQ((std::vector<ErrorCode>{EC_ERROR, EC_OK}), mgr.BatchSubmit("allocation_partial", {failed, kept}));
+    ASSERT_EQ(1, g_create_batch_calls);
+    ASSERT_EQ(3u, g_requests.size());
+    const std::vector<size_t> sizes{111, 222, 333};
+    const std::vector<size_t> kept_spec_indices{1, 2, 0};
+    for (size_t group = 0; group < sizes.size(); ++group) {
+        EXPECT_EQ(sizes[group], g_requests[group].size_per_key);
+        ASSERT_EQ(2u, g_requests[group].keys.size());
+        const auto &kept_spec = kept.src_specs[kept_spec_indices[group]];
+        const auto prefix = kInstance + "/" + kept_spec.name() + "/" + StringUtil::Uint64ToHex(kept.block_key) + "_";
+        EXPECT_EQ(0u, g_requests[group].keys[1].find(prefix));
     }
-    ASSERT_FALSE(mgr.HasMigrationTask(kInstance, 700));
-    ASSERT_EQ(0u, mgr.ActiveTaskCount()) << "failed batch item leaked its preparing reservation";
+
+    // The first success was already attached to the failed item. The later success has no owner.
+    EXPECT_EQ(2u, g_deleted_uris.size());
+    EXPECT_TRUE(WasDeleted(g_results[0][0].second));
+    EXPECT_TRUE(WasDeleted(g_results[2][0].second));
+    EXPECT_EQ(1u, preparing_reservation_stub::g_pending_copy_promises.size());
+    EXPECT_EQ(1u, mgr.ActiveTaskCount());
+    EXPECT_FALSE(mgr.HasMigrationTask(kInstance, failed.block_key));
+    EXPECT_EQ(1u, LocationCount(failed.block_key));
+    EXPECT_EQ(CLS_SERVING, GetLocationStatus(failed.block_key, failed.src_location_id));
+
+    const auto dst = GetLocation(kept.block_key, mgr.GetActiveTaskDstLocation(kInstance, kept.block_key));
+    ASSERT_NE(nullptr, dst);
+    EXPECT_EQ(CLS_WRITING, dst->status());
+    ASSERT_EQ(3u, dst->SpecCount());
+    for (size_t group = 0; group < sizes.size(); ++group) {
+        const auto &entry = g_results[group][1];
+        EXPECT_FALSE(WasDeleted(entry.second));
+        const auto &kept_spec = kept.src_specs[kept_spec_indices[group]];
+        bool found = false;
+        for (size_t i = 0; i < dst->SpecCount(); ++i) {
+            if (dst->SpecNameId(i) == kept_spec.name_id()) {
+                EXPECT_EQ(entry.second.ToUriString(), dst->SpecUriString(i));
+                EXPECT_EQ(kept_spec.checksum(), dst->SpecChecksum(i));
+                found = true;
+            }
+        }
+        EXPECT_TRUE(found) << kept_spec.name();
+    }
+}
+
+TEST_F(MigrationManagerTest, TestBatchSubmitCreateBatchMalformedGroupAndSkippedGroup) {
+    using namespace prepared_batch_allocation_stub;
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "batch_skipped_cold/"));
+    const auto malformed = MakePreparedAllocationRequest(704, {111, 222, 333});
+    const auto kept = MakePreparedAllocationRequest(705, {111});
+    const auto skipped = MakePreparedAllocationRequest(706, {111, 333});
+    const DataStorageUri extra("dummy://cold_01/unexpected_inner?size=222");
+    Reset([extra](auto &results) {
+        ASSERT_EQ(3u, results.size());
+        results[1].emplace_back(EC_OK, extra);
+        results[2].clear(); // Default backend behavior after the malformed second group.
+    });
+    preparing_reservation_stub::Reset();
+    Stub stub;
+    stub.set(ADDR(DataStorageManager, CreateBatch), CreateBatch_stub);
+    stub.set(ADDR(DataStorageManager, Delete), Delete_stub);
+    stub.set(static_cast<preparing_reservation_stub::CopySubmitLocation>(ADDR(SchedulePlanExecutor, Submit)),
+             preparing_reservation_stub::CopySubmitPending_stub);
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    mgr.DebugEnableCopySubmissionsForTest();
+
+    EXPECT_EQ((std::vector<ErrorCode>{EC_ERROR, EC_OK, EC_ERROR}),
+              mgr.BatchSubmit("allocation_skipped", {malformed, kept, skipped}));
+    ASSERT_EQ(1, g_create_batch_calls);
+    ASSERT_EQ(3u, g_results.size());
+    ASSERT_EQ(3u, g_results[0].size());
+    ASSERT_EQ(2u, g_results[1].size());
+    EXPECT_EQ(4u, g_deleted_uris.size());
+    EXPECT_TRUE(WasDeleted(g_results[0][0].second));
+    EXPECT_TRUE(WasDeleted(g_results[0][2].second));
+    EXPECT_TRUE(WasDeleted(g_results[1][0].second));
+    EXPECT_TRUE(WasDeleted(extra));
+    EXPECT_FALSE(WasDeleted(g_results[0][1].second));
+    EXPECT_EQ(1u, mgr.ActiveTaskCount());
+    EXPECT_TRUE(mgr.HasMigrationTask(kInstance, kept.block_key));
+    EXPECT_EQ(1u, LocationCount(malformed.block_key));
+    EXPECT_EQ(2u, LocationCount(kept.block_key));
+    EXPECT_EQ(1u, LocationCount(skipped.block_key));
+}
+
+TEST_F(MigrationManagerTest, TestBatchSubmitCreateBatchWrongGroupCountRollsBackAll) {
+    using namespace prepared_batch_allocation_stub;
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "batch_group_count_cold/"));
+    const auto first = MakePreparedAllocationRequest(708, {111});
+    const auto second = MakePreparedAllocationRequest(709, {222});
+    for (const bool too_many : {false, true}) {
+        SCOPED_TRACE(too_many);
+        Reset([too_many](auto &results) {
+            ASSERT_EQ(2u, results.size());
+            if (too_many) {
+                results.push_back({{EC_OK, DataStorageUri("dummy://cold_01/unexpected_group?size=333")}});
+            } else {
+                results.pop_back();
+            }
+        });
+        Stub stub;
+        stub.set(ADDR(DataStorageManager, CreateBatch), CreateBatch_stub);
+        stub.set(ADDR(DataStorageManager, Delete), Delete_stub);
+        MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+        mgr.DebugEnableCopySubmissionsForTest();
+
+        EXPECT_EQ((std::vector<ErrorCode>{EC_ERROR, EC_ERROR}),
+                  mgr.BatchSubmit("allocation_group_count", {first, second}));
+        ASSERT_EQ(1, g_create_batch_calls);
+        ASSERT_EQ(too_many ? 3u : 1u, g_results.size());
+        EXPECT_EQ(g_results.size(), g_deleted_uris.size());
+        for (const auto &group : g_results) {
+            ASSERT_EQ(1u, group.size());
+            EXPECT_TRUE(WasDeleted(group.front().second));
+        }
+        EXPECT_EQ(0u, mgr.ActiveTaskCount());
+        EXPECT_EQ(1u, LocationCount(first.block_key));
+        EXPECT_EQ(1u, LocationCount(second.block_key));
+    }
 }
 
 // Batch Create 短返回时无法建立完整的位置映射。整组 request 都必须失败，且实际
