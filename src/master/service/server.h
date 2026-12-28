@@ -18,6 +18,7 @@
 
 namespace grpc {
 class Server;
+class ServerBuilder;
 }
 
 namespace kv_cache_manager {
@@ -68,6 +69,19 @@ public:
     bool Wait() override;
     void Stop() override;
 
+    // Optional host integration. By default Start() owns the gRPC and HTTP listeners.
+    // Registering on a host builder leaves gRPC startup and shutdown to the host.
+    // Omit admin_builder to serve Admin and Debug on the primary listener.
+    bool RegisterGrpcServices(grpc::ServerBuilder &builder, grpc::ServerBuilder *admin_builder = nullptr);
+    // Optional server-wide quotas and metrics interceptors. Registration leaves host policy intact.
+    void ApplyGrpcOptions(grpc::ServerBuilder &builder, grpc::ServerBuilder *admin_builder = nullptr) const;
+    // After binding, supply the selected ports if they differ from the configuration (e.g. :0).
+    bool SetBoundGrpcPorts(int rpc_port, int admin_port = 0);
+    // Optional for hosts, at most once after Init() and before Start(). Serialize all startup calls.
+    bool StartHttpServer();
+    // Withdraw leadership before the host shuts down its listeners, then call Stop() to drain.
+    void BeginShutdown();
+
     // Shared metrics registry (valid after Init); for post-hoc injection into
     // process-scoped host services.
     std::shared_ptr<MetricsRegistry> GetMetricsRegistry() const { return metrics_registry_; }
@@ -75,9 +89,10 @@ public:
     bool ReadReady() const noexcept;
 
 private:
+    bool CanStart() const { return startup_phase_ != StartupPhase::kInactive && !stop_; }
+    bool InitRequestExecutor();
     bool StartRpcServer();
-    bool StartSeparateAdminRpcServer();
-    bool StartHttpServer();
+    bool StartHttpListeners();
     void CreateMetricsReporter();
     bool StartMetricsReportThread();
     void ReportMetrics(bool final_snapshot = false);
@@ -86,6 +101,7 @@ private:
     void CreateAndRegisterEventPublisher();
     void RegisterEventPublishers(const std::shared_ptr<EventManager> &event_manager);
     bool CreateLeaderElector();
+    bool PublishNodeInfo();
     void ReleaseRestartedMetadataLease(const std::string &key);
     bool InitMetadataReplication();
     bool StartMetadataReplication();
@@ -157,6 +173,15 @@ protected:
 
 private:
     std::atomic<bool> stop_{false};
+    std::atomic<bool> stopped_{false};
+    enum class StartupPhase {
+        kInactive,
+        kInitialized,
+        kHttpReady
+    };
+    StartupPhase startup_phase_ = StartupPhase::kInactive;
+    bool separate_admin_ = false;
+    std::string advertised_host_;
     ServerConfig config_;
     std::shared_ptr<ServiceRequestExecutor> request_executor_;
     std::shared_ptr<ReportEventBodyBudget> report_event_body_budget_;

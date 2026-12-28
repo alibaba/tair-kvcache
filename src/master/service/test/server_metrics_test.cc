@@ -302,6 +302,8 @@ TEST(ServerLeaderElectorTest, ProcessOwnerIsUniqueAndMatchesDiscovery) {
         EXPECT_EQ(base.size() + 17, id.size());
         EXPECT_NE(previous, id);
         previous = id;
+        server.config_.SetServicePorts(12345, 0, 12346, 0);
+        ASSERT_TRUE(server.PublishNodeInfo());
         NodeEndpointInfo info;
         ASSERT_EQ(EC_OK, server.leader_elector_->GetNodeInfo(id, info));
         EXPECT_EQ(id, info.node_id());

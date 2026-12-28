@@ -434,9 +434,10 @@ cc_test(
     deps = [
         "//src/master/common:unittest",
         "//src/master/config:leader_elector_base",
+        "//src/master/protocol/protobuf:service_cc_grpc",
         "//src/master/service",
+        "//src/master/service:grpc_wrapper",
         "//src/master/service:kv_meta_service_impl",
-        "//src/master/service:service_request_executor",
     ],
 )
 
