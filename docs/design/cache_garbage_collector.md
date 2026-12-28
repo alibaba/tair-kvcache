@@ -577,7 +577,7 @@ V1 不修改 `write_location_manager.*`、`cache_reclaimer.*` 或 `migration_man
 | `kvcm.cache_gc.scan_interval_ms` | 100 | 相邻 tick 的最小间隔 |
 | `kvcm.cache_gc.round_pause_ms` | 300000 | 完成一个 full round 后的 cooldown；0 表示下一 tick 可开始新 round |
 | `kvcm.cache_gc.scan_batch_size` | 256 | backend key 数 hint，同时作为单 tick 两类请求合计的 Location 上限；不是缓存大小硬上限 |
-| `kvcm.cache_gc.orphan_writing_grace_period_ms` | 86400000 | WRITING 自动清理 grace，必须不小于 3600000 ms |
+| `kvcm.cache_gc.orphan_writing_grace_period_ms` | 3600000 | WRITING 自动清理 grace，默认 1 小时，必须不小于 3600000 ms |
 | `kvcm.cache_gc.max_inflight_delete_requests` | 32 | 普通删除与 EventReport action 共用的 GC 在途硬上限，必须大于 0 |
 | `kvcm.cache_gc.event_report_cleanup_enabled` | `true` | EventReport shared-round 子开关；仍受 GC 总开关控制，总开关关闭时保留 legacy 路径 |
 | `kvcm.cache_gc.event_report_cleanup_during_recover_enabled` | `true` | 是否允许 Recover Instance 的 EventReport 清理候选；false 不影响普通 GC 或切换 legacy，重启生效 |
