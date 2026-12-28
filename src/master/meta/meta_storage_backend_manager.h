@@ -61,7 +61,8 @@ public:
     ErrorCode Close() noexcept;
 
     // Internal ownership transfer; the caller separately establishes leader authority.
-    ErrorCode AdoptHotRuntime(MetadataStoreRuntime &runtime) noexcept;
+    ErrorCode AdoptHotRuntime(MetadataStoreRuntime &runtime,
+                              const std::shared_ptr<MetaCacheBudget> &budget = nullptr) noexcept;
 
     RecoverState GetRecoverState() const noexcept { return recover_state_.load(std::memory_order_acquire); }
 

@@ -233,7 +233,8 @@ ErrorCode MetaStorageBackendManager::Init(const std::string &instance_id,
     return EC_ERROR;
 }
 
-ErrorCode MetaStorageBackendManager::AdoptHotRuntime(MetadataStoreRuntime &runtime) noexcept {
+ErrorCode MetaStorageBackendManager::AdoptHotRuntime(MetadataStoreRuntime &runtime,
+                                                     const std::shared_ptr<MetaCacheBudget> &budget) noexcept {
     try {
         std::lock_guard<std::mutex> guard(lifecycle_mutex_);
         if (opened_ || persistent_backend_ || cache_backend_) {
@@ -250,6 +251,15 @@ ErrorCode MetaStorageBackendManager::AdoptHotRuntime(MetadataStoreRuntime &runti
         // A lagging or incomplete backup can still persist new DELETING markers.
         hot_best_effort_backup_ = !runtime.rocks || runtime.rocks->HasPersistentFailure();
         force_deleting_async_enqueue_ = !runtime.config || runtime.config->GetForceDeletingAsyncEnqueue();
+        // The standby created this LRU outside the registry. Bind before either ownership transfer.
+        if (budget) {
+            auto *local = dynamic_cast<MetaLocalBackend *>(runtime.local.get());
+            if (!local) {
+                return EC_BADARGS;
+            }
+            local->BindCacheBudget(budget);
+            cache_budget_ = budget;
+        }
         if (runtime.rocks) {
             persistent_backend_ = std::move(runtime.rocks);
             cache_backend_ = std::move(runtime.local);

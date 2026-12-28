@@ -8,6 +8,7 @@ cc_test(
         "//src/master/common:request_context",
         "//src/master/common:unittest",
         "//src/master/config",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/data_storage",
         "//src/master/manager:cache_manager",
         "//src/master/manager:hash_util",

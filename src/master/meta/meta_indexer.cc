@@ -357,7 +357,8 @@ ErrorCode MetaIndexer::InitFromHotRuntime(const std::shared_ptr<MetaIndexerConfi
     }
     try {
         auto backend = std::make_unique<MetaStorageBackendManager>();
-        const auto adopted = backend->AdoptHotRuntime(runtime);
+        const auto adopted =
+            backend->AdoptHotRuntime(runtime, instance_info_ ? instance_info_->cache_budget() : nullptr);
         if (adopted != EC_OK) {
             mutex_shards_.clear();
             return adopted;

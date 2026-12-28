@@ -6601,6 +6601,7 @@ ErrorCode CacheManager::AdoptHotReplica(MetadataReplicaStore &store,
         }
     }
     RequestContext context("adopt-hot-replica");
+    std::unordered_set<std::shared_ptr<GroupCacheBudget>> budgets;
     for (const auto &origin : origins) {
         const auto instance = registry_manager_->GetInstanceInfo(&context, origin.instance_id);
         const auto group =
@@ -6620,10 +6621,17 @@ ErrorCode CacheManager::AdoptHotReplica(MetadataReplicaStore &store,
             return ec;
         }
         pending_hot_runtimes_.pop_back();
+        if (group->cache_budget()) {
+            budgets.insert(group->cache_budget());
+        }
         ec = TryCreateMetaSearcher(&context, origin.instance_id);
         if (ec != EC_OK) {
             return ec;
         }
+    }
+    // Sample once per group before serving, including data received while on standby.
+    for (const auto &budget : budgets) {
+        budget->Refresh();
     }
     if (fully_adopted) {
         *fully_adopted = true;

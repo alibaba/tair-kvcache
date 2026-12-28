@@ -11,6 +11,7 @@ cc_test(
         "//src/master/config",
         "//src/master/config:coordination_backend",
         "//src/master/config:leader_elector_base",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/manager:cache_manager",
         "//src/master/manager:schedule_plan_executor",
         "//src/master/meta:meta_indexer",

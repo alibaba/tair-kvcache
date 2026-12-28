@@ -18,6 +18,7 @@
 #include "src/master/config/instance_group.h"
 #include "src/master/config/instance_info.h"
 #include "src/master/config/leader_elector.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/node_endpoint_info.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/manager/cache_manager.h"
@@ -161,6 +162,8 @@ protected:
         group->cache_config_->meta_indexer_config_ = indexer_config;
         group->cache_config_->cache_prefer_strategy_ = CachePreferStrategy::CPS_PREFER_3FS;
         group->cache_config_->reclaim_strategy_ = std::make_shared<CacheReclaimStrategy>();
+        group->set_cache_budget(std::make_shared<GroupCacheBudget>(MetaCacheSizing{32, 0}));
+        instance->set_cache_budget(std::make_shared<MetaCacheBudget>(group->cache_budget()));
         auto &registry = *server_->registry_manager_;
         registry.instance_group_configs_["group"] = group;
         registry.instance_infos_["hot-instance"] = instance;

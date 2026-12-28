@@ -134,6 +134,7 @@ TEST_F(RegistryManagerLocalBackendTest, StandbyNeverFinishesBootstrapOrRemovesRe
 TEST_F(RegistryManagerLocalBackendTest, ReplicaActivationChecksTermAndPreservesOpenedStorage) {
     ASSERT_TRUE(InitRegistryManager("local://"));
     auto &registry = *registry_manager_;
+    registry.memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
     ASSERT_EQ(EC_OK, registry.LoadStandbyRegistry());
     StartupConfig seed;
     ASSERT_TRUE(seed.Load(""));

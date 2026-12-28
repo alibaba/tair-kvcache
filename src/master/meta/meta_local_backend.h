@@ -24,6 +24,8 @@
 
 namespace kv_cache_manager {
 
+class MetaCacheBudget;
+
 struct LocalItemExtra {
     std::unique_ptr<CacheLocationMap> multiple_locations;
     std::unique_ptr<PropertyMap> extra_properties;
@@ -219,6 +221,8 @@ public:
 
     ErrorCode Init(const std::string &instance_id,
                    const std::shared_ptr<MetaStorageBackendConfig> &config) noexcept override;
+    // Also used when a replica hands over an already populated local index.
+    void BindCacheBudget(const std::shared_ptr<MetaCacheBudget> &budget);
     ErrorCode Open() noexcept override;
     ErrorCode Close() noexcept override;
 

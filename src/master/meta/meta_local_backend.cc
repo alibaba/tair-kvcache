@@ -651,8 +651,12 @@ ErrorCode MetaLocalBackend::Init(const std::string &instance_id,
                   num_shard_bits,
                   num_item_mutex_shard_bits,
                   sample_times_);
-    sampled_usage_bytes_ = budget ? budget->Bind(cache_) : nullptr;
+    BindCacheBudget(budget);
     return EC_OK;
+}
+
+void MetaLocalBackend::BindCacheBudget(const std::shared_ptr<MetaCacheBudget> &budget) {
+    sampled_usage_bytes_ = budget ? budget->Bind(cache_) : nullptr;
 }
 
 ErrorCode MetaLocalBackend::Open() noexcept {
