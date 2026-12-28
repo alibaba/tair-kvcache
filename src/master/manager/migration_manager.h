@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -20,6 +21,7 @@
 
 #include "src/master/common/error_code.h"
 #include "src/master/config/migration_strategy.h"
+#include "src/master/data_storage/storage_config.h"
 #include "src/master/manager/primary_epoch_guard.h"
 #include "src/master/manager/schedule_plan_executor.h"
 #include "src/master/meta/cache_location.h"
@@ -34,6 +36,7 @@ class EventManager;
 class RegistryManager;
 class RequestContext;
 class MigrationManager;
+struct StorageTargetAdmissionResult;
 
 class ReplicaSlots {
 public:
@@ -663,7 +666,20 @@ private:
     ErrorCode CheckTargetStorageAdmission(const std::string &trace_id,
                                           const std::string &instance_group_name,
                                           const std::string &instance_id,
-                                          const std::string &target_storage_name) const;
+                                          const std::string &target_storage_name,
+                                          StorageTargetAdmissionResult *out_admission = nullptr) const;
+
+    struct PreparedTargetQuotaUsage {
+        std::uint64_t total_bytes = 0;
+        std::array<std::uint64_t, ToIndex(DataStorageType::COUNT)> bytes_by_type{};
+    };
+    struct PreparedTargetQuotaShard {
+        std::mutex mutex;
+        std::unordered_map<std::string, PreparedTargetQuotaUsage> usage_by_group;
+    };
+    // Entries exist only while a batch has unaccounted target bytes. Shard locks cover a local
+    // quota snapshot and reservation, never allocation or metadata I/O.
+    std::array<PreparedTargetQuotaShard, 32> prepared_target_quota_;
 
     std::shared_ptr<SchedulePlanExecutor> schedule_plan_executor_;
     std::shared_ptr<MetaIndexerManager> meta_indexer_manager_;
@@ -707,7 +723,7 @@ private:
     std::thread monitor_thread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> accepting_copy_submissions_{false};
-    // Lock order: lifecycle, copy submission, active tasks.
+    // Lock order: lifecycle, prepared target quota shard, copy submission, active tasks.
     std::shared_mutex copy_submission_lifecycle_mutex_;
     // 短准入锁：仅保护 accepting/draining 检查与 preparing reservation，不覆盖 backend/meta I/O。
     std::mutex copy_submission_mutex_;

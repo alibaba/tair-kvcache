@@ -26,6 +26,7 @@
 #include "src/master/data_storage/data_storage_uri.h"
 #include "src/master/event/event_manager.h"
 #include "src/master/event/event_publisher.h"
+#include "src/master/manager/data_storage_selector.h"
 #include "src/master/manager/meta_searcher.h"
 #include "src/master/manager/migration_manager.h"
 #include "src/master/manager/schedule_plan_executor.h"
@@ -612,13 +613,15 @@ std::condition_variable g_cv;
 bool g_block_first_create = false;
 bool g_first_create_entered = false;
 bool g_release_first_create = false;
+bool g_fail_first_create = false;
 int g_create_calls = 0;
 
-void Reset(bool block_first_create = true) {
+void Reset(bool block_first_create = true, bool fail_first_create = false) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_block_first_create = block_first_create;
     g_first_create_entered = false;
     g_release_first_create = false;
+    g_fail_first_create = fail_first_create;
     g_create_calls = 0;
 }
 
@@ -653,6 +656,9 @@ std::vector<std::pair<ErrorCode, DataStorageUri>> Create_stub(void * /*obj*/,
             g_first_create_entered = true;
             g_cv.notify_all();
             g_cv.wait(lock, []() { return g_release_first_create; });
+        }
+        if (g_fail_first_create && call_index == 1) {
+            return std::vector<std::pair<ErrorCode, DataStorageUri>>(keys.size(), {EC_ERROR, DataStorageUri{}});
         }
     }
 
@@ -1031,6 +1037,89 @@ public:
         if (!results.empty() && results[0].HasValidMark()) {
             mgr.ClearTieredWriteMarkIfMatch(instance_id, block_key, results[0].target, results[0].deadline_ms);
         }
+    }
+
+    std::shared_ptr<RegistryManager> MakeTargetQuotaRegistry(const std::string &group_name,
+                                                            const InstanceGroupQuota &quota) {
+        auto registry = std::make_shared<RegistryManager>("", metrics_registry_);
+        registry->data_storage_manager_ = data_storage_manager_;
+        auto group = std::make_shared<InstanceGroup>();
+        group->set_name(group_name);
+        group->set_quota(quota);
+        registry->instance_group_configs_[group_name] = group;
+        auto info = std::make_shared<InstanceInfo>();
+        info->set_instance_id(kInstance);
+        info->set_instance_group_name(group_name);
+        registry->instance_infos_[kInstance] = info;
+        return registry;
+    }
+
+    void CheckParallelPreparedTargetQuota(bool fail_first_create) {
+        ASSERT_TRUE(CreateMetaIndexer(kInstance));
+        ASSERT_TRUE(CreateDummyStorage("hot_01", GetPrivateTestRuntimeDataPath() + "target_quota_hot/"));
+        ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "target_quota_cold_01/"));
+        ASSERT_TRUE(CreateDummyStorage("cold_02", GetPrivateTestRuntimeDataPath() + "target_quota_cold_02/"));
+        auto first_req = MakeSizedAsyncMigrationRequest(831, 4);
+        auto second_req = MakeSizedAsyncMigrationRequest(832, 4);
+        first_req.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+        second_req.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+        // Different targets share the group and the normalized type byte quotas.
+        second_req.dst_storage_name = "cold_02";
+        const auto &group_name = first_req.instance_group_name;
+        auto registry = MakeTargetQuotaRegistry(group_name, InstanceGroupQuota(fail_first_create ? -1 : 12, {}));
+        auto selector = std::make_shared<DataStorageSelector>(meta_manager_, registry);
+        MigrationManager mgr(
+            schedule_plan_executor_, meta_manager_, data_storage_manager_, nullptr, nullptr, registry, selector);
+        mgr.DebugEnableCopySubmissionsForTest();
+        const auto indexer = meta_manager_->GetMetaIndexer(kInstance);
+        ASSERT_EQ(8u, indexer->GetStorageUsage());
+        const MigrationManager::CopyConcurrencyLimit limit(group_name, 2);
+
+        submission_concurrency_stub::Reset(true, fail_first_create);
+        Stub stub;
+        stub.set(ADDR(DataStorageManager, Create), submission_concurrency_stub::Create_stub);
+        auto first = std::async(std::launch::async, [&]() {
+            return mgr.BatchSubmit("target_quota_first", {first_req}, limit);
+        });
+        const bool first_entered = submission_concurrency_stub::WaitForFirstCreate();
+        if (!first_entered) {
+            submission_concurrency_stub::ReleaseFirstCreate();
+            first.wait();
+            FAIL() << "First batch did not reach Create";
+        }
+        if (fail_first_create) {
+            // Add a type limit while the first batch is preparing under an unlimited quota.
+            auto updated = std::make_shared<InstanceGroup>();
+            updated->set_name(group_name);
+            updated->set_quota(InstanceGroupQuota(-1, {{12, DataStorageType::DATA_STORAGE_TYPE_DUMMY}}));
+            std::unique_lock lock(registry->mutex_);
+            registry->instance_group_configs_[group_name] = std::move(updated);
+        }
+        auto second = std::async(std::launch::async, [&]() {
+            return mgr.BatchSubmit("target_quota_second", {second_req}, limit);
+        });
+        const auto second_status = second.wait_for(std::chrono::seconds(5));
+        const int create_calls_before_release = submission_concurrency_stub::CreateCallCount();
+        EXPECT_EQ(8u, indexer->GetStorageUsage()); // No target location has been charged yet.
+        submission_concurrency_stub::ReleaseFirstCreate();
+        const auto first_results = first.get();
+        const auto second_results = second.get();
+
+        ASSERT_EQ(std::future_status::ready, second_status) << "Second admission waited for slow Create";
+        EXPECT_EQ(1, create_calls_before_release);
+        EXPECT_EQ((std::vector<ErrorCode>{EC_NOSPC}), second_results);
+        EXPECT_EQ((std::vector<ErrorCode>{fail_first_create ? EC_ERROR : EC_OK}), first_results);
+        if (fail_first_create) {
+            EXPECT_EQ(8u, indexer->GetStorageUsage());
+            EXPECT_FALSE(mgr.HasMigrationTask(kInstance, first_req.block_key));
+            EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), mgr.BatchSubmit("target_quota_retry", {second_req}, limit));
+            EXPECT_EQ(2, submission_concurrency_stub::CreateCallCount());
+        } else {
+            EXPECT_EQ((std::vector<ErrorCode>{EC_NOSPC}), mgr.BatchSubmit("target_quota_full", {second_req}, limit));
+            EXPECT_EQ(EC_NOSPC, mgr.MarkForTieredWrite(kInstance, {second_req.block_key}, second_req.dst_storage_name));
+            EXPECT_EQ(1, submission_concurrency_stub::CreateCallCount());
+        }
+        EXPECT_EQ(12u, indexer->GetStorageUsage());
     }
 
     void CheckDispatchByteAdmission(bool through_async_prepare) {
@@ -4314,6 +4403,47 @@ TEST_F(MigrationManagerTest, TestConcurrentBatchSubmitDoesNotOverissueGroupLimit
     ASSERT_EQ((std::vector<ErrorCode>{EC_OUT_OF_LIMIT}), second_results);
     ASSERT_EQ(1, create_calls_before_release);
     ASSERT_EQ(1, submission_concurrency_stub::CreateCallCount());
+}
+
+TEST_F(MigrationManagerTest, PreparedBatchesShareGroupTargetQuotaBeforeAddLocation) {
+    CheckParallelPreparedTargetQuota(false);
+}
+
+TEST_F(MigrationManagerTest, PreparedBatchesHonorNewTypeQuotaAndReleaseOnCreateFailure) {
+    CheckParallelPreparedTargetQuota(true);
+}
+
+TEST_F(MigrationManagerTest, PreparedBatchReleasesTargetQuotaAfterPartialAdd) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("hot_01", GetPrivateTestRuntimeDataPath() + "partial_target_quota_hot/"));
+    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "partial_target_quota_cold/"));
+    auto oversized = MakeSizedAsyncMigrationRequest(841, 9);
+    auto missing_source = MakeSizedAsyncMigrationRequest(842, 4);
+    auto admitted = MakeSizedAsyncMigrationRequest(843, 4);
+    auto refill = MakeSizedAsyncMigrationRequest(844, 4);
+    for (auto *request : {&oversized, &missing_source, &admitted, &refill}) {
+        request->copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+    }
+    missing_source.src_location_id = "missing_source";
+    const auto &group_name = admitted.instance_group_name;
+    const auto indexer = meta_manager_->GetMetaIndexer(kInstance);
+    ASSERT_EQ(21u, indexer->GetStorageUsage());
+    auto registry = MakeTargetQuotaRegistry(group_name, InstanceGroupQuota(29, {}));
+    auto selector = std::make_shared<DataStorageSelector>(meta_manager_, registry);
+    MigrationManager mgr(
+        schedule_plan_executor_, meta_manager_, data_storage_manager_, nullptr, nullptr, registry, selector);
+    mgr.DebugEnableCopySubmissionsForTest();
+    const MigrationManager::CopyConcurrencyLimit limit(group_name, 2);
+
+    EXPECT_EQ((std::vector<ErrorCode>{EC_NOSPC, EC_NOENT, EC_OK}),
+              mgr.BatchSubmit("target_quota_partial", {oversized, missing_source, admitted}, limit));
+    EXPECT_EQ(25u, indexer->GetStorageUsage());
+    EXPECT_FALSE(mgr.HasMigrationTask(kInstance, oversized.block_key));
+    EXPECT_FALSE(mgr.HasMigrationTask(kInstance, missing_source.block_key));
+    EXPECT_TRUE(mgr.HasMigrationTask(kInstance, admitted.block_key));
+    // Success now counts as metadata usage only. Failure returned its reservation after rollback.
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), mgr.BatchSubmit("target_quota_refill", {refill}, limit));
+    EXPECT_EQ(29u, indexer->GetStorageUsage());
 }
 
 // 覆盖带 src_specs 的 BatchSubmit 主路径，确保批量 Copy 到 cold_02

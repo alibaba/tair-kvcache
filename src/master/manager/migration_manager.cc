@@ -396,7 +396,8 @@ MigrationManager::~MigrationManager() { Stop(); }
 ErrorCode MigrationManager::CheckTargetStorageAdmission(const std::string &trace_id,
                                                         const std::string &instance_group_name,
                                                         const std::string &instance_id,
-                                                        const std::string &target_storage_name) const {
+                                                        const std::string &target_storage_name,
+                                                        StorageTargetAdmissionResult *out_admission) const {
     if (data_storage_manager_ == nullptr || target_storage_name.empty()) {
         return EC_BADARGS;
     }
@@ -425,6 +426,9 @@ ErrorCode MigrationManager::CheckTargetStorageAdmission(const std::string &trace
                                                  : static_cast<int>(StorageTargetAdmissionStatus::kReadError),
                           ec);
             return ec;
+        }
+        if (out_admission != nullptr) {
+            *out_admission = admissions.front();
         }
         return EC_OK;
     }
@@ -939,7 +943,7 @@ std::vector<ErrorCode> MigrationManager::SubmitReplicaBatch(const std::string &t
             continue; // results[i] 保持 EC_BADARGS
         }
         // 复制语义固定：保留源端（KEEP_BOTH 让 CompleteCopyTaskAsSucceeded 跳过 SubmitSourceLocationDelete）、
-        // 同步 Copy、不参与 group 字节额度、也从不打 tiered-write 标（打标会让写路径误判已有目标副本）。
+        // 同步 Copy、不参与异步 Copy 字节额度、也从不打 tiered-write 标（打标会让写路径误判已有目标副本）。
         request.retention = MigrationRetention::MIGRATION_RETENTION_KEEP_BOTH;
         request.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
         request.is_replica_request = true;
@@ -1006,6 +1010,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         bool eligible = true;
         bool reservation_active = false;
         bool async_credit_active = false;
+        bool target_quota_reserved = false;
         std::vector<DataStorageUri> src_uris;
         std::vector<DataStorageUri> dst_uris;
         // 与 src_uris/dst_uris 同序追加的分片名。create_groups 是以 size 为键的
@@ -1100,13 +1105,48 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             return collect_results();
         }
     }
-    if (const auto target_ec = CheckTargetStorageAdmission(
-            trace_id, first_req.instance_group_name, first_req.instance_id, first_req.dst_storage_name);
-        target_ec != EC_OK) {
+    auto reject_target = [&](ErrorCode ec) {
         for (auto &item : items) {
-            item.MarkFailed(target_ec);
+            item.MarkFailed(ec);
         }
         return collect_results();
+    };
+    // Target quota belongs to the registered instance group, independent of the copy
+    // concurrency and async credits. Replica requests in particular carry no group hint.
+    std::string quota_group = first_req.instance_group_name;
+    if (data_storage_selector_ != nullptr && registry_manager_ != nullptr) {
+        quota_group = registry_manager_->GetInstanceGroupName(first_req.instance_id);
+        if (quota_group.empty()) {
+            return reject_target(EC_INSTANCE_NOT_EXIST);
+        }
+    }
+
+    PreparedTargetQuotaShard *quota_shard = nullptr;
+    std::unique_lock<std::mutex> quota_lock;
+    if (data_storage_selector_ != nullptr && !quota_group.empty()) {
+        quota_shard = &prepared_target_quota_[std::hash<std::string>{}(quota_group) % prepared_target_quota_.size()];
+        // Serialize usage snapshots with reservation and release. Otherwise a snapshot
+        // could miss a location just before accounting and miss its reservation just after release.
+        quota_lock = std::unique_lock<std::mutex>(quota_shard->mutex);
+    }
+    StorageTargetAdmissionResult target_admission;
+    if (const auto target_ec = CheckTargetStorageAdmission(
+            trace_id, quota_group, first_req.instance_id, first_req.dst_storage_name, &target_admission);
+        target_ec != EC_OK) {
+        return reject_target(target_ec);
+    }
+    const auto quota_type_idx = ToIndex(ToBaseType(target_admission.type));
+    std::uint64_t remaining_target_bytes = 0;
+    if (quota_shard != nullptr) {
+        const auto iter = quota_shard->usage_by_group.find(quota_group);
+        const auto available = [](std::uint64_t headroom, std::uint64_t reserved) {
+            return reserved < headroom ? headroom - reserved : 0;
+        };
+        const PreparedTargetQuotaUsage empty_usage;
+        const auto &pending = iter == quota_shard->usage_by_group.end() ? empty_usage : iter->second;
+        remaining_target_bytes = std::min(available(target_admission.group_headroom_bytes, pending.total_bytes),
+                                          available(target_admission.type_headroom_bytes,
+                                                    pending.bytes_by_type[quota_type_idx]));
     }
     if (batch_mode == MigrationCopyExecutionMode::ASYNC_REQUIRED) {
         std::unordered_set<std::string> checked_source_storages;
@@ -1128,6 +1168,39 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             }
         }
     }
+
+    struct BatchTargetQuotaReservation {
+        PreparedTargetQuotaShard *shard;
+        const std::string &group;
+        std::size_t type_idx;
+        std::uint64_t bytes = 0;
+
+        ~BatchTargetQuotaReservation() { Release(bytes); }
+
+        void Release(std::uint64_t released) {
+            if (released == 0) {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(shard->mutex);
+            const auto iter = shard->usage_by_group.find(group);
+            auto &pending = iter->second;
+            pending.total_bytes -= released;
+            pending.bytes_by_type[type_idx] -= released;
+            if (pending.total_bytes == 0) {
+                shard->usage_by_group.erase(iter);
+            }
+            bytes -= released;
+        }
+    } target_quota_reservation{quota_shard, quota_group, quota_type_idx};
+    std::uint64_t target_bytes_to_release = 0;
+    auto retire_target_quota = [&](BatchCopyItem &item) {
+        if (std::exchange(item.target_quota_reserved, false)) {
+            target_bytes_to_release += item.total_bytes;
+        }
+    };
+    auto flush_target_quota_releases = [&]() {
+        target_quota_reservation.Release(std::exchange(target_bytes_to_release, 0));
+    };
 
     // ---- phase 0: group 级 Copy 硬限流 + per-block dedup + draining gate + preparing reservation ----
     // 所有 eligible item 必须在释放短准入锁、执行任何 batch Create/AddLocation 前进入
@@ -1153,6 +1226,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             item.reservation_active = false;
         }
         release_async_credit(item);
+        retire_target_quota(item);
     };
     auto release_all_preparing = [&]() {
         {
@@ -1167,9 +1241,13 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         }
         for (auto &item : items) {
             release_async_credit(item);
+            retire_target_quota(item);
         }
+        flush_target_quota_releases();
     };
+    std::uint64_t batch_target_bytes = 0;
     {
+        // Lock order within lifecycle: target quota shard, submission gate, active tasks.
         std::lock_guard<std::mutex> submission_lock(copy_submission_mutex_);
         if (!accepting_copy_submissions_.load(std::memory_order_acquire)) {
             return collect_results();
@@ -1214,6 +1292,11 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                 item.MarkFailed(EC_OUT_OF_LIMIT);
                 continue;
             }
+            if (quota_shard != nullptr && item.total_bytes > remaining_target_bytes) {
+                RemovePreparingTaskLocked(request.instance_id, request.block_key, item.context.copy_task_id);
+                item.MarkFailed(EC_NOSPC);
+                continue;
+            }
             item.reservation_active = true;
             if (request.copy_execution_mode == MigrationCopyExecutionMode::ASYNC_REQUIRED) {
                 if (!ReserveAsyncCopyCredit(request, item.total_bytes)) {
@@ -1223,6 +1306,11 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                     continue;
                 }
                 item.async_credit_active = true;
+            }
+            if (quota_shard != nullptr) {
+                remaining_target_bytes -= item.total_bytes;
+                batch_target_bytes += item.total_bytes;
+                item.target_quota_reserved = true;
             }
             // 只有并发和字节两项准入都成功才占用本批次 slot；较大的请求因字节不足
             // 被拒绝时，后续较小请求仍可使用这个 slot。
@@ -1234,6 +1322,17 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                 --available_group_slots;
             }
         }
+    }
+    if (batch_target_bytes != 0) {
+        // Track both dimensions even if one has no quota today. A later snapshot
+        // may observe a newly configured group or type limit while Create is in flight.
+        auto &pending = quota_shard->usage_by_group[quota_group];
+        pending.total_bytes += batch_target_bytes;
+        pending.bytes_by_type[quota_type_idx] += batch_target_bytes;
+        target_quota_reservation.bytes = batch_target_bytes;
+    }
+    if (quota_lock.owns_lock()) {
+        quota_lock.unlock();
     }
 
     // ---- phase 1: batch Create (按 size 分组) ----
@@ -1251,6 +1350,13 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         return collect_results();
     }
     const DataStorageType dst_type = dst_backend->GetType();
+    if (quota_shard != nullptr && ToIndex(ToBaseType(dst_type)) != quota_type_idx) {
+        KVCM_LOG_WARN("[%s] migration target %s changed quota type during admission",
+                      trace_id.c_str(),
+                      first_req.dst_storage_name.c_str());
+        release_all_preparing();
+        return collect_results();
+    }
 
     // 按 (size) 分组：group_key=size → {(item_idx, spec_idx, dst_key, src_uri)}
     struct CreateEntry {
@@ -1400,6 +1506,8 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         add_locations.push_back(std::move(dst_loc));
     }
 
+    flush_target_quota_releases();
+
     // ---- phase 2+3: batch AddLocation + bind preparing reservations + executor Submit ----
     if (!add_block_keys.empty()) {
         MetaSearcher meta_searcher(indexer);
@@ -1455,6 +1563,8 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                 rollback_add_items.push_back(&item);
                 continue;
             }
+            // BatchAddLocation has published these bytes to the usage counters.
+            retire_target_quota(item);
             auto &req = item.request;
             CopyTaskContext &ctx = item.context;
             ctx.primary_epoch = primary_epoch;
@@ -1478,6 +1588,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             }
             bind_items.push_back(&item);
         }
+        flush_target_quota_releases();
         if (!rollback_items.empty()) {
             RollbackAddedLocations(batch_ctx.get(),
                                    trace_id,
@@ -1491,6 +1602,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             for (auto *item : rollback_add_items) {
                 release_preparing(*item);
             }
+            flush_target_quota_releases();
         }
         {
             std::lock_guard<std::mutex> lock(task_mutex_);

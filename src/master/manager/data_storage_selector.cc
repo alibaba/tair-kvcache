@@ -445,19 +445,22 @@ DataStorageSelector::CheckExplicitWriteTargets(RequestContext *request_context,
         }
     }
 
-    const bool group_quota_exceeded =
-        quota.capacity() != -1 &&
-        (quota.capacity() < 0 || group_used_bytes >= static_cast<std::uint64_t>(quota.capacity()));
-    std::array<bool, static_cast<std::size_t>(DataStorageType::COUNT)> type_quota_exceeded{};
+    auto headroom = [](std::int64_t capacity, std::uint64_t used) -> std::uint64_t {
+        return capacity > 0 && used < static_cast<std::uint64_t>(capacity)
+                   ? static_cast<std::uint64_t>(capacity) - used
+                   : 0;
+    };
+    constexpr auto kUnbounded = std::numeric_limits<std::uint64_t>::max();
+    const auto group_headroom = quota.capacity() == -1 ? kUnbounded : headroom(quota.capacity(), group_used_bytes);
+    UsageArray type_headroom;
+    type_headroom.fill(kUnbounded);
     for (const auto &storage_quota : quota.quota_config()) {
         const auto type_idx = ToIndex(ToBaseType(storage_quota.storage_spec()));
-        if (type_idx >= type_quota_exceeded.size()) {
+        if (type_idx >= type_headroom.size()) {
             continue;
         }
-        if (storage_quota.capacity() < 0 ||
-            usage_by_type[type_idx] >= static_cast<std::uint64_t>(storage_quota.capacity())) {
-            type_quota_exceeded[type_idx] = true;
-        }
+        type_headroom[type_idx] =
+            std::min(type_headroom[type_idx], headroom(storage_quota.capacity(), usage_by_type[type_idx]));
     }
 
     for (std::size_t i = 0; i < target_storage_names.size(); ++i) {
@@ -475,24 +478,26 @@ DataStorageSelector::CheckExplicitWriteTargets(RequestContext *request_context,
             result.ec = EC_NOENT;
             continue;
         }
-        if (group_quota_exceeded) {
+        if (group_headroom == 0) {
             result.status = StorageTargetAdmissionStatus::kGroupQuotaExceeded;
             result.ec = EC_NOSPC;
             continue;
         }
         const auto type_idx = ToIndex(ToBaseType(result.type));
-        if (type_idx >= type_quota_exceeded.size()) {
+        if (type_idx >= type_headroom.size()) {
             result.status = StorageTargetAdmissionStatus::kReadError;
             result.ec = EC_CONFIG_ERROR;
             continue;
         }
-        if (type_quota_exceeded[type_idx]) {
+        if (type_headroom[type_idx] == 0) {
             result.status = StorageTargetAdmissionStatus::kStorageTypeQuotaExceeded;
             result.ec = EC_NOSPC;
             continue;
         }
         result.status = StorageTargetAdmissionStatus::kAllowed;
         result.ec = EC_OK;
+        result.group_headroom_bytes = group_headroom;
+        result.type_headroom_bytes = type_headroom[type_idx];
     }
     return results;
 }

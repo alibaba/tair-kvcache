@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -47,6 +49,9 @@ struct StorageTargetAdmissionResult {
     StorageTargetAdmissionStatus status = StorageTargetAdmissionStatus::kReadError;
     ErrorCode ec = EC_ERROR;
     DataStorageType type = DataStorageType::DATA_STORAGE_TYPE_UNKNOWN;
+    // Headroom before any new allocations. Valid for allowed targets; UINT64_MAX means unbounded.
+    std::uint64_t group_headroom_bytes = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t type_headroom_bytes = std::numeric_limits<std::uint64_t>::max();
 
     [[nodiscard]] bool Allowed() const noexcept { return status == StorageTargetAdmissionStatus::kAllowed; }
 };
@@ -158,9 +163,9 @@ public:
      *
      * Unlike normal backend selection, this method does not require targets
      * to appear in storage_candidates and never falls back to another
-     * backend. It evaluates backend availability, group total quota, and
-     * configured storage-type quota once for the whole batch. Results are
-     * aligned with target_storage_names.
+     * backend. It evaluates backend availability and quota headroom from
+     * current usage once for the whole batch. Results are aligned with
+     * target_storage_names. It does not reserve bytes.
      */
     [[nodiscard]] std::vector<StorageTargetAdmissionResult>
     CheckExplicitWriteTargets(RequestContext *request_context,
