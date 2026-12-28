@@ -25,7 +25,9 @@ class PrefixCacheDecorator(BaseDataset):
             start, stop, step = index.indices(len(self))
             return [self[i] for i in range(start, stop, step)]
 
-        if index >= len(self):
+        if index < 0:
+            index += len(self)
+        if index < 0 or index >= len(self):
             raise IndexError
 
         # If prefix_hit_rate is not set, delegate directly to the wrapped dataset
@@ -36,8 +38,8 @@ class PrefixCacheDecorator(BaseDataset):
             return self._get_item_with_prefix_cache(index)
 
     def _get_item_with_prefix_cache(self, index: int) -> GenericRequest:
-        if index == 0:
-            # The first item
+        if index == 0 or not self.cached:
+            # First observed item seeds the prefix cache history even if caller slices from index > 0.
             item = self._dataset[index]
             self.cached.append(item)
             return item
@@ -69,7 +71,7 @@ class PrefixCacheDecorator(BaseDataset):
                 : min(old_item.input_length, len(final_prompt_ids))
             ]
 
-            new_item.input_length = old_item.input_length
+            new_item.input_length = len(final_prompt_ids)
 
             if new_item.prompt is not None:
                 new_item.prompt = self.tokenizer.decode(

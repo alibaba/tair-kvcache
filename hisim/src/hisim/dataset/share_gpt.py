@@ -32,7 +32,9 @@ class ShareGPTDataset(BaseDataset):
             start, stop, step = index.indices(len(self))
             return [self[i] for i in range(start, stop, step)]
 
-        if index >= len(self):
+        if index < 0:
+            index += len(self)
+        if index < 0 or index >= len(self):
             raise IndexError
 
         input_len = randint(self.args.min_input_len, self.args.max_input_len)
@@ -45,7 +47,7 @@ class ShareGPTDataset(BaseDataset):
 
         return GenericRequest(
             prompt=self.tokenizer.decode(input_ids, skip_special_tokens=True),
-            input_length=input_len,
+            input_length=len(input_ids),
             output_length=randint(self.args.min_output_len, self.args.max_output_len),
         )
 
@@ -69,6 +71,8 @@ class ShareGPTDataset(BaseDataset):
         return dataset
 
     def fix_size(self, data: list, size: int) -> list:
+        if size <= 0 or not data:
+            return []
         while len(data) < size:
             data = data + data
         return data[:size]

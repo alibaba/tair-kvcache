@@ -27,11 +27,12 @@ class HisimCollectionDataset(BaseDataset):
 
     def _load_dataset(self, filepath: str) -> list[GenericRequest]:
         raw_data = []
-        with open(filepath) as f:
-            line = f.readline()
-            while line:
+        with open(filepath, encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line:
+                    continue
                 raw_data.append(json.loads(line))
-                line = f.readline()
 
         if len(raw_data) == 0:
             logger.warning(f"Dataset is empty: {filepath}")
