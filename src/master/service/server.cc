@@ -208,9 +208,6 @@ bool Server::Init(const ServerConfig &config) {
         return false;
     }
 
-    if (!InitRequestExecutor()) {
-        return false;
-    }
     startup_phase_ = StartupPhase::kInitialized;
     KVCM_LOG_INFO("server init success.");
     return true;
@@ -335,12 +332,16 @@ void Server::OnNoLongerLeader() {
 }
 
 bool Server::InitRequestExecutor() {
+    if (request_executor_) {
+        return true;
+    }
     const size_t worker_count = config_.ResolveServiceWorkerThreadNum(std::thread::hardware_concurrency());
-    request_executor_ = std::make_shared<ServiceRequestExecutor>();
-    if (!request_executor_->Init(worker_count, config_.GetServiceWorkerQueueCapacity())) {
+    auto executor = std::make_shared<ServiceRequestExecutor>();
+    if (!executor->Init(worker_count, config_.GetServiceWorkerQueueCapacity())) {
         KVCM_LOG_ERROR("init Meta request executor failed");
         return false;
     }
+    request_executor_ = std::move(executor);
     KVCM_LOG_INFO("Meta request workers=%zu, queue_capacity=%u, shutdown_mode=%s",
                   worker_count,
                   config_.GetServiceWorkerQueueCapacity(),
@@ -349,7 +350,7 @@ bool Server::InitRequestExecutor() {
 }
 
 bool Server::SetBoundGrpcPorts(int rpc_port, int admin_port) {
-    if (!CanStart()) {
+    if (!CanStart() || !meta_service_) {
         return false;
     }
     if (!admin_port) {
@@ -360,7 +361,7 @@ bool Server::SetBoundGrpcPorts(int rpc_port, int admin_port) {
 }
 
 bool Server::StartHttpServer() {
-    if (startup_phase_ != StartupPhase::kInitialized || stop_) {
+    if (startup_phase_ != StartupPhase::kInitialized || stop_ || !InitRequestExecutor()) {
         return false;
     }
     startup_phase_ = StartupPhase::kInactive;
@@ -399,6 +400,17 @@ bool Server::Start() {
     KVCM_LOG_INFO("server starting...");
     if (!CanStart()) {
         return false;
+    }
+    if (!meta_service_) {
+        if (!StartRpcServer()) {
+            startup_phase_ = StartupPhase::kInactive;
+            KVCM_LOG_ERROR("init rpc server failed");
+            return false;
+        }
+        if (startup_phase_ != StartupPhase::kHttpReady && !StartHttpServer()) {
+            KVCM_LOG_ERROR("init http server failed");
+            return false;
+        }
     }
     startup_phase_ = StartupPhase::kInactive;
     if (!PublishNodeInfo()) {
@@ -439,6 +451,12 @@ bool Server::Start() {
 }
 
 bool Server::Wait() {
+    if (rpc_server_) {
+        rpc_server_->Wait();
+    }
+    if (admin_rpc_server_) {
+        admin_rpc_server_->Wait();
+    }
     if (meta_http_service_) {
         meta_http_service_->WaitForExit();
     }
@@ -451,8 +469,43 @@ bool Server::Wait() {
     return true;
 }
 
+bool Server::StartRpcServer() {
+    int rpc_port = config_.GetServiceRpcPort();
+    int admin_port = config_.GetServiceAdminRpcPort();
+    grpc::ServerBuilder builder;
+    grpc::ServerBuilder admin;
+    auto *admin_builder = admin_port != 0 && admin_port != rpc_port ? &admin : nullptr;
+    ApplyGrpcOptions(builder, admin_builder);
+    if (!RegisterGrpcServices(builder, admin_builder)) {
+        return false;
+    }
+
+    auto listen = [](grpc::ServerBuilder &builder, int &port, bool is_admin) {
+        const auto address = "0.0.0.0:" + std::to_string(port);
+        builder.AddListeningPort(address, grpc::InsecureServerCredentials(), &port);
+        auto server = builder.BuildAndStart();
+        if (server) {
+            KVCM_LOG_INFO("%sServer listening on 0.0.0.0:%d success", is_admin ? "Admin " : "", port);
+        } else {
+            KVCM_LOG_ERROR("Failed to start %srpc server on %s", is_admin ? "admin " : "", address.c_str());
+        }
+        return server;
+    };
+    rpc_server_ = listen(builder, rpc_port, false);
+    if (!rpc_server_) {
+        return false;
+    }
+    if (admin_builder) {
+        admin_rpc_server_ = listen(admin, admin_port, true);
+        if (!admin_rpc_server_) {
+            return false;
+        }
+    }
+    return SetBoundGrpcPorts(rpc_port, admin_port);
+}
+
 bool Server::RegisterGrpcServices(grpc::ServerBuilder &builder, grpc::ServerBuilder *admin_builder) {
-    if (startup_phase_ == StartupPhase::kInactive || meta_service_ || stop_) {
+    if (!CanStart() || meta_service_ || !InitRequestExecutor()) {
         return false;
     }
     meta_service_ = std::make_shared<MetaServiceGRpc>(
@@ -965,6 +1018,14 @@ void Server::Stop() {
         return;
     }
     BeginShutdown();
+    // Keep the shared Meta completion queue alive until both services finish.
+    if (rpc_server_) {
+        rpc_server_->Shutdown();
+    }
+    if (admin_rpc_server_) {
+        admin_rpc_server_->Shutdown();
+    }
+    KVCM_LOG_INFO("rpc server stopped.");
     // Workers and both network executors must stay alive until accepted requests
     // have finished handing their results back to the transport.
     if (request_executor_) {

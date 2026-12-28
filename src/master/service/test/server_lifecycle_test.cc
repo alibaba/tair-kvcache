@@ -20,8 +20,8 @@ using namespace kv_cache_manager;
 class ServerLifecycleTest : public TESTBASE {
 protected:
     void TearDown() override {
-        server_.BeginShutdown();
         if (rpc_) {
+            server_.BeginShutdown();
             rpc_->Shutdown();
             rpc_->Wait();
         }
@@ -57,6 +57,28 @@ protected:
     int port_ = 0;
 };
 
+TEST(ServerStandaloneTest, InitAndStartProvideDefaultListeners) {
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("",
+                             {{"kvcm.coordination.uri", "memory://"},
+                              {"kvcm.service.worker_thread_num", "1"},
+                              {"kvcm.service.grpc_cq_thread_num", "1"},
+                              {"kvcm.service.io_thread_num", "1"}}));
+    Server server;
+    ASSERT_TRUE(server.Init(config));
+    ASSERT_TRUE(server.Start());
+    EXPECT_NE(nullptr, server.rpc_server_);
+    EXPECT_EQ(nullptr, server.admin_rpc_server_);
+    EXPECT_NE(nullptr, server.meta_http_service_);
+    EXPECT_NE(nullptr, server.admin_http_service_);
+    NodeEndpointInfo node;
+    ASSERT_EQ(EC_OK, server.leader_elector_->GetSelfNodeInfo(node));
+    EXPECT_GT(node.meta_rpc_port(), 0);
+    EXPECT_EQ(node.meta_rpc_port(), node.admin_rpc_port());
+    server.Stop();
+    EXPECT_TRUE(server.Wait());
+}
+
 TEST_F(ServerLifecycleTest, KvMetaAndFixedBlockMetaSharePrimaryRpcListener) {
     ASSERT_TRUE(StartRpcServer(true));
 
@@ -70,6 +92,8 @@ TEST_F(ServerLifecycleTest, HostControlsTheSharedMetaAndAdminListener) {
     ASSERT_GT(port_, 0);
     EXPECT_FALSE(server_.StartHttpServer());
     EXPECT_FALSE(server_.SetBoundGrpcPorts(port_));
+    EXPECT_EQ(nullptr, server_.rpc_server_);
+    EXPECT_EQ(nullptr, server_.admin_rpc_server_);
     EXPECT_EQ(nullptr, server_.meta_http_service_);
     EXPECT_EQ(nullptr, server_.admin_http_service_);
 

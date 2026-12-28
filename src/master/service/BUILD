@@ -138,7 +138,6 @@ cc_library(
     srcs = ["master_command_line.cc"],
     deps = [
         ":command_line_api",
-        ":grpc_wrapper",
         ":process_extension",
         ":process_extension_impl",
         ":server",

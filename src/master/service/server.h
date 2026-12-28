@@ -17,6 +17,7 @@
 #include "src/master/service/worker.h"
 
 namespace grpc {
+class Server;
 class ServerBuilder;
 }
 
@@ -64,23 +65,22 @@ class Server : public Worker {
 public:
     ~Server() override;
     bool Init(const ServerConfig &config) override;
+    bool Start() override;
+    bool Wait() override;
+    void Stop() override;
 
-    // Optional server-wide quotas and metrics interceptors. Registration leaves host policy intact.
-    void ApplyGrpcOptions(grpc::ServerBuilder &builder, grpc::ServerBuilder *admin_builder = nullptr) const;
-    // The host builds and starts the listeners after registration, before Start().
+    // Optional host integration. By default Start() owns the gRPC and HTTP listeners.
+    // Registering on a host builder leaves gRPC startup and shutdown to the host.
     // Omit admin_builder to serve Admin and Debug on the primary listener.
     bool RegisterGrpcServices(grpc::ServerBuilder &builder, grpc::ServerBuilder *admin_builder = nullptr);
+    // Optional server-wide quotas and metrics interceptors. Registration leaves host policy intact.
+    void ApplyGrpcOptions(grpc::ServerBuilder &builder, grpc::ServerBuilder *admin_builder = nullptr) const;
     // After binding, supply the selected ports if they differ from the configuration (e.g. :0).
     bool SetBoundGrpcPorts(int rpc_port, int admin_port = 0);
-    // Optional, at most once after Init() and before Start(). Serialize all startup calls.
+    // Optional for hosts, at most once after Init() and before Start(). Serialize all startup calls.
     bool StartHttpServer();
-    bool Start() override;
-
-    // Withdraw leadership and stop accepting calls while gRPC is still running.
-    // The host must shut down its listeners before Stop() drains the completion queues.
+    // Withdraw leadership before the host shuts down its listeners, then call Stop() to drain.
     void BeginShutdown();
-    void Stop() override;
-    bool Wait() override;
 
     // Shared metrics registry (valid after Init); for post-hoc injection into
     // process-scoped host services.
@@ -89,8 +89,9 @@ public:
     bool ReadReady() const noexcept;
 
 private:
-    bool CanStart() const { return meta_service_ && startup_phase_ != StartupPhase::kInactive && !stop_; }
+    bool CanStart() const { return startup_phase_ != StartupPhase::kInactive && !stop_; }
     bool InitRequestExecutor();
+    bool StartRpcServer();
     bool StartHttpListeners();
     void CreateMetricsReporter();
     bool StartMetricsReportThread();
@@ -195,6 +196,8 @@ private:
     std::shared_ptr<OptimizerEventServiceGRpc> optimizer_event_service_;
 
     std::shared_ptr<KvMetaServiceGRpc> kv_meta_service_;
+    std::shared_ptr<grpc::Server> rpc_server_;
+    std::shared_ptr<grpc::Server> admin_rpc_server_;
     std::shared_ptr<MetaServiceHttp> meta_http_service_;
     std::shared_ptr<AdminServiceHttp> admin_http_service_;
     std::shared_ptr<DebugServiceHttp> debug_http_service_;
