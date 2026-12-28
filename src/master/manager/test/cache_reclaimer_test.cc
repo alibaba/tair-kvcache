@@ -3595,6 +3595,8 @@ TEST_F(CacheReclaimerTest, TestCronJobAdaptiveSleepIntervalRecovery) {
     ASSERT_EQ(ErrorCode::EC_OK, cache_reclaimer_->SetSamplingSize(request_context_.get(), sample_reclaim_keys.size()));
     ASSERT_EQ(ErrorCode::EC_OK, cache_reclaimer_->SetBatchingSize(request_context_.get(), 1));
     batch_get_loc_out_maps = MakeServingLocationMaps(cache_reclaimer_->GetBatchingSize(request_context_.get()));
+    // Measure the interval between rounds without extra registry refreshes from idle drivers.
+    cache_reclaimer_->group_lru_config_.cron_thread_count = 1;
     ASSERT_EQ(ErrorCode::EC_OK, cache_reclaimer_->Start());
 
     ASSERT_TRUE(WaitUntilSubmittedDelRequests());
