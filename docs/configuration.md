@@ -548,14 +548,14 @@ Redis 主备沿用原有注册表目录格式。注册表快照不完整时，�
 
 | 配置位置 | 参数及默认值 | 作用 |
 | --- | --- | --- |
-| Master 启动配置 | `kvcm.max_total_capacity_ratio=0.80` | 所有组的本地索引容量之和最多占内存基数的 80%。 |
+| Master 启动配置 | `kvcm.max_total_capacity_ratio=0.80` | 所有组预留的本地索引容量之和最多占内存基数的 80%。固定容量和自动容量都计入，每组只计一次。 |
 | 实例组存储 URI | `capacity=auto` | 自动计算组容量并向下取整到 MiB，不足 1 MiB 时拒绝。也可指定固定的正整数 MiB。 |
-| 实例组存储 URI | `capacity_ratio=0.75` | 自动组容量占内存基数的比例。固定容量时忽略此比例。 |
+| 实例组存储 URI | `capacity_ratio=0.75` | 自动组容量等于内存基数乘以此比例，计算时无需再乘总预算比例。固定容量时忽略此比例。 |
 | 实例组存储 URI | `num_shard_bits=auto` | 新建 LRU 时按每片至少 2 MiB 选择最大的分片位数，容量不足 2 MiB 时使用一片。可固定为 0～19。 |
-| 实例组存储 URI | `enable_index_watermarks=false` | 设为 `true` 时同时启用以下索引回收和停写水位。 |
+| 实例组存储 URI | `enable_index_watermarks=false` | 设为 `true` 时启用以下三个水位。组用量按组内各实例的 LRU 已用字节数求和。 |
 | 实例组存储 URI | `reclaim_ratio=0.60` | 组用量达到组容量的 60% 时触发回收。 |
-| 实例组存储 URI | `stop_write_ratio=0.90` | 达到 90% 时暂停全组新增写入。 |
-| 实例组存储 URI | `resume_write_ratio=0.80` | 停写后降至 80% 或以下时恢复写入。 |
+| 实例组存储 URI | `stop_write_ratio=0.90` | 组用量达到组容量的 90% 时暂停全组新增写入。 |
+| 实例组存储 URI | `resume_write_ratio=0.80` | 停写后，组用量降至组容量的 80% 或以下时恢复写入。此时仍可能继续回收。 |
 
 **容量计算**
 
@@ -563,7 +563,7 @@ Master 总预算和自动组容量使用相同的内存基数，取 Linux cgroup
 
 Master 通过非空的 `KUBERNETES_SERVICE_HOST` 识别 Kubernetes 环境。若未读到有限的 cgroup 内存上限，在该环境下使用 `capacity=auto` 或省略 `capacity` 会导致建组、更新或恢复校验失败。请为容器设置内存上限或显式指定组容量（MiB）。未检测到 Kubernetes 或使用固定容量时，仍可用 `MemTotal` 核算总预算。容器可能看不到更严格的父级限制，部署时应确保可见上限不超过实际可用预算。
 
-例如内存基数为 100 GiB，总预算默认为 80 GiB。A 组使用 `local://?capacity_ratio=0.70`，建组时占用 70 GiB 预算。再创建 20 GiB 的 B 组会返回 `INVALID_ARGUMENT`。若 A 组两个实例合计只用了 20 GiB，可先把 A 组调到 `capacity_ratio=0.60`，再创建 B 组。此时 A 组按默认水位在 36 GiB 开始回收，54 GiB 停写，降至 48 GiB 恢复写入。
+例如内存基数为 100 GiB，总预算默认为 80 GiB。A 组使用 `local://?capacity_ratio=0.70`，建组时占用 70 GiB 预算。再创建 20 GiB 的 B 组会返回 `INVALID_ARGUMENT`。若 A 组两个实例合计只用了 20 GiB，可先将 A 组的 URI 更新为 `local://?capacity_ratio=0.60&enable_index_watermarks=true`，再创建 B 组。A 组此时的容量为 60 GiB，已启用索引水位。两个实例合计用到 36 GiB 时触发回收，达到 54 GiB 时停写，降至 48 GiB 或以下时恢复写入。
 
 **创建和更新**
 

@@ -171,8 +171,9 @@ private:
     std::string registry_storage_uri_;
     // 无需清理 - 共享引用，且RegistryManager本身没有根据动态信息添加Metrics
     std::shared_ptr<MetricsRegistry> metrics_registry_;
-    // Process settings survive leadership changes. Tests can inject a finite limit.
+    // Group creation, updates and recovery cap the sum of configured capacities at this share of effective memory.
     double max_total_capacity_ratio_ = kDefaultMaxTotalCapacityRatio;
+    // Process settings survive leadership changes. Tests can inject a finite limit.
     MemoryLimitProbe memory_limit_probe_ = nullptr;
     uint64_t (*system_memory_probe_)() = nullptr;
     // 需要清理 - 在DoCleanup()中调用UnRegisterStorage所有存储

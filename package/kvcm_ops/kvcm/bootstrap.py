@@ -379,6 +379,8 @@ def _validate_cache_sizing(uri):
 
     if _single_query_value(query, "enable_index_watermarks") not in (None, "true", "false"):
         raise BootstrapError("storage URI query parameter enable_index_watermarks must be true or false")
+    # capacity_ratio sizes an automatic group from the Master's effective memory limit.
+    # The three watermarks use group capacity. Validate their order even when enforcement is off.
     ratios = {"capacity_ratio": 0.75, "reclaim_ratio": 0.60, "stop_write_ratio": 0.90, "resume_write_ratio": 0.80}
     for name in ratios:
         raw = _single_query_value(query, name)

@@ -429,7 +429,10 @@ message CacheSizing {
     bool num_shard_bits_auto = 2;
     oneof capacity_mib_presence { uint64 capacity_mib = 3; }
     oneof num_shard_bits_presence { int32 num_shard_bits = 4; }
-    oneof capacity_ratio_presence { double capacity_ratio = 5; } // Only for automatic capacity.
+    // Both ratios use the Master's effective memory limit as their base.
+    // This group's share, present only for automatic capacity.
+    oneof capacity_ratio_presence { double capacity_ratio = 5; }
+    // Maximum combined share for all groups, including groups with fixed capacity.
     double max_total_capacity_ratio = 6;
 }
 

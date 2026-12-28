@@ -226,6 +226,7 @@ private:
     std::string startup_config_;
     int32_t schedule_plan_executor_thread_count_ = 0;
     uint32_t schedule_plan_migration_worker_budget_ = 0;
+    // Master startup limit on the share of effective memory reserved for local indexes across all groups.
     double max_total_capacity_ratio_ = kDefaultMaxTotalCapacityRatio;
     uint32_t meta_query_worker_count_ = 0;
     uint32_t meta_query_parallel_threshold_ = 0;
