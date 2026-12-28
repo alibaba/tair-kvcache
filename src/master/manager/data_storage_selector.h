@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -150,7 +151,8 @@ public:
     SelectCacheWriteDataStorageBackend(RequestContext *request_context,
                                        const std::string &instance_group,
                                        std::optional<DataStorageType> target_type = std::nullopt,
-                                       const std::vector<DataStorageType> &excluded_storage_types = {}) const noexcept;
+                                       const std::vector<DataStorageType> &excluded_storage_types = {},
+                                       std::uint64_t requested_bytes = 0) const noexcept;
 
     /**
      * @brief Check whether explicitly named write targets may accept new
