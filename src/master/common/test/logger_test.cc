@@ -1,4 +1,5 @@
 #include <atomic>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -462,4 +463,63 @@ TEST_F(LoggerTest, FlushLoggersForExitSurvivesConcurrentThirdPartyLogging) {
     contents << input.rdbuf();
     EXPECT_NE(std::string::npos, contents.str().find("SDK log after exit flush"));
     LoggerBroker::DestroyLogger();
+}
+
+TEST_F(LoggerTest, FlushLoggersForExitDrainsLateRotationAtProcessExit) {
+    ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+    const std::filesystem::path log_dir(GetPrivateTestRuntimeDataPath());
+    const auto log_file = log_dir / "rotation.log";
+    const auto old_archive = log_dir / "rotation.log.00000000000000-001";
+    const auto trash_dir = log_dir / "retired-log-files-for-exit-rotation";
+    const std::string previous_record = "previous record\n";
+    const char *late_record = "record queued after exit flush";
+
+    ASSERT_EXIT(
+        {
+            LoggerBroker::DestroyLogger();
+            std::filesystem::create_directory(trash_dir);
+            std::ofstream(log_file) << previous_record;
+            std::ofstream(old_archive) << "old archive\n";
+            alog::Logger::setTrashDir(trash_dir.string());
+
+            auto *logger = alog::Logger::getLogger("exit-rotation", false);
+            logger->setLevel(alog::LOG_LEVEL_INFO);
+            auto *appender = static_cast<alog::FileAppender *>(alog::FileAppender::getAppender(log_file.c_str()));
+            appender->setMaxSizeByBytes(previous_record.size() + 1);
+            appender->setHistoryLogKeepCount(1);
+            appender->setFlushThreshold(1024 * 1024);
+            appender->setFlushIntervalInMS(60 * 60 * 1000);
+            appender->setAsyncFlush(true);
+            appender->registerAsyncFlush();
+            logger->setAppender(appender);
+            LoggerBroker::FlushLoggersForExit();
+            logger->log(alog::LOG_LEVEL_INFO, "%s", late_record);
+            if (std::filesystem::file_size(log_file) != previous_record.size() ||
+                !std::filesystem::exists(old_archive)) {
+                std::exit(2);
+            }
+            std::exit(0);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
+
+    std::ifstream active_log(log_file);
+    std::string line;
+    ASSERT_TRUE(std::getline(active_log, line));
+    EXPECT_NE(std::string::npos, line.find(late_record));
+    EXPECT_FALSE(std::filesystem::exists(old_archive));
+    std::ifstream rotated_log;
+    for (const auto &entry : std::filesystem::directory_iterator(log_dir)) {
+        if (entry.path().filename().string().find("rotation.log.") == 0) {
+            rotated_log.open(entry.path());
+            break;
+        }
+    }
+    ASSERT_TRUE(std::getline(rotated_log, line));
+    EXPECT_EQ(previous_record, line + '\n');
+    const std::filesystem::directory_iterator retired(trash_dir);
+    ASSERT_NE(retired, std::filesystem::directory_iterator{});
+    std::ifstream retired_log(retired->path());
+    ASSERT_TRUE(std::getline(retired_log, line));
+    EXPECT_EQ("old archive", line);
 }

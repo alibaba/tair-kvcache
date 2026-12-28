@@ -213,3 +213,25 @@ diff --git aios/alog/include/alog/Logger.h aios/alog/include/alog/Logger.h
      /* Is level set not by parent.*/
      bool m_bLevelSet;
      /* Parent logger pointer */
+diff --git aios/alog/src/cpp/Logger.cpp aios/alog/src/cpp/Logger.cpp
+--- aios/alog/src/cpp/Logger.cpp
++++ aios/alog/src/cpp/Logger.cpp
+@@ -29,14 +29,13 @@
+-// Global object of EventBase which provides the asynchronous batch
+-// logging functionality for FileAppenders.
+-EventBase gEventBase;
+-
+ //static member init
+ std::string Logger::s_trashDir;
+ Mutex s_trashDirMutex;
+ Mutex s_rootMutex;
+ Mutex s_loggerMapMutex;
+ Logger* Logger :: s_rootLogger = NULL;
+ std::map<std::string, Logger *>* Logger::s_loggerMap = NULL;
+ int Logger::MAX_MESSAGE_LENGTH = 1024;
+-
++
++// Drain asynchronous appenders before destroying the log rotation state above.
++EventBase gEventBase;
++
+ Logger::Logger(const char *name, uint32_t level, Logger *parent, bool bInherit)
