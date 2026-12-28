@@ -160,8 +160,8 @@ kvcm.cache_gc.scan_interval_ms=100
 kvcm.cache_gc.round_pause_ms=300000
 # backend key 数 hint，同时限制单 tick 两类 action 合计的 Location target 数。
 kvcm.cache_gc.scan_batch_size=256
-# orphan WRITING grace，最小 1 小时（3600000ms），默认 24 小时。
-kvcm.cache_gc.orphan_writing_grace_period_ms=86400000
+# orphan WRITING grace，最小 1 小时（3600000ms），默认 1 小时。
+kvcm.cache_gc.orphan_writing_grace_period_ms=3600000
 # 普通删除与 EventReport metadata action 共用的 GC 在途硬上限，默认 32。
 # 一个慢 action 只占一个槽位，全部槽位占满后暂停扫描。
 kvcm.cache_gc.max_inflight_delete_requests=32

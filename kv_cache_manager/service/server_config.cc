@@ -455,7 +455,7 @@ void ServerConfig::UpdateDefaultConfig() {
     cache_gc_scan_interval_ms_ = 100;
     cache_gc_round_pause_ms_ = 5LL * 60 * 1000;
     cache_gc_scan_batch_size_ = 256;
-    cache_gc_orphan_writing_grace_period_ms_ = 24LL * 60 * 60 * 1000;
+    cache_gc_orphan_writing_grace_period_ms_ = kMinCacheGcOrphanWritingGracePeriodMs;
     cache_gc_max_inflight_delete_requests_ = 32;
     cache_gc_event_report_cleanup_enabled_ = true;
     cache_gc_event_report_cleanup_during_recover_enabled_ = true;
