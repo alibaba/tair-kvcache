@@ -27,7 +27,6 @@
 #include <sys/stat.h>
 #if defined(__linux__)
 #include <linux/fs.h>
-#include <sched.h>
 #include <sys/syscall.h>
 #endif
 #include <shared_mutex>
@@ -57,6 +56,8 @@ constexpr char kRecoveryOriginKey[] = "O";
 constexpr size_t kMaxCheckpointReadBytes = 4u << 20;
 constexpr size_t kMaxCheckpointFiles = 100000;
 constexpr uint64_t kMaxQueueCount = 2048;
+constexpr uint64_t kDefaultBackgroundJobs = 16;
+constexpr uint64_t kDefaultSubcompactions = 4;
 constexpr uint64_t kMaxBackgroundJobs = 64;
 constexpr uint64_t kMaxSubcompactions = 8;
 constexpr uint64_t kDefaultQueueKeys = 102400;
@@ -65,28 +66,6 @@ constexpr uint64_t kMaxBatchJobs = 64;
 constexpr uint64_t kDefaultMaxBatchKeys = 204800;
 constexpr uint64_t kMaxBatchBytes = 16u << 20;
 constexpr auto kDropWarningInterval = std::chrono::seconds(30);
-
-uint64_t DefaultBackgroundJobs(uint64_t writers) {
-    uint64_t cpus = std::thread::hardware_concurrency();
-#if defined(__linux__)
-    cpu_set_t mask;
-    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
-        cpus = CPU_COUNT(&mask);
-    }
-    // A container can see the entire host CPU mask but have a smaller CPU budget.
-    int64_t quota = 0, period = 0;
-    if (std::ifstream limit("/sys/fs/cgroup/cpu.max"); limit.is_open()) {
-        limit >> quota >> period;
-    } else {
-        std::ifstream("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") >> quota;
-        std::ifstream("/sys/fs/cgroup/cpu/cpu.cfs_period_us") >> period;
-    }
-    if (quota > 0 && period > 0) {
-        cpus = std::min<uint64_t>(cpus, quota / period);
-    }
-#endif
-    return std::clamp<uint64_t>(std::min(writers, cpus / 8), 2, 8);
-}
 
 ErrorCode StatusCode(const rocksdb::Status &status) {
     if (status.ok()) {
@@ -320,8 +299,8 @@ struct MetaRocksBackend::Impl {
         Clock::time_point last_drop_warning;
         uint64_t timeout_ms = kDefaultSyncTimeoutMs;
         uint64_t max_batch_keys = kDefaultMaxBatchKeys;
-        uint64_t max_background_jobs = 0;
-        uint64_t max_subcompactions = 1;
+        uint64_t max_background_jobs = kDefaultBackgroundJobs;
+        uint64_t max_subcompactions = kDefaultSubcompactions;
         bool asynchronous = true;
         bool memory_primary = false;
         const pid_t pid = getpid();
@@ -603,9 +582,7 @@ struct MetaRocksBackend::Impl {
         options.compression = rocksdb::kNoCompression;
         options.merge_operator = rocks_meta_detail::CreateFieldMergeOperator();
         options.max_successive_merges = 16;
-        if (state->max_background_jobs != 0) {
-            options.max_background_jobs = static_cast<int>(state->max_background_jobs);
-        }
+        options.max_background_jobs = static_cast<int>(state->max_background_jobs);
         options.max_subcompactions = static_cast<uint32_t>(state->max_subcompactions);
         rocksdb::DB *raw = nullptr;
         auto status = rocksdb::DB::Open(options, path, &raw);
@@ -954,18 +931,11 @@ ErrorCode MetaRocksBackend::Init(const std::string &instance,
             return EC_BADARGS;
         }
         // RocksDB reserves at least one flush job and one compaction job.
-        if (!PositiveParameter(uri, "rocksdb_max_background_jobs", 0, runtime.max_background_jobs) ||
-            runtime.max_background_jobs == 1 || runtime.max_background_jobs > kMaxBackgroundJobs ||
+        if (!PositiveParameter(uri, "rocksdb_max_background_jobs", kDefaultBackgroundJobs, runtime.max_background_jobs) ||
+            runtime.max_background_jobs < 2 || runtime.max_background_jobs > kMaxBackgroundJobs ||
+            !PositiveParameter(uri, "rocksdb_max_subcompactions", kDefaultSubcompactions, runtime.max_subcompactions) ||
+            runtime.max_subcompactions > kMaxSubcompactions ||
             !BooleanParameter(uri, "rocksdb_async", true, runtime.asynchronous)) {
-            return EC_BADARGS;
-        }
-        const bool auto_size = runtime.max_background_jobs == 0 && queue_count > 1;
-        if (auto_size) {
-            runtime.max_background_jobs = DefaultBackgroundJobs(queue_count);
-        }
-        const uint64_t default_subcompactions = auto_size && runtime.max_background_jobs >= 4 ? 2 : 1;
-        if (!PositiveParameter(uri, "rocksdb_max_subcompactions", default_subcompactions, runtime.max_subcompactions) ||
-            runtime.max_subcompactions > kMaxSubcompactions) {
             return EC_BADARGS;
         }
         runtime.memory_primary = config->GetMemoryPrimary();

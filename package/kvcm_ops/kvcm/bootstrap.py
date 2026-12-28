@@ -341,6 +341,16 @@ def _parse_storage_uri(config):
             raise BootstrapError("RocksDB URI requires persistent_type=rocksdb")
         if _single_query_value(query, "cache_type") not in (None, "local"):
             raise BootstrapError("RocksDB requires cache_type=local")
+        # StandardUri consumes the original query bytes without URL decoding.
+        raw_params = uri.partition("?")[2].split("&")
+        for name, minimum, maximum in (("rocksdb_max_background_jobs", 2, 64),
+                                       ("rocksdb_max_subcompactions", 1, 8)):
+            raw = _single_query_value(query, name)
+            if raw is None:
+                continue
+            if (f"{name}={raw}" not in raw_params or not re.fullmatch(r"[0-9]+", raw)
+                    or not minimum <= _positive_query_int(query, name) <= maximum):
+                raise BootstrapError(f"storage URI query parameter {name} must be an integer in {minimum}..{maximum}")
         config.rocksdb_path = parsed.path
         return query
     if parsed.scheme.lower() != "redis":
