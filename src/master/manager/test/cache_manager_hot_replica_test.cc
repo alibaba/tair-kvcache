@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <thread>
 #include <unistd.h>
@@ -380,6 +381,49 @@ TEST_F(CacheManagerHotReplicaTest, RetirementRequiresMatchingDurableProofBeforeT
     std::vector<MetadataReplicationOrigin> hot;
     ASSERT_EQ(EC_OK, store.GetHotOrigins(hot));
     EXPECT_EQ(2u, hot.size());
+}
+
+TEST_F(CacheManagerHotReplicaTest, RetiringWriterBlocksOnlySameNameRegistrationBeforeCatalogChanges) {
+    auto store = std::make_shared<MetadataReplicaStore>(MetadataReplicaStore::Options{Uri(), 8});
+    manager->SetReplicaStore(store);
+    auto old = origin;
+    old.instance_id = "old";
+    ASSERT_EQ(EC_OK, store->OpenInstance(origin));
+    ASSERT_EQ(EC_OK, store->OpenInstance(old));
+    auto entered = std::make_shared<std::promise<void>>();
+    std::promise<void> release;
+    store->SetBeforeWriteHookForTesting("old", 0, [entered, released = release.get_future().share()] {
+        entered->set_value();
+        released.wait();
+        return EC_OK;
+    });
+    ASSERT_EQ(EC_OK, store->ApplyBatch("old", 0, 1, {{MetadataMutationKind::kUpsert, 7, {{"BP#value", "old"}}}}));
+    ASSERT_EQ(std::future_status::ready, entered->get_future().wait_for(std::chrono::seconds(5)));
+
+    auto takeover = std::async(std::launch::async, [&] {
+        store->DiscardRetired({"old"});
+        ASSERT_TRUE(store->IsRetiring("old"));
+        RequestContext context("register-during-retirement");
+        const auto query = CacheManager::QueryType::QT_BATCH_GET;
+        const auto result =
+            manager->RegisterInstance(&context, "group", "old", 128, instance->location_spec_infos(), {}, {}, query);
+        EXPECT_EQ(EC_MISMATCH, result.first);
+        EXPECT_EQ(nullptr, registry->GetInstanceInfo(&context, "old"));
+        std::map<std::string, std::string> fields;
+        ASSERT_EQ(EC_OK, registry->storage_->Load("instance", fields));
+        EXPECT_EQ(0u, fields.count("old"));
+        EXPECT_EQ(EC_NOENT, registry->storage_->Load("old", fields));
+        EXPECT_EQ(EC_OK, manager->AdoptHotReplica(*store, {origin}));
+    });
+    const auto status = takeover.wait_for(std::chrono::seconds(5));
+    release.set_value();
+    takeover.get();
+    ASSERT_EQ(std::future_status::ready, status);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (store->IsRetiring("old") && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_FALSE(store->IsRetiring("old"));
 }
 
 TEST_F(CacheManagerHotReplicaTest, FinalCatalogTimeoutReportsThatTheHotMemoryWasFullyInstalled) {

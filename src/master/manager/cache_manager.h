@@ -149,6 +149,7 @@ public:
     // callees must not re-enter CacheManager methods.
     using OnInstanceRemovedFn = std::function<void(const std::string &instance_id)>;
     void SetOnInstanceRemoved(OnInstanceRemovedFn fn) { on_instance_removed_ = std::move(fn); }
+    void SetReplicaStore(const std::shared_ptr<MetadataReplicaStore> &store) { replica_store_ = store; }
 
     std::string GetExtraInfo(RequestContext *request_context, const std::string &instance_id);
 
@@ -612,6 +613,8 @@ private:
     std::shared_ptr<MetaIndexerManager> meta_indexer_manager_;
     // Failed hot adoption retains ownership until explicit cleanup; demotion never waits for disk teardown.
     std::vector<std::unique_ptr<MetadataStoreRuntime>> pending_hot_runtimes_;
+    // Kept across role changes to prevent reusing a directory while the old copy is closing.
+    std::weak_ptr<MetadataReplicaStore> replica_store_;
     // 需要清理 - 所有正在执行的写入均按失败处理
     std::shared_ptr<WriteLocationManager> write_location_manager_;
     // 需要清理

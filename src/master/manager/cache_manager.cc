@@ -1038,6 +1038,10 @@ CacheManager::RegisterInstance(RequestContext *request_context,
         PREFIX_LOG(INFO, "register instance OK");
         return {ec, GetStorageConfigStr(request_context, instance_id)};
     }
+    if (auto store = replica_store_.lock(); store && store->IsRetiring(instance_id)) {
+        request_context->error_tracer()->AddErrorMsg("previous replica is still closing, retry registration");
+        return {EC_MISMATCH, {}};
+    }
     auto ec = registry_manager_->RegisterInstance(request_context,
                                                   instance_group,
                                                   instance_id,

@@ -107,6 +107,48 @@ TEST_F(MetadataReplicaStoreTest, DiscardRetiredPreservesTheOtherHotRuntimeAndIts
     EXPECT_EQ(1u, runtime.key_count);
 }
 
+TEST_F(MetadataReplicaStoreTest, DiscardRetiredDoesNotWaitForBlockedWriterDuringHotTakeover) {
+    auto removed = origin;
+    removed.instance_id = "old";
+    removed.registration_fingerprint = "schema";
+    std::promise<void> entered;
+    MetadataReplicaStore store(Options());
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    ASSERT_EQ(EC_OK, store.OpenInstance(removed));
+    ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 1, {Upsert(7, "live")}));
+    std::promise<void> release;
+    store.SetBeforeWriteHookForTesting("old", 0, [&entered, released = release.get_future().share()] {
+        entered.set_value();
+        released.wait();
+        return EC_OK;
+    });
+    ASSERT_EQ(EC_OK, store.ApplyBatch("old", 0, 1, {Upsert(8, "retired")}));
+    ASSERT_EQ(std::future_status::ready, entered.get_future().wait_for(std::chrono::seconds(5)));
+
+    MetadataStoreRuntime runtime;
+    auto takeover = std::async(std::launch::async, [&] {
+        store.DiscardRetired({"old"});
+        EXPECT_TRUE(store.IsRetiring("old"));
+        EXPECT_EQ(EC_MISMATCH, store.OpenInstance(removed));
+        EXPECT_EQ(EC_MISMATCH, store.BeginRecovery(removed, {0}, "retry"));
+        EXPECT_EQ(EC_BADARGS, store.ApplyBatch("old", 0, 2, {Upsert(8, "late")}));
+        EXPECT_EQ(EC_NOENT, store.TakeHotRuntime("old", runtime));
+        ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", runtime));
+    });
+    const auto status = takeover.wait_for(std::chrono::seconds(5));
+    release.set_value();
+    takeover.get();
+    store.Stop();
+    ASSERT_EQ(std::future_status::ready, status);
+    EXPECT_FALSE(store.IsRetiring("old"));
+    EXPECT_EQ((std::vector<uint64_t>{1}), runtime.memory_progress);
+    EXPECT_EQ(1u, runtime.key_count);
+    // Stop drains the cleanup worker and releases the database lock.
+    MetaRocksBackend reopened;
+    ASSERT_EQ(EC_OK, reopened.Init("old", Config()));
+    EXPECT_EQ(EC_OK, reopened.Open());
+}
+
 TEST_F(MetadataReplicaStoreTest, AppliesHotMemoryAndDurablyPersistsSourcePosition) {
     {
         MetadataReplicaStore store(Options());

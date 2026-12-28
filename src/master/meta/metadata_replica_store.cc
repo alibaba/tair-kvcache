@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <thread>
 
 #include "src/master/common/standard_uri.h"
 #include "src/master/config/meta_storage_backend_config.h"
@@ -108,6 +110,9 @@ struct MetadataReplicaStore::Impl {
             if (stopped) {
                 return EC_ERROR;
             }
+            if (retiring.count(origin.instance_id)) {
+                return EC_MISMATCH;
+            }
             const auto found = instances.find(origin.instance_id);
             if (found == instances.end()) {
                 return instances.size() >= options.max_instances ? std::optional<ErrorCode>(EC_OUT_OF_LIMIT)
@@ -129,11 +134,45 @@ struct MetadataReplicaStore::Impl {
                    ? EC_OK
                    : EC_MISMATCH;
     }
+    static void ReleaseRetired(Instance &instance) {
+        // A stats reader may still hold a reference. Take ownership explicitly
+        // and destroy both backends after releasing the locks.
+        std::unique_ptr<MetaRocksBackend> rocks;
+        std::unique_ptr<MetaLocalBackend> local;
+        {
+            std::lock_guard operation(instance.recovery_operation);
+            std::unique_lock lifecycle(instance.lifecycle);
+            rocks = std::move(instance.rocks);
+            local = std::move(instance.local);
+        }
+    }
+    // Only this worker waits for old RocksDB writers. Keep the name reserved
+    // until the database has released its directory, even across role changes.
+    void DrainRetired() {
+        std::unique_lock lock(mutex);
+        for (;;) {
+            cleanup_ready.wait(lock, [&] { return stopped || !retiring.empty(); });
+            if (retiring.empty()) {
+                return;
+            }
+            auto entry = retiring.begin();
+            auto instance = std::move(entry->second);
+            lock.unlock();
+            ReleaseRetired(*instance);
+            instance.reset();
+            lock.lock();
+            retiring.erase(entry);
+        }
+    }
+
     Options options;
     mutable std::mutex mutex;
     std::mutex open_mutex;
     bool stopped = false;
     std::map<std::string, std::shared_ptr<Instance>> instances;
+    std::map<std::string, std::shared_ptr<Instance>> retiring;
+    std::condition_variable cleanup_ready;
+    std::thread cleanup;
 };
 
 MetadataReplicaStore::MetadataReplicaStore(Options options) : impl_(std::make_unique<Impl>(std::move(options))) {}
@@ -318,16 +357,27 @@ ErrorCode MetadataReplicaStore::RebindHotReplica(const std::vector<MetadataRepli
 }
 
 void MetadataReplicaStore::DiscardRetired(const std::vector<std::string> &ids) {
-    std::map<std::string, std::shared_ptr<Impl::Instance>> retired;
-    std::lock_guard opening(impl_->open_mutex);
-    std::lock_guard lock(impl_->mutex);
-    for (const auto &id : ids) {
-        auto entry = impl_->instances.extract(id);
-        if (!entry.empty()) {
-            entry.mapped()->admission_closed.store(true);
-            retired.insert(std::move(entry));
+    {
+        std::lock_guard opening(impl_->open_mutex);
+        std::lock_guard lock(impl_->mutex);
+        for (const auto &id : ids) {
+            auto entry = impl_->instances.find(id);
+            if (entry == impl_->instances.end()) {
+                continue;
+            }
+            if (!impl_->cleanup.joinable()) {
+                impl_->cleanup = std::thread(&Impl::DrainRetired, impl_.get());
+            }
+            entry->second->admission_closed.store(true);
+            impl_->retiring.insert(impl_->instances.extract(entry));
         }
     }
+    impl_->cleanup_ready.notify_one();
+}
+
+bool MetadataReplicaStore::IsRetiring(const std::string &id) const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->retiring.count(id) != 0;
 }
 
 void MetadataReplicaStore::ResetForRecovery() noexcept {
@@ -368,6 +418,9 @@ ErrorCode MetadataReplicaStore::BeginRecovery(const MetadataReplicationOrigin &o
             return EC_BADARGS;
         }
         std::lock_guard opening(impl_->open_mutex);
+        if (IsRetiring(origin.instance_id)) {
+            return EC_MISMATCH;
+        }
         auto previous = impl_->Find(origin.instance_id);
         if (previous) {
             if (previous->recovery_token == token && SameOrigin(previous->origin, origin) && !previous->failed.load() &&
@@ -1078,17 +1131,23 @@ ErrorCode MetadataReplicaStore::Get(const std::string &instance_id,
 
 void MetadataReplicaStore::Stop() noexcept {
     std::map<std::string, std::shared_ptr<Impl::Instance>> retired;
+    std::thread cleanup;
     {
         std::lock_guard lock(impl_->mutex);
         impl_->stopped = true;
         retired.swap(impl_->instances);
+        cleanup = std::move(impl_->cleanup);
     }
+    impl_->cleanup_ready.notify_one();
     for (const auto &[id, instance] : retired) {
         instance->admission_closed.store(true);
         instance->failed.store(true);
         if (instance->inbox) {
             instance->inbox->Cancel();
         }
+    }
+    if (cleanup.joinable()) {
+        cleanup.join();
     }
 }
 
