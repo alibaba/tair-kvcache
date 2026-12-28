@@ -187,6 +187,7 @@ struct ScheduledTask {
     std::function<void()> cancel_task;
     std::chrono::steady_clock::time_point execute_time;
     uint64_t sequence_id;
+    std::optional<uint64_t> generation;
 
     bool operator<(const ScheduledTask &other) const {
         if (execute_time != other.execute_time) {
@@ -207,7 +208,10 @@ public:
                                   DeleteLimits delete_limits = {});
     ~SchedulePlanExecutor();
     void Stop();
-    void DrainDeferredPrunes();
+    bool DrainDeferredPrunes(std::chrono::milliseconds timeout = std::chrono::milliseconds(-1));
+    // Pause delete admission, evict queued tasks from stale delete generations,
+    // and wait boundedly for running generation-scoped worker tasks to finish.
+    bool CancelPendingDeletesAndDrain(std::chrono::milliseconds drain_timeout = std::chrono::milliseconds(-1));
     DeleteAdmission &Deletes() const { return *delete_admission_; }
     using CopyFenceSnapshotReader = std::function<CopyLocationFenceSnapshot(const std::string &, const KeyVector &)>;
     // Configure before submitting work.
@@ -251,6 +255,11 @@ public:
                     std::function<void()> task,
                     std::chrono::microseconds delay = std::chrono::microseconds(0),
                     std::function<void()> cancel_task = {});
+    bool SubmitGenerationScopedTask(ScheduleTaskClass task_class,
+                                    uint64_t generation,
+                                    std::function<void()> task,
+                                    std::chrono::microseconds delay = std::chrono::microseconds(0),
+                                    std::function<void()> cancel_task = {});
 
     std::size_t GetWorkerCount() const noexcept { return workers_.size(); }
 
@@ -265,11 +274,12 @@ private:
         bool skipped{false};
     };
 
-    bool AcquireDeferredPruneLease(const CacheLocationDelRequest &task, std::shared_lock<std::shared_mutex> &lease);
+    bool AcquireDeferredPruneLease(const CacheLocationDelRequest &task,
+                                   std::shared_lock<std::shared_timed_mutex> &lease);
 
     ActiveDeleteTracker active_deletes_;
     const std::shared_ptr<DeleteAdmission> delete_admission_;
-    std::shared_mutex deferred_prune_lifecycle_mutex_;
+    std::shared_timed_mutex deferred_prune_lifecycle_mutex_;
     std::shared_ptr<MetaIndexerManager> meta_manager_;
     std::shared_ptr<DataStorageManager> data_storage_manager_;
     CopyFenceSnapshotReader copy_fence_snapshot_reader_;
@@ -281,8 +291,10 @@ private:
     std::array<std::multiset<ScheduledTask>, kTaskClassCount> task_queues_;
     std::size_t migration_worker_budget_{0};
     std::size_t running_migration_tasks_{0};
+    std::size_t running_generation_tasks_{0};
     std::mutex queue_mutex_;
     std::condition_variable condition_;
+    std::condition_variable drain_cv_;
     std::atomic<uint64_t> sequence_counter_{0};
 
     void WorkerRoutine();
@@ -290,7 +302,8 @@ private:
     bool SubmitRaw(std::function<void()> task,
                    std::chrono::microseconds delay,
                    std::function<void()> cancel_task = {},
-                   ScheduleTaskClass task_class = ScheduleTaskClass::kSystem);
+                   ScheduleTaskClass task_class = ScheduleTaskClass::kSystem,
+                   std::optional<uint64_t> generation = std::nullopt);
     static bool IsMigrationTaskClass(ScheduleTaskClass task_class);
     static std::size_t TaskClassIndex(ScheduleTaskClass task_class);
     std::size_t WaitingTaskCountLocked() const;
@@ -346,7 +359,8 @@ private:
     AsyncDeleteSubmitResult SubmitDeleteTaskAsync(std::chrono::microseconds delay,
                                                   std::function<LocationDelAdmissionResult()> prepare,
                                                   std::shared_ptr<DeleteReservation> reservation = {},
-                                                  ScheduleTaskClass admission_class = ScheduleTaskClass::kReclaim);
+                                                  ScheduleTaskClass admission_class = ScheduleTaskClass::kReclaim,
+                                                  std::optional<uint64_t> generation = std::nullopt);
     std::future<PlanExecuteResult> SubmitMetaDelete(const CacheMetaDelRequest &task,
                                                     ScheduleTaskClass task_class,
                                                     std::shared_ptr<MetaIndexer> indexer,

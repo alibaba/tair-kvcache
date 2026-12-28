@@ -1,3 +1,5 @@
+#include <future>
+
 #include "kv_cache_manager/common/unittest.h"
 #include "kv_cache_manager/manager/write_location_manager.h"
 
@@ -590,6 +592,47 @@ TEST_F(WriteLocationManagerTest, ConcurrentExpireAndPutWithSharedLocationId) {
     for (int k = 0; k < kSharedLocCount; ++k) {
         EXPECT_FALSE(manager.HasLocationId("shared_loc_" + std::to_string(k)));
     }
+}
+
+TEST_F(WriteLocationManagerTest, DrainExpirationRespectsBoundedTimeoutAndClearSkipsCallbacks) {
+    using namespace std::chrono_literals;
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_future = entered->get_future();
+    std::promise<void> release;
+    auto release_future = release.get_future().share();
+    std::atomic<int> callback_count{0};
+
+    manager_.Put("inflight", {1}, {"loc_1"}, 0, [entered, release_future, &callback_count](WriteLocationInfoPtr) {
+        callback_count.fetch_add(1);
+        entered->set_value();
+        release_future.wait();
+    });
+    manager_.Put(
+        "future_session", {2}, {"loc_2"}, 60, [&callback_count](WriteLocationInfoPtr) { callback_count.fetch_add(1); });
+    manager_.Start();
+
+    ASSERT_EQ(std::future_status::ready, entered_future.wait_for(2s));
+    // Bounded drain must time out while the callback is still blocked.
+    EXPECT_FALSE(manager_.DrainExpiration(50ms));
+
+    release.set_value();
+    EXPECT_TRUE(manager_.DrainExpiration(2s));
+
+    // ClearSessionsWithoutCallbacks drops remaining sessions without firing callbacks.
+    EXPECT_TRUE(manager_.HasLocationId("loc_2"));
+    manager_.ClearSessionsWithoutCallbacks();
+    EXPECT_EQ(0u, manager_.ExpireSize());
+    EXPECT_FALSE(manager_.HasLocationId("loc_2"));
+    EXPECT_EQ(1, callback_count.load());
+
+    // DoCleanup() still invokes callbacks for explicit runtime cleanup use cases.
+    std::atomic<int> cleanup_callbacks{0};
+    manager_.Put("runtime_cleanup", {3}, {"loc_3"}, 60, [&cleanup_callbacks](WriteLocationInfoPtr) {
+        cleanup_callbacks.fetch_add(1);
+    });
+    manager_.DoCleanup();
+    EXPECT_EQ(1, cleanup_callbacks.load());
+    EXPECT_EQ(0u, manager_.ExpireSize());
 }
 
 } // namespace kv_cache_manager

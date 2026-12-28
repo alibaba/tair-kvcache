@@ -826,6 +826,158 @@ TEST_F(BackendGcDeleteTest, OnlineDeletesCaptureGenerationBeforeQueueDelayAndCad
     EXPECT_EQ(CLS_DELETING, Locations(1).at("live")->status());
 }
 
+TEST_F(BackendGcDeleteTest, ExplicitGenerationLocationDeleteIsFencedOnPause) {
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    auto backend = AddBackend("files", type);
+    SetLocation(1, "loc_a", type, {"dummy://files/1?size=8"}, CLS_WRITING);
+    SetLocation(2, "loc_b", type, {"dummy://files/2?size=8"}, CLS_WRITING);
+
+    const uint64_t gen = executor->Deletes().Generation();
+    CacheLocationDelRequest sync_req{kTestInstanceName, {1}, {{"loc_a"}}};
+    sync_req.generation = gen;
+    CacheLocationDelRequest async_req{kTestInstanceName, {2}, {{"loc_b"}}};
+    async_req.generation = gen;
+
+    executor->Deletes().SetPaused(true);
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, executor->Submit(sync_req).get().status);
+    EXPECT_FALSE(executor->SubmitNonBlocking(async_req, ScheduleTaskClass::kSystem));
+    EXPECT_TRUE(DeletedUris(*backend).empty());
+    EXPECT_EQ(CLS_WRITING, Locations(1).at("loc_a")->status());
+    EXPECT_EQ(CLS_WRITING, Locations(2).at("loc_b")->status());
+}
+
+TEST_F(BackendGcDeleteTest, CancelPendingDeletesAndDrainEvictsQueuedAndRespectsTimeout) {
+    using namespace std::chrono_literals;
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    auto backend = AddBackend("files", type);
+    SetLocation(1, "active_loc", type, {"dummy://files/1?size=8"});
+    SetLocation(2, "delayed_loc", type, {"dummy://files/2?size=8"});
+
+    std::promise<void> entered_delete;
+    auto entered = entered_delete.get_future();
+    std::promise<void> release_delete;
+    auto release = release_delete.get_future().share();
+    backend->on_delete = [&]() {
+        entered_delete.set_value();
+        release.wait();
+    };
+
+    const uint64_t gen = executor->Deletes().Generation();
+    CacheLocationDelRequest active_req{kTestInstanceName, {1}, {{"active_loc"}}};
+    active_req.generation = gen;
+    auto active_future = executor->Submit(active_req);
+    ASSERT_EQ(std::future_status::ready, entered.wait_for(2s));
+
+    CacheLocationDelRequest delayed_req{kTestInstanceName, {2}, {{"delayed_loc"}}, std::chrono::seconds(30)};
+    delayed_req.generation = gen;
+    auto delayed_future = executor->Submit(delayed_req);
+
+    // Bounded drain must time out while the active generation-scoped delete is still running,
+    // while immediately cancelling and evicting the 30s delayed task.
+    EXPECT_FALSE(executor->CancelPendingDeletesAndDrain(50ms));
+    ASSERT_EQ(std::future_status::ready, delayed_future.wait_for(1s));
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, delayed_future.get().status);
+    EXPECT_FALSE(executor->IsLocationDeleteActive(kTestInstanceName, 2, "delayed_loc"));
+
+    // Once the active worker finishes, CancelPendingDeletesAndDrain returns true promptly.
+    release_delete.set_value();
+    EXPECT_TRUE(executor->CancelPendingDeletesAndDrain(2s));
+    ASSERT_EQ(std::future_status::ready, active_future.wait_for(1s));
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, active_future.get().status);
+    EXPECT_FALSE(executor->HasActiveDeletes(kTestInstanceName));
+}
+
+TEST_F(BackendGcDeleteTest, SubmitRawRejectsStaleGenerationAfterCancelScanDuringSync) {
+    using namespace std::chrono_literals;
+    struct SyncHookBackend : MetaLocalBackend {
+        bool Sync(const KeyTypeVec &keys) noexcept override {
+            std::function<void(const KeyTypeVec &)> cb;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                cb = on_sync;
+            }
+            if (cb) {
+                cb(keys);
+            }
+            return MetaLocalBackend::Sync(keys);
+        }
+        void SetOnSync(std::function<void(const KeyTypeVec &)> cb) {
+            std::lock_guard<std::mutex> lock(mu);
+            on_sync = std::move(cb);
+        }
+        std::mutex mu;
+        std::function<void(const KeyTypeVec &)> on_sync;
+    };
+
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    auto backend = AddBackend("files", type);
+    auto sync_backend = std::make_unique<SyncHookBackend>();
+    auto *sync_raw = sync_backend.get();
+    ASSERT_EQ(EC_OK, sync_backend->Init(kTestInstanceName, std::make_shared<MetaStorageBackendConfig>()));
+    ASSERT_EQ(EC_OK, sync_backend->Open());
+    indexer->backend_manager_->persistent_backend_ = std::move(sync_backend);
+    indexer->backend_manager_->cache_backend_.reset();
+
+    // Case A: worker-thread SubmitAsync blocked inside Sync() while CancelPendingDeletesAndDrain runs.
+    SetLocation(10, "async_loc", type, {"dummy://files/10?size=8"});
+    std::atomic<bool> hooked_a{false};
+    std::promise<void> sync_entered;
+    auto sync_entered_future = sync_entered.get_future();
+    std::promise<void> sync_release;
+    auto sync_release_future = sync_release.get_future().share();
+    sync_raw->SetOnSync([&](const KeyTypeVec &keys) {
+        if (!keys.empty() && keys[0] == 10 && !hooked_a.exchange(true)) {
+            sync_entered.set_value();
+            sync_release_future.wait();
+        }
+    });
+
+    CacheLocationDelRequest async_req{kTestInstanceName, {10}, {{"async_loc"}}, std::chrono::seconds(30)};
+    async_req.generation = executor->Deletes().Generation();
+    auto submitted = executor->SubmitAsync(async_req, ScheduleTaskClass::kSystem);
+    ASSERT_TRUE(submitted.accepted);
+    ASSERT_EQ(std::future_status::ready, sync_entered_future.wait_for(2s));
+
+    auto drain = std::async(std::launch::async, [&] { return executor->CancelPendingDeletesAndDrain(2s); });
+    // Drain waits for the in-flight admission worker rather than returning early.
+    EXPECT_EQ(std::future_status::timeout, drain.wait_for(50ms));
+    sync_release.set_value();
+    EXPECT_TRUE(drain.get());
+    ASSERT_EQ(std::future_status::ready, submitted.future.wait_for(2s));
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, submitted.future.get().status);
+    EXPECT_FALSE(executor->HasActiveDeletes(kTestInstanceName));
+    EXPECT_TRUE(DeletedUris(*backend).empty());
+
+    // Case B: direct caller-thread Submit(CacheMetaDelRequest) blocked inside Sync()
+    // while CancelPendingDeletesAndDrain finishes scanning the queue.
+    sync_raw->SetOnSync({});
+    executor->Deletes().SetPaused(false);
+    SetLocation(11, "sync_loc", type, {"dummy://files/11?size=8"});
+    std::atomic<bool> hooked_b{false};
+    std::promise<void> sync_entered_b;
+    auto sync_entered_b_future = sync_entered_b.get_future();
+    std::promise<void> sync_release_b;
+    auto sync_release_b_future = sync_release_b.get_future().share();
+    sync_raw->SetOnSync([&](const KeyTypeVec &keys) {
+        if (!keys.empty() && keys[0] == 11 && !hooked_b.exchange(true)) {
+            sync_entered_b.set_value();
+            sync_release_b_future.wait();
+        }
+    });
+
+    auto submit_call = std::async(std::launch::async, [&] {
+        return executor->Submit(CacheMetaDelRequest{kTestInstanceName, {11}, std::chrono::seconds(30)}).get();
+    });
+    ASSERT_EQ(std::future_status::ready, sync_entered_b_future.wait_for(2s));
+    EXPECT_TRUE(executor->CancelPendingDeletesAndDrain(500ms));
+    sync_release_b.set_value();
+    ASSERT_EQ(std::future_status::ready, submit_call.wait_for(2s));
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, submit_call.get().status);
+    EXPECT_FALSE(executor->HasActiveDeletes(kTestInstanceName));
+    EXPECT_TRUE(DeletedUris(*backend).empty());
+    sync_raw->SetOnSync({});
+}
+
 TEST_F(BackendGcDeleteTest, ReplayRejectsDifferentBackendTypeBetweenPrecheckAndDispatch) {
     struct ReplayBackend : RecordingDeleteBackend {
         using RecordingDeleteBackend::RecordingDeleteBackend;

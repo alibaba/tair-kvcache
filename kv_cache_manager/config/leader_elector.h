@@ -76,8 +76,12 @@ public:
     ErrorCode GetLeaderNodeInfo(NodeEndpointInfo &out_node_info);
 
     // 选主控制
+    static constexpr int64_t kDefaultGracefulReleaseWaitMs = 3000;
     void SetForbidCampaignLeaderTimeMs(int64_t forbid_time);
     int64_t GetForbidCampaignLeaderTimeMs() const;
+    // Upper bound for waiting on cleanup before releasing the lock on Demote()/Stop().
+    void SetGracefulReleaseWaitMs(int64_t wait_ms);
+    int64_t GetGracefulReleaseWaitMs() const;
     int64_t GetLastLoopTimeUs() const;
     static const char *RoleStateToString(const RoleState state);
 
@@ -100,6 +104,7 @@ private:
     bool CanCampaignLocked(int64_t current_time) const;
     bool AcceptLease(int64_t current_time, int64_t expiration, uint64_t request_epoch);
     bool CheckLeaseLocked(int64_t current_time);
+    int64_t ComputeGracefulReleaseWaitUsLocked(int64_t current_time) const;
     void LoseLeaseLocked(int64_t current_time);
     void ReleaseLock();
     void InvokeHandler(const HandlerFuncType &handler);
@@ -148,6 +153,7 @@ private:
     // === 其他配置 ===
     std::atomic<int64_t> next_can_campaign_time_us_{0};
     std::atomic<int64_t> forbid_campaign_time_ms_{0};
+    std::atomic<int64_t> graceful_release_wait_us_{kDefaultGracefulReleaseWaitMs * 1000};
 
     // === 自身节点信息缓存 ===
     std::unique_ptr<NodeEndpointInfo> self_node_info_cache_;

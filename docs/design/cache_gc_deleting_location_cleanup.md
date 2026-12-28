@@ -220,7 +220,7 @@ GC 根据后端能力选择已有的删除路径。`SupportsAdaptiveReclaim()` �
 
 1. `CacheReclaimer`、GC（含重放）和在线 `TrimCache` 复用 `DeleteReservation::generation`。在线 `RemoveCache` 在首次投递前捕获代次。沿用暂停时推进代次、恢复时重新开放准入的逻辑。
 2. 上述任务在 CAS 前、延迟唤醒后、物理删除派发和最终 CAD 前检查代次和实例索引身份。FreeBusy 已在准入时捕获代次，重试沿用 `FreeBusyTask::Active()` 和原有取消返回码。FreeBusy 在发送前通过 `can_send` 复核，失去归属时停止后续操作。
-3. 无预留的 `CacheLocationDelRequest` 沿用原有准入和取消语义，涵盖写失败回滚、读路径清理和迁移。优雅停机仍由 `PauseReclaimer → DoCleanup → DropAll → FinishWriteCache` 直接回滚会话列出的失败项。与其他删除共用在途登记，跳过已有的 `CLS_DELETING`。
+3. 无预留的 `CacheLocationDelRequest` 也要检查删除代次。旧主暂停写超时处理并等待在途回调，随后清空本地会话，不触发远端回滚。新主在宽限期结束后通过 GC 清理遗留的 `CLS_WRITING`。
 4. 固定块 `RemoveInstance` 摘除索引后，等待旧索引持有者和该实例在途删除登记排空，合计最多 30 秒。FreeBusy 在退避时可能只持索引弱引用，唤醒后发现索引已摘除即退出并释放登记。随后通过显式传入索引的 `Submit` 执行独立清理，无需在注册表中重新查找已摘除的索引。
 
 ---
@@ -277,5 +277,5 @@ GC 重放复用既有低基数指标和聚合日志。普通删除保留原有�
 4. **分离准入/`CAD` 快照、只读降级与任务归属测试**：
    - 验证普通后端与自适应后端的 `TrimCache`、`CacheReclaimer` 混合存储批次在 `CLS_SERVING → CLS_DELETING` 正常流转后，基于 `CLS_DELETING` 对象快照的最终 `CAD` 正常删除元数据、无 `EC_MISMATCH` 误判；若物理删除期间同 ID 被重建为新快照（含同 URI 不同属性），`ReadTargets` 与最终 `CAD` 均能识别并保留新记录；
    - 后端 `InReadOnlyMode() == true` 时，GC 扫描期与 Executor 准入期均跳过 `CLS_DELETING`、零 Free 请求发出；恢复可写后下一轮正常清理；
-   - 暂停后验证带预留的延迟任务和在线 RemoveCache 停止派发。验证无预留的 Location 清理保持原有行为，优雅停机回滚未完成的写会话并释放配额。
+   - 暂停后验证带预留的延迟任务和在线 RemoveCache 停止派发。验证旧主不再派发无预留的删除任务，清理未完成的写会话时不触发远端回滚。
    - 模拟摘除索引后仍有 FreeBusy 删除登记，验证释放登记后首次 `RemoveInstance` 即可完成。

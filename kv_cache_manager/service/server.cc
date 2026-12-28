@@ -197,13 +197,13 @@ void Server::OnBecomeLeader() {
         KVCM_LOG_ERROR("cache garbage collector start failed, ec[%d]", static_cast<int>(ec));
         return;
     }
-    cache_manager_->ResumeReclaimer();
     cache_manager_->StartMigrationManager();
     // 副本复制通过 MigrationManager 提交，必须在它之后启动。
     cache_manager_->StartReplicationTrigger();
     cache_manager_->StartIdleInstanceReclaim();
 
     if (leader_elector_->RunIfCurrentPromotionValid([this]() {
+            cache_manager_->ResumeReclaimer();
             cache_manager_->AllowIdleInstanceReclaim();
             meta_impl_->EnableLeaderOnlyRequests();
             admin_impl_->EnableLeaderOnlyRequests();
@@ -586,9 +586,12 @@ bool Server::CreateLeaderElector() {
     leader_elector_->SetBecomeLeaderHandler([this]() { OnBecomeLeader(); });
     leader_elector_->SetNoLongerLeaderHandler([this]() { OnNoLongerLeader(); });
     leader_elector_->SetLeadershipLostHandler([this]() {
-        cache_manager_->RequestStopIdleInstanceReclaim();
         meta_impl_->DisableLeaderOnlyRequests();
         admin_impl_->DisableLeaderOnlyRequests();
+        if (cache_manager_) {
+            cache_manager_->RequestStopIdleInstanceReclaim();
+            cache_manager_->PauseReclaimer();
+        }
     });
 
     // 写入本节点的连接信息到协调后端
