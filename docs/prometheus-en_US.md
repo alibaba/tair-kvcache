@@ -1,7 +1,7 @@
 # Prometheus Metrics Endpoint
 
 KVCacheManager exposes a Prometheus-compatible metrics scrape endpoint
-at `GET /metrics` on the Admin HTTP service port (default 6492).
+at `GET /metrics` on the Admin HTTP service port (set by `kvcm.service.admin_http_port`, shown as 6492 in examples).
 
 Per storage backend, `data_storage.total_capacity_bytes` reports logical capacity in bytes (−1 before the first valid sample). For each group and storage type, `cache_manager_group_storage.usage_bytes`, `effective_quota` and `usage_ratio` expose usage, the current budget and their ratio. Automatic quotas also report `refresh_success` and `last_success_time_s`. With an unlimited group byte budget the group usage ratio uses the sum of effective type quotas.
 
@@ -217,7 +217,7 @@ and adds the configured prefix.
 | `is_leader` | gauge | Whether this node holds the leader lease (1/0), exported as `kvcm_is_leader` |
 | `role_state` | gauge | Current leader lifecycle phase, exported as `kvcm_role_state{state="..."}`. The sampled phase is 1 and the other three are 0 |
 | `meta_indexer.total_key_count` | gauge | Total keys across all indexers |
-| `meta_indexer.total_cache_usage` | gauge | Estimated local metadata memory across all indexers (LRU charge, bytes) |
+| `meta_indexer.total_cache_usage` | gauge | Estimated local metadata memory across all active indexers (bytes) |
 | `data_storage.healthy_status` | gauge | Storage backend read availability (1/0) |
 | `data_storage.writable_status` | gauge | Storage backend write availability (1/0); 0 in read-only mode |
 | `data_storage.storage_usage_ratio` | gauge | Storage usage ratio. A value of 1 means full. TairMempool reports its cached ratio, using -1 before the first sample or when a sample cannot yield a ratio. A failed Meta request preserves the previous reading. Negative readings from backends without capacity support are skipped. Followers remove this metric on the next reporting interval after demotion. Health and writability are reported independently |
@@ -225,14 +225,15 @@ and adds the configured prefix.
 | `cache_manager_group.usage_ratio` | gauge | Group KVCM quota usage ratio (excluding EventReport) |
 | `cache_manager_instance.key_count` | gauge | Per-instance key count |
 | `cache_manager_instance.byte_size` | gauge | Per-instance KVCM quota bytes (excluding EventReport) |
-| `cache_manager_instance.meta_cache_usage` | gauge | Estimated per-instance local metadata memory (LRU charge, bytes), labeled by `instance_group` and `instance_id` |
+| `cache_manager_instance.meta_cache_usage` | gauge | Estimated per-instance local metadata memory (bytes), labeled by `instance_group` and `instance_id` |
 
-`cache_manager_instance.meta_cache_usage` reuses `MetaIndexer::GetMemUsage()` and is sampled by the existing
-recorder approximately every 5 seconds. Its Prometheus name is `kvcm_cache_manager_instance_meta_cache_usage`.
-Local mode reports the instance's LRU charge, cached mode reports the local portion, and Redis-only mode reports 0.
-It uses the same accounting as `meta_indexer.total_cache_usage`, but sampling times differ, so concurrent writes
-can prevent an exact instantaneous sum. Charge is not RSS or actual container memory and does not fully account
-for fixed lock arrays, allocator overhead, and similar costs. `byte_size` measures KVCache data quota usage.
+`cache_manager_instance.meta_cache_usage` is collected about every 5 seconds and exported as
+`kvcm_cache_manager_instance_meta_cache_usage`. Both this gauge and `meta_indexer.total_cache_usage` read
+each instance's latest LRU charge from the group budget sampler. The charge is zero until the first sample.
+Caches without a group budget report live usage. Both gauges add separately measured RocksDB memory when
+enabled. This memory does not count toward group watermarks. Redis-only mode reports zero.
+The gauges update at different times, so the instance sum can temporarily differ from the total. These estimates
+exclude some lock and allocator overhead and cannot determine process RSS. `byte_size` measures KVCache data quota usage.
 
 `is_leader` is a node-level metric without storage labels. It reports ownership
 of the leader lease (1/0), including promotion/recovery, and does not imply that
@@ -240,7 +241,7 @@ business APIs are ready. Reporting only observes role state and does not alter
 request admission. Offline tools without a leader-state provider do not export it.
 
 `role_state` observes `LeaderElector::GetRoleState()` on a separate lightweight thread at
-`kvcm.metrics.report_interval_ms` (20 seconds by default). It performs no network I/O and
+`kvcm.metrics.report_interval_ms` (20 seconds by default, capped at one second for role sampling with metadata replication). It performs no network I/O and
 holds no business/lifecycle lock, so a blocked recovery, cleanup or ordinary metrics report
 cannot prevent phase sampling. All four fixed series are refreshed each interval; old
 phases are reset to 0. A phase shorter than the reporting/scraping interval may not be observed.
@@ -287,6 +288,27 @@ the indexer/projection/reduction phases are inside `manager.prefix_match_time_us
 Progressive local queries pipeline backend reads with projection, so these
 intervals can overlap and must not be added together. `get_io_time_us` is a
 historical name; with `storage_type=local` it contains no Redis network operation.
+
+## Primary and standby monitoring
+
+When `kvcm.meta_replication.enabled` is on, scrape the Admin HTTP port on **both** nodes directly. A scrape through the Ready address misses the standby. The examples assume the default `kvcm` metric prefix and a `kvcm-meta` job with unique replication groups within the job. Adjust names and grouping for your deployment.
+
+```yaml
+scrape_configs:
+  - job_name: kvcm-meta
+    scrape_interval: 15s
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["meta-a:6492", "meta-b:6492"]
+rule_files:
+  - /etc/prometheus/rules/kvcm_meta_alerts.yml
+```
+
+Check `up{job="kvcm-meta"}` and `kvcm_meta_replication_node_phase{job="kvcm-meta"}` for two targets per column. A serving node has phase 3, a positive `serving_epoch` and `accepting_requests=1`. A hot standby has phase 1 and `campaign_eligible=1`. Admission can pause while the leader still holds the lease. A busy single-threaded Admin endpoint can delay scrapes. Initial activation counts as an activation, and a killed process cannot report a demotion.
+
+Use `kvcm_meta_replication_read_ready` to check query admission independently. A readable standby has `read_ready=1` and `accepting_requests=0`.
+
+Import the [Grafana dashboard](examples/kvcm_meta_dashboard.json) and select the data source, job and group. Load the [rules](examples/kvcm_meta_alerts.yml) separately and configure notification routing. Start with the example thresholds and adjust them for the largest checkpoint and the expected recovery time. In `docs/examples`, run `promtool check rules kvcm_meta_alerts.yml` and `promtool test rules kvcm_meta_alerts_test.yml`. Verify deployment with a [planned handoff](api/admin_service.md#leader-demote) in a test group. See [recovery and disk metrics](design/metadata_failover_recovery.md#主备监控) for codes and units.
 
 ## QPS-style metrics
 

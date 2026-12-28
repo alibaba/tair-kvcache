@@ -23,8 +23,10 @@
 #include "src/master/common/timestamp_util.h"
 #include "src/master/config/instance_info.h"
 #include "src/master/config/meta_indexer_config.h"
+#include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/data_storage/storage_config.h"
 #include "src/master/meta/meta_local_backend.h"
+#include "src/master/meta/metadata_store_runtime.h"
 #include "src/master/meta/utils.h"
 #include "src/master/metrics/metrics_collector.h"
 #include "src/master/metrics/metrics_registry.h"
@@ -234,6 +236,10 @@ bool MetaIndexer::IsRecovering() const noexcept {
     return backend_manager_ && backend_manager_->GetRecoverState() == MetaStorageBackendManager::RecoverState::kRecover;
 }
 
+ErrorCode MetaIndexer::CreateCheckpoint(const std::string &directory, MetadataCheckpoint &out) noexcept {
+    return backend_manager_ && !IsRecovering() ? backend_manager_->CreateCheckpoint(directory, out) : EC_MISMATCH;
+}
+
 ErrorCode MetaIndexer::Retire() noexcept {
     if (!backend_manager_) {
         return EC_OK;
@@ -289,6 +295,93 @@ ErrorCode MetaIndexer::RetireKvMeta(RequestContext *request_context) noexcept {
     return EC_ERROR;
 }
 
+void MetaIndexer::ConfigureBatchingAndPersistence(const MetaIndexerConfig &config) {
+    batch_key_size_ = config.GetBatchKeySize();
+    const int64_t configured_local_batch_size =
+        EnvUtil::GetEnv<int64_t>("KVCM_META_LOCAL_BATCH_KEY_SIZE", static_cast<int64_t>(kDefaultLocalBatchKeySize));
+    local_batch_key_size_ = configured_local_batch_size > 0 ? static_cast<size_t>(configured_local_batch_size) : 0;
+    persist_metadata_interval_time_ms_ = config.GetPersistMetaDataIntervalTimeMs();
+}
+
+ErrorCode MetaIndexer::ConfigureHotRuntime(const std::string &instance_id,
+                                           const std::shared_ptr<MetaIndexerConfig> &config) noexcept {
+    if (backend_manager_ || !mutex_shards_.empty()) {
+        return EC_EXIST;
+    }
+    if (instance_id.empty() || !config || !config->GetMetaStorageBackendConfig() ||
+        (instance_info_ && instance_info_->instance_id() != instance_id)) {
+        return EC_BADARGS;
+    }
+    const size_t shards = config->GetMutexShardNum();
+    if (shards == 0 || (shards & (shards - 1)) || shards > config->GetMaxKeyCount() || config->GetBatchKeySize() == 0) {
+        return EC_CONFIG_ERROR;
+    }
+    try {
+        std::vector<std::unique_ptr<std::mutex>> mutexes;
+        mutexes.reserve(shards);
+        for (size_t i = 0; i < shards; ++i) {
+            mutexes.emplace_back(std::make_unique<std::mutex>());
+        }
+        const auto &storage = config->GetMetaStorageBackendConfig();
+        storage_backend_config_ = {storage->GetStorageType(), storage->GetStorageUri()};
+        instance_id_ = instance_id;
+        max_key_count_ = config->GetMaxKeyCount();
+        ConfigureBatchingAndPersistence(*config);
+        mutex_shard_mask_ = shards - 1;
+        mutex_shard_hash_seed_ = kDefaultMetaShardHashSeed;
+        mutex_shards_ = std::move(mutexes);
+        return EC_OK;
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
+ErrorCode MetaIndexer::InitFromHotRuntime(const std::shared_ptr<MetaIndexerConfig> &config,
+                                          MetadataStoreRuntime &runtime) noexcept {
+    if (!runtime.local) {
+        return EC_BADARGS;
+    }
+    if (!config || !config->GetMetaStorageBackendConfig()) {
+        return EC_BADARGS;
+    }
+    const auto &storage = config->GetMetaStorageBackendConfig();
+    const auto uri = StandardUri::FromUri(storage->GetStorageUri());
+    if (storage->GetStorageType() != META_CACHED_BACKEND_TYPE_STR || !storage->GetMemoryPrimary() || !uri.Valid() ||
+        uri.GetParam("persistent_type") != META_ROCKS_BACKEND_TYPE_STR ||
+        (!uri.GetParam("cache_type").empty() && uri.GetParam("cache_type") != META_LOCAL_BACKEND_TYPE_STR)) {
+        return EC_CONFIG_ERROR;
+    }
+    const auto configured = ConfigureHotRuntime(runtime.origin.instance_id, config);
+    if (configured != EC_OK) {
+        return configured;
+    }
+    try {
+        auto backend = std::make_unique<MetaStorageBackendManager>();
+        const auto adopted =
+            backend->AdoptHotRuntime(runtime, instance_info_ ? instance_info_->cache_budget() : nullptr);
+        if (adopted != EC_OK) {
+            mutex_shards_.clear();
+            return adopted;
+        }
+        key_count_.store(runtime.key_count);
+        location_count_.store(runtime.location_count);
+        storage_usage_data_.Reset();
+        for (size_t i = 0; i < runtime.storage_usage_by_type.size(); ++i) {
+            storage_usage_data_.AddStorageUsageByType(static_cast<DataStorageType>(i),
+                                                      runtime.storage_usage_by_type[i]);
+        }
+        uint32_t hash_seed = 0;
+        if (backend->GetPureLocalCacheHashSeed(hash_seed)) {
+            mutex_shard_hash_seed_ = hash_seed;
+        }
+        backend_manager_ = std::move(backend);
+        return EC_OK;
+    } catch (...) {
+        mutex_shards_.clear();
+        return EC_ERROR;
+    }
+}
+
 ErrorCode MetaIndexer::Init(const std::string &instance_id, const std::shared_ptr<MetaIndexerConfig> &config) noexcept {
     if (!config || !config->GetMetaStorageBackendConfig()) {
         KVCM_LOG_ERROR("instance[%s] meta indexer init failed, config is invalid", instance_id.c_str());
@@ -299,11 +392,7 @@ ErrorCode MetaIndexer::Init(const std::string &instance_id, const std::shared_pt
     }
     max_key_count_ = config->GetMaxKeyCount();
     const size_t mutex_shard_num = config->GetMutexShardNum();
-    batch_key_size_ = config->GetBatchKeySize();
-    const int64_t configured_local_batch_size =
-        EnvUtil::GetEnv<int64_t>("KVCM_META_LOCAL_BATCH_KEY_SIZE", static_cast<int64_t>(kDefaultLocalBatchKeySize));
-    local_batch_key_size_ = configured_local_batch_size > 0 ? static_cast<size_t>(configured_local_batch_size) : 0;
-    persist_metadata_interval_time_ms_ = config->GetPersistMetaDataIntervalTimeMs();
+    ConfigureBatchingAndPersistence(*config);
     if (mutex_shard_num > max_key_count_ || (mutex_shard_num & (mutex_shard_num - 1)) || mutex_shard_num <= 0) {
         KVCM_LOG_ERROR(
             "instance[%s] meta indexer init failed, config is invalid, mutex shard num[%lu] max key count[%lu]",
@@ -318,7 +407,12 @@ ErrorCode MetaIndexer::Init(const std::string &instance_id, const std::shared_pt
     }
 
     instance_id_ = instance_id;
-    const std::shared_ptr<MetaStorageBackendConfig> &storage_backend_config = config->GetMetaStorageBackendConfig();
+    auto storage_backend_config = config->GetMetaStorageBackendConfig();
+    if (instance_info_ && instance_info_->cache_budget()) {
+        // Bind the instance budget without mutating the group's shared backend configuration.
+        storage_backend_config = std::make_shared<MetaStorageBackendConfig>(*storage_backend_config);
+        storage_backend_config->SetCacheBudget(instance_info_->cache_budget());
+    }
     storage_backend_config_ = {storage_backend_config->GetStorageType(), storage_backend_config->GetStorageUri()};
 
     backend_manager_ = std::make_unique<MetaStorageBackendManager>();
@@ -375,6 +469,51 @@ void MetaIndexer::SetRevisitHistogram(std::shared_ptr<RevisitIntervalHistogram> 
     }
 }
 
+class MetaIndexer::MutationAdmission {
+public:
+    MutationAdmission(MetaIndexer &indexer, KeyType key) noexcept {
+        if (!indexer.track_mutations_.load(std::memory_order_acquire)) {
+            return;
+        }
+        auto &state = indexer.mutation_lanes_[HashKey(key) % indexer.mutation_lanes_.size()].state;
+        const auto previous = state.fetch_add(1, std::memory_order_acq_rel);
+        if (previous & kMutationPaused) {
+            state.fetch_sub(1, std::memory_order_release);
+            accepted_ = false;
+        } else {
+            state_ = &state;
+        }
+    }
+    ~MutationAdmission() {
+        if (state_) {
+            state_->fetch_sub(1, std::memory_order_release);
+        }
+    }
+    MutationAdmission(const MutationAdmission &) = delete;
+    MutationAdmission &operator=(const MutationAdmission &) = delete;
+    explicit operator bool() const noexcept { return accepted_; }
+
+private:
+    std::atomic<uint32_t> *state_ = nullptr;
+    bool accepted_ = true;
+};
+
+void MetaIndexer::SetMutationsPaused(bool paused) noexcept {
+    for (auto &lane : mutation_lanes_) {
+        if (paused) {
+            lane.state.fetch_or(kMutationPaused, std::memory_order_acq_rel);
+        } else {
+            lane.state.fetch_and(~kMutationPaused, std::memory_order_release);
+        }
+    }
+}
+
+bool MetaIndexer::MutationsDrained() const noexcept {
+    return std::all_of(mutation_lanes_.begin(), mutation_lanes_.end(), [](const auto &lane) {
+        return lane.state.load(std::memory_order_acquire) == kMutationPaused;
+    });
+}
+
 int32_t MetaIndexer::GetMutexShardIndex(KeyType key) const noexcept {
     return GetShardIndex(key, mutex_shard_mask_, mutex_shard_hash_seed_);
 }
@@ -385,6 +524,10 @@ MetaIndexer::Result MetaIndexer::Put(RequestContext *request_context,
                                      PropertyMapVector &properties) noexcept {
     if (keys.size() == 0) {
         return Result(EC_OK);
+    }
+    const MutationAdmission admission(*this, keys.front());
+    if (!admission) {
+        return Result(EC_SERVICE_NOT_LEADER);
     }
     const auto &trace_id = request_context->trace_id();
     if ((!location_maps.empty() && keys.size() != location_maps.size()) ||
@@ -471,6 +614,10 @@ MetaIndexer::Result MetaIndexer::Put(RequestContext *request_context,
 MetaIndexer::Result MetaIndexer::Delete(RequestContext *request_context, const KeyVector &keys) noexcept {
     if (keys.size() == 0) {
         return Result(EC_OK);
+    }
+    const MutationAdmission admission(*this, keys.front());
+    if (!admission) {
+        return Result(EC_SERVICE_NOT_LEADER);
     }
     ServiceMetricsCollector *service_metrics_collector =
         dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
@@ -824,6 +971,10 @@ MetaIndexer::Result MetaIndexer::ReadModifyWriteBlockImpl(RequestContext *reques
     if (keys.empty()) {
         return Result(EC_OK);
     }
+    const MutationAdmission admission(*this, keys.front());
+    if (!admission) {
+        return Result(EC_SERVICE_NOT_LEADER);
+    }
     const bool verify_primary = require_primary_agreement && backend_manager_->HasCacheBackend() &&
                                 !backend_manager_->IsMemoryPrimary() && !backend_manager_->HasCachedAsyncRedisPrimary();
     const auto &trace_id = request_context->trace_id();
@@ -1043,6 +1194,13 @@ MetaIndexer::LocationResult MetaIndexer::RewriteExistingLocations(RequestContext
     if (keys.size() != location_ids.size() || !modifier) {
         return LocationResult(EC_BADARGS);
     }
+    if (keys.empty()) {
+        return LocationResult(EC_OK);
+    }
+    const MutationAdmission admission(*this, keys.front());
+    if (!admission) {
+        return LocationResult(EC_SERVICE_NOT_LEADER);
+    }
     LocationResult result(location_ids);
     size_t failures = 0;
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -1133,6 +1291,10 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
     const std::string &trace_id = request_context->trace_id();
     if (keys.empty()) {
         return LocationResult(EC_OK);
+    }
+    const MutationAdmission admission(*this, keys.front());
+    if (!admission) {
+        return LocationResult(EC_SERVICE_NOT_LEADER);
     }
     if (keys.size() != location_ids.size()) {
         PREFIX_INDEXER_LOG(ERROR,
@@ -1567,6 +1729,10 @@ MetaIndexer::ReadModifyWriteSingleTargetLocations(RequestContext *request_contex
     const auto &trace_id = request_context->trace_id();
     if (keys.empty()) {
         return SingleLocationResult(EC_OK);
+    }
+    const MutationAdmission admission(*this, keys.front());
+    if (!admission) {
+        return SingleLocationResult(EC_SERVICE_NOT_LEADER);
     }
     if (keys.size() != location_ids.size() || !modifier ||
         std::any_of(location_ids.begin(), location_ids.end(), [](const LocationId *id) {
@@ -2659,24 +2825,25 @@ ErrorCode MetaIndexer::SampleReclaimKeys(RequestContext *request_context,
     return ec;
 }
 
-bool MetaIndexer::PreferSingleTaskReclaimSampling() const noexcept {
-    return backend_manager_ && backend_manager_->PreferSingleTaskReclaimSampling();
+bool MetaIndexer::PreferSingleTaskReclaimSampling(bool index_only) const noexcept {
+    return backend_manager_ && backend_manager_->PreferSingleTaskReclaimSampling(index_only);
 }
 
-size_t MetaIndexer::TouchKeysForMaintenance(const KeyVector &keys) const noexcept {
-    return backend_manager_ ? backend_manager_->TouchKeysForMaintenance(keys) : 0;
+size_t MetaIndexer::TouchKeysForMaintenance(const KeyVector &keys, bool index_only) const noexcept {
+    return backend_manager_ ? backend_manager_->TouchKeysForMaintenance(keys, index_only) : 0;
 }
 
 ErrorCode MetaIndexer::SampleReclaimCandidates(RequestContext *request_context,
                                                const int64_t count,
                                                ReclaimCandidateVector &out_candidates,
-                                               bool require_read_success) const noexcept {
+                                               bool require_read_success,
+                                               bool index_only) const noexcept {
     out_candidates.clear();
     if (count > 0) {
         out_candidates.reserve(static_cast<size_t>(count));
     }
-    const ErrorCode ec =
-        backend_manager_->SampleReclaimCandidates(request_context, count, out_candidates, require_read_success);
+    const ErrorCode ec = backend_manager_->SampleReclaimCandidates(
+        request_context, count, out_candidates, require_read_success, index_only);
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("instance[%s] meta indexer sample reclaim candidates failed, count[%lu] candidate size[%lu]",
                        instance_id_.c_str(),
@@ -2704,18 +2871,46 @@ size_t MetaIndexer::GetMaxKeyCount() const noexcept { return max_key_count_; }
 
 size_t MetaIndexer::GetMemUsage() const noexcept { return backend_manager_->GetMemUsage(); }
 
+bool MetaIndexer::GetRocksStorageStats(MetaRocksBackend::StorageStats &out) const noexcept {
+    if (!backend_manager_) {
+        out = {};
+        return false;
+    }
+    return backend_manager_->GetRocksStorageStats(out);
+}
+
+bool MetaIndexer::RecoveredReporter(DataStorageType type, const std::string &host) const {
+    return backend_manager_ && backend_manager_->RecoveredReporter(type, host);
+}
+
+size_t MetaIndexer::GetRecoveryBatchKeySize() const noexcept {
+    return std::clamp<size_t>(batch_key_size_, 1, MetaIndexerConfig::kDefaultBatchKeySize);
+}
+
+bool MetaIndexer::EstimateRecoveryGrowth(RequestContext *request_context,
+                                         const KeyVector &keys,
+                                         const CacheLocationMapVector &locations,
+                                         size_t &growth) const noexcept {
+    return backend_manager_ && backend_manager_->EstimateRecoveryGrowth(request_context, keys, locations, growth);
+}
+
 bool MetaIndexer::Sync(const KeyVector &keys) noexcept { return backend_manager_->Sync(keys); }
 
 bool MetaIndexer::SyncDeletedLocations(RequestContext *request_context,
                                        const KeyVector &keys,
-                                       const LocationIdsPerKey &location_ids) noexcept {
-    return backend_manager_->SyncDeletedLocations(request_context, keys, location_ids);
+                                       const LocationIdsPerKey &location_ids,
+                                       std::vector<bool> *confirmed_by_key) noexcept {
+    return backend_manager_->SyncDeletedLocations(request_context, keys, location_ids, confirmed_by_key);
 }
 
 ErrorCode MetaIndexer::RetireLocationTombstone(RequestContext *request_context,
                                                KeyType key,
                                                const CacheLocation &expected,
                                                uint64_t bytes) noexcept {
+    const MutationAdmission admission(*this, key);
+    if (!admission) {
+        return EC_SERVICE_NOT_LEADER;
+    }
     std::lock_guard lock(*mutex_shards_[GetMutexShardIndex(key)]);
     if (IsRecovering()) {
         return EC_ERROR;

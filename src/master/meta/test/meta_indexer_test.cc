@@ -2176,6 +2176,18 @@ TEST_F(MetaIndexerTest, TestStorageUsageDataSeriDeseri) {
     }
 }
 
+TEST_F(MetaIndexerTest, RecoverySnapshotBatchRespectsInstanceLimitAndBounds) {
+    ASSERT_EQ(EC_OK, InitIndexer(R"({
+        "batch_key_size": 16,
+        "meta_storage_backend_config": {"storage_type": "local"}
+    })"));
+    EXPECT_EQ(16u, meta_indexer_->GetRecoveryBatchKeySize());
+    meta_indexer_->batch_key_size_ = 1024;
+    EXPECT_EQ(128u, meta_indexer_->GetRecoveryBatchKeySize());
+    meta_indexer_->batch_key_size_ = 0;
+    EXPECT_EQ(1u, meta_indexer_->GetRecoveryBatchKeySize());
+}
+
 TEST_F(MetaIndexerTest, TestEffectiveBatchKeySizeLocalAndRecover) {
     ScopedEnv default_cap("KVCM_META_LOCAL_BATCH_KEY_SIZE", nullptr);
     const std::string local_1024 = R"({

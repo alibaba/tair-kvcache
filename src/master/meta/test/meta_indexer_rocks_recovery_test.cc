@@ -19,6 +19,7 @@
 #include "src/master/common/env_util.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/unittest.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/meta_indexer_config.h"
 #include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/meta/common.h"
@@ -173,6 +174,29 @@ TEST_F(MetaIndexerRocksRecoveryTest, MemoryPrimaryOverflowKeepsTheLocalViewAndRe
     EXPECT_TRUE(recovered.SyncAll());
 }
 
+TEST_F(MetaIndexerRocksRecoveryTest, MemoryUsageAddsLiveRocksBytesToSampledLocalBytes) {
+    RequestContext context("rocks-memory-usage");
+    const auto config = PersistentPrimarySyncConfig(root, 4);
+    auto group = std::make_shared<GroupCacheBudget>(MetaCacheSizing{128, 2});
+    config->GetMetaStorageBackendConfig()->SetCacheBudget(std::make_shared<MetaCacheBudget>(group));
+    MetaIndexer indexer;
+    ASSERT_EQ(EC_OK, indexer.Init("instance", config));
+    ASSERT_TRUE(Ready(indexer));
+    auto *rocks = dynamic_cast<MetaRocksBackend *>(indexer.backend_manager_->persistent_backend_.get());
+    ASSERT_NE(nullptr, rocks);
+    CacheLocationMapVector locations{{{"stored", Location("stored", "committed")}}};
+    PropertyMapVector properties{{{"BP#value", "committed"}}};
+    ASSERT_NO_FATAL_FAILURE(ExpectResult(indexer.Put(&context, {1}, locations, properties), {EC_OK}));
+
+    ASSERT_GT(rocks->GetMemUsage(), 0u);
+    EXPECT_EQ(rocks->GetMemUsage(), indexer.GetMemUsage());
+    group->Refresh();
+    const auto local = group->UsageBytes();
+    ASSERT_GT(local, 0u);
+    EXPECT_EQ(local, indexer.backend_manager_->cache_backend_->GetMemUsage());
+    EXPECT_EQ(local + rocks->GetMemUsage(), indexer.GetMemUsage());
+}
+
 TEST_F(MetaIndexerRocksRecoveryTest, SynchronousPersistentPrimaryReturnsAfterWalAndUpdatesTheServingViewOnce) {
     ScopedEnv local_cap("KVCM_META_LOCAL_BATCH_KEY_SIZE", "8");
     RequestContext context("native-rocks-synchronous-write");
@@ -233,7 +257,14 @@ TEST_F(MetaIndexerRocksRecoveryTest, RetiringAnEmptiedInstanceRetainsItsDirector
         ASSERT_NO_FATAL_FAILURE(
             ExpectResult(neighbor.Put(&context, {1}, neighbor_locations, neighbor_properties), {EC_OK}));
         ASSERT_NO_FATAL_FAILURE(ExpectResult(retiring.Delete(&context, {1}), {EC_OK}));
+        MetaRocksBackend::StorageStats stats;
+        ASSERT_TRUE(retiring.GetRocksStorageStats(stats));
+        EXPECT_TRUE(stats.available);
+        EXPECT_FALSE(stats.persistent_failure);
+        EXPECT_EQ(root + "/instance-696e7374616e6365", stats.directory);
         ASSERT_EQ(EC_OK, retiring.Retire());
+        EXPECT_FALSE(retiring.GetRocksStorageStats(stats));
+        EXPECT_TRUE(stats.directory.empty());
         EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(root) / "instance-696e7374616e6365" / "CURRENT"));
         ASSERT_TRUE(neighbor.SyncAll());
     }

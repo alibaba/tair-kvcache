@@ -9,13 +9,14 @@
 #include <string>
 #include <string_view>
 
+#include "service/util/fast_proto_json_codec.h"
 #include "src/master/common/unittest.h"
 #include "src/master/protocol/protobuf/admin_service.pb.h"
 #include "src/master/protocol/protobuf/debug_service.pb.h"
 #include "src/master/protocol/protobuf/kv_meta_service.pb.h"
 #include "src/master/protocol/protobuf/meta_service.pb.h"
+#include "src/master/protocol/protobuf/metadata_replication.pb.h"
 #include "src/master/protocol/protobuf/optimizer_service.pb.h"
-#include "service/util/fast_proto_json_codec.h"
 
 namespace kv_cache_manager {
 namespace {
@@ -38,6 +39,7 @@ const FileDescriptor *const kProtocolFiles[] = {
     proto::kv_meta::Status::descriptor()->file(),
     proto::meta::Status::descriptor()->file(),
     proto::optimizer::Status::descriptor()->file(),
+    proto::replication::Status::descriptor()->file(),
 };
 
 uint32_t DeriveCase(uint32_t test_case, int field_number, int repeated_index = -1) {

@@ -1,5 +1,19 @@
 # KVCacheManager MetaService API curl Examples
 
+## Hot standby queries
+
+With metadata replication enabled, check the node's [Admin health](admin_service.md#check-health).
+When `read_ready=true`, both HTTP and gRPC accept `GetCacheLocation`, `GetCacheLocationLen`,
+`GetCacheLocationsByBackend` and `GetCacheMeta` on the hot standby. The Admin API stays separate.
+Keep writes, registration and deletion on the ready leader. A standby rejects these requests
+with `SERVER_NOT_LEADER`. If read eligibility changes during a query, discard the result
+and retry on the leader when the service returns `SERVICE_NOT_READY`.
+
+Replication is asynchronous. A standby can miss a recent write or return a location that
+has already been removed. Use the leader for read-after-write queries and retry there on
+an unusable location. Standby queries skip EventReport locations. An explicit EventReport
+backend selector returns `UNSUPPORTED`.
+
 ## Register Instance
 
 `disable_write_session` is an optional boolean. Omitted on a new instance, it defaults to false.

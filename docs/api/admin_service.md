@@ -122,6 +122,8 @@ curl -g -vvv -X POST http://localhost:6492/api/listStorage \
 
 ## Create Instance Group
 
+`local` 和 `cached` 创建组时即占用[本地索引预算](../configuration.md#本地索引自动配置)，同组实例共享该额度。包括空组在内，所有组的固定和自动容量之和超过 Master 总预算时返回 `INVALID_ARGUMENT`。
+
 `instance_group.empty_instance_idle_timeout_seconds` is a non-negative `int64` in seconds. The default is `"0"`, which disables automatic reclamation for this group. Set a positive timeout to enable it. On update, omitting the field keeps the current value and sending `"0"` disables reclamation. [Deployment and Redis requirements](../design/idle_empty_instance_gc.md#31-当前-pr-的启用条件)
 
 `reclaim_strategy.instance_reclaim_budget_policy` 可选 `GROUP_LRU`（默认，跨 Instance 按访问时间逐出）、`USAGE_PROPORTIONAL`（用量比例预算加跨轮轮转）和 `FIXED_PER_INSTANCE`（旧固定预算）。已有显式配置不会被新默认值覆盖。Group LRU 仅支持 `POLICY_LRU` 或 `POLICY_UNSPECIFIED`；升级、旧客户端零值和回滚约束见[配置指南](../configuration.md)。以下示例显式选择容量比例模式。
@@ -226,6 +228,12 @@ curl -g -vvv -X POST http://localhost:6492/api/createInstanceGroup \
 
 ## Update Instance Group
 
+实例组顶层字段 `gc_deleting_cleanup_enabled` 默认开启，只控制后台 GC 对残留 `CLS_DELETING` 的回收。更新从该组下一批扫描生效，已在途的删除继续执行。直接调用 `UpdateInstanceGroup` 需提交完整配置，省略该字段会恢复默认值。
+
+使用 `python3 -m kvcm_ops update_instance_group -n test_group --gc_deleting_cleanup_enabled false` 可在线关闭，传 `true` 重新开启。使用新版 `kvcm_ops` 更新其他字段时，省略此参数会保留现值。
+
+调整本地索引时修改 `cache_config.meta_indexer_config.meta_storage_backend_config.storage_uri`，保留其他参数。如果更新后所有组的总额度超出预算，或缩容后的组额度低于该组当前 LRU 总用量，更新返回 `INVALID_ARGUMENT`，原配置继续生效。更新成功后，已有实例共用新额度和水位，无需重新注册。
+
 `GROUP_LRU` 支持在 `instance_group.cache_config.reclaim_strategy` 下设置 `"group_lru_location_read_batch_size": 1024`。这是该组按全局冷序划分的初筛窗口大小，单位为 key，范围为 1 到 65536。提交完整配置时，省略或设为 `0` 恢复默认值 256。更新从下一轮回收生效。使用 [kvcm_ops](../configuration.md) 更新时，省略 `--group_lru_location_read_batch_size` 保留现值。
 
 可在 `instance_group` 顶层设置布尔字段 `adaptive_reclaim_enabled`。设为 `true`（省略时默认开启）开启自适应回收，`false` 恢复原有删除上限。更新前先获取完整组配置，保留其余字段，`current_version` 填原版本，`version` 加一。已接纳的批次和执行中的 Trim 沿用原模式。[生效范围](../design/free_busy_backpressure.md#按实例组在线切换)
@@ -294,6 +302,9 @@ curl -g -vvv -X POST http://localhost:6492/api/updateInstanceGroup \
 ```
 
 ## Remove Instance Group
+
+先移除组内所有实例并等待清理完成。成功删除空组后，其他组可使用释放的本地索引预算。
+
 ```bash
 curl -g -vvv -X POST http://localhost:6492/api/removeInstanceGroup \
   -H "Content-Type: application/json" \
@@ -314,6 +325,23 @@ curl -g -vvv -X POST http://localhost:6492/api/getInstanceGroup \
     "name": "test_group"
 }'
 ```
+
+对于使用本地 LRU 的实例组，成功响应在 `instance_group` 同级增加只读的 `cache_sizing`，保留原始 `storage_uri`。例如，`capacity=auto&num_shard_bits=auto` 使用默认比例时返回以下字段（节选）。
+
+```json
+{
+    "cache_sizing": {
+        "capacity_auto": true,
+        "num_shard_bits_auto": true,
+        "index_capacity_ratio": 0.75,
+        "max_total_index_capacity_ratio": 0.8
+    }
+}
+```
+
+`python -m kvcm_ops get_instance_group -H <admin_url> -n <group>` 展示当前[组配置策略](../configuration.md#本地索引自动配置)。容量和分片位数独立设置。自动项显示 `auto`，查询时不读取容器限额。固定项在 API 中返回 `capacity_mib` 或 `num_shard_bits`，分片位数为 0 表示一片。固定容量时 API 省略 `index_capacity_ratio`，命令显示 `null`。
+
+`index_capacity_ratio` 和 `max_total_index_capacity_ratio` 分别表示组容量和 Master 总预算占同一内存基数的比例。三个水位以组容量为基数，显式值见 `storage_uri`，默认值见[配置指南](../configuration.md#本地索引自动配置)。组用量和停写状态通过监控指标查看。
 
 ## List Instance Group
 ```bash
@@ -422,6 +450,25 @@ curl -g -vvv -X POST http://localhost:6492/api/getInstanceInfo \
 }'
 ```
 
+当实例的本地 LRU 已创建时，成功响应在 `instance_info` 同级返回 `cache_sizing`。以下为内存基数 1000 MiB、组容量比例 0.75 的示例（节选）。
+
+```json
+{
+    "cache_sizing": {
+        "capacity_auto": true,
+        "num_shard_bits_auto": true,
+        "capacity_mib": "750",
+        "num_shard_bits": 8,
+        "index_capacity_ratio": 0.75,
+        "max_total_index_capacity_ratio": 0.8
+    }
+}
+```
+
+`capacity_mib` 表示 LRU 容量上限，与实际内存使用量不同。它在 Protobuf 中为 uint64，HTTP JSON 使用十进制字符串。`python -m kvcm_ops get_instance -H <admin_url> -i <id>` 将上述容量和分片位数显示为 `auto(actual:750 MiB)` 和 `auto(actual:8)`。
+
+上例中，即使同组两个实例都显示 750 MiB，它们仍然共享 750 MiB 的组额度。组容量更新成功后，各实例的 LRU 上限同步调整为新组额度，已有分片数量保持不变。实例查询中的 `capacity_auto`、`num_shard_bits_auto` 和 `index_capacity_ratio` 反映组的当前配置。固定容量时省略 `index_capacity_ratio`。`capacity_mib` 和 `num_shard_bits` 来自实例当前的 LRU。修改组的分片配置只影响新建或重建的 LRU。尚未绑定 LRU 或不使用本地索引的实例省略 `cache_sizing`。
+
 ## List Instance Info
 ```bash
 curl -g -vvv -X POST http://localhost:6492/api/listInstanceInfo \
@@ -480,6 +527,11 @@ curl -g -vvv -X POST http://localhost:6492/api/getMetrics \
 ## Check Health
 Check service health status, including whether it's the Leader node and elector status.
 
+With metadata replication enabled, `is_leader` means the node accepts leader requests.
+`read_ready` means it accepts the [four cache queries](meta_service.md#hot-standby-queries).
+A readable standby reports `is_leader=false` and `read_ready=true`. Use leader discovery for writes.
+Treat a missing `read_ready` field as false for standby routing.
+
 ```bash
 curl -g -vvv -X POST http://localhost:6492/api/checkHealth \
   -H "Content-Type: application/json" \
@@ -503,6 +555,19 @@ curl -g -vvv -X POST http://localhost:6492/api/getManagerClusterInfo \
 
 ## Leader Demote
 Actively demote the current Leader node to trigger a new Leader election.
+
+With metadata replication enabled, this endpoint performs a planned handoff.
+It pauses leader-only admission, drains in-flight requests and metadata encoding,
+and waits for the standby to apply the captured positions in memory. The wait
+budget is `kvcm.meta_replication.handoff_timeout_ms` (default 2000 ms). Redis
+lease release then uses the configured coordination timeout.
+
+`OK` confirms release of the old lease. Check the new Ready endpoint before
+restarting the old server. `SERVICE_NOT_READY` means another handoff is in
+progress or the current leader could not finish the handoff within the budget.
+If the lease expired during the operation, the old leader stays closed and
+returns `SERVER_NOT_LEADER`. If the Redis release fails or its response is
+unknown, rediscover the Ready endpoint before taking further action.
 
 ```bash
 curl -g -vvv -X POST http://localhost:6492/api/leaderDemote \

@@ -4,20 +4,15 @@
 #include <limits>
 #include <rocksdb/merge_operator.h>
 #include <utility>
+#include <zlib.h>
 
 namespace kv_cache_manager::rocks_meta_detail {
 namespace {
 constexpr std::string_view kValueMagic = "KFM1";
 constexpr std::string_view kDeltaMagic = "KFD1";
 uint32_t Checksum(std::string_view value) {
-    uint32_t crc = ~uint32_t{0};
-    for (const unsigned char byte : value) {
-        crc ^= byte;
-        for (unsigned i = 0; i < 8; ++i) {
-            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
-        }
-    }
-    return ~crc;
+    // KFM1 and KFD1 use IEEE CRC32. The RocksDB CRC32C polynomial is different.
+    return static_cast<uint32_t>(crc32_z(0, reinterpret_cast<const Bytef *>(value.data()), value.size()));
 }
 void Append32(std::string &out, uint32_t value) {
     for (unsigned i = 0; i < 4; ++i) {

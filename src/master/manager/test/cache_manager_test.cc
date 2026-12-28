@@ -24,6 +24,7 @@
 #include "src/master/common/timestamp_util.h"
 #include "src/master/common/unittest.h"
 #include "src/master/config/instance_group.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/migration_strategy.h"
 #include "src/master/config/model_deployment.h"
 #include "src/master/config/registry_local_backend.h"
@@ -47,6 +48,7 @@
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/meta_indexer_manager.h"
 #include "src/master/meta/meta_local_backend.h"
+#include "src/master/meta/meta_rocks_backend.h"
 #include "src/master/meta/utils.h"
 #include "src/master/metrics/local_metrics_reporter.h"
 #include "src/master/metrics/metrics_collector.h"
@@ -476,6 +478,21 @@ public:
         fail_key_on_next_upsert_ = key;
     }
 
+    void DropLocationDeletes() { drop_location_deletes_.store(true); }
+
+    std::vector<ErrorCode>
+    DeleteLocations(RequestContext *context, const KeyTypeVec &keys, const LocationIdsPerKey &ids) noexcept override {
+        if (drop_location_deletes_.load()) {
+            return std::vector<ErrorCode>(keys.size(), EC_OK);
+        }
+        return MetaLocalBackend::DeleteLocations(context, keys, ids);
+    }
+
+    void FailSync() {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        fail_sync_ = true;
+    }
+
     size_t GetSyncCallCount() {
         std::lock_guard<std::mutex> lock(control_mutex_);
         return sync_call_count_;
@@ -574,6 +591,9 @@ public:
         {
             std::lock_guard<std::mutex> lock(control_mutex_);
             ++sync_call_count_;
+            if (fail_sync_) {
+                return false;
+            }
         }
         return MetaLocalBackend::Sync(keys);
     }
@@ -636,6 +656,8 @@ private:
     bool location_read_entered_ = false;
     bool release_location_read_ = false;
     std::optional<int64_t> fail_key_on_next_upsert_;
+    bool fail_sync_ = false;
+    std::atomic<bool> drop_location_deletes_{false};
     size_t sync_call_count_ = 0;
     size_t sync_all_call_count_ = 0;
     size_t list_keys_call_count_ = 0;
@@ -754,8 +776,8 @@ private:
 class CacheManagerTest : public TESTBASE {
 public:
     void SetUp() override {
-        cache_manager_ = createCacheManager();
         request_context_.reset(new RequestContext("fake_trace_id"));
+        cache_manager_ = createCacheManager();
     }
 
     void TearDown() override {}
@@ -764,6 +786,8 @@ public:
         metrics_registry_ = std::make_shared<MetricsRegistry>();
         std::shared_ptr<MetricsRegistry> &metrics_registry = metrics_registry_;
         registry_manager_ = std::make_shared<RegistryManager>("", metrics_registry);
+        registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
+        registry_manager_->system_memory_probe_ = []() -> uint64_t { return 1024 * kCacheMiB; };
         std::shared_ptr<InstanceGroup> instance_group = std::make_shared<InstanceGroup>();
         auto meta_indexer_config = std::make_shared<MetaIndexerConfig>();
         instance_group->cache_config_ = std::make_shared<CacheConfig>();
@@ -785,7 +809,8 @@ public:
         // Two workers let the trim tests fill both the executor and its queue with eight pages.
         EXPECT_TRUE(cache_manager->Init(/*schedule_plan_executor_thread_count=*/2));
 
-
+        // Keep room for tests that create additional groups.
+        UpdateIndexBackend("local", "local://?capacity=16");
         EXPECT_EQ(EC_OK, cache_manager->DoRecover());
 
         // 注册 tiered 测试用的冷热 dummy 后端。MarkForTieredWrite 要求 target 已注册，
@@ -855,6 +880,31 @@ public:
             LocationSpecInfo("tp3", 512),
         };
         return location_spec_infos;
+    }
+
+    void UpdateIndexBackend(const std::string &type, const std::string &uri) {
+        const auto current = registry_manager_->GetInstanceGroupConfig("default");
+        ASSERT_TRUE(current);
+        InstanceGroup updated;
+        ASSERT_TRUE(updated.FromJsonString(current->ToJsonString()));
+        updated.set_version(current->version() + 1);
+        const auto backend = updated.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig();
+        backend->SetStorageType(type);
+        backend->SetStorageUri(uri);
+        ASSERT_EQ(EC_OK, registry_manager_->UpdateInstanceGroup(request_context_.get(), updated, current->version()));
+    }
+
+    ErrorCode RegisterIndexInstance(const std::string &id) {
+        RequestContext context(id);
+        const auto result = cache_manager_->RegisterInstance(&context,
+                                                             "default",
+                                                             id,
+                                                             64,
+                                                             createLocationSpecInfos(),
+                                                             createModelDeployment(),
+                                                             {},
+                                                             CacheManager::QueryType::QT_UNSPECIFIED);
+        return result.first;
     }
 
     void EnableTieredMigrationStrategy(const std::string &group_name = "default",
@@ -966,6 +1016,14 @@ public:
         indexer->backend_manager_->persistent_backend_ = std::move(controlled);
         indexer->backend_manager_->cache_backend_.reset();
         return controlled_raw;
+    }
+
+    bool WaitForWriteRollbacks(const std::shared_ptr<MetaSearcher> &searcher) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (searcher->pending_write_rollbacks_.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return searcher->pending_write_rollbacks_.load() == 0;
     }
 
     void AddDummyLocationsForTrim(size_t key_count,
@@ -1563,6 +1621,88 @@ TEST_F(CacheManagerTest, TestRegisterInstance) {
     }
 }
 
+TEST_F(CacheManagerTest, RegisterInstanceRetriesLocalInitWithUpdatedGroup) {
+    ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(request_context_.get(), "default", "test_instance"));
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&sample_times=0");
+    ASSERT_NE(EC_OK, RegisterIndexInstance("retry"));
+    const auto failed = registry_manager_->GetInstanceInfo(request_context_.get(), "retry");
+    ASSERT_TRUE(failed);
+    EXPECT_FALSE(registry_manager_->GetInstanceCacheSizing(*failed));
+    EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager()->GetMetaIndexer("retry"));
+
+    // Both instances use the repaired group configuration.
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&index_capacity_ratio=0.4");
+    ASSERT_EQ(EC_OK, RegisterIndexInstance("peer"));
+    ASSERT_EQ(EC_OK, RegisterIndexInstance("retry"));
+    const auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), "retry");
+    ASSERT_TRUE(instance);
+    const auto sizing = registry_manager_->GetInstanceCacheSizing(*instance);
+    ASSERT_TRUE(sizing);
+    EXPECT_EQ(400u, sizing->capacity_mib);
+    EXPECT_EQ(7, sizing->shard_bits);
+}
+
+TEST_F(CacheManagerTest, RegisterInstanceFailedInitAllowsGroupRepairAfterRemoveFailure) {
+    ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(request_context_.get(), "default", "test_instance"));
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&sample_times=0");
+    ASSERT_NE(EC_OK, RegisterIndexInstance("retry"));
+
+    RequestContext remove("remove_before_repair");
+    ASSERT_NE(EC_OK, cache_manager_->RemoveInstance(&remove, "default", "retry"));
+    ASSERT_TRUE(registry_manager_->GetInstanceInfo(request_context_.get(), "retry"));
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("retry"));
+
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto");
+    RequestContext retry("remove_after_repair");
+    ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(&retry, "default", "retry"));
+    EXPECT_EQ(nullptr, registry_manager_->GetInstanceInfo(request_context_.get(), "retry"));
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("retry"));
+}
+
+TEST_F(CacheManagerTest, RecoveredRemovalChecksBudgetOnCleanupAndRetriesAfterRepair) {
+    ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(request_context_.get(), "default", "test_instance"));
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto");
+    ASSERT_EQ(EC_OK, RegisterIndexInstance("pending"));
+    ASSERT_EQ(EC_OK, registry_manager_->BeginRemoveInstance(request_context_.get(), "pending"));
+    ASSERT_EQ(EC_OK, cache_manager_->DoCleanup());
+    ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
+
+    // A failed recovery must not expose pending removals before the entire registry is admitted.
+    registry_manager_->SetMaxTotalIndexCapacityRatio(0.70);
+    ASSERT_EQ(EC_CONFIG_ERROR, registry_manager_->DoRecover());
+    EXPECT_FALSE(registry_manager_->IsRecoverComplete());
+    EXPECT_FALSE(registry_manager_->GetInstanceGroupConfig("default"));
+    EXPECT_FALSE(registry_manager_->GetRemovingInstanceInfo("pending"));
+    EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager()->GetMetaIndexer("pending"));
+
+    registry_manager_->SetMaxTotalIndexCapacityRatio(0.80);
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+    ASSERT_TRUE(registry_manager_->GetRemovingInstanceInfo("pending"));
+    ASSERT_EQ(EC_OK, cache_manager_->DoRecoverOnce());
+    RequestContext retry("delete_after_repair");
+    EXPECT_EQ(EC_OK, cache_manager_->RemoveInstance(&retry, "default", "pending"));
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("pending"));
+}
+
+TEST_F(CacheManagerTest, RegisterInstanceSharesGroupBudgetAfterRedisInitFailure) {
+    ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(request_context_.get(), "default", "test_instance"));
+    UpdateIndexBackend("redis", ""); // The empty URI fails before opening a connection.
+    ASSERT_NE(EC_OK, RegisterIndexInstance("retry"));
+    ASSERT_TRUE(registry_manager_->GetInstanceInfo(request_context_.get(), "retry"));
+
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&index_capacity_ratio=0.5");
+    ASSERT_EQ(EC_OK, RegisterIndexInstance("peer"));
+    // The second instance shares the 500 MiB group limit, even with only 300 MiB unassigned.
+    ASSERT_EQ(EC_OK, RegisterIndexInstance("retry"));
+    const auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), "retry");
+    ASSERT_TRUE(instance);
+    const auto sizing = registry_manager_->GetInstanceCacheSizing(*instance);
+    ASSERT_TRUE(sizing);
+    EXPECT_EQ(500u, sizing->capacity_mib);
+    EXPECT_EQ(7, sizing->shard_bits);
+    EXPECT_DOUBLE_EQ(0.5, sizing->index_capacity_ratio);
+}
+
 TEST_F(CacheManagerTest, TestRegisterInstanceRejectsDifferentInstanceGroup) {
     auto [ec, storage_configs] = cache_manager_->RegisterInstance(request_context_.get(),
                                                                   "different_group",
@@ -1731,6 +1871,47 @@ TEST_F(CacheManagerTest, TestRemoveInstanceSearcherDrainTimeoutRetainsRetryPath)
     EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("test_instance"));
 }
 
+TEST_F(CacheManagerTest, RemoveInstanceCannotRetireMetadataAfterLosingItsEpochDuringDrain) {
+    auto epoch = std::make_shared<std::atomic<uint64_t>>(7);
+    cache_manager_->SetPrimaryEpochProvider([epoch] { return epoch->load(); });
+    auto indexer = cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance");
+    ASSERT_NE(nullptr, indexer);
+    auto remove = std::async(std::launch::async, [this] {
+        RequestContext context("remove_indexer_epoch_change");
+        return cache_manager_->RemoveInstance(&context, "default", "test_instance");
+    });
+    for (int i = 0; i < 3000 && cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance"); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance"));
+    epoch->store(8);
+    indexer.reset();
+    EXPECT_NE(EC_OK, remove.get());
+    EXPECT_NE(nullptr, cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance"));
+    EXPECT_NE(nullptr, registry_manager_->GetRemovingInstanceInfo("test_instance"));
+    RequestContext retry("retry_removal_on_new_epoch");
+    EXPECT_EQ(EC_OK, cache_manager_->RemoveInstance(&retry, "default", "test_instance"));
+}
+
+TEST_F(CacheManagerTest, RevokedWriteRollbackCannotDeleteLocationsInNewEpoch) {
+    auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("test_instance");
+    auto location = std::make_shared<CacheLocation>(
+        DataStorageType::DATA_STORAGE_TYPE_DUMMY,
+        1,
+        std::vector<LocationSpec>{LocationSpec("tp0", "dummy://hot_01/revoked?size=1")});
+    std::vector<std::string> ids;
+    ASSERT_EQ(EC_OK, BatchAddLocationForTest(searcher, request_context_.get(), {42}, {location}, ids));
+    ASSERT_EQ(1u, ids.size());
+    cache_manager_->SetPrimaryEpochProvider([] { return uint64_t{8}; });
+    cache_manager_->RollbackAddLocations(
+        request_context_.get(), "test_instance", searcher, {42}, {location}, {{EC_ERROR, ids[0]}}, 7);
+    auto indexer = cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance");
+    CacheLocationMapVector locations;
+    ASSERT_EQ(EC_OK, indexer->GetLocations(request_context_.get(), {42}, locations).ec);
+    ASSERT_EQ(1u, locations.size());
+    EXPECT_EQ(1u, locations.front().count(ids.front()));
+}
+
 TEST_F(CacheManagerTest, TestRemoveInstanceIndexerDrainWaitExceedsDefaultTimeout) {
     std::shared_ptr<MetaIndexer> indexer = cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance");
     ASSERT_NE(nullptr, indexer);
@@ -1745,6 +1926,30 @@ TEST_F(CacheManagerTest, TestRemoveInstanceIndexerDrainWaitExceedsDefaultTimeout
     EXPECT_NE(nullptr, registry_manager_->GetRemovingInstanceInfo("test_instance"));
     indexer.reset();
     EXPECT_EQ(EC_OK, remove.get());
+    EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("test_instance"));
+}
+
+TEST_F(CacheManagerTest, RemoveInstanceDrainsDeleteLeaseAfterIndexerDetach) {
+    AddDummyLocationsForTrim(1, "hot_01");
+    auto &executor = *cache_manager_->schedule_plan_executor_;
+    auto pending =
+        executor.PrepareDeleteTask(CacheMetaDelRequest{"test_instance", {0}}, executor.Deletes().Generation());
+    ASSERT_TRUE(pending.needs_physical_delete);
+    // FreeBusy holds the lease but only a weak indexer while waiting to retry.
+    pending.indexer.reset();
+    auto remove = std::async(std::launch::async, [this] {
+        RequestContext context("remove_during_delete_backoff");
+        return cache_manager_->RemoveInstance(&context, "default", "test_instance");
+    });
+    auto &manager = *cache_manager_->meta_indexer_manager_;
+    for (int i = 0; i < 3000 && manager.GetMetaIndexer("test_instance"); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(nullptr, manager.GetMetaIndexer("test_instance"));
+    EXPECT_EQ(std::future_status::timeout, remove.wait_for(std::chrono::milliseconds(50)));
+    pending.lease.reset();
+    EXPECT_EQ(EC_OK, remove.get());
+    EXPECT_FALSE(executor.HasActiveDeletes("test_instance"));
     EXPECT_EQ(nullptr, registry_manager_->GetRemovingInstanceInfo("test_instance"));
 }
 
@@ -2239,6 +2444,60 @@ TEST_F(CacheManagerTest, TestCleanupStopsActiveCacheGarbageCollector) {
     EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager_->GetMetaIndexer("test_instance"));
 }
 
+TEST_F(CacheManagerTest, TestDoCleanupDiscardsWriteSessionsWithoutRemoteAbortAndFencesTimeoutCallback) {
+    const auto storage = registry_manager_->data_storage_manager();
+    auto original = storage->GetDataStorageBackend("hot_01");
+    ASSERT_NE(nullptr, original);
+    auto recorder = std::make_shared<DeleteRecordingBackend>(original);
+    {
+        std::unique_lock lock(storage->rw_lock_);
+        storage->storage_map_["hot_01"] = recorder;
+    }
+
+    auto *ctx = request_context_.get();
+    auto [ec, write_info] = cache_manager_->StartWriteCache(ctx, "test_instance", {701, 702}, {}, {}, 60);
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(2u, write_info.locations().cache_locations_view().size());
+    ASSERT_EQ(1u, cache_manager_->write_location_manager_->ExpireSize());
+
+    auto indexer = cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance");
+    ASSERT_NE(nullptr, indexer);
+
+    // DoCleanup() discards write sessions locally without triggering FinishWriteCache(0)
+    // or deleting storage URIs.
+    ASSERT_EQ(EC_OK, cache_manager_->DoCleanup());
+    EXPECT_EQ(0u, cache_manager_->write_location_manager_->ExpireSize());
+    EXPECT_EQ(0u, recorder->DeletedUriCount());
+
+    // Persisted CLS_WRITING metadata remains intact for the next leader's GC.
+    CacheLocationMapVector persisted;
+    ASSERT_EQ(EC_OK, indexer->GetLocations(ctx, {701, 702}, persisted).ec);
+    ASSERT_EQ(2u, persisted.size());
+    EXPECT_EQ(1u, persisted[0].size());
+    EXPECT_EQ(1u, persisted[1].size());
+    EXPECT_EQ(CLS_WRITING, persisted[0].begin()->second->status());
+    EXPECT_EQ(CLS_WRITING, persisted[1].begin()->second->status());
+
+    // Recover and resume, then verify a timeout callback from an older generation is fenced.
+    ASSERT_EQ(EC_OK, cache_manager_->DoRecoverOnce());
+    cache_manager_->ResumeReclaimer();
+    auto [ec2, write_info2] = cache_manager_->StartWriteCache(ctx, "test_instance", {703}, {}, {}, 0);
+    ASSERT_EQ(EC_OK, ec2);
+    ASSERT_EQ(1u, write_info2.locations().cache_locations_view().size());
+    cache_manager_->PauseReclaimer();
+    // Manually invoke DropAll on WriteLocationManager to simulate an already-dequeued
+    // timeout callback firing right after leadership loss.
+    cache_manager_->write_location_manager_->DoCleanup();
+    EXPECT_EQ(0u, recorder->DeletedUriCount());
+    CacheLocationMapVector after_fenced;
+    auto recovered_indexer = cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance");
+    ASSERT_NE(nullptr, recovered_indexer);
+    ASSERT_EQ(EC_OK, recovered_indexer->GetLocations(ctx, {703}, after_fenced).ec);
+    ASSERT_EQ(1u, after_fenced.size());
+    ASSERT_EQ(1u, after_fenced[0].size());
+    EXPECT_EQ(CLS_WRITING, after_fenced[0].begin()->second->status());
+}
+
 TEST_F(CacheManagerTest, TestStartWriteCache) {
     auto expected = std::pair<ErrorCode, std::string>(EC_OK, default_storage_configs);
     ASSERT_EQ(expected,
@@ -2266,6 +2525,40 @@ TEST_F(CacheManagerTest, TestStartWriteCache) {
             ASSERT_EQ(std::string("tp") + std::to_string(j), cache_location.SpecName(j));
         }
     }
+}
+
+TEST_F(CacheManagerTest, IndexWatermarkStopsNewAllocationsAcrossInstancesButPreservesHitsAndFinish) {
+    cache_manager_->PauseReclaimer();
+    auto *ctx = request_context_.get();
+    ASSERT_EQ(EC_OK, RegisterIndexInstance("peer"));
+    auto [ec, write] = cache_manager_->StartWriteCache(ctx, "test_instance", {101}, {}, {}, 30);
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(1u, write.locations().cache_locations_view().size());
+
+    // A real index entry exceeds the tiny watermark. The online policy change applies to both live indexes.
+    const std::string policy = "local://?capacity=1&index_reclaim_ratio=0.00001"
+                               "&index_resume_write_ratio=0.00002&index_stop_write_ratio=0.00003";
+    UpdateIndexBackend("local", policy + "&enable_index_watermarks=true");
+    const auto group = registry_manager_->GetInstanceGroupConfig("default");
+    ASSERT_TRUE(group && group->cache_budget() && group->cache_budget()->WriteStopped());
+    ASSERT_EQ(EC_OK,
+              cache_manager_->FinishWriteCache(ctx, "test_instance", write.write_session_id(), BlockMaskOffset{1}));
+    auto [hit_ec, hit] = cache_manager_->StartWriteCache(ctx, "test_instance", {101}, {}, {}, 30);
+    ASSERT_EQ(EC_OK, hit_ec);
+    EXPECT_TRUE(hit.locations().cache_locations_view().empty());
+    ASSERT_EQ(EC_OK,
+              cache_manager_->FinishWriteCache(ctx, "test_instance", hit.write_session_id(), BlockMaskOffset{0}));
+    EXPECT_EQ(EC_OUT_OF_LIMIT, cache_manager_->StartWriteCache(ctx, "test_instance", {101, 102}, {}, {}, 30).first);
+    EXPECT_EQ(EC_OUT_OF_LIMIT, cache_manager_->StartWriteCache(ctx, "test_instance", {101}, {}, {}, 30, 2).first);
+    EXPECT_EQ(EC_OUT_OF_LIMIT, cache_manager_->StartWriteCache(ctx, "peer", {101}, {}, {}, 30).first);
+
+    UpdateIndexBackend("local", policy + "&enable_index_watermarks=false");
+    EXPECT_FALSE(group->cache_budget()->WriteStopped());
+    EXPECT_FALSE(group->cache_budget()->ShouldReclaim());
+    auto [resume_ec, resume] = cache_manager_->StartWriteCache(ctx, "peer", {101}, {}, {}, 30);
+    ASSERT_EQ(EC_OK, resume_ec);
+    EXPECT_EQ(1u, resume.locations().cache_locations_view().size());
+    EXPECT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, "peer", resume.write_session_id(), BlockMaskOffset{1}));
 }
 
 TEST_F(CacheManagerTest, TestStartWriteCacheRollsBackPartialBatchAdd) {
@@ -2327,6 +2620,211 @@ TEST_F(CacheManagerTest, TestStartWriteCacheRollsBackPartialBatchAdd) {
 
     EXPECT_TRUE(rollback_completed);
     EXPECT_EQ(keys.size() * createLocationSpecInfos().size(), recording_backend->DeletedUriCount());
+}
+
+TEST_F(CacheManagerTest, RocksWriteRollbackHidesFailedLocationsBeforeBackgroundSync) {
+    const std::string instance = "rocks_rollback";
+    auto *ctx = request_context_.get();
+    auto backend = std::make_shared<MetaStorageBackendConfig>(META_CACHED_BACKEND_TYPE_STR);
+    backend->SetStorageUri("rocksdb://" + GetPrivateTestRuntimeDataPath() +
+                           "rollback?persistent_type=rocksdb&cache_type=local&capacity=16&num_shard_bits=2&"
+                           "num_item_mutex_shard_bits=2&rocksdb_async=true&async_queue_count=1&"
+                           "async_sync_timeout_ms=15000");
+    backend->SetMemoryPrimary(true);
+    auto config = std::make_shared<MetaIndexerConfig>(2, 2, 1, backend);
+    config->SetPersistMetaDataIntervalTimeMs(0);
+    registry_manager_->instance_group_configs_.at("default")->cache_config_->set_meta_indexer_config(config);
+    ASSERT_EQ(EC_OK,
+              cache_manager_
+                  ->RegisterInstance(ctx,
+                                     "default",
+                                     instance,
+                                     64,
+                                     createLocationSpecInfos(),
+                                     createModelDeployment(),
+                                     {},
+                                     CacheManager::QueryType::QT_UNSPECIFIED)
+                  .first);
+    auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher(instance);
+    auto indexer = cache_manager_->meta_indexer_manager()->GetMetaIndexer(instance);
+    ASSERT_TRUE(searcher);
+    ASSERT_TRUE(indexer);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (indexer->IsRecovering() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_FALSE(indexer->IsRecovering());
+    auto *rocks = dynamic_cast<MetaRocksBackend *>(indexer->backend_manager_->persistent_backend_.get());
+    ASSERT_NE(nullptr, rocks);
+    ASSERT_TRUE(indexer->ShouldDeferRollbackSync());
+    auto [seed_ec, seed] = cache_manager_->StartWriteCache(ctx, instance, {900}, {}, {}, 1000);
+    ASSERT_EQ(EC_OK, seed_ec);
+    ASSERT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, seed.write_session_id(), BlockMaskOffset{1}));
+    ASSERT_TRUE(indexer->SyncAll());
+
+    const auto storage = registry_manager_->data_storage_manager();
+    auto original = storage->GetDataStorageBackend("nfs_01");
+    ASSERT_NE(nullptr, original);
+    auto recorder = std::make_shared<DeleteRecordingBackend>(original);
+    {
+        std::unique_lock lock(storage->rw_lock_);
+        storage->storage_map_["nfs_01"] = recorder;
+    }
+    KeyVector keys{1001, 1002};
+    while (indexer->GetMutexShardIndex(keys[0]) == indexer->GetMutexShardIndex(keys[1])) {
+        ++keys[1];
+    }
+    // Leave one free key. The second key fails while the first key's RocksDB write is blocked.
+    auto entered = std::make_shared<std::promise<void>>();
+    auto once = std::make_shared<std::once_flag>();
+    std::promise<void> release;
+    const auto gate = release.get_future().share();
+    rocks->SetBeforeWriteHookForTesting([entered, once, gate] {
+        std::call_once(*once, [&] { entered->set_value(); });
+        return gate.wait_for(std::chrono::seconds(10)) == std::future_status::ready ? EC_OK : EC_TIMEOUT;
+    });
+    auto write = std::async(std::launch::async,
+                            [&] { return cache_manager_->StartWriteCache(ctx, instance, keys, {}, {}, 1000); });
+    ASSERT_EQ(std::future_status::ready, entered->get_future().wait_for(std::chrono::seconds(3)));
+    ASSERT_EQ(std::future_status::ready, write.wait_for(std::chrono::seconds(3)));
+    auto [ec, failed] = write.get();
+    EXPECT_EQ(EC_PARTIAL_OK, ec);
+    EXPECT_TRUE(failed.locations().cache_locations_view().empty());
+    EXPECT_EQ(1u, searcher->pending_write_rollbacks_.load());
+    const auto read = [&](const KeyVector &query) {
+        return cache_manager_->GetCacheLocation(
+            ctx, instance, CacheManager::QueryType::QT_PREFIX_MATCH, query, {}, BlockMaskOffset{0}, 0, {});
+    };
+    auto unrelated_read = std::async(std::launch::async, [&] { return read({900}); });
+    ASSERT_EQ(std::future_status::ready, unrelated_read.wait_for(std::chrono::seconds(3)));
+    const auto [read_ec, hit] = unrelated_read.get();
+    ASSERT_EQ(EC_OK, read_ec);
+    EXPECT_EQ(1u, hit.cache_locations_view().size());
+
+    // A retry must not treat a failed WRITING location as an existing replica.
+    indexer->max_key_count_ = 10;
+    auto [retry_ec, retry] = cache_manager_->StartWriteCache(ctx, instance, keys, {}, {}, 1000);
+    ASSERT_EQ(EC_OK, retry_ec);
+    EXPECT_EQ(keys.size(), retry.locations().cache_locations_view().size());
+    ASSERT_EQ(EC_OK, cache_manager_->FinishWriteCache(ctx, instance, retry.write_session_id(), BlockMaskOffset{2}));
+    EXPECT_EQ(keys.size(), read(keys).second.cache_locations_view().size());
+    EXPECT_EQ(0u, recorder->DeletedUriCount());
+    release.set_value();
+    ASSERT_TRUE(WaitForWriteRollbacks(searcher));
+    ASSERT_TRUE(indexer->SyncAll());
+    EXPECT_EQ(keys.size() * createLocationSpecInfos().size(), recorder->DeletedUriCount());
+    EXPECT_EQ(keys.size(), read(keys).second.cache_locations_view().size());
+}
+
+TEST_F(CacheManagerTest, RevokedQueuedWriteRollbacksReleaseBackpressureWithoutFreeingStorage) {
+    auto *backend = InstallControllableMetaBackend();
+    ASSERT_NE(nullptr, backend);
+    auto epoch = std::make_shared<std::atomic<uint64_t>>(7);
+    cache_manager_->SetPrimaryEpochProvider([epoch] { return epoch->load(); });
+    auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("test_instance");
+    auto indexer = cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance");
+    // Model cached RocksDB: deletion admission checks Local, while the queued worker owns disk sync.
+    auto cache = std::make_unique<MetaLocalBackend>();
+    ASSERT_EQ(EC_OK, cache->Init("test_instance", std::make_shared<MetaStorageBackendConfig>()));
+    ASSERT_EQ(EC_OK, cache->Open());
+    auto &manager = *indexer->backend_manager_;
+    manager.cache_backend_ = std::move(cache);
+    manager.memory_primary_ = true;
+    manager.replication_rocks_ = true;
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+    auto executor = cache_manager_->schedule_plan_executor();
+    executor->SetWorkersPaused(true);
+    const auto limit = 2 * executor->GetWorkerCount();
+    auto *ctx = request_context_.get();
+    for (size_t i = 0; i < limit; ++i) {
+        KeyVector keys{static_cast<int64_t>(i)};
+        CacheLocationVector locations{std::make_shared<CacheLocation>(
+            DataStorageType::DATA_STORAGE_TYPE_DUMMY,
+            1,
+            std::vector<LocationSpec>{LocationSpec("tp0", "dummy://hot_01/queued?size=1")})};
+        std::vector<MetaSearcher::AddLocationResult> results;
+        ASSERT_EQ(EC_OK, searcher->BatchAddLocation(ctx, keys, locations, results));
+        cache_manager_->RollbackAddLocations(ctx, "test_instance", searcher, keys, locations, results, 7);
+    }
+    EXPECT_EQ(limit, searcher->pending_write_rollbacks_.load());
+    EXPECT_EQ(EC_OUT_OF_LIMIT, cache_manager_->StartWriteCache(ctx, "test_instance", {42}, {}, {}, 1000).first);
+    EXPECT_EQ(EC_OK, cache_manager_->GetCacheMeta(ctx, "test_instance", {42}, {}, BlockMaskOffset{0}, 0).first);
+    EXPECT_EQ(0u, backend->GetSyncCallCount());
+    epoch->store(8);
+    executor->SetWorkersPaused(false);
+    ASSERT_TRUE(WaitForWriteRollbacks(searcher));
+    EXPECT_EQ(0u, backend->GetSyncCallCount());
+    EXPECT_EQ(limit, indexer->GetLocationCount());
+}
+
+TEST_F(CacheManagerTest, RocksWriteRollbackRetainsBothKnownAndUncertainUrisOnSyncFailure) {
+    auto *backend = InstallControllableMetaBackend();
+    ASSERT_NE(nullptr, backend);
+    const auto storage = registry_manager_->data_storage_manager();
+    auto original = storage->GetDataStorageBackend("hot_01");
+    ASSERT_NE(nullptr, original);
+    auto recorder = std::make_shared<DeleteRecordingBackend>(original);
+    {
+        std::unique_lock lock(storage->rw_lock_);
+        storage->storage_map_["hot_01"] = recorder;
+    }
+    auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("test_instance");
+    auto indexer = cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance");
+    indexer->backend_manager_->replication_rocks_ = true;
+    CacheLocationVector locations;
+    KeyVector keys{42, 43};
+    for (const auto key : keys) {
+        locations.push_back(std::make_shared<CacheLocation>(
+            DataStorageType::DATA_STORAGE_TYPE_DUMMY,
+            1,
+            std::vector<LocationSpec>{LocationSpec("tp0", "dummy://hot_01/" + std::to_string(key) + "?size=1")}));
+    }
+    std::vector<MetaSearcher::AddLocationResult> results;
+    ASSERT_EQ(EC_OK, searcher->BatchAddLocation(request_context_.get(), keys, locations, results));
+    results.back().ec = EC_ERROR;
+    backend->FailSync();
+    cache_manager_->RollbackAddLocations(
+        request_context_.get(), "test_instance", searcher, keys, locations, results, 1);
+    ASSERT_TRUE(WaitForWriteRollbacks(searcher));
+    EXPECT_GT(backend->GetSyncCallCount(), 0u);
+    EXPECT_EQ(0u, recorder->DeletedUriCount());
+}
+
+TEST_F(CacheManagerTest, RocksWriteRollbackRetainsUriWhenSyncSucceedsButDeleteWasDropped) {
+    auto *backend = InstallControllableMetaBackend();
+    ASSERT_NE(nullptr, backend);
+    auto searcher = cache_manager_->meta_searcher_manager_->GetMetaSearcher("test_instance");
+    auto indexer = cache_manager_->meta_indexer_manager()->GetMetaIndexer("test_instance");
+    indexer->backend_manager_->replication_rocks_ = true;
+    const auto storage = registry_manager_->data_storage_manager();
+    auto recorder = std::make_shared<DeleteRecordingBackend>(storage->GetDataStorageBackend("hot_01"));
+    {
+        std::unique_lock lock(storage->rw_lock_);
+        storage->storage_map_["hot_01"] = recorder;
+    }
+    CacheLocationVector locations{std::make_shared<CacheLocation>(
+        DataStorageType::DATA_STORAGE_TYPE_DUMMY,
+        1,
+        std::vector<LocationSpec>{LocationSpec("tp0", "dummy://hot_01/dropped?size=1")})};
+    std::vector<MetaSearcher::AddLocationResult> results;
+    ASSERT_EQ(EC_OK, searcher->BatchAddLocation(request_context_.get(), {42}, locations, results));
+    results.front().ec = EC_ERROR;
+    backend->DropLocationDeletes();
+    cache_manager_->RollbackAddLocations(
+        request_context_.get(), "test_instance", searcher, {42}, locations, results, 1);
+    ASSERT_TRUE(WaitForWriteRollbacks(searcher));
+    EXPECT_GT(backend->GetSyncCallCount(), 0u);
+    LocationsPerKey found;
+    EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK}}),
+              backend->GetLocations(nullptr, {42}, {{results.front().location_id}}, found));
+    EXPECT_EQ(0u, recorder->DeletedUriCount());
+
+    // A failed backup write on a different key left no reference on disk.
+    // That key can be released even though the first one still has a reference.
+    results.push_back(results.front());
+    MetaSearcher::AddLocationRollbackPlan plan;
+    ASSERT_EQ(EC_OK, searcher->ReconcileAddLocationRollback(request_context_.get(), {42, 43}, results, plan));
+    EXPECT_EQ((std::vector<size_t>{1}), plan.direct_delete_indices);
 }
 
 TEST_F(CacheManagerTest, TestStartWriteDuplicateCache) {
@@ -6740,6 +7238,7 @@ TEST_F(CacheManagerTest, TestReportEventCapacityFailurePreservesExistingUpdateAn
     // identity to map EC_NOSPC back to only the rejected event.
     EXPECT_EQ(EC_PARTIAL_OK, mixed_ec);
     EXPECT_EQ(proto::meta::INTERNAL_ERROR, mixed_response.header().status().code());
+    EXPECT_NE(std::string::npos, mixed_response.header().status().message().find("Index capacity exhausted"));
     ASSERT_EQ(2, mixed_response.item_results_size());
     EXPECT_EQ(proto::meta::OK, mixed_response.item_results(0));
     EXPECT_EQ(proto::meta::INTERNAL_ERROR, mixed_response.item_results(1));
@@ -8499,7 +8998,10 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_EventReportFallbackLookup)
     ig->set_global_quota_group_name("test_quota_group");
     ig->set_max_instance_count(10);
     ig->set_version(1);
-    registry_manager_->instance_group_configs_[instance_group] = ig;
+    {
+        std::unique_lock lock(registry_manager_->mutex_);
+        registry_manager_->instance_group_configs_[instance_group] = ig;
+    }
 
     auto metrics_registry = cache_manager_->metrics_registry_;
     auto event_report_backend = std::make_shared<EventReportBackend>(metrics_registry);
@@ -8525,6 +9027,7 @@ TEST_F(CacheManagerTest, TestGetCheckLocDataExistFunc_EventReportFallbackLookup)
     ASSERT_EQ(func(loc), false);
 
     dsm->storage_map_.erase(event_report_storage_name);
+    std::unique_lock lock(registry_manager_->mutex_);
     registry_manager_->instance_group_configs_.erase(instance_group);
 }
 
@@ -9754,6 +10257,28 @@ TEST_F(CacheManagerTest, TestCleanupWaitsForForegroundRecoveryWorkers) {
     EXPECT_EQ(1, indexers->gate.calls);
     EXPECT_EQ(nullptr, manager.meta_searcher_manager_->GetMetaSearcher("test_instance"));
     EXPECT_EQ(0, indexers->GetIndexerSize());
+}
+
+TEST_F(CacheManagerTest, RecoveryBindsServingIndexOnlyAfterCompleteRegistryAdmission) {
+    ASSERT_EQ(EC_OK, RegisterIndexInstance("restored"));
+    ASSERT_EQ(EC_OK, cache_manager_->DoCleanup());
+    ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
+
+    // The test group reserves 16 MiB. No instance may appear while that reservation fails.
+    registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 16 * kCacheMiB; };
+    ASSERT_EQ(EC_CONFIG_ERROR, registry_manager_->DoRecover());
+    EXPECT_FALSE(registry_manager_->IsRecoverComplete());
+    EXPECT_FALSE(registry_manager_->GetInstanceInfo(request_context_.get(), "restored"));
+    EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager()->GetMetaIndexer("restored"));
+
+    registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+    ASSERT_EQ(EC_OK, cache_manager_->DoRecoverOnce());
+    const auto info = registry_manager_->GetInstanceInfo(request_context_.get(), "restored");
+    ASSERT_TRUE(info);
+    const auto live = registry_manager_->GetInstanceCacheSizing(*info);
+    ASSERT_TRUE(live);
+    EXPECT_EQ(16u, live->capacity_mib);
 }
 
 TEST_F(CacheManagerTest, TestRecoveryAndRegistrationShareSearcherInitialization) {
@@ -16090,10 +16615,178 @@ protected:
         ASSERT_EQ(EC_OK, event_backend_->RegisterNode("test_instance", host_, {"mem", "disk", "ssd"}));
     }
 
+    static void AppendDelete(proto::meta::ReportEventRequest &request, int64_t key, const std::string &spec) {
+        auto *event = request.add_events();
+        event->set_event_type(proto::meta::EVENT_BLOCK_DELETE);
+        auto *remove = event->mutable_block_delete();
+        remove->set_block_key(std::to_string(key));
+        remove->set_medium("mem");
+        remove->add_spec_names(spec);
+    }
+
+    void StopIndexWrites() {
+        cache_manager_->PauseReclaimer();
+        UpdateIndexBackend("local",
+                           "local://?capacity=1&enable_index_watermarks=true&index_reclaim_ratio=0.00001"
+                           "&index_resume_write_ratio=0.00002&index_stop_write_ratio=0.00003");
+        const auto group = registry_manager_->GetInstanceGroupConfig("default");
+        ASSERT_TRUE(group && group->cache_budget() && group->cache_budget()->WriteStopped());
+    }
+
     const std::string host_ = "192.168.15.1:8080";
     std::shared_ptr<MetaIndexer> indexer_;
     std::shared_ptr<EventReportBackend> event_backend_;
 };
+
+TEST_F(SnapshotBatchTest, IndexWatermarkAllowsOnlySmallerSnapshotsFromTheSameReporter) {
+    auto initial = MakeSnapshotRequest(host_, {{101, "one"}, {102, "two"}, {101, "disk"}});
+    auto *disk = initial.mutable_events(0)->mutable_block_snapshot()->mutable_blocks(2);
+    disk->set_medium("disk");
+    disk->mutable_specs(0)->set_uri("event_report://" + host_ + "/disk?source=disk");
+    const auto [ec, baseline] = CallReportEvent(initial, "watermark_baseline");
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_NO_FATAL_FAILURE(StopIndexWrites());
+
+    const ReporterSnapshotKey reporter{"test_instance", host_};
+    const auto epoch = event_backend_->GetSnapshotAttemptEpoch(reporter);
+    const auto larger = MakeSnapshotRequest(host_, {{101, "new"}, {102, "two"}, {103, "three"}, {104, "four"}});
+    for (const auto &request : {initial, larger}) {
+        const auto [result, rejected] = CallReportEvent(request, "watermark_rejected");
+        EXPECT_EQ(EC_PARTIAL_OK, result);
+        EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, rejected.header().status().code());
+        ASSERT_EQ(1, rejected.item_results_size());
+        EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, rejected.item_results(0));
+        EXPECT_NE(std::string::npos, rejected.header().status().message().find("must reduce"));
+        EXPECT_EQ(baseline.committed_snapshot_version(), rejected.committed_snapshot_version());
+        EXPECT_EQ(epoch, event_backend_->GetSnapshotAttemptEpoch(reporter));
+    }
+    EXPECT_TRUE(QueryRawEventReportUris(103).empty());
+    const std::string other = "192.0.2.2:8080";
+    ASSERT_EQ(EC_OK, event_backend_->RegisterNode("test_instance", other, {"mem"}));
+    const auto [other_ec, denied] = CallReportEvent(MakeSnapshotRequest(other, {{105, "other"}}), "other_reporter");
+    EXPECT_EQ(EC_PARTIAL_OK, other_ec);
+    EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, denied.header().status().code());
+
+    // Dropping one medium reduces the location count even though both keys remain.
+    const auto smaller = MakeSnapshotRequest(host_, {{101, "one"}, {102, "two"}});
+    ASSERT_EQ(EC_OK, CallReportEvent(smaller, "watermark_shrink").first);
+    EXPECT_EQ(2u, QueryEventReportUris({101, 102}).size());
+    ASSERT_EQ(EC_OK, CallReportEvent(MakeSnapshotRequest(host_, {}), "watermark_clear").first);
+    EXPECT_TRUE(QueryEventReportUris({101, 102}).empty());
+}
+
+TEST_F(SnapshotBatchTest, IndexWatermarkTracksDeltaLocationsAndPreservesIndependentDeletesAndHeartbeats) {
+    const auto baseline = MakeSnapshotRequest(host_, {{101, "one"}, {102, "two"}});
+    ASSERT_EQ(EC_OK, CallReportEvent(baseline, "delta_baseline").first);
+    ASSERT_EQ(EC_OK, CallReportEvent(MakeAddRequest(host_, 103, "new"), "delta_add").first);
+    ASSERT_EQ(EC_OK, CallReportEvent(MakeAddRequest(host_, 103, "refresh"), "delta_refresh").first);
+    ASSERT_NO_FATAL_FAILURE(StopIndexWrites());
+
+    // Refreshing the same location leaves exactly three locations, so only two can be admitted.
+    const auto equal = MakeSnapshotRequest(host_, {{101, "one"}, {102, "two"}, {103, "three"}});
+    EXPECT_EQ(EC_PARTIAL_OK, CallReportEvent(equal, "delta_equal").first);
+    ASSERT_EQ(EC_OK, CallReportEvent(baseline, "delta_shrink").first);
+
+    auto mixed = MakeAddRequest(host_, 104, "blocked");
+    AppendDelete(mixed, 102, "tp0");
+    auto *heartbeat = mixed.add_events();
+    heartbeat->set_event_type(proto::meta::EVENT_HEARTBEAT);
+    heartbeat->mutable_heartbeat();
+    const auto [ec, response] = CallReportEvent(mixed, "watermark_mixed");
+    EXPECT_EQ(EC_PARTIAL_OK, ec);
+    EXPECT_NE(std::string::npos, response.header().status().message().find("stop watermark"));
+    ASSERT_EQ(3, response.item_results_size());
+    EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, response.item_results(0));
+    EXPECT_EQ(proto::meta::OK, response.item_results(1));
+    EXPECT_EQ(proto::meta::OK, response.item_results(2));
+    EXPECT_TRUE(QueryRawEventReportUris(104).empty());
+    EXPECT_TRUE(QueryRawEventReportUris(102).empty());
+    const auto one = MakeSnapshotRequest(host_, {{101, "one"}});
+    EXPECT_EQ(EC_PARTIAL_OK, CallReportEvent(one, "after_delete_equal").first);
+
+    UpdateIndexBackend("local", "local://?capacity=16");
+    EXPECT_EQ(EC_OK, CallReportEvent(MakeAddRequest(host_, 104, "resumed"), "watermark_resumed").first);
+    EXPECT_EQ(1u, QueryEventReportUris({104}).size());
+}
+
+TEST_F(SnapshotBatchTest, IndexWatermarkAllowsIndependentDeleteAtSameLocationInEitherOrder) {
+    const auto baseline = MakeSnapshotRequest(host_, {{101, "one"}, {102, "two"}});
+    ASSERT_EQ(EC_OK, CallReportEvent(baseline, "baseline").first);
+    ASSERT_NO_FATAL_FAILURE(StopIndexWrites());
+
+    for (bool delete_first : {false, true}) {
+        SCOPED_TRACE(delete_first);
+        const int64_t key = delete_first ? 102 : 101;
+        auto mixed = MakeAddRequest(host_, key, "blocked");
+        mixed.mutable_events(0)->mutable_block_add()->mutable_specs(0)->set_name("tp1");
+        AppendDelete(mixed, key, "tp0");
+        if (delete_first) {
+            mixed.mutable_events()->SwapElements(0, 1);
+        }
+
+        const auto [ec, response] = CallReportEvent(mixed, "independent_specs");
+        EXPECT_EQ(EC_PARTIAL_OK, ec);
+        ASSERT_EQ(2, response.item_results_size());
+        EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, response.item_results(delete_first ? 1 : 0));
+        EXPECT_EQ(proto::meta::OK, response.item_results(delete_first ? 0 : 1));
+        EXPECT_TRUE(QueryRawEventReportUris(key).empty());
+    }
+}
+
+TEST_F(SnapshotBatchTest, IndexWatermarkChecksOnlyTheFinalOperationOnTheSameSpec) {
+    ASSERT_EQ(EC_OK, CallReportEvent(MakeAddRequest(host_, 101, "old"), "baseline").first);
+    const auto original = QueryRawEventReportUris(101);
+    ASSERT_EQ(1u, original.size());
+    ASSERT_NO_FATAL_FAILURE(StopIndexWrites());
+
+    auto request = MakeAddRequest(host_, 101, "new");
+    AppendDelete(request, 101, "tp0");
+    request.mutable_events()->SwapElements(0, 1);
+    const auto [blocked_ec, blocked] = CallReportEvent(request, "delete_then_add");
+    EXPECT_EQ(EC_PARTIAL_OK, blocked_ec);
+    ASSERT_EQ(2, blocked.item_results_size());
+    EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, blocked.item_results(0));
+    EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, blocked.item_results(1));
+    EXPECT_EQ(original, QueryRawEventReportUris(101));
+
+    request.mutable_events()->SwapElements(0, 1);
+    const auto [ec, response] = CallReportEvent(request, "add_then_delete");
+    EXPECT_EQ(EC_OK, ec);
+    EXPECT_EQ(0, response.item_results_size());
+    EXPECT_TRUE(QueryRawEventReportUris(101).empty());
+}
+
+TEST_F(SnapshotBatchTest, IndexWatermarkKeepsOnlyOverlappingSpecsTogetherForRetry) {
+    auto baseline = MakeAddRequest(host_, 101, "old");
+    auto *tp2 = baseline.mutable_events(0)->mutable_block_add()->add_specs();
+    tp2->set_name("tp2");
+    tp2->set_uri("event_report://" + host_ + "/mem?source=other");
+    ASSERT_EQ(EC_OK, CallReportEvent(baseline, "baseline").first);
+    ASSERT_NO_FATAL_FAILURE(StopIndexWrites());
+
+    auto request = MakeAddRequest(host_, 101, "new");
+    auto *tp1 = request.mutable_events(0)->mutable_block_add()->add_specs();
+    tp1->set_name("tp1");
+    tp1->set_uri("event_report://" + host_ + "/mem?source=added");
+    AppendDelete(request, 101, "tp0");
+    AppendDelete(request, 101, "tp2");
+
+    // Retrying the whole ADD without DELETE(tp0) would resurrect tp0. DELETE(tp2) is independent.
+    const auto [ec, response] = CallReportEvent(request, "mixed_specs");
+    EXPECT_EQ(EC_PARTIAL_OK, ec);
+    ASSERT_EQ(3, response.item_results_size());
+    EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, response.item_results(0));
+    EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, response.item_results(1));
+    EXPECT_EQ(proto::meta::OK, response.item_results(2));
+    EXPECT_TRUE(QueryRawEventReportUris(101).empty());
+
+    UpdateIndexBackend("local", "local://?capacity=16");
+    request.mutable_events()->RemoveLast();
+    ASSERT_EQ(EC_OK, CallReportEvent(request, "retry_failed_items").first);
+    const auto visible = QueryRawEventReportUris(101);
+    ASSERT_EQ(1u, visible.size());
+    EXPECT_NE(std::string::npos, visible.front().find("source=added"));
+}
 
 TEST_F(SnapshotBatchTest, RejectsInvalidTailBeforeWritingAnyBatch) {
     const std::pair<ErrorCode, proto::meta::ReportEventResponse> baseline =

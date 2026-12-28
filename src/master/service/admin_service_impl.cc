@@ -49,7 +49,8 @@ kv_cache_manager::RequestContext::JsonFragment BuildProtoMessageDebugJson(const 
     if (include_access_log_payload_) {                                                                                 \
         request_context->set_request_debug_json(BuildProtoMessageDebugJson(request));                                  \
     }                                                                                                                  \
-    if (!CheckAndIncrementRequestCount(is_leader_only)) {                                                              \
+    uint64_t request_leader_epoch = 0;                                                                                 \
+    if (!CheckAndIncrementRequestCount(is_leader_only, &request_leader_epoch)) {                                       \
         auto *header = response->mutable_header();                                                                     \
         auto *status = header->mutable_status();                                                                       \
         status->set_code(proto::admin::SERVER_NOT_LEADER);                                                             \
@@ -61,8 +62,20 @@ kv_cache_manager::RequestContext::JsonFragment BuildProtoMessageDebugJson(const 
     request_context->set_response_debug_json_generator([response]() { return BuildProtoMessageDebugJson(response); },  \
                                                        RequestContext::ResponseJsonKind::kFullMessage);                \
     ServiceCallGuard service_call_guard(                                                                               \
-        cache_manager_.get(), request_context, metrics_reporter_.get(), include_access_log_payload_, [this]() {        \
-            DecrementRequestCount(is_leader_only);                                                                     \
+        cache_manager_.get(),                                                                                          \
+        request_context,                                                                                               \
+        metrics_reporter_.get(),                                                                                       \
+        include_access_log_payload_,                                                                                   \
+        [this]() { DecrementRequestCount(is_leader_only); },                                                           \
+        [this, response, request_context, request_leader_epoch]() {                                                    \
+            if (is_leader_only && !IsLeaderRequestEpochCurrent(request_leader_epoch)) {                                \
+                response->Clear();                                                                                     \
+                auto *header = response->mutable_header();                                                             \
+                header->set_request_id(request_context->request_id());                                                 \
+                header->mutable_status()->set_code(proto::admin::SERVER_NOT_LEADER);                                   \
+                header->mutable_status()->set_message("Leadership changed while processing the request");              \
+                request_context->set_status_code(header->status().code());                                             \
+            }                                                                                                          \
         });
 
 // 这里的字段检测不包含任何基本数据类型，例如int32、int64、bool等
@@ -116,6 +129,24 @@ bool HasUniqueEventReportOwnerPerType(const std::shared_ptr<kv_cache_manager::Re
 namespace kv_cache_manager {
 
 namespace {
+void FillCacheSizing(const MetaCacheSizing &sizing,
+                     double max_total_index_capacity_ratio,
+                     bool effective,
+                     proto::admin::CacheSizing *out) {
+    out->set_capacity_auto(sizing.capacity_auto);
+    out->set_num_shard_bits_auto(sizing.num_shard_bits_auto);
+    if (effective || !sizing.capacity_auto) {
+        out->set_capacity_mib(sizing.capacity_mib);
+    }
+    if (effective || !sizing.num_shard_bits_auto) {
+        out->set_num_shard_bits(sizing.shard_bits);
+    }
+    if (sizing.capacity_auto) {
+        out->set_index_capacity_ratio(sizing.index_capacity_ratio);
+    }
+    out->set_max_total_index_capacity_ratio(max_total_index_capacity_ratio);
+}
+
 void FillRuntimeQuota(const EffectiveGroupQuota &quota, proto::admin::InstanceGroup *group) {
     auto *runtime = group->mutable_runtime_quota();
     runtime->set_total_bytes_limit_enabled(quota.configured_capacity != -1);
@@ -471,6 +502,12 @@ void AdminServiceImpl::GetInstanceGroup(RequestContext *request_context,
         ProtoConvert::InstanceGroupToProto(*instance_group_res, instance_group_config);
         const auto storage_manager = registry_manager_->data_storage_manager();
         FillRuntimeQuota(ResolveEffectiveQuota(*instance_group_res, storage_manager.get()), instance_group_config);
+        if (const auto sizing = registry_manager_->GetGroupCacheSizing(*instance_group_res)) {
+            FillCacheSizing(*sizing,
+                            registry_manager_->GetMaxTotalIndexCapacityRatio(),
+                            /*effective=*/false,
+                            response->mutable_cache_sizing());
+        }
         status->set_code(proto::admin::OK);
         request_context->set_status_code(status->code());
         status->set_message("Instance group retrieved successfully");
@@ -778,6 +815,12 @@ void AdminServiceImpl::GetInstanceInfo(RequestContext *request_context,
         return;
     } else {
         ProtoConvert::InstanceInfoToProto(*get_instance_info_res, response->mutable_instance_info());
+        if (const auto sizing = registry_manager_->GetInstanceCacheSizing(*get_instance_info_res)) {
+            FillCacheSizing(*sizing,
+                            registry_manager_->GetMaxTotalIndexCapacityRatio(),
+                            /*effective=*/true,
+                            response->mutable_cache_sizing());
+        }
         status->set_code(proto::admin::OK);
         request_context->set_status_code(status->code());
         KVCM_LOG_INFO("[traceId: %s] GetInstanceInfo succeeded", request->trace_id().c_str());
@@ -1011,7 +1054,8 @@ void AdminServiceImpl::CheckHealth(RequestContext *request_context,
         return;
     }
 
-    response->set_is_leader(leader_elector_->IsLeader());
+    response->set_is_leader(ready_leader_provider_ ? AcceptingLeaderRequests() : leader_elector_->IsLeader());
+    response->set_read_ready(read_ready_provider_ ? read_ready_provider_() : AcceptingLeaderRequests());
     response->set_is_health(true); // TODO: 实现健康检查逻辑，如IOHang探测、elector长时间不loop等
     response->set_elector_last_loop_time_ms(leader_elector_->GetLastLoopTimeUs() / 1000);
 
@@ -1036,17 +1080,31 @@ void AdminServiceImpl::GetManagerClusterInfo(RequestContext *request_context,
     }
 
     response->set_self_leader_expiration_time(leader_elector_->GetLeaseExpirationTime());
-    std::string leader_node_id = leader_elector_->GetLeaderNodeID();
-    std::string self_node_id = leader_elector_->GetSelfNodeID();
+    response->set_self_node_id(leader_elector_->GetSelfNodeID());
+    std::string leader_node_id;
+    NodeEndpointInfo node_info;
+    ErrorCode ec = EC_NOENT;
+    if (ready_leader_provider_) {
+        ec = ready_leader_provider_(node_info);
+        if (ec != EC_OK) {
+            status->set_code(proto::admin::SERVICE_NOT_READY);
+            status->set_message("No Ready metadata leader is available");
+            request_context->set_status_code(status->code());
+            return;
+        }
+        leader_node_id = node_info.node_id();
+    } else {
+        leader_node_id = leader_elector_->GetLeaderNodeID();
+        if (!leader_node_id.empty()) {
+            ec = leader_elector_->GetLeaderNodeInfo(node_info);
+        }
+    }
     response->set_leader_node_id(leader_node_id);
-    response->set_self_node_id(self_node_id);
     // TODO: 实现实际的集群信息获取逻辑
     response->set_info_updated_time(0);
 
     // 获取 leader 的节点连接信息
     if (!leader_node_id.empty()) {
-        NodeEndpointInfo node_info;
-        ErrorCode ec = leader_elector_->GetLeaderNodeInfo(node_info);
         if (ec == EC_OK) {
             auto *endpoint = response->mutable_leader_endpoint();
             endpoint->set_node_id(node_info.node_id());
@@ -1076,6 +1134,14 @@ void AdminServiceImpl::LeaderDemote(RequestContext *request_context,
     API_CALL_GUARD("LeaderDemote", false); // 不标记为leader请求，避免demote和等待所有leader请求结束互相死锁
     auto *header = response->mutable_header();
     auto *status = header->mutable_status();
+
+    if (leader_handoff_) {
+        std::string message;
+        status->set_code(leader_handoff_(message));
+        status->set_message(std::move(message));
+        request_context->set_status_code(status->code());
+        return;
+    }
 
     if (!leader_elector_->IsLeader()) {
         status->set_code(proto::admin::SERVER_NOT_LEADER);

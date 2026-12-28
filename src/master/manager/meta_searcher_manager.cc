@@ -21,55 +21,16 @@ MetaSearcherManager::~MetaSearcherManager() = default;
 std::shared_ptr<MetaSearcher> MetaSearcherManager::TryCreateMetaSearcher(RequestContext *request_context,
                                                                          const std::string &instance_id,
                                                                          CheckLocDataExistFunc check_loc_data_exist,
-                                                                         SubmitDelReqFunc submit_del_req) {
+                                                                         SubmitDelReqFunc submit_del_req,
+                                                                         ErrorCode *failure) {
     auto instance_mutex = GetInstanceMutex(instance_id);
     std::unique_lock instance_guard(*instance_mutex);
     auto meta_searcher = GetMetaSearcher(instance_id);
     if (meta_searcher) {
         return meta_searcher;
     }
-    ErrorCode ec = ErrorCode::EC_UNKNOWN;
-    auto instance_info = registry_manager_->GetInstanceInfo(request_context, instance_id);
-    if (instance_info == nullptr) {
-        request_context->error_tracer()->AddErrorMsg("instance not registered");
-        KVCM_LOG_ERROR("instance [%s] not registered", instance_id.c_str());
-        return nullptr;
-    }
-    const std::string &instance_group = instance_info->instance_group_name();
-
-    // Look up InstanceGroup once — used for both cache_config and revisit boundaries
-    auto group_ptr = registry_manager_->GetInstanceGroupConfig(instance_group);
-    if (group_ptr == nullptr) {
-        request_context->error_tracer()->AddErrorMsg("instance group not found");
-        KVCM_LOG_ERROR("instance group [%s] not found", instance_group.c_str());
-        return nullptr;
-    }
-
-    auto cache_config = group_ptr->cache_config();
-    if (cache_config == nullptr) {
-        request_context->error_tracer()->AddErrorMsg("instance group cache_config is null");
-        KVCM_LOG_ERROR("instance group [%s] has null cache_config", instance_group.c_str());
-        return nullptr;
-    }
-
-    // Per-group revisit interval bucket boundaries (already parsed and validated at write time).
-    // Empty vector means "use server-level default" — resolved inside CreateMetaIndexer.
-    const auto &group_boundaries = group_ptr->revisit_interval_buckets();
-
-    ec = meta_indexer_manager_->CreateMetaIndexer(
-        instance_id, cache_config->meta_indexer_config(), group_boundaries, instance_info);
-    std::shared_ptr<MetaIndexer> indexer;
-    if (ec == ErrorCode::EC_EXIST) {
-        // A previous attempt may have initialized the Indexer before Searcher construction threw.
-        // Only the same registered Instance and effective configuration may reuse that object.
-        ec = meta_indexer_manager_->GetMetaIndexerForReuse(
-            instance_id, cache_config->meta_indexer_config(), group_boundaries, instance_info, indexer);
-        if (ec == EC_OK) {
-            KVCM_LOG_WARN("reuse initialized meta indexer to create searcher, instance_id[%s]", instance_id.c_str());
-        }
-    } else if (ec == ErrorCode::EC_OK) {
-        indexer = meta_indexer_manager_->GetMetaIndexer(instance_id);
-    }
+    auto ec = CreateRegisteredIndexer(request_context, instance_id, /*removing=*/false);
+    auto indexer = ec == EC_OK ? meta_indexer_manager_->GetMetaIndexer(instance_id) : nullptr;
     if (ec == EC_OK && indexer) {
         auto created = CreateMetaSearcher(indexer, check_loc_data_exist, submit_del_req);
         if (created) {
@@ -79,9 +40,46 @@ std::shared_ptr<MetaSearcher> MetaSearcherManager::TryCreateMetaSearcher(Request
         }
         ec = EC_ERROR;
     }
+    if (failure) {
+        *failure = ec == EC_BADARGS ? EC_BADARGS : EC_ERROR;
+    }
     request_context->error_tracer()->AddErrorMsg("create meta indexer failed");
     KVCM_LOG_ERROR("create meta searcher fail, error code [%d]", ec);
     return nullptr;
+}
+
+ErrorCode MetaSearcherManager::CreateRegisteredIndexer(RequestContext *request_context,
+                                                        const std::string &instance_id,
+                                                        bool removing) {
+    std::shared_ptr<const InstanceInfo> instance;
+    std::shared_ptr<const InstanceGroup> group;
+    auto ec = registry_manager_->PrepareIndexCreation(request_context, instance_id, instance, group, removing);
+    if (ec != EC_OK) {
+        return ec;
+    }
+    const auto &config = group->cache_config()->meta_indexer_config();
+    const auto &boundaries = group->revisit_interval_buckets();
+    // A published indexer stays bound to its group even if searcher construction fails later.
+    const auto release_if_unpublished = [&] {
+        if (!meta_indexer_manager_->GetMetaIndexer(instance_id)) {
+            registry_manager_->ReleaseFailedIndex(instance);
+        }
+    };
+    try {
+        ec = meta_indexer_manager_->CreateMetaIndexer(instance_id, config, boundaries, instance);
+    } catch (...) {
+        release_if_unpublished();
+        throw;
+    }
+    if (ec != EC_OK) {
+        release_if_unpublished();
+    }
+    if (ec == EC_EXIST && !removing) {
+        // Only reuse an initialized indexer belonging to this registration with unchanged configuration.
+        std::shared_ptr<MetaIndexer> indexer;
+        return meta_indexer_manager_->GetMetaIndexerForReuse(instance_id, config, boundaries, instance, indexer);
+    }
+    return ec;
 }
 
 std::shared_ptr<MetaSearcher> MetaSearcherManager::CreateMetaSearcher(const std::shared_ptr<MetaIndexer> &indexer,

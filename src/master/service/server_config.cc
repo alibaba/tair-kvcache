@@ -4,13 +4,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <sstream>
 #include <stdio.h>
+#include <unordered_set>
 #include <utility>
 
 #include "src/master/common/env_util.h"
+#include "src/master/common/standard_uri.h"
 #include "src/master/common/string_util.h"
 #include "src/master/config/nacos_config.h"
 #include "src/master/manager/cache_garbage_collector.h"
@@ -22,6 +25,8 @@
 namespace kv_cache_manager {
 
 namespace {
+
+constexpr size_t kMaxReplicationMembers = 6;
 
 bool ParseUint32Setting(const std::string &value, uint32_t &out) {
     try {
@@ -37,6 +42,27 @@ bool ParseUint32Setting(const std::string &value, uint32_t &out) {
 
 bool ParseBackoffMs(const std::string &value, uint32_t &out) {
     return value.find_first_not_of("0123456789") == std::string::npos && ParseUint32Setting(value, out) && out > 0;
+}
+
+bool ParseUint64Setting(const std::string &value, uint64_t &out) {
+    if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
+        return false;
+    }
+    try {
+        out = std::stoull(value);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ValidReplicationMemberEndpoint(const std::string &value) {
+    const auto delimiter = value.find(':');
+    uint32_t port = 0;
+    return value.size() <= 128 && delimiter != std::string::npos && delimiter > 0 &&
+           value.substr(0, delimiter).find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-") == std::string::npos &&
+           ParseBackoffMs(value.substr(delimiter + 1), port) && port <= 65535 &&
+           value.substr(delimiter + 1) == std::to_string(port);
 }
 
 } // namespace
@@ -115,6 +141,115 @@ DeleteLimits ServerConfig::GetDeleteLimits() const {
 
 // clang-format off
 std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSettingsMap = {
+    {"kvcm.meta_replication.enabled", [](const std::string &value, ServerConfig *config) {
+         if (value != "true" && value != "false") {
+             return false;
+         }
+         config->meta_replication_enabled_ = value == "true";
+         return true;
+     }},
+    {"kvcm.meta_replication.peer_endpoint", [](const std::string &value, ServerConfig *config) {
+         config->meta_replication_peer_endpoint_ = value;
+         return true;
+     }},
+    {"kvcm.meta_replication.members", [](const std::string &value, ServerConfig *config) {
+         std::vector<std::string> members;
+         std::unordered_set<std::string> endpoints;
+         for (size_t start = 0; start < value.size();) {
+             const auto end = value.find(',', start);
+             auto endpoint = value.substr(start, end == std::string::npos ? end : end - start);
+             if (members.size() == kMaxReplicationMembers || !ValidReplicationMemberEndpoint(endpoint) ||
+                 !endpoints.insert(endpoint).second || end == value.size() - 1) return false;
+             members.push_back(std::move(endpoint));
+             if (end == std::string::npos) break;
+             start = end + 1;
+         }
+         config->meta_replication_members_ = std::move(members);
+         config->meta_replication_topology_id_ = value;
+         return true;
+     }},
+    {"kvcm.meta_replication.local_slot", [](const std::string &value, ServerConfig *config) {
+         uint64_t slot = 0;
+         if (!ParseUint64Setting(value, slot) || slot >= kMaxReplicationMembers) return false;
+         config->meta_replication_local_slot_ = static_cast<uint32_t>(slot);
+         return true;
+     }},
+    {"kvcm.meta_replication.group_id", [](const std::string &value, ServerConfig *config) {
+         config->meta_replication_group_id_ = value;
+         return true;
+     }},
+    {"kvcm.meta_replication.baseline_id", [](const std::string &value, ServerConfig *config) {
+         config->meta_replication_baseline_id_ = value;
+         return true;
+     }},
+    {"kvcm.meta_replication.replica_storage_uri", [](const std::string &value, ServerConfig *config) {
+         config->meta_replication_storage_uri_ = value;
+         return true;
+     }},
+    {"kvcm.meta_replication.buffer_bytes", [](const std::string &value, ServerConfig *config) {
+         return ParseUint64Setting(value, config->meta_replication_buffer_bytes_);
+     }},
+    {"kvcm.meta_replication.max_batch_bytes", [](const std::string &value, ServerConfig *config) {
+         return !value.empty() && value.find_first_not_of("0123456789") == std::string::npos &&
+                ParseUint32Setting(value, config->meta_replication_max_batch_bytes_);
+     }},
+    {"kvcm.meta_replication.max_batch_records", [](const std::string &value, ServerConfig *config) {
+         return !value.empty() && value.find_first_not_of("0123456789") == std::string::npos &&
+                ParseUint32Setting(value, config->meta_replication_max_batch_records_);
+     }},
+    {"kvcm.meta_replication.rpc_timeout_ms", [](const std::string &value, ServerConfig *config) {
+         return !value.empty() && value.find_first_not_of("0123456789") == std::string::npos &&
+                ParseUint32Setting(value, config->meta_replication_rpc_timeout_ms_);
+     }},
+    {"kvcm.meta_replication.retry_interval_ms", [](const std::string &value, ServerConfig *config) {
+         return !value.empty() && value.find_first_not_of("0123456789") == std::string::npos &&
+                ParseUint32Setting(value, config->meta_replication_retry_interval_ms_);
+     }},
+    {"kvcm.meta_replication.handoff_timeout_ms", [](const std::string &value, ServerConfig *config) {
+         return ParseUint32Setting(value, config->meta_handoff_timeout_ms_);
+     }},
+    {"kvcm.meta_replication.restart_lease_file", [](const std::string &value, ServerConfig *config) {
+         config->meta_restart_lease_file_ = value;
+         return value.empty() || value.front() == '/';
+     }},
+    {"kvcm.meta_replication.worker_count", [](const std::string &value, ServerConfig *config) {
+         return !value.empty() && value.find_first_not_of("0123456789") == std::string::npos &&
+                ParseUint32Setting(value, config->meta_replication_worker_count_);
+     }},
+    {"kvcm.meta_recovery.enabled", [](const std::string &value, ServerConfig *config) {
+         if (value != "true" && value != "false") return false;
+         config->meta_recovery_enabled_ = value == "true";
+         return true;
+     }},
+    {"kvcm.meta_recovery.work_directory", [](const std::string &value, ServerConfig *config) {
+         if ((!value.empty() && value.front() != '/') || value.find('\0') != std::string::npos) return false;
+         config->meta_recovery_work_directory_ = value;
+         return true;
+     }},
+    {"kvcm.meta_recovery.inbox_bytes", [](const std::string &value, ServerConfig *config) {
+         return ParseUint64Setting(value, config->meta_recovery_inbox_bytes_);
+     }},
+    {"kvcm.meta_recovery.timeout_ms", [](const std::string &value, ServerConfig *config) {
+         return ParseUint32Setting(value, config->meta_recovery_timeout_ms_);
+     }},
+    {"kvcm.meta_recovery.retry_interval_ms", [](const std::string &value, ServerConfig *config) {
+         return ParseUint32Setting(value, config->meta_recovery_retry_interval_ms_);
+     }},
+    {"kvcm.meta_recovery.max_snapshot_bytes", [](const std::string &value, ServerConfig *config) {
+         return ParseUint64Setting(value, config->meta_recovery_max_snapshot_bytes_);
+     }},
+    {"kvcm.meta_recovery.min_free_bytes", [](const std::string &value, ServerConfig *config) {
+         return ParseUint64Setting(value, config->meta_recovery_min_free_bytes_);
+     }},
+    {"kvcm.meta_recovery.chunk_bytes", [](const std::string &value, ServerConfig *config) {
+         return ParseUint32Setting(value, config->meta_recovery_chunk_bytes_);
+     }},
+    {"kvcm.meta_recovery.bytes_per_second", [](const std::string &value, ServerConfig *config) {
+         return ParseUint64Setting(value, config->meta_recovery_bytes_per_second_);
+     }},
+    {"kvcm.meta_recovery.scan_batch_size", [](const std::string &value, ServerConfig *config) {
+         return ParseUint32Setting(value, config->meta_recovery_scan_batch_size_);
+     }},
     {"kvcm.registry_storage.uri",
      [](const std::string &value, ServerConfig *config) {
          config->registry_storage_uri_ = value;
@@ -280,6 +415,10 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          } catch (...) {
              return false;
          }
+     }},
+    {"kvcm.max_total_index_capacity_ratio",
+     [](const std::string &value, ServerConfig *config) {
+         return ParseCapacityRatio(value, config->max_total_index_capacity_ratio_);
      }},
     {"kvcm.meta_query.worker_count",
      [](const std::string &value, ServerConfig *config) {
@@ -619,6 +758,32 @@ void ServerConfig::UpdateDefaultConfig() {
     service_http_port_ = default_service_ports_.second;
     for (auto &entry : worker_settings_)
         entry.second.clear();
+    meta_replication_enabled_ = false;
+    meta_replication_peer_endpoint_.clear();
+    meta_replication_members_.clear();
+    meta_replication_local_slot_.reset();
+    meta_replication_topology_id_.clear();
+    meta_replication_group_id_.clear();
+    meta_replication_baseline_id_.clear();
+    meta_replication_storage_uri_.clear();
+    meta_replication_buffer_bytes_ = 64ULL * 1024 * 1024;
+    meta_replication_max_batch_bytes_ = 4 * 1024 * 1024;
+    meta_replication_max_batch_records_ = 4096;
+    meta_replication_rpc_timeout_ms_ = 1000;
+    meta_handoff_timeout_ms_ = 2000;
+    meta_restart_lease_file_.clear();
+    meta_replication_retry_interval_ms_ = 100;
+    meta_replication_worker_count_ = 2;
+    meta_recovery_enabled_ = true;
+    meta_recovery_work_directory_.clear();
+    meta_recovery_inbox_bytes_ = 256ULL * 1024 * 1024;
+    meta_recovery_timeout_ms_ = 300000;
+    meta_recovery_retry_interval_ms_ = 1000;
+    meta_recovery_max_snapshot_bytes_ = 1ULL << 40;
+    meta_recovery_min_free_bytes_ = 0;
+    meta_recovery_chunk_bytes_ = 1u << 20;
+    meta_recovery_bytes_per_second_ = 64ULL * 1024 * 1024;
+    meta_recovery_scan_batch_size_ = 1000;
     advertised_host_.clear();
     delete_limit_overrides_.clear();
     service_grpc_max_threads_ = 0;
@@ -653,6 +818,7 @@ void ServerConfig::UpdateDefaultConfig() {
     // 高吞吐默认：排空副本复制与常规迁移共享该预算，取 16 以支撑大节点排空窗口内的热块复制，
     // 同时远小于线程池 64，留足水位回收/系统任务 worker。需与 kvcm.replication.max_concurrency 联动。
     schedule_plan_migration_worker_budget_ = 16;
+    max_total_index_capacity_ratio_ = kDefaultMaxTotalIndexCapacityRatio;
     meta_query_worker_count_ = 4;
     meta_query_parallel_threshold_ = 256;
     meta_query_chunk_size_ = 128;
@@ -682,7 +848,7 @@ void ServerConfig::UpdateDefaultConfig() {
     cache_gc_scan_interval_ms_ = 100;
     cache_gc_round_pause_ms_ = 5LL * 60 * 1000;
     cache_gc_scan_batch_size_ = 256;
-    cache_gc_orphan_writing_grace_period_ms_ = 24LL * 60 * 60 * 1000;
+    cache_gc_orphan_writing_grace_period_ms_ = kMinCacheGcOrphanWritingGracePeriodMs;
     cache_gc_max_inflight_delete_requests_ = 32;
     cache_gc_event_report_cleanup_enabled_ = true;
     cache_gc_event_report_cleanup_during_recover_enabled_ = true;
@@ -799,7 +965,36 @@ void ServerConfig::UpdateEnviron(EnvironMap &environ) {
         collect(entry.first, true);
 }
 
+std::string ServerConfig::MetaReplicationStorageDirectory() const {
+    const auto root = StandardUri::FromUri(meta_replication_storage_uri_).GetPath();
+    return std::filesystem::path(root).lexically_normal().string();
+}
+
 bool ServerConfig::Check() {
+    if (MetaReplicationMulti() || meta_replication_local_slot_) {
+        const auto count = meta_replication_members_.size();
+        if (!meta_replication_enabled_ || count < 2 || count > kMaxReplicationMembers ||
+            !meta_replication_local_slot_ || *meta_replication_local_slot_ >= count ||
+            !meta_replication_peer_endpoint_.empty() || !meta_recovery_enabled_ ||
+            meta_replication_worker_count_ < count - 1 || advertised_host_.empty() ||
+            meta_replication_members_[*meta_replication_local_slot_] !=
+                advertised_host_ + ":" + std::to_string(GetServiceRpcPort())) {
+            fprintf(stderr,
+                    "Invalid metadata replication topology: expected 2 to %zu members, matching local slot, "
+                    "recovery enabled, at least one worker per peer, and no single-peer endpoint\n",
+                    kMaxReplicationMembers);
+            return false;
+        }
+    }
+    if (meta_recovery_enabled_ && meta_replication_enabled_ &&
+        (meta_recovery_inbox_bytes_ == 0 || meta_recovery_inbox_bytes_ > std::numeric_limits<size_t>::max() ||
+         meta_recovery_timeout_ms_ == 0 || meta_recovery_retry_interval_ms_ == 0 ||
+         meta_recovery_max_snapshot_bytes_ == 0 || meta_recovery_chunk_bytes_ == 0 ||
+         meta_recovery_chunk_bytes_ > (4u << 20) || meta_recovery_bytes_per_second_ == 0 ||
+         meta_recovery_scan_batch_size_ == 0 || meta_recovery_scan_batch_size_ > 65536)) {
+        fprintf(stderr, "Invalid metadata recovery resource limits\n");
+        return false;
+    }
     const bool nacos = coordination_uri_.rfind("nacos://", 0) == 0;
     if (nacos != (registry_storage_uri_.rfind("nacos://", 0) == 0)) {
         fprintf(stderr, "Nacos requires both kvcm.coordination.uri and kvcm.registry_storage.uri to use nacos://\n");
@@ -812,6 +1007,40 @@ bool ServerConfig::Check() {
     }
     // registry_storage_uri is optional: when empty, RegistryStorageBackendFactory
     // falls back to local backend. No validation needed for empty value.
+
+    if (meta_replication_enabled_) {
+        if (meta_handoff_timeout_ms_ == 0 || meta_handoff_timeout_ms_ > 30000) {
+            fprintf(stderr, "Metadata handoff timeout must be within 1-30000 ms\n");
+            return false;
+        }
+        if (IsKvMetaEnabled()) {
+            fprintf(stderr, "KVMeta does not support metadata replication's memory-primary storage mode\n");
+            return false;
+        }
+        const StandardUri coordination_uri(coordination_uri_);
+        const StandardUri replica_uri(meta_replication_storage_uri_);
+        if (coordination_uri.GetProtocol() != "redis" || (!MetaReplicationMulti() && meta_replication_peer_endpoint_.empty()) ||
+            meta_replication_group_id_.empty() || meta_replication_baseline_id_.empty() ||
+            replica_uri.GetProtocol() != "rocksdb" || replica_uri.GetParam("persistent_type") != "rocksdb") {
+            fprintf(stderr,
+                    "Metadata replication requires Redis coordination, peer, group, "
+                    "explicit baseline and a local cached RocksDB replica URI\n");
+            return false;
+        }
+        if (meta_replication_buffer_bytes_ == 0 ||
+            meta_replication_buffer_bytes_ > std::numeric_limits<size_t>::max() ||
+            meta_replication_max_batch_bytes_ == 0 || meta_replication_max_batch_bytes_ > (8u << 20) ||
+            meta_replication_max_batch_bytes_ > static_cast<uint32_t>(service_grpc_max_receive_message_bytes_) ||
+            meta_replication_max_batch_bytes_ > meta_replication_buffer_bytes_ ||
+            meta_replication_max_batch_records_ == 0 || meta_replication_max_batch_records_ > 65536 ||
+            meta_replication_rpc_timeout_ms_ == 0 || meta_replication_retry_interval_ms_ == 0 ||
+            meta_replication_worker_count_ == 0 || meta_replication_worker_count_ > 64) {
+            fprintf(stderr,
+                    "Metadata replication budgets, batch limits and timeouts must be positive; "
+                    "batch bytes must fit the buffer and gRPC receive limit; worker_count must be at most 64\n");
+            return false;
+        }
+    }
 
     // A synchronous server needs a polling thread in addition to a handler.
     // Zero derives the quota from hardware concurrency; -1 keeps the framework default.

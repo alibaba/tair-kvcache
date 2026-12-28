@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "src/master/common/error_code.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/registry_storage_backend.h"
 
 namespace kv_cache_manager {
@@ -37,10 +38,22 @@ class RegistryManager {
 public:
     RegistryManager(const std::string &registry_uri, std::shared_ptr<MetricsRegistry> metrics_registry);
     ~RegistryManager();
+    // Server startup only, before any recovery or registration.
+    void SetMaxTotalIndexCapacityRatio(double ratio) { max_total_index_capacity_ratio_ = ratio; }
+    double GetMaxTotalIndexCapacityRatio() const { return max_total_index_capacity_ratio_; }
     bool Init();
     ErrorCode DoRecover(LeaseTerm lease = {}, const std::optional<std::string> &startup_file = std::nullopt);
     bool IsRecoverComplete() const;
     bool HasRedisRegistry() const;
+    // Standby observation must not complete a pending seed or a retired deletion.
+    ErrorCode LoadStandbyRegistry();
+    ErrorCode ActivateReplica(LeaseTerm lease, const StartupConfig *seed = nullptr);
+    using InstanceCatalog = std::map<std::string, std::shared_ptr<const InstanceInfo>>;
+    using GroupCatalog = std::map<std::string, std::shared_ptr<const InstanceGroup>>;
+    // Read current persisted configuration without changing loaded objects or running storage lifecycle.
+    ErrorCode ReadPersistentInstanceCatalog(InstanceCatalog &instances,
+                                            GroupCatalog &groups,
+                                            std::map<std::string, StorageConfig> *storages = nullptr) const;
     ErrorCode DoCleanup();
 
 public:
@@ -93,6 +106,13 @@ public:
     std::vector<std::shared_ptr<const InstanceInfo>> ListRemovingInstanceInfos() const;
     std::shared_ptr<const InstanceInfo> GetInstanceInfo(RequestContext *request_context,
                                                         const std::string &instance_id);
+    // A failed index build keeps the durable registration and retries with the current group configuration.
+    ErrorCode PrepareIndexCreation(RequestContext *request_context,
+                                   const std::string &instance_id,
+                                   std::shared_ptr<const InstanceInfo> &instance,
+                                   std::shared_ptr<const InstanceGroup> &group,
+                                   bool removing = false);
+    void ReleaseFailedIndex(const std::shared_ptr<const InstanceInfo> &instance);
     std::pair<ErrorCode, std::vector<std::shared_ptr<const InstanceInfo>>>
     ListInstanceInfo(RequestContext *request_context, const std::string &instance_group);
 
@@ -107,13 +127,19 @@ public:
 
     std::shared_ptr<const CacheConfig> GetCacheConfig(const std::string &instance_group);
     std::shared_ptr<const InstanceGroup> GetInstanceGroupConfig(const std::string &instance_group_name) const;
+    std::optional<MetaCacheSizing> GetGroupCacheSizing(const InstanceGroup &group) const;
+    std::optional<MetaCacheSizing> GetInstanceCacheSizing(const InstanceInfo &instance) const;
+    static bool IndexWriteStopped(const InstanceInfo &instance);
+    static bool HasIndexUsage(const InstanceInfo &instance);
 
     std::shared_ptr<DataStorageManager> data_storage_manager() const;
     std::string GetInstanceGroupName(const std::string &instance_id) const;
 
 private:
     using Startup = RegistryStorageBackend::Startup;
+    ErrorCode ReadReplicaSnapshot(LeaseTerm lease, RegistryStorageBackend::Snapshot &snapshot) const;
     ErrorCode Bootstrap(const RegistryStorageBackend::Snapshot &snapshot, const std::string &file);
+    ErrorCode InstallSeed(const StartupConfig &config, bool resume);
     ErrorCode CommitStorage(RequestContext *ctx, const StorageConfig &config, const StartupConfig *seed = nullptr);
     bool ValidateGroupStorages(const InstanceGroup &group,
                                std::string &invalid_fields,
@@ -122,8 +148,15 @@ private:
     ErrorCode DeleteRegistryField(const std::string &key, const std::string &id);
     ErrorCode UpdateStorageAvailableStatus(const std::string &global_unique_name, bool is_available);
     ErrorCode Restore(const RegistryStorageBackend::Snapshot &snapshot);
+    bool HasBoundMembersUnsafe(const InstanceGroup &group) const;
+    bool ValidateCacheSizingUnsafe(const InstanceGroup &group,
+                                   std::optional<MetaCacheSizing> &sizing,
+                                   std::string &error,
+                                   const InstanceGroup *current = nullptr,
+                                   std::optional<uint64_t> restored_bytes = std::nullopt) const;
+    bool PrepareInstanceBudgetUnsafe(const InstanceGroup &group, InstanceInfo &instance, std::string &error) const;
+    bool RemovalBlocksGroupChangeUnsafe(const InstanceGroup &current, const InstanceGroup *updated = nullptr) const;
     ErrorCode BeginRemoveInstanceUnsafe(const std::string &instance_id, const std::string &idle_removal_id);
-    bool HasRemovingInstanceInGroupUnsafe(const std::string &instance_group_name) const;
 
 private:
     /***
@@ -138,6 +171,11 @@ private:
     std::string registry_storage_uri_;
     // 无需清理 - 共享引用，且RegistryManager本身没有根据动态信息添加Metrics
     std::shared_ptr<MetricsRegistry> metrics_registry_;
+    // Group creation, updates and recovery cap the sum of configured capacities at this share of effective memory.
+    double max_total_index_capacity_ratio_ = kDefaultMaxTotalIndexCapacityRatio;
+    // Process settings survive leadership changes. Tests can inject a finite limit.
+    MemoryLimitProbe memory_limit_probe_ = nullptr;
+    uint64_t (*system_memory_probe_)() = nullptr;
     // 需要清理 - 在DoCleanup()中调用UnRegisterStorage所有存储
     std::shared_ptr<DataStorageManager> data_storage_manager_;
     // 需要清理 - 在DoCleanup()中clear()

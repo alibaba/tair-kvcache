@@ -1,0 +1,200 @@
+{
+  "title": "KVS-Meta · Replication and recovery",
+  "schemaVersion": 39,
+  "refresh": "30s",
+  "time": {"from": "now-3h", "to": "now"},
+  "templating": {
+    "list": [
+      {"name": "prometheus", "label": "Prometheus", "type": "datasource", "query": "prometheus", "refresh": 1},
+      {
+        "name": "job", "label": "Job", "type": "query", "refresh": 1,
+        "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+        "query": "label_values(kvcm_meta_replication_node_phase, job)",
+        "current": {"text": "kvcm-meta", "value": "kvcm-meta"}
+      },
+      {
+        "name": "replication_group", "label": "Replication group", "type": "query", "refresh": 1,
+        "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+        "query": "label_values(kvcm_meta_replication_node_phase{job=\"$job\"}, replication_group)",
+        "multi": true, "includeAll": true, "allValue": ".*",
+        "current": {"text": "All", "value": "$__all"}
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1, "title": "Node phase", "type": "state-timeline",
+      "description": "Check admission and a positive serving epoch before treating a leader as available. A hot standby must be eligible to campaign.",
+      "gridPos": {"x": 0, "y": 0, "w": 8, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"mappings": [{"type": "value", "options": {
+        "0": {"text": "Preparing", "color": "gray"},
+        "1": {"text": "Hot standby", "color": "blue"},
+        "2": {"text": "Promoting", "color": "yellow"},
+        "3": {"text": "Serving", "color": "green"},
+        "4": {"text": "Needs recovery", "color": "red"}
+      }}]}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "kvcm_meta_replication_node_phase{job=\"$job\",replication_group=~\"$replication_group\"}", "legendFormat": "{{replication_group}} / {{instance}}"}
+      ]
+    },
+    {
+      "id": 2, "title": "Serving epoch by node", "type": "timeseries",
+      "gridPos": {"x": 8, "y": 0, "w": 8, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"decimals": 0, "min": 0, "custom": {"lineInterpolation": "stepAfter"}}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "kvcm_meta_replication_serving_epoch{job=\"$job\",replication_group=~\"$replication_group\"}", "legendFormat": "{{replication_group}} / {{instance}}"}
+      ]
+    },
+    {
+      "id": 3, "title": "Campaign eligibility", "type": "state-timeline",
+      "gridPos": {"x": 16, "y": 0, "w": 8, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"mappings": [{"type": "value", "options": {
+        "0": {"text": "Ineligible", "color": "gray"}, "1": {"text": "Eligible", "color": "blue"}
+      }}]}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "kvcm_meta_replication_campaign_eligible{job=\"$job\",replication_group=~\"$replication_group\"}", "legendFormat": "{{replication_group}} / {{instance}}"}
+      ]
+    },
+    {
+      "id": 4, "title": "Leadership events · last 15 min", "type": "timeseries",
+      "description": "Estimated increases per process. Activation includes initial startup. An abrupt process exit cannot report a demotion.",
+      "gridPos": {"x": 0, "y": 7, "w": 8, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "targets": [
+        {"refId": "A", "expr": "increase(kvcm_meta_replication_leader_activations_total{job=\"$job\",replication_group=~\"$replication_group\"}[15m])", "legendFormat": "{{replication_group}} / {{instance}} · activated"},
+        {"refId": "B", "expr": "increase(kvcm_meta_replication_leader_activation_failures_total{job=\"$job\",replication_group=~\"$replication_group\"}[15m])", "legendFormat": "{{replication_group}} / {{instance}} · activation failed"},
+        {"refId": "C", "expr": "increase(kvcm_meta_replication_leader_demotions_total{job=\"$job\",replication_group=~\"$replication_group\"}[15m])", "legendFormat": "{{replication_group}} / {{instance}} · {{reason}}"}
+      ]
+    },
+    {
+      "id": 5, "title": "Manual handoffs · last 15 min", "type": "timeseries",
+      "description": "Attempts and failures of the admin operation. Check the new leader's serving epoch to confirm takeover.",
+      "gridPos": {"x": 8, "y": 7, "w": 8, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "targets": [
+        {"refId": "A", "expr": "increase(kvcm_meta_replication_handoff_attempts_total{job=\"$job\",replication_group=~\"$replication_group\"}[15m])", "legendFormat": "{{replication_group}} / {{instance}} · attempts"},
+        {"refId": "B", "expr": "increase(kvcm_meta_replication_handoff_failures_total{job=\"$job\",replication_group=~\"$replication_group\"}[15m])", "legendFormat": "{{replication_group}} / {{instance}} · {{reason}}"}
+      ]
+    },
+    {
+      "id": 6, "title": "Latest operation duration", "type": "timeseries",
+      "description": "Promotion starts when this node accepts a lease. Handoff covers the admin operation on the old leader. Neither measures end-to-end downtime.",
+      "gridPos": {"x": 16, "y": 7, "w": 8, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"unit": "ms", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "kvcm_meta_replication_last_promotion_duration_ms{job=\"$job\",replication_group=~\"$replication_group\"}", "legendFormat": "{{replication_group}} / {{instance}} · promotion"},
+        {"refId": "B", "expr": "kvcm_meta_replication_last_handoff_duration_ms{job=\"$job\",replication_group=~\"$replication_group\"}", "legendFormat": "{{replication_group}} / {{instance}} · handoff"}
+      ]
+    },
+    {
+      "id": 7, "title": "Recovery state", "type": "state-timeline",
+      "gridPos": {"x": 0, "y": 14, "w": 8, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"mappings": [{"type": "value", "options": {
+        "0": {"text": "Idle", "color": "gray"}, "1": {"text": "Running", "color": "blue"},
+        "2": {"text": "Complete", "color": "green"}, "3": {"text": "Failed", "color": "red"}
+      }}]}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "kvcm_meta_replication_recovery_state{job=\"$job\",replication_group=~\"$replication_group\"}", "legendFormat": "{{replication_group}} / {{instance}}"}
+      ]
+    },
+    {
+      "id": 8, "title": "Last recovery failure", "type": "state-timeline",
+      "gridPos": {"x": 8, "y": 14, "w": 8, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"mappings": [{"type": "value", "options": {
+        "0": {"text": "None", "color": "gray"}, "1": {"text": "No baseline", "color": "red"},
+        "2": {"text": "Source", "color": "orange"}, "3": {"text": "Checkpoint", "color": "orange"},
+        "4": {"text": "Disk space", "color": "red"}, "5": {"text": "Invalid checkpoint", "color": "red"},
+        "6": {"text": "Load", "color": "orange"}, "7": {"text": "Replay", "color": "orange"},
+        "8": {"text": "Timeout", "color": "orange"}, "9": {"text": "Cancelled", "color": "yellow"},
+        "10": {"text": "Internal", "color": "red"}, "11": {"text": "Inbox", "color": "orange"}
+      }}]}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "kvcm_meta_replication_recovery_last_failure{job=\"$job\",replication_group=~\"$replication_group\"}", "legendFormat": "{{replication_group}} / {{instance}}"}
+      ]
+    },
+    {
+      "id": 9, "title": "Checkpoint transfer", "type": "timeseries",
+      "description": "Bytes per recovery attempt. The known total grows as manifests arrive. Replay can continue after download completes.",
+      "gridPos": {"x": 16, "y": 14, "w": 8, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"unit": "bytes", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "kvcm_meta_replication_recovery_downloaded_bytes{job=\"$job\",replication_group=~\"$replication_group\"}", "legendFormat": "{{replication_group}} / {{instance}} · downloaded"},
+        {"refId": "B", "expr": "kvcm_meta_replication_recovery_total_bytes{job=\"$job\",replication_group=~\"$replication_group\"}", "legendFormat": "{{replication_group}} / {{instance}} · known total"}
+      ]
+    },
+    {
+      "id": 10, "title": "Disk usage by path", "type": "timeseries",
+      "description": "Database, replica and recovery paths may share a filesystem. Each series reports filesystem usage.",
+      "gridPos": {"x": 0, "y": 21, "w": 8, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"unit": "percentunit", "min": 0, "max": 1,
+        "custom": {"thresholdsStyle": {"mode": "dashed"}},
+        "thresholds": {"mode": "absolute", "steps": [
+          {"color": "green", "value": null}, {"color": "orange", "value": 0.85}, {"color": "red", "value": 0.9}
+        ]}}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "kvcm_meta_replication_disk_usage_ratio{job=\"$job\",replication_group=~\"$replication_group\",area=\"database\"}", "legendFormat": "{{replication_group}} / {{instance}} · {{area}} {{instance_id}}"},
+        {"refId": "B", "expr": "kvcm_meta_replication_disk_usage_ratio{job=\"$job\",replication_group=~\"$replication_group\",area!=\"database\"}", "legendFormat": "{{replication_group}} / {{instance}} · {{area}}"}
+      ]
+    },
+    {
+      "id": 11, "title": "RocksDB pending compaction", "type": "timeseries",
+      "gridPos": {"x": 8, "y": 21, "w": 8, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"unit": "bytes", "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "kvcm_meta_rocksdb_pending_compaction_bytes{job=\"$job\",replication_group=~\"$replication_group\"}", "legendFormat": "{{replication_group}} / {{instance}} · {{instance_id}}"}
+      ]
+    },
+    {
+      "id": 12, "title": "RocksDB write and persistence faults", "type": "state-timeline",
+      "gridPos": {"x": 16, "y": 21, "w": 8, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"mappings": [{"type": "value", "options": {
+        "0": {"text": "Clear", "color": "green"}, "1": {"text": "Fault", "color": "red"}
+      }}]}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "kvcm_meta_rocksdb_write_stopped{job=\"$job\",replication_group=~\"$replication_group\"}", "legendFormat": "{{replication_group}} / {{instance}} · {{instance_id}} · write stop"},
+        {"refId": "B", "expr": "kvcm_meta_rocksdb_persistent_failure{job=\"$job\",replication_group=~\"$replication_group\"}", "legendFormat": "{{replication_group}} / {{instance}} · {{instance_id}} · persistence"}
+      ]
+    },
+    {
+      "id": 13, "title": "Read and leader admission", "type": "state-timeline",
+      "gridPos": {"x": 0, "y": 28, "w": 8, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"mappings": [{"type": "value", "options": {
+        "0": {"text": "Closed", "color": "gray"}, "1": {"text": "Open", "color": "green"}
+      }}]}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "kvcm_meta_replication_accepting_requests{job=\"$job\",replication_group=~\"$replication_group\"}", "legendFormat": "{{replication_group}} / {{instance}} · leader"},
+        {"refId": "B", "expr": "kvcm_meta_replication_read_ready{job=\"$job\",replication_group=~\"$replication_group\"}", "legendFormat": "{{replication_group}} / {{instance}} · reads"}
+      ]
+    },
+    {
+      "id": 14, "title": "Consecutive recovery failures", "type": "timeseries",
+      "gridPos": {"x": 8, "y": 28, "w": 8, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"decimals": 0, "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "kvcm_meta_replication_recovery_consecutive_failures{job=\"$job\",replication_group=~\"$replication_group\"}", "legendFormat": "{{replication_group}} / {{instance}}"}
+      ]
+    },
+    {
+      "id": 15, "title": "Replication lag by instance", "type": "timeseries",
+      "gridPos": {"x": 16, "y": 28, "w": 8, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "${prometheus}"},
+      "fieldConfig": {"defaults": {"decimals": 0, "min": 0}, "overrides": []},
+      "targets": [
+        {"refId": "A", "expr": "kvcm_meta_replication_memory_lag_records{job=\"$job\",replication_group=~\"$replication_group\"}", "legendFormat": "{{replication_group}} / {{instance}} · {{instance_id}} · memory"},
+        {"refId": "B", "expr": "kvcm_meta_replication_durable_lag_records{job=\"$job\",replication_group=~\"$replication_group\"}", "legendFormat": "{{replication_group}} / {{instance}} · {{instance_id}} · disk"}
+      ]
+    }
+  ]
+}

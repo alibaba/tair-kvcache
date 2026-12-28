@@ -18,6 +18,7 @@
 #include "src/master/common/error_code.h"
 #include "src/master/common/loop_thread.h"
 #include "src/master/data_storage/event_report_backend.h"
+#include "src/master/manager/primary_epoch_guard.h"
 #include "src/master/manager/schedule_plan_executor.h"
 #include "src/master/meta/common.h"
 #include "src/master/meta/types.h"
@@ -63,7 +64,7 @@ public:
         int64_t scan_interval_ms{100};
         int64_t round_pause_ms{5LL * 60 * 1000};
         size_t scan_batch_size{256};
-        int64_t orphan_writing_grace_period_ms{24LL * 60 * 60 * 1000};
+        int64_t orphan_writing_grace_period_ms{kMinCacheGcOrphanWritingGracePeriodMs};
         size_t max_inflight_delete_requests{32};
         bool event_report_cleanup_enabled{true};
         // Startup-only admission gate; does not select legacy event cleanup.
@@ -80,6 +81,9 @@ public:
                           std::shared_ptr<MetricsRegistry> metrics_registry,
                           std::shared_ptr<MigrationManager> migration_manager);
     ~CacheGarbageCollector();
+    void SetPrimaryEpochProvider(PrimaryEpochGuard::Provider provider) {
+        primary_epoch_guard_.SetProvider(std::move(provider));
+    }
 
     CacheGarbageCollector(const CacheGarbageCollector &) = delete;
     CacheGarbageCollector(CacheGarbageCollector &&) = delete;
@@ -98,6 +102,7 @@ public:
     }
 
 private:
+    PrimaryEpochGuard primary_epoch_guard_;
     using Clock = std::chrono::steady_clock;
     static constexpr size_t kMaxScanFailuresPerInstancePerRound = 3;
 
@@ -161,8 +166,10 @@ private:
 
     struct ScanDeleteActions {
         CacheLocationDelRequest executor_request;
+        CacheLocationDelRequest deleting_request;
         EventReportMetadataDelRequest event_report_request;
         std::map<std::string, size_t> executor_reason_counts;
+        std::map<std::string, size_t> deleting_reason_counts;
         std::map<std::string, size_t> event_report_reason_counts;
     };
 
@@ -170,7 +177,13 @@ private:
     ErrorCode GetNextMaintenanceBatch(MetaIndexer &indexer,
                                       InstanceScanEntry &entry,
                                       MaintenanceScanBatch &out,
-                                      bool single_action);
+                                      size_t max_actions,
+                                      const InstanceGroup *group);
+    bool CanSelectReplay(const InstanceGroup *group,
+                         const std::string &instance,
+                         KeyType key,
+                         const CacheLocation &location,
+                         SchedulePlanExecutor::DeleteBackendCache &backends) const;
     EventReportBackendRoute LookupEventReportBackend(const std::string &instance_id,
                                                       DataStorageType storage_type) const;
     void PollInflightDeletes() noexcept;

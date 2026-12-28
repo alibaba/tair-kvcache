@@ -18,6 +18,7 @@
 - [KVCM × PACE CopyGA 异步化设计](design/async_copyga.md) - 缓存异步迁移的执行流程、并发与容量控制、数据一致性及异常处理
 - [后台扫描 GC](design/cache_garbage_collector.md) - 基于 authoritative cursor 的后台全量巡检；V1 清理长期 orphan WRITING 和普通 SERVING storage-missing，并提供无副作用读取、精确值条件 CAS 与 HA 生命周期
 - [长期静默空实例自动回收设计](design/idle_empty_instance_gc.md) - 组级超时、推理引擎保活、单进程和 Redis 主备条件删除
+- [后台扫描 GC 清理残留 CLS_DELETING](design/cache_gc_deleting_location_cleanup.md) - 基于存储幂等释放能力、分片在途表与完整读者宽限期等待，在后台 GC 中安全回收残留 DELETING Location
 - [CacheReclaimer 跨 Instance 公平逐出](design/cache_reclaimer_instance_fairness.md) - 按 Instance 用量分配采样与逐出预算，并与异步 credit 协同
 - [CacheReclaimer 按用量逐出的跨轮轮转](design/cache_reclaimer_cross_round_rotation.md) - 保留比例预算和水位停止保护，避免有预算的小 Instance 长期轮不到
 - [CacheReclaimer Group 级 LRU](design/cache_reclaimer_group_lru.md) - 跨 Instance 统一比较采样候选，默认 Group LRU，也可按配置选择容量比例或固定预算策略
@@ -25,6 +26,8 @@
 - [EventReport 主动回收纳入后台扫描 GC](design/event_report_background_gc.md) - 由 EventReportBackend 提供状态驱动的批量判定，复用统一 GC round 回收 stale snapshot 与 down host metadata
 - [Recover 期间允许 EventReport GC 清理](design/event_report_gc_during_recover.md) - 复用删除标记保护整 key 回收与在线重建，逐 key 处理恢复期清理边界
 - [Meta 内存主存储与 Redis 异步备份](design/meta_memory_primary_async_backup.md) - Recover 保持持久化优先，Running 切换内存优先异步备份并复用原锁外 Sync
+- [元数据异步复制](design/metadata_replication.md) - 变更捕获、复制窗口、备机内存与本地持久化
+- [元数据故障切换与恢复](design/metadata_failover_recovery.md) - 选主、热接管、本机与新机恢复、故障处理
 - [元数据内存紧凑化设计与实现](design/meta_location_item_memory_compaction.md) - Location、spec name、item 与分段锁的实现及容量验收边界
 - [WriteLocationManager 锁分片设计与方案权衡](design/write_location_manager_sharding.md) - 双层分片并发不变量、端到端与微基准性能数据，以及同片扫描与 `location_id` 路由前缀方案对比
 - [KVMeta 通用对象存储](design/kv_meta_object_storage.md) - 面向 EPD embedding 的变长 exact-key 元数据、事务、主链路隔离与 RTP 接入

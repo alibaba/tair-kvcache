@@ -4,6 +4,7 @@
 #include <cassert>
 #include <climits>
 #include <exception>
+#include <limits>
 #include <string_view>
 #include <typeinfo>
 #include <unordered_set>
@@ -16,10 +17,15 @@
 #include "src/master/common/request_context.h"
 #include "src/master/common/standard_uri.h"
 #include "src/master/common/timestamp_util.h"
+#include "src/master/config/meta_cache_sizing.h"
 #include "src/master/config/meta_storage_backend_config.h"
+#include "src/master/data_storage/snapshot_uri_utils.h"
 #include "src/master/meta/common.h"
 #include "src/master/meta/meta_local_backend.h"
+#include "src/master/meta/meta_rocks_backend.h"
 #include "src/master/meta/meta_storage_backend_factory.h"
+#include "src/master/meta/metadata_encoding_pipeline.h"
+#include "src/master/meta/metadata_store_runtime.h"
 #include "src/master/meta/utils.h"
 #include "src/master/metrics/metrics_collector.h"
 
@@ -71,6 +77,21 @@ MetaStorageBackendManager::~MetaStorageBackendManager() {
     // Close is idempotent and also owns recovery-thread shutdown, so an owner
     // that forgets the explicit lifecycle call cannot leak backend resources.
     (void)Close();
+}
+
+ErrorCode MetaStorageBackendManager::CreateCheckpoint(const std::string &directory, MetadataCheckpoint &out) noexcept {
+    std::lock_guard lifecycle(lifecycle_mutex_);
+    auto *rocks = dynamic_cast<MetaRocksBackend *>(persistent_backend_.get());
+    return opened_ && rocks ? rocks->CreateCheckpoint(directory, out) : EC_MISMATCH;
+}
+
+void MetaStorageBackendManager::RecordRecoveryOrigin(const MetadataReplicationOrigin &origin) noexcept {
+    std::lock_guard lifecycle(lifecycle_mutex_);
+    if (auto *rocks = dynamic_cast<MetaRocksBackend *>(persistent_backend_.get()); opened_ && rocks) {
+        if (const auto ec = rocks->SubmitRecoveryOrigin(origin); ec != EC_OK) {
+            KVCM_LOG_WARN("cannot queue recovery origin for instance[%s], ec=%d", origin.instance_id.c_str(), ec);
+        }
+    }
 }
 
 ErrorCode MetaStorageBackendManager::Init(const std::string &instance_id,
@@ -162,6 +183,7 @@ ErrorCode MetaStorageBackendManager::Init(const std::string &instance_id,
         }
         auto cache_config = std::make_shared<MetaStorageBackendConfig>(cache_type);
         cache_config->SetStorageUri(storage_uri);
+        cache_config->SetCacheBudget(config->GetCacheBudget());
         std::unique_ptr<MetaCacheBaseBackend> cache_backend = std::move(injected_local);
         if (cache_backend) {
             const ErrorCode cache_init_ec = cache_backend->Init(instance_id, cache_config);
@@ -179,14 +201,24 @@ ErrorCode MetaStorageBackendManager::Init(const std::string &instance_id,
         // Publish the pair only after both factories have succeeded. A failed
         // dual-backend Init can therefore be retried on the same object and
         // never exposes a half-configured persistent side to Open().
+        uint32_t replication_lanes = 1;
+        if (persistent_type == META_ROCKS_BACKEND_TYPE_STR) {
+            StandardUri::FromUri(storage_uri).GetParamAs("async_queue_count", replication_lanes);
+        }
         instance_id_ = instance_id;
         persistent_backend_ = std::move(persistent_backend);
         cache_backend_ = std::move(cache_backend);
+        cache_budget_ = config->GetCacheBudget();
         if (persistent_type == META_REDIS_BACKEND_TYPE_STR || persistent_type == META_ASYNC_REDIS_BACKEND_TYPE_STR) {
             recover_pool_cap_ = GetRedisClientMaxPoolSize(uri);
         }
         memory_primary_ = config->GetMemoryPrimary();
         force_deleting_async_enqueue_ = config->GetForceDeletingAsyncEnqueue();
+        replication_rocks_ = persistent_type == META_ROCKS_BACKEND_TYPE_STR;
+        replication_lane_count_ = replication_lanes;
+        if (replication_rocks_) {
+            StandardUri::FromUri(storage_uri).GetParamAs("async_sync_timeout_ms", replication_sync_timeout_ms_);
+        }
         KVCM_LOG_INFO("meta storage backend manager init ok, instance[%s] cache[%s] persistent[%s]",
                       instance_id_.c_str(),
                       cache_type.c_str(),
@@ -199,6 +231,47 @@ ErrorCode MetaStorageBackendManager::Init(const std::string &instance_id,
         KVCM_LOG_ERROR("init meta storage backend manager raised unknown exception, instance[%s]", instance_id.c_str());
     }
     return EC_ERROR;
+}
+
+ErrorCode MetaStorageBackendManager::AdoptHotRuntime(MetadataStoreRuntime &runtime,
+                                                     const std::shared_ptr<MetaCacheBudget> &budget) noexcept {
+    try {
+        std::lock_guard<std::mutex> guard(lifecycle_mutex_);
+        if (opened_ || persistent_backend_ || cache_backend_) {
+            return EC_EXIST;
+        }
+        if (!runtime.local || runtime.origin.instance_id.empty() || runtime.origin.lane_count == 0 ||
+            (runtime.rocks && !runtime.rocks->IsMemoryPrimaryBackup())) {
+            return EC_BADARGS;
+        }
+        instance_id_ = runtime.origin.instance_id;
+        replication_lane_count_ = runtime.origin.lane_count;
+        replication_rocks_ = static_cast<bool>(runtime.rocks);
+        memory_primary_ = replication_rocks_;
+        // A lagging or incomplete backup can still persist new DELETING markers.
+        hot_best_effort_backup_ = !runtime.rocks || runtime.rocks->HasPersistentFailure();
+        force_deleting_async_enqueue_ = !runtime.config || runtime.config->GetForceDeletingAsyncEnqueue();
+        // The standby created this LRU outside the registry. Bind before either ownership transfer.
+        if (budget) {
+            auto *local = dynamic_cast<MetaLocalBackend *>(runtime.local.get());
+            if (!local) {
+                return EC_BADARGS;
+            }
+            local->BindCacheBudget(budget);
+            cache_budget_ = budget;
+        }
+        if (runtime.rocks) {
+            persistent_backend_ = std::move(runtime.rocks);
+            cache_backend_ = std::move(runtime.local);
+        } else {
+            persistent_backend_ = std::move(runtime.local);
+        }
+        recover_state_.store(RecoverState::kRunning, std::memory_order_release);
+        opened_ = true;
+        return EC_OK;
+    } catch (...) {
+        return EC_ERROR;
+    }
 }
 
 ErrorCode MetaStorageBackendManager::Open() noexcept {
@@ -248,6 +321,7 @@ ErrorCode MetaStorageBackendManager::Open() noexcept {
         }
         return ec;
     }
+    recovered_reporters_.clear();
     recover_state_.store(RecoverState::kRecover, std::memory_order_release);
     try {
         recoverer_ = CreateRecoverer();
@@ -283,11 +357,18 @@ ErrorCode MetaStorageBackendManager::Close() noexcept {
 
     ErrorCode cache_ec = EC_OK;
     ErrorCode persistent_ec = EC_OK;
+    const auto pipeline = std::atomic_load(&encoding_pipeline_);
+    if (pipeline) {
+        persistent_ec = pipeline->Close();
+    }
     if (cache_backend_) {
         cache_ec = cache_backend_->Close();
     }
     if (persistent_backend_) {
-        persistent_ec = persistent_backend_->Close();
+        const auto close_ec = persistent_backend_->Close();
+        if (persistent_ec == EC_OK) {
+            persistent_ec = close_ec;
+        }
     }
     if (cache_ec != EC_OK) {
         KVCM_LOG_ERROR("close cache failed, instance[%s] ec[%d]", instance_id_.c_str(), cache_ec);
@@ -323,7 +404,12 @@ std::unique_ptr<MetaAsyncRecoverer> MetaStorageBackendManager::CreateRecoverer()
                                    success);
     };
     return std::make_unique<MetaAsyncRecoverer>(
-        instance_id_, *persistent_backend_, recover_pool_cap_, backfill, [this] { OnRecoverComplete(); });
+        instance_id_,
+        *persistent_backend_,
+        recover_pool_cap_,
+        backfill,
+        [this] { OnRecoverComplete(); },
+        [this] { return cache_budget_ && cache_budget_->WriteStopped(); });
 }
 
 void MetaStorageBackendManager::OnRecoverComplete() noexcept {
@@ -449,6 +535,7 @@ bool MetaStorageBackendManager::EnsureKeyInCache(RequestContext *request_context
         }
         return false;
     }
+    RecordRecoveredReporters(locations, put_results);
     for (size_t i = 0; i < missing_keys.size(); ++i) {
         if (get_results[i] == EC_NOENT) {
             // The key is genuinely new. The following Upsert can safely
@@ -575,6 +662,7 @@ int64_t MetaStorageBackendManager::BackfillKeysToCache(const KeyTypeVec &keys,
             "backfill PutIfAbsent results[%lu] mismatch keys[%lu], skip accounting", put_results.size(), keys.size());
         return 0;
     }
+    RecordRecoveredReporters(locations, put_results);
     int64_t backfilled_count = 0;
     bool write_complete = true;
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -598,6 +686,175 @@ int64_t MetaStorageBackendManager::BackfillKeysToCache(const KeyTypeVec &keys,
     }
     out_success = write_complete;
     return backfilled_count;
+}
+
+ErrorCode MetaStorageBackendManager::SetMutationObserver(std::shared_ptr<MetadataMutationObserver> observer) noexcept {
+    try {
+        std::lock_guard lock(lifecycle_mutex_);
+        if (observer && !opened_) {
+            return EC_ERROR;
+        }
+        const auto previous = std::atomic_load(&mutation_observer_);
+        if (previous == observer) {
+            return EC_OK;
+        }
+        auto pipeline = std::atomic_load(&encoding_pipeline_);
+        if (pipeline && observer) {
+            return EC_MISMATCH;
+        }
+        if (pipeline) {
+            const auto ec = pipeline->Close();
+            std::atomic_store(&encoding_pipeline_, std::shared_ptr<MetadataEncodingPipeline>{});
+            std::atomic_store(&mutation_observer_, std::shared_ptr<MetadataMutationObserver>{});
+            mutation_observer_enabled_.store(false, std::memory_order_release);
+            if (ec != EC_OK) {
+                return ec;
+            }
+        }
+        if (observer && ((memory_primary_ && replication_rocks_) || hot_best_effort_backup_)) {
+            auto *rocks = dynamic_cast<MetaRocksBackend *>(persistent_backend_.get());
+            if (rocks || hot_best_effort_backup_) {
+                MetadataEncodingPipeline::Options options;
+                options.lane_count = replication_lane_count_;
+                options.worker_count = std::min<uint32_t>(replication_lane_count_, 8);
+                options.sync_timeout_ms = replication_sync_timeout_ms_;
+                options.force_enqueue = force_deleting_async_enqueue_;
+                options.best_effort_backup = hot_best_effort_backup_;
+                pipeline = std::make_shared<MetadataEncodingPipeline>(instance_id_, rocks, options);
+                const auto ec = pipeline->Open();
+                if (ec != EC_OK) {
+                    return ec;
+                }
+                std::atomic_store(&encoding_pipeline_, std::move(pipeline));
+            }
+        }
+        const bool enabled = static_cast<bool>(observer);
+        std::atomic_store_explicit(&mutation_observer_, std::move(observer), std::memory_order_release);
+        mutation_observer_enabled_.store(enabled, std::memory_order_release);
+        return EC_OK;
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
+ErrorCode MetaStorageBackendManager::GetReplicationLaneCount(uint32_t &out) const noexcept {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    if (!opened_) {
+        return EC_ERROR;
+    }
+    if ((!hot_best_effort_backup_ && (!memory_primary_ || !replication_rocks_ || !cache_backend_)) ||
+        replication_lane_count_ == 0) {
+        return EC_BADARGS;
+    }
+    if (GetRecoverState() != RecoverState::kRunning) {
+        return EC_TIMEOUT;
+    }
+    out = replication_lane_count_;
+    return EC_OK;
+}
+
+ErrorCode MetaStorageBackendManager::PrepareReplicationBaseline(const std::string &history_id,
+                                                                uint32_t &lane_count) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        if (!opened_) {
+            return EC_ERROR;
+        }
+        if (!memory_primary_ || !replication_rocks_ || !cache_backend_ || history_id.empty()) {
+            return EC_BADARGS;
+        }
+        if (GetRecoverState() != RecoverState::kRunning) {
+            return EC_TIMEOUT;
+        }
+        std::string next;
+        KeyVector keys;
+        const auto error = cache_backend_->ListKeys(nullptr, SCAN_BASE_CURSOR, 1, next, keys);
+        if (error != EC_OK || !keys.empty()) {
+            return error == EC_OK ? EC_MISMATCH : error;
+        }
+        auto *rocks = dynamic_cast<MetaRocksBackend *>(persistent_backend_.get());
+        if (!rocks) {
+            return EC_BADARGS;
+        }
+        const auto initialized = rocks->InitializeReplication(history_id);
+        if (initialized == EC_OK) {
+            lane_count = replication_lane_count_;
+        }
+        return initialized;
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
+std::optional<std::vector<ErrorCode>>
+MetaStorageBackendManager::SubmitMutation(MetadataMutationKind kind,
+                                          const KeyVector &keys,
+                                          const CacheLocationMapVector *locations,
+                                          const PropertyMapVector *properties,
+                                          const LocationIdsPerKey *location_ids,
+                                          const std::vector<ErrorCode> &results,
+                                          bool local_primary,
+                                          const std::vector<size_t> &force_indices) noexcept {
+    if ((!hot_best_effort_backup_ && (!local_primary || !memory_primary_ || !replication_rocks_)) ||
+        GetRecoverState() != RecoverState::kRunning || !mutation_observer_enabled_.load(std::memory_order_acquire)) {
+        return std::nullopt;
+    }
+    auto observer = std::atomic_load_explicit(&mutation_observer_, std::memory_order_acquire);
+    if (!observer) {
+        return std::nullopt;
+    }
+    if (const auto pipeline = std::atomic_load(&encoding_pipeline_)) {
+        static const std::vector<size_t> optional_backup;
+        return pipeline->Submit(kind,
+                                keys,
+                                locations,
+                                properties,
+                                location_ids,
+                                results,
+                                hot_best_effort_backup_ ? optional_backup : force_indices,
+                                std::move(observer));
+    }
+    try {
+        const bool fields = kind == MetadataMutationKind::kPut || kind == MetadataMutationKind::kUpsert;
+        const bool deleting = kind == MetadataMutationKind::kDelete || kind == MetadataMutationKind::kDeleteLocations;
+        const bool invalid_fields = fields && (!locations || !properties || locations->size() != keys.size() ||
+                                               properties->size() != keys.size());
+        const bool invalid_erases =
+            kind == MetadataMutationKind::kDeleteLocations && (!location_ids || location_ids->size() != keys.size());
+        if (results.size() != keys.size() || invalid_fields || invalid_erases) {
+            observer->OnCaptureFailure(instance_id_);
+            return std::nullopt;
+        }
+        RedisLocationCodec codec;
+        PreparedMetadataMutations captured;
+        captured.reserve(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (results[i] != EC_OK && !(deleting && results[i] == EC_NOENT)) {
+                continue;
+            }
+            if (kind == MetadataMutationKind::kDeleteLocations && (*location_ids)[i].empty()) {
+                continue;
+            }
+            MetadataMutation mutation(kind, keys[i]);
+            if (fields) {
+                mutation.fields = codec.SerializeToFieldMap((*locations)[i], (*properties)[i]);
+            } else if (kind == MetadataMutationKind::kDeleteLocations) {
+                mutation.erase_fields.reserve((*location_ids)[i].size());
+                for (const auto &id : (*location_ids)[i]) {
+                    mutation.erase_fields.push_back(PROPERTY_LOCATION_PREFIX + id);
+                }
+            }
+            auto record = std::make_shared<MetadataReplicationRecord>(std::move(mutation));
+            captured.push_back(std::move(record));
+        }
+        if (!captured.empty()) {
+            observer->OnPreparedMutations(instance_id_, std::move(captured));
+        }
+        return std::nullopt;
+    } catch (...) {
+        observer->OnCaptureFailure(instance_id_);
+        return std::nullopt;
+    }
 }
 
 std::vector<ErrorCode> MetaStorageBackendManager::WritePrimary(RequestContext *request_context,
@@ -661,6 +918,8 @@ std::vector<ErrorCode> MetaStorageBackendManager::Put(RequestContext *request_co
         KVCM_METRICS_COLLECTOR_SET_METRICS(
             mc, meta_indexer, cache_backend_put_time_us, TimestampUtil::GetCurrentTimeUs() - cache_begin);
     }
+    const auto queued = SubmitMutation(
+        MetadataMutationKind::kPut, keys, &locations, &properties, nullptr, primary_results, route.local_primary);
     if (primary_results.size() != keys.size()) {
         KVCM_LOG_ERROR("primary Put results[%lu] mismatch keys[%lu]", primary_results.size(), keys.size());
         return std::vector<ErrorCode>(keys.size(), EC_ERROR);
@@ -669,7 +928,8 @@ std::vector<ErrorCode> MetaStorageBackendManager::Put(RequestContext *request_co
         return primary_results;
     }
     const int64_t secondary_begin = route.local_primary ? 0 : TimestampUtil::GetCurrentTimeUs();
-    auto secondary_results = route.secondary->Put(request_context, keys, locations, properties, primary_results);
+    auto secondary_results =
+        queued ? *queued : route.secondary->Put(request_context, keys, locations, properties, primary_results);
     if (!route.local_primary && request_context) {
         auto *mc = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
         KVCM_METRICS_COLLECTOR_SET_METRICS(
@@ -689,8 +949,6 @@ std::vector<ErrorCode> MetaStorageBackendManager::Upsert(RequestContext *request
                                                          BatchMetaData &batch) noexcept {
     const KeyVector &keys = batch.batch_keys;
     batch.EnsureLocationsAndPropertiesResized();
-    CacheLocationMapVector &locations = batch.batch_locations;
-    PropertyMapVector &properties = batch.batch_properties;
 
     const WriteRoute route =
         GetWriteRoute(memory_primary_ && recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning);
@@ -708,6 +966,24 @@ std::vector<ErrorCode> MetaStorageBackendManager::Upsert(RequestContext *request
         KVCM_METRICS_COLLECTOR_SET_METRICS(
             mc, meta_indexer, cache_backend_upsert_time_us, TimestampUtil::GetCurrentTimeUs() - cache_begin);
     }
+    return FinishUpsert(request_context, batch, route, std::move(primary_results));
+}
+
+std::vector<ErrorCode> MetaStorageBackendManager::FinishUpsert(RequestContext *request_context,
+                                                               BatchMetaData &batch,
+                                                               const WriteRoute &route,
+                                                               std::vector<ErrorCode> primary_results) noexcept {
+    const auto &keys = batch.batch_keys;
+    auto &locations = batch.batch_locations;
+    auto &properties = batch.batch_properties;
+    const auto queued = SubmitMutation(MetadataMutationKind::kUpsert,
+                                       keys,
+                                       &locations,
+                                       &properties,
+                                       nullptr,
+                                       primary_results,
+                                       route.local_primary,
+                                       batch.batch_secondary_admission_indices);
     if (primary_results.size() != keys.size()) {
         KVCM_LOG_ERROR("primary Upsert results[%lu] mismatch keys[%lu]", primary_results.size(), keys.size());
         return std::vector<ErrorCode>(keys.size(), EC_ERROR);
@@ -716,18 +992,22 @@ std::vector<ErrorCode> MetaStorageBackendManager::Upsert(RequestContext *request
         return primary_results;
     }
     const int64_t secondary_begin = route.local_primary ? 0 : TimestampUtil::GetCurrentTimeUs();
-    auto secondary_results = route.secondary->Upsert(request_context, keys, locations, properties, primary_results);
+    auto secondary_results =
+        queued ? *queued : route.secondary->Upsert(request_context, keys, locations, properties, primary_results);
     if (!route.local_primary && request_context) {
         auto *mc = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
         KVCM_METRICS_COLLECTOR_SET_METRICS(
             mc, meta_indexer, cache_backend_upsert_time_us, TimestampUtil::GetCurrentTimeUs() - secondary_begin);
     }
     if (route.local_primary) {
+        if (hot_best_effort_backup_) {
+            return primary_results;
+        }
         // A DELETING value authorizes a later physical delete after Sync. Its
         // backup must have entered the secondary queue before this Upsert can
         // report success; ordinary memory-primary writes remain best-effort.
         assert(secondary_results.size() == keys.size());
-        if (force_deleting_async_enqueue_) {
+        if (force_deleting_async_enqueue_ && !queued) {
             KeyVector forced_keys;
             CacheLocationMapVector forced_locations;
             PropertyMapVector forced_properties;
@@ -736,9 +1016,9 @@ std::vector<ErrorCode> MetaStorageBackendManager::Upsert(RequestContext *request
                 assert(i < keys.size());
                 if (primary_results[i] == EC_OK && secondary_results[i] != EC_OK) {
                     forced_keys.push_back(keys[i]);
+                    forced_indices.push_back(i);
                     forced_locations.push_back(std::move(locations[i]));
                     forced_properties.push_back(std::move(properties[i]));
-                    forced_indices.push_back(i);
                 }
             }
             if (!forced_keys.empty()) {
@@ -769,6 +1049,21 @@ ErrorCode MetaStorageBackendManager::CompareAndUpsertLocations(RequestContext *r
                                                                KeyType key,
                                                                const CacheLocationMap &expected,
                                                                const CacheLocationMap &replacement) noexcept {
+    if ((memory_primary_ && replication_rocks_) || hot_best_effort_backup_) {
+        // A replay may arrive after a diskless takeover. Compare against the serving
+        // Local rows and publish the swap (including its tombstone) as one mutation.
+        const auto route = GetWriteRoute(memory_primary_);
+        const auto ec = route.primary.CompareAndUpsertLocations(request_context, key, expected, replacement);
+        if (ec != EC_OK) {
+            return ec;
+        }
+        BatchMetaData batch;
+        batch.batch_keys = {key};
+        batch.batch_locations = {replacement};
+        batch.batch_properties.resize(1);
+        batch.batch_secondary_admission_indices = {0};
+        return FinishUpsert(request_context, batch, route, {ec}).front();
+    }
     const auto ec = persistent_backend_->CompareAndUpsertLocations(request_context, key, expected, replacement);
     if (ec != EC_OK || !cache_backend_) {
         return ec;
@@ -841,6 +1136,8 @@ std::vector<ErrorCode> MetaStorageBackendManager::Delete(RequestContext *request
         KVCM_METRICS_COLLECTOR_SET_METRICS(
             mc, meta_indexer, cache_backend_delete_time_us, TimestampUtil::GetCurrentTimeUs() - cache_begin);
     }
+    const auto queued = SubmitMutation(
+        MetadataMutationKind::kDelete, keys, nullptr, nullptr, nullptr, primary_results, route.local_primary);
     if (primary_results.size() != keys.size()) {
         KVCM_LOG_ERROR("primary Delete results[%lu] mismatch keys[%lu]", primary_results.size(), keys.size());
         return std::vector<ErrorCode>(keys.size(), EC_ERROR);
@@ -850,7 +1147,7 @@ std::vector<ErrorCode> MetaStorageBackendManager::Delete(RequestContext *request
         return primary_results;
     }
     const int64_t secondary_begin = route.local_primary ? 0 : TimestampUtil::GetCurrentTimeUs();
-    auto secondary_results = route.secondary->Delete(request_context, keys, primary_results);
+    auto secondary_results = queued ? *queued : route.secondary->Delete(request_context, keys, primary_results);
     if (!route.local_primary && request_context) {
         auto *mc = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
         KVCM_METRICS_COLLECTOR_SET_METRICS(
@@ -896,6 +1193,13 @@ std::vector<ErrorCode> MetaStorageBackendManager::Delete(RequestContext *request
         KVCM_METRICS_COLLECTOR_SET_METRICS(
             mc, meta_indexer, cache_backend_delete_time_us, TimestampUtil::GetCurrentTimeUs() - cache_begin);
     }
+    const auto queued = SubmitMutation(MetadataMutationKind::kDeleteLocations,
+                                       keys,
+                                       nullptr,
+                                       nullptr,
+                                       &location_ids,
+                                       primary_results,
+                                       route.local_primary);
     if (primary_results.size() != keys.size()) {
         KVCM_LOG_ERROR("primary DeleteLocations results[%lu] mismatch keys[%lu]", primary_results.size(), keys.size());
         return std::vector<ErrorCode>(keys.size(), EC_ERROR);
@@ -903,7 +1207,8 @@ std::vector<ErrorCode> MetaStorageBackendManager::Delete(RequestContext *request
     std::vector<ErrorCode> secondary_results;
     if (route.secondary) {
         const int64_t secondary_begin = route.local_primary ? 0 : TimestampUtil::GetCurrentTimeUs();
-        secondary_results = route.secondary->DeleteLocations(request_context, keys, location_ids, primary_results);
+        secondary_results =
+            queued ? *queued : route.secondary->DeleteLocations(request_context, keys, location_ids, primary_results);
         if (!route.local_primary && request_context) {
             auto *mc = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
             KVCM_METRICS_COLLECTOR_SET_METRICS(
@@ -949,7 +1254,9 @@ ErrorCode MetaStorageBackendManager::TrimPersistentOrphans(RequestContext *reque
         return EC_OK;
     }
 
-    const auto delete_results = persistent_backend_->ForceDelete(request_context, out_trimmed_keys);
+    const auto pipeline = std::atomic_load(&encoding_pipeline_);
+    const auto delete_results = pipeline ? pipeline->SubmitDiskDeletes(out_trimmed_keys)
+                                         : persistent_backend_->ForceDelete(request_context, out_trimmed_keys);
     if (delete_results.size() != out_trimmed_keys.size()) {
         KVCM_LOG_ERROR("trim persistent orphan Delete results[%lu] mismatch keys[%lu]",
                        delete_results.size(),
@@ -996,13 +1303,22 @@ std::pair<ErrorCode, bool> MetaStorageBackendManager::RetireLocationTombstone(Re
     if (hot_ec != EC_OK && hot_ec != EC_NOENT) {
         return {hot_ec, false};
     }
-    if (memory_primary_) {
-        if (hot_ec == EC_NOENT) {
+    if (memory_primary_ || hot_best_effort_backup_) {
+        const auto current = cache_backend_ ? hot_ec : read_expected(*persistent_backend_);
+        if (current == EC_NOENT) {
             return {EC_OK, false};
         }
-        const auto removed = remove_field(*cache_backend_);
+        if (current != EC_OK) {
+            return {current, false};
+        }
+        const auto route = GetWriteRoute(memory_primary_);
+        const auto removed = remove_field(route.primary);
         if (removed == EC_OK) {
-            persistent_backend_->DeleteLocationsForMaintenance(request_context, keys, ids, {removed});
+            const auto queued = SubmitMutation(
+                MetadataMutationKind::kDeleteLocations, keys, nullptr, nullptr, &ids, {removed}, route.local_primary);
+            if (!queued && route.secondary) {
+                route.secondary->DeleteLocationsForMaintenance(request_context, keys, ids, {removed});
+            }
         }
         return {removed, removed == EC_OK};
     }
@@ -1131,6 +1447,13 @@ std::vector<ErrorCode> MetaStorageBackendManager::DeleteLocationsForMaintenance(
 
         std::vector<ErrorCode> primary_results =
             route.primary.DeleteLocationsForMaintenance(request_context, target_keys, target_location_ids);
+        const auto queued = SubmitMutation(MetadataMutationKind::kDeleteLocations,
+                                           target_keys,
+                                           nullptr,
+                                           nullptr,
+                                           &target_location_ids,
+                                           primary_results,
+                                           route.local_primary);
         if (primary_results.size() != target_only_indexes.size()) {
             KVCM_LOG_ERROR("primary maintenance target delete results[%lu] mismatch keys[%lu]",
                            primary_results.size(),
@@ -1139,8 +1462,9 @@ std::vector<ErrorCode> MetaStorageBackendManager::DeleteLocationsForMaintenance(
         }
         std::vector<ErrorCode> target_results = primary_results;
         if (route.secondary) {
-            auto secondary_results = route.secondary->DeleteLocationsForMaintenance(
-                request_context, target_keys, target_location_ids, primary_results);
+            auto secondary_results = queued ? *queued
+                                            : route.secondary->DeleteLocationsForMaintenance(
+                                                  request_context, target_keys, target_location_ids, primary_results);
             if (!route.local_primary) {
                 target_results = std::move(secondary_results);
             }
@@ -1177,6 +1501,8 @@ std::vector<ErrorCode> MetaStorageBackendManager::DeleteLocationsForMaintenance(
         }
 
         std::vector<ErrorCode> primary_results = route.primary.Delete(request_context, whole_keys);
+        const auto queued = SubmitMutation(
+            MetadataMutationKind::kDelete, whole_keys, nullptr, nullptr, nullptr, primary_results, route.local_primary);
         if (primary_results.size() != whole_key_indexes.size()) {
             KVCM_LOG_ERROR("primary maintenance whole-key delete results[%lu] mismatch keys[%lu]",
                            primary_results.size(),
@@ -1199,7 +1525,8 @@ std::vector<ErrorCode> MetaStorageBackendManager::DeleteLocationsForMaintenance(
                     }
                 }
             }
-            auto secondary_results = route.secondary->Delete(request_context, whole_keys, secondary_gate);
+            auto secondary_results =
+                queued ? *queued : route.secondary->Delete(request_context, whole_keys, secondary_gate);
             if (!route.local_primary) {
                 whole_results = std::move(secondary_results);
             }
@@ -1919,7 +2246,8 @@ bool MetaStorageBackendManager::SupportsSingleLocationRmw() const noexcept {
     // decorator/subclass that overrides those generic methods for additional
     // semantics (fault injection, auditing, admission, etc.) is not bypassed.
     // Such backends retain correctness through the generic targeted RMW.
-    return SupportsConcurrentLocationValueReads() && typeid(*persistent_backend_) == typeid(MetaLocalBackend);
+    return !hot_best_effort_backup_ && SupportsConcurrentLocationValueReads() &&
+           typeid(*persistent_backend_) == typeid(MetaLocalBackend);
 }
 
 bool MetaStorageBackendManager::GetPureLocalCacheHashSeed(uint32_t &out_hash_seed) const noexcept {
@@ -2330,10 +2658,10 @@ ErrorCode MetaStorageBackendManager::SampleReclaimKeys(RequestContext *request_c
     return persistent_backend_->SampleReclaimKeys(request_context, count, out_keys);
 }
 
-bool MetaStorageBackendManager::PreferSingleTaskReclaimSampling() const noexcept {
+bool MetaStorageBackendManager::PreferSingleTaskReclaimSampling(bool index_only) const noexcept {
     auto *source = persistent_backend_.get();
     if (cache_backend_) {
-        if (recover_state_.load(std::memory_order_acquire) != RecoverState::kRunning) {
+        if (!index_only && recover_state_.load(std::memory_order_acquire) != RecoverState::kRunning) {
             return false;
         }
         source = cache_backend_.get();
@@ -2341,8 +2669,8 @@ bool MetaStorageBackendManager::PreferSingleTaskReclaimSampling() const noexcept
     return source && source->GetStorageType() == META_LOCAL_BACKEND_TYPE_STR;
 }
 
-size_t MetaStorageBackendManager::TouchKeysForMaintenance(const KeyTypeVec &keys) noexcept {
-    if (keys.empty() || !PreferSingleTaskReclaimSampling()) {
+size_t MetaStorageBackendManager::TouchKeysForMaintenance(const KeyTypeVec &keys, bool index_only) noexcept {
+    if (keys.empty() || !PreferSingleTaskReclaimSampling(index_only)) {
         return 0;
     }
     auto *source = cache_backend_ ? cache_backend_.get() : persistent_backend_.get();
@@ -2352,12 +2680,15 @@ size_t MetaStorageBackendManager::TouchKeysForMaintenance(const KeyTypeVec &keys
 ErrorCode MetaStorageBackendManager::SampleReclaimCandidates(RequestContext *request_context,
                                                              const int64_t count,
                                                              ReclaimCandidateVector &out_candidates,
-                                                             bool require_read_success) noexcept {
+                                                             bool require_read_success,
+                                                             bool index_only) noexcept {
     out_candidates.clear();
     if (count <= 0) {
         return EC_OK;
     }
-    if (recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning) {
+    // The selected round determines the source. A storage quota may target
+    // keys that have not been restored yet, even above the index watermark.
+    if (index_only || recover_state_.load(std::memory_order_acquire) == RecoverState::kRunning) {
         if (cache_backend_) {
             return cache_backend_->SampleReclaimCandidates(
                 request_context, count, out_candidates, require_read_success);
@@ -2425,25 +2756,39 @@ ErrorCode MetaStorageBackendManager::SamplePersistentReclaimCandidates(RequestCo
 }
 
 ErrorCode MetaStorageBackendManager::PutMetaData(const FieldMap &field_maps) noexcept {
-    return persistent_backend_->PutMetaData(field_maps);
+    const auto pipeline = std::atomic_load(&encoding_pipeline_);
+    return pipeline && !pipeline->Drain() ? EC_ERROR : persistent_backend_->PutMetaData(field_maps);
 }
 
 ErrorCode MetaStorageBackendManager::GetMetaData(FieldMap &field_maps) noexcept {
+    const auto pipeline = std::atomic_load(&encoding_pipeline_);
+    if (pipeline && !pipeline->Drain()) {
+        field_maps.clear();
+        return EC_ERROR;
+    }
     return persistent_backend_->GetMetaData(field_maps);
 }
 
-ErrorCode MetaStorageBackendManager::DeleteMetaData() noexcept { return persistent_backend_->DeleteMetaData(); }
+ErrorCode MetaStorageBackendManager::DeleteMetaData() noexcept {
+    const auto pipeline = std::atomic_load(&encoding_pipeline_);
+    return pipeline && !pipeline->Drain() ? EC_ERROR : persistent_backend_->DeleteMetaData();
+}
 
 bool MetaStorageBackendManager::Sync(const KeyVector &keys) noexcept {
     if (!persistent_backend_) {
         return true;
     }
-    return persistent_backend_->Sync(keys);
+    const auto pipeline = std::atomic_load(&encoding_pipeline_);
+    return pipeline ? pipeline->Sync(keys) : persistent_backend_->Sync(keys);
 }
 
 bool MetaStorageBackendManager::SyncDeletedLocations(RequestContext *request_context,
                                                      const KeyVector &keys,
-                                                     const LocationIdsPerKey &location_ids) noexcept {
+                                                     const LocationIdsPerKey &location_ids,
+                                                     std::vector<bool> *confirmed_by_key) noexcept {
+    if (confirmed_by_key) {
+        confirmed_by_key->assign(keys.size(), false);
+    }
     if (keys.size() != location_ids.size() || !persistent_backend_ || !Sync(keys)) {
         return false;
     }
@@ -2453,35 +2798,156 @@ bool MetaStorageBackendManager::SyncDeletedLocations(RequestContext *request_con
     if (results.size() != keys.size() || locations.size() != keys.size()) {
         return false;
     }
+    bool all_confirmed = true;
     for (std::size_t i = 0; i < keys.size(); ++i) {
-        if (results[i].size() != location_ids[i].size() || locations[i].size() != location_ids[i].size()) {
-            return false;
+        bool confirmed = results[i].size() == location_ids[i].size() && locations[i].size() == location_ids[i].size();
+        for (std::size_t j = 0; confirmed && j < location_ids[i].size(); ++j) {
+            confirmed = results[i][j] == EC_NOENT && !locations[i][j];
         }
-        for (std::size_t j = 0; j < location_ids[i].size(); ++j) {
-            if (results[i][j] != EC_NOENT || locations[i][j]) {
-                return false;
-            }
+        if (confirmed_by_key) {
+            (*confirmed_by_key)[i] = confirmed;
         }
+        all_confirmed &= confirmed;
     }
-    return true;
+    return all_confirmed;
+}
+
+bool MetaStorageBackendManager::ReplicationEncodingDrained() const noexcept {
+    const auto pipeline = std::atomic_load(&encoding_pipeline_);
+    return pipeline && pipeline->IsReplicationDrained();
 }
 
 bool MetaStorageBackendManager::SyncAll() noexcept {
     if (!persistent_backend_) {
         return true;
     }
-    return persistent_backend_->SyncAll();
+    const auto pipeline = std::atomic_load(&encoding_pipeline_);
+    return pipeline ? pipeline->SyncAll() : persistent_backend_->SyncAll();
 }
 
 MetaStorageBackend::AsyncWriteStats MetaStorageBackendManager::GetAsyncWriteStats() noexcept {
     if (!persistent_backend_) {
         return {};
     }
-    return persistent_backend_->GetAsyncWriteStats();
+    auto stats = persistent_backend_->GetAsyncWriteStats();
+    if (const auto pipeline = std::atomic_load(&encoding_pipeline_)) {
+        const auto upstream = pipeline->GetAsyncWriteStats();
+        stats.max_async_queue_size += upstream.max_async_queue_size;
+        stats.avg_async_queue_size += upstream.avg_async_queue_size;
+        stats.pipeline_error_count += upstream.pipeline_error_count;
+        stats.dropped_key_count += upstream.dropped_key_count;
+    }
+    return stats;
+}
+
+bool MetaStorageBackendManager::GetRocksStorageStats(MetaRocksBackend::StorageStats &out) const noexcept {
+    out = {};
+    std::unique_lock lock(lifecycle_mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || !opened_) {
+        return false;
+    }
+    if (auto *rocks = dynamic_cast<const MetaRocksBackend *>(persistent_backend_.get())) {
+        rocks->GetStorageStats(out);
+        return true;
+    }
+    // A diskless promotion still owns an instance whose RocksDB backup is unavailable.
+    out.persistent_failure = hot_best_effort_backup_;
+    return hot_best_effort_backup_;
+}
+
+void MetaStorageBackendManager::RecordRecoveredReporters(const CacheLocationMapVector &locations,
+                                                          const std::vector<ErrorCode> &results) {
+    // Use string views while deduplicating a batch. Copy only the distinct reporter identities.
+    std::set<std::pair<DataStorageType, std::string_view>> batch;
+    for (size_t i = 0; i < locations.size(); ++i) {
+        if (results[i] != EC_OK) {
+            continue;
+        }
+        for (const auto &[id, location] : locations[i]) {
+            if (!location || !IsEventReportStorageType(location->type())) {
+                continue;
+            }
+            std::string_view type, medium, host;
+            if (SnapshotUriUtils::ParseEventReportLocationIdView(id, type, medium, host)) {
+                batch.emplace(location->type(), host);
+            }
+        }
+    }
+    if (!batch.empty()) {
+        std::lock_guard<std::mutex> lock(recovered_reporters_mutex_);
+        for (const auto &[type, host] : batch) {
+            recovered_reporters_.emplace(type, host);
+        }
+    }
+}
+
+bool MetaStorageBackendManager::RecoveredReporter(DataStorageType type, const std::string &host) const {
+    std::lock_guard<std::mutex> lock(recovered_reporters_mutex_);
+    return recovered_reporters_.count({type, host}) != 0;
+}
+
+bool MetaStorageBackendManager::EstimateRecoveryGrowth(RequestContext *request_context,
+                                                       const KeyVector &keys,
+                                                       const CacheLocationMapVector &locations,
+                                                       size_t &growth) const noexcept {
+    const auto *local = dynamic_cast<const MetaLocalBackend *>(cache_backend_.get());
+    if (!local || locations.size() != keys.size()) {
+        return false;
+    }
+    const bool recovering = GetRecoverState() == RecoverState::kRecover;
+    KeyTypeVec missing_keys;
+    std::vector<size_t> missing_indices;
+    std::vector<size_t> estimates(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        bool resident = false;
+        if (!local->EstimateRecoveryGrowth(keys[i], locations[i], estimates[i], resident)) {
+            return false;
+        }
+        if (recovering && !resident) {
+            missing_keys.push_back(keys[i]);
+            missing_indices.push_back(i);
+        }
+    }
+    // Mirror EnsureKeyInCache without populating the LRU during admission. Deleted keys
+    // and genuine misses keep the new-entry estimate even if a queued delete is pending.
+    FilterRecoverFallbackKeys(missing_keys, missing_indices);
+    if (!missing_keys.empty()) {
+        if (!persistent_backend_) {
+            return false;
+        }
+        CacheLocationMapVector stored;
+        PropertyMapVector properties;
+        const auto results = persistent_backend_->Get(request_context, missing_keys, stored, properties);
+        if (results.size() != missing_keys.size() || stored.size() != missing_keys.size() ||
+            properties.size() != missing_keys.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < missing_keys.size(); ++i) {
+            if (results[i] == EC_NOENT) {
+                continue;
+            }
+            if (results[i] != EC_OK) {
+                return false;
+            }
+            const size_t index = missing_indices[i];
+            estimates[index] = MetaLocalBackend::EstimateColdRecoveryGrowth(stored[i], properties[i], locations[index]);
+        }
+    }
+    growth = 0;
+    for (const size_t bytes : estimates) {
+        if (bytes > std::numeric_limits<size_t>::max() - growth) {
+            return false;
+        }
+        growth += bytes;
+    }
+    return true;
 }
 
 size_t MetaStorageBackendManager::GetMemUsage() const noexcept {
     size_t usage = 0;
+    if (const auto pipeline = std::atomic_load(&encoding_pipeline_)) {
+        usage += pipeline->GetMemUsage();
+    }
     if (persistent_backend_) {
         usage += persistent_backend_->GetMemUsage();
     }

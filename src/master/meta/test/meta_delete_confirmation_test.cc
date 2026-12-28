@@ -93,6 +93,17 @@ TEST_F(MetaDeleteConfirmationTest, DoesNotAcceptFailedBarrier) {
     EXPECT_EQ(0, persistent_->read_count);
 }
 
+TEST_F(MetaDeleteConfirmationTest, PartialConfirmationOnlyReleasesRowsWithNoRemainingReference) {
+    DeleteTarget();
+    std::vector<bool> confirmed;
+    EXPECT_FALSE(manager_.SyncDeletedLocations(&context_, {1, 1}, {{"sibling"}, {"target"}}, &confirmed));
+    EXPECT_EQ((std::vector<bool>{false, true}), confirmed);
+    persistent_->sync_succeeds = false;
+    EXPECT_FALSE(manager_.SyncDeletedLocations(&context_, {1, 1}, {{"sibling"}, {"target"}}, &confirmed));
+    EXPECT_EQ((std::vector<bool>{false, false}), confirmed);
+    EXPECT_EQ(1, persistent_->read_count);
+}
+
 TEST_F(MetaDeleteConfirmationTest, SuccessfulBarrierDoesNotHideEarlierFailedFlush) {
     persistent_->drop_delete = true;
     DeleteTarget();

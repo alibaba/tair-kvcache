@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -27,6 +28,7 @@ using SubmitDelReqFunc = std::function<void(const std::vector<std::int64_t> &blk
                                             bool metadata_only)>;
 
 class MetaIndexer;
+class MetadataReplicaStore;
 class LocationSpecGroup;
 class CacheManager;
 
@@ -278,6 +280,9 @@ public:
         // no reference (or was never written). The caller may delete their
         // allocated URIs directly.
         std::vector<size_t> direct_delete_indices;
+        // Only reachable between Prepare and Sync. Never release these URIs directly.
+        std::vector<size_t> pending_sync_indices;
+        LocationIdsPerKey pending_sync_ids;
     };
     // Reconciles a failed BatchAddLocation batch into a rollback plan.
     // Confirmed-successful items are routed to the standard delete pipeline;
@@ -434,12 +439,14 @@ public:
     // CacheManager-prevalidated tasks can be consumed during the synchronous
     // call; their spec names remain available for per-item failure mapping.
     // Non-prevalidated flat tasks retain the generic copy semantics.
+    // location_delta accumulates only successful whole-location insertions and removals.
     ErrorCode BatchMergeLocationSpecsFlat(RequestContext *request_context,
                                           const KeyVector &keys,
                                           const std::vector<size_t> &task_offsets,
                                           std::vector<MergeLocationSpecsTask> &flat_tasks,
                                           std::vector<ErrorCode> &out_per_key_ec,
-                                          AcquireMetadataWriteLeaseFunc acquire_write_lease = nullptr);
+                                          AcquireMetadataWriteLeaseFunc acquire_write_lease = nullptr,
+                                          int64_t *location_delta = nullptr);
     // Per-call statistics of successfully removed whole locations. count is
     // used for the batch average/empty check; it is not a cumulative metric.
     struct DeletedLocationAgeStats {
@@ -481,7 +488,8 @@ public:
                                        std::vector<std::vector<ErrorCode>> &out_batch_results,
                                        std::vector<std::vector<bool>> *out_missing_targets = nullptr,
                                        AcquireMetadataWriteLeaseFunc acquire_write_lease = nullptr,
-                                       DeletedLocationAgeStats *out_create_age_stats = nullptr);
+                                       DeletedLocationAgeStats *out_create_age_stats = nullptr,
+                                       int64_t *location_delta = nullptr);
     struct LocationUpdateTask {
         std::string location_id;
         CacheLocationStatus new_status;
@@ -556,6 +564,18 @@ public:
                                      AcquireMetadataWriteLeaseFunc acquire_cleanup_lease = nullptr);
 
 private:
+    friend class CacheManager;
+    ErrorCode PrepareAddLocationRollback(RequestContext *request_context,
+                                         const KeyVector &keys,
+                                         const std::vector<AddLocationResult> &add_results,
+                                         AddLocationRollbackPlan &out_plan);
+    void SyncAddLocationRollback(RequestContext *request_context, const KeyVector &keys, AddLocationRollbackPlan &plan);
+    // Request-scoped. A standby never installs a mutable indexer or a prune callback.
+    MetaSearcher(const MetadataReplicaStore &replica, const std::string &instance_id);
+    ErrorCode ReadLocationValues(RequestContext *context,
+                                 const KeyVector &keys,
+                                 CompactLocationsPerKey &locations,
+                                 std::vector<ErrorCode> &errors) const;
     ErrorCode PrefixMatchWithGroupsByHost(RequestContext *request_context,
                                           const KeyVector &keys,
                                           bool use_eagle_pop,
@@ -582,7 +602,8 @@ private:
                                           const KeyVector &keys,
                                           LocationSpecsTaskView<MergeLocationSpecsTask> tasks,
                                           std::vector<ErrorCode> &out_per_key_ec,
-                                          AcquireMetadataWriteLeaseFunc acquire_write_lease);
+                                          AcquireMetadataWriteLeaseFunc acquire_write_lease,
+                                          int64_t *location_delta = nullptr);
 
     struct StorageTypeWeights {
         static constexpr size_t NFS = 5;          // NFS存储权重较高
@@ -607,7 +628,11 @@ private:
                                           const CheckStorageLocationsExistFunc &check_storage_locations_exist,
                                           LocationsPerKey *out_source_candidates = nullptr) const;
 
+    const MetadataReplicaStore *replica_ = nullptr;
+    std::string replica_instance_;
     std::shared_ptr<MetaIndexer> meta_indexer_;
+    // Scope backpressure to the affected instance and its current lifetime.
+    std::atomic<std::size_t> pending_write_rollbacks_{0};
     CheckLocDataExistFunc check_loc_data_exist_func_;
     SubmitDelReqFunc submit_del_req_func_;
 };

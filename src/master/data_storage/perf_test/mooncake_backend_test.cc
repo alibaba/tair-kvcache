@@ -1,85 +1,68 @@
+#include <chrono>
 #include <gtest/gtest.h>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include "src/master/common/unittest.h"
 #include "src/master/data_storage/mooncake_backend.h"
+#include "src/master/metrics/metrics_registry.h"
 
 using namespace kv_cache_manager;
 
-/*
- * 测试说明：
- * 1. 编译选项带上 --config=mooncake
- * 2. 本地需要启动相同版本的mooncake master和metadata服务，默认端口 50051, 8080
- * 2. segment_provider_buffer_ 通过 mountSegment 挂载内存，提供存储
- * 3. 采用tcp协议，如果测试rdma，要register_local_memory
- */
+// Run with --config=mooncake and local Mooncake master and metadata services on ports 50051 and 8080.
 class MooncakeBackendTest : public TESTBASE {
 public:
     void SetUp() override {
-        InitTestClient();
-        InitSegmentProviderClient();
+        auto spec = std::make_shared<MooncakeStorageSpec>();
+        spec->set_local_hostname("localhost:17812");
+        StorageConfig config(DataStorageType::DATA_STORAGE_TYPE_MOONCAKE, "test", spec);
+        ASSERT_EQ(EC_OK, backend_.Open(config, "test"));
+
+        provider_ = mooncake_client_create("localhost:17813",
+                                           spec->metadata_connstring().c_str(),
+                                           spec->protocol().c_str(),
+                                           "",
+                                           spec->master_server_entry().c_str());
+        ASSERT_NE(nullptr, provider_);
+        ASSERT_EQ(MOONCAKE_ERROR_OK, mooncake_client_mount_segment(provider_, 512 * 1024 * 1024, "tcp"));
     }
+
     void TearDown() override {
-        auto ec = mooncake_backend_.Close();
-        ASSERT_EQ(EC_OK, ec);
-        mooncake_client_destroy(segment_provider_buffer_);
+        EXPECT_EQ(EC_OK, backend_.Close());
+        if (provider_) {
+            mooncake_client_destroy(provider_);
+        }
     }
 
 protected:
-    void InitTestClient();
-    void InitSegmentProviderClient();
-
-private:
-    MooncakeBackend mooncake_backend_;
-    client_t segment_provider_buffer_;
-    std::unique_ptr<char[]> client_buffer_allocator_ = std::make_unique<char[]>(128 * 1024 * 1024);
+    MooncakeBackend backend_{std::make_shared<MetricsRegistry>()};
+    client_t provider_ = nullptr;
 };
 
-void MooncakeBackendTest::InitTestClient() {
-    MooncakeBackendConfig mooncake_backend_config;
-    mooncake_backend_config.local_hostname = "localhost:17812";
-    mooncake_backend_config.metadata_connstring = "http://localhost:8080/metadata";
-    mooncake_backend_config.protocol = "tcp";
-    mooncake_backend_config.master_server_entry = "localhost:50051";
-
-    DataStorageConfig data_storage_config;
-    data_storage_config.type = DataStorageType::DATA_STORAGE_TYPE_MOONCAKE;
-    data_storage_config.backend_config = mooncake_backend_config;
-
-    ASSERT_EQ(EC_OK, mooncake_backend_.Open(data_storage_config));
-}
-
-void MooncakeBackendTest::InitSegmentProviderClient() {
-    segment_provider_buffer_ =
-        mooncake_client_create("localhost:17813", "http://localhost:8080/metadata", "tcp", "", "localhost:50051");
-    ASSERT_NE(nullptr, segment_provider_buffer_);
-    ErrorCode_t err = mooncake_client_mount_segment(segment_provider_buffer_, 512 * 1024 * 1024, "tcp");
-    ASSERT_EQ(MOONCAKE_ERROR_OK, err);
-}
-
 TEST_F(MooncakeBackendTest, TestSimple) {
-    DataStorageItem item;
-    item.key = "test_key";
+    std::string payload = "test_data";
+    const auto entries = backend_.Create({"test_key"}, payload.size(), "test", nullptr);
+    ASSERT_EQ(1u, entries.size());
+    ASSERT_EQ(EC_OK, entries.front().first);
+    const std::vector<DataStorageUri> uris = {entries.front().second};
+    const auto item = MooncakeDataStorageItem::FromUri(uris.front());
+    ASSERT_FALSE(item.key.empty());
 
-    // clear
-    ASSERT_EQ(MOONCAKE_ERROR_OK, mooncake_client_remove_all(mooncake_backend_.client_));
+    const auto client = backend_.GetClient();
+    ASSERT_NE(nullptr, client);
+    Slice_t slice{payload.data(), payload.size()};
+    ASSERT_EQ(MOONCAKE_ERROR_OK, mooncake_client_put(client.get(), item.key.c_str(), &slice, 1, ReplicateConfig_t{}));
+    ASSERT_EQ(std::vector<bool>{true}, backend_.Exist(uris));
 
-    // put
-    std::vector<Slice_t> slices;
-    const std::string test_data = "test_data";
-    Slice_t slice = {(void *)test_data.data(), test_data.size()};
-    slices.push_back(slice);
-    ReplicateConfig_t config;
-    ASSERT_EQ(MOONCAKE_ERROR_OK,
-              mooncake_client_put(mooncake_backend_.client_, item.key.data(), slices.data(), slices.size(), config));
-
-    // Exist
-    ASSERT_TRUE(mooncake_backend_.Exist(item));
-
-    // Delete
-    ASSERT_EQ(EC_ERROR, mooncake_backend_.Delete(item, []() { /* do nothing */ }));
-    sleep(5); // wait ttl
-    ASSERT_EQ(EC_OK, mooncake_backend_.Delete(item, []() { /* do nothing */ }));
-
-    // Not Exist
-    ASSERT_FALSE(mooncake_backend_.Exist(item));
+    // The store may reject removal while the object's lease is active.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    auto result = backend_.Delete(uris, "test", nullptr);
+    while (result == std::vector<ErrorCode>{EC_ERROR} && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        result = backend_.Delete(uris, "test", nullptr);
+    }
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, result);
+    EXPECT_EQ(std::vector<bool>{false}, backend_.Exist(uris));
 }

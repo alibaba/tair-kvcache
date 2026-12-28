@@ -1,5 +1,12 @@
 package(default_visibility = ["//integration_test/redis_coordination:__subpackages__"])
 
+py_library(
+    name = "redis_fault_proxy",
+    testonly = True,
+    srcs = ["redis_fault_proxy.py"],
+    visibility = ["//integration_test/meta_replication:__pkg__"],
+)
+
 py_test(
     name = "redis_epoch_cluster_test",
     srcs = ["redis_epoch_cluster_test.py"],

@@ -7,6 +7,8 @@
 
 namespace kv_cache_manager {
 
+class MetaCacheBudget;
+
 class MetaStorageBackendConfig : public Jsonizable {
 public:
     MetaStorageBackendConfig() = default;
@@ -46,6 +48,10 @@ public:
     bool GetMemoryPrimary() const { return memory_primary_; }
     bool GetForceDeletingAsyncEnqueue() const { return force_deleting_async_enqueue_; }
 
+    // Only the per-instance initialization copy has a budget. Never serialize it into a group.
+    const std::shared_ptr<MetaCacheBudget> &GetCacheBudget() const { return cache_budget_; }
+    void SetCacheBudget(const std::shared_ptr<MetaCacheBudget> &budget) { cache_budget_ = budget; }
+
     void SetStorageType(const std::string &storage_type) { storage_type_ = storage_type; }
     void SetStorageUri(const std::string &storage_uri) { storage_uri_ = storage_uri; }
     void SetMemoryPrimary(bool memory_primary) { memory_primary_ = memory_primary; }
@@ -54,6 +60,7 @@ public:
     }
 
 private:
+    std::shared_ptr<MetaCacheBudget> cache_budget_;
     std::string storage_type_ = "local";
     std::string storage_uri_ = "";
     bool memory_primary_ = false;

@@ -51,6 +51,45 @@ Executor::Request MakeTask(std::function<void(Token)> run) {
     return {std::move(run), [](Token) { ADD_FAILURE() << "unexpected task discard"; }};
 }
 
+TEST(ServiceRequestExecutorTest, StallRequiresBlockedWorkersAndPendingDemand) {
+    Gate gate;
+    Executor executor;
+    EXPECT_FALSE(executor.IsStalled(1ms));
+    ASSERT_TRUE(executor.Init(2, 1));
+    EXPECT_FALSE(executor.IsStalled(1ms));
+    for (std::size_t i = 0; i < 2; ++i) {
+        ASSERT_EQ(Result::kAccepted, executor.TrySubmit(MakeTask([&](Token) { gate.Enter(); })));
+        ASSERT_TRUE(gate.WaitForArrivals(i + 1));
+    }
+    std::this_thread::sleep_for(10ms);
+    EXPECT_FALSE(executor.IsStalled(1ms));
+    ASSERT_EQ(Result::kAccepted, executor.TrySubmit(MakeTask([](Token) {})));
+    EXPECT_FALSE(executor.IsStalled(1h));
+    std::this_thread::sleep_for(10ms);
+    executor.TakeMetricsSnapshot();
+    EXPECT_TRUE(executor.IsStalled(1ms));
+    EXPECT_FALSE(executor.IsStalled(0ms));
+    executor.CloseAdmission(Mode::kDrain);
+    EXPECT_FALSE(executor.IsStalled(1ms));
+    gate.Open();
+    executor.Drain();
+}
+
+TEST(ServiceRequestExecutorTest, DequeueProgressRestartsStallTimeoutEvenWithOldBacklog) {
+    Gate first;
+    Executor executor;
+    ASSERT_TRUE(executor.Init(1, 0));
+    ASSERT_EQ(Result::kAccepted, executor.TrySubmit(MakeTask([&](Token) { first.Enter(); })));
+    ASSERT_TRUE(first.WaitForArrivals(1));
+    ASSERT_EQ(Result::kAccepted, executor.TrySubmit(MakeTask([&](Token) { EXPECT_FALSE(executor.IsStalled(100ms)); })));
+    ASSERT_EQ(Result::kAccepted, executor.TrySubmit(MakeTask([](Token) {})));
+    std::this_thread::sleep_for(110ms);
+    EXPECT_TRUE(executor.IsStalled(100ms));
+    first.Open();
+    executor.Drain();
+    EXPECT_FALSE(executor.IsStalled(1ms));
+}
+
 TEST(ServiceRequestExecutorTest, EarlyRejectionCountsOnceAndDoesNotReserveQueueSlots) {
     Gate gate;
     Executor executor;

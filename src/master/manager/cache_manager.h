@@ -26,6 +26,7 @@
 #include "src/master/manager/data_storage_selector.h"
 #include "src/master/manager/delete_limits.h"
 #include "src/master/manager/meta_searcher.h"
+#include "src/master/manager/primary_epoch_guard.h"
 #include "src/master/manager/select_location_policy.h"
 #include "src/master/manager/write_location_manager.h"
 #include "src/master/meta/types.h"
@@ -33,12 +34,15 @@
 
 namespace kv_cache_manager {
 
+class LoopThread;
 class RegistryManager;
 class InstanceGroup;
-class LoopThread;
 class MetaSearcherManager;
 class MetaIndexerManager;
 class MetaIndexer;
+class MetadataReplicaStore;
+struct MetadataReplicationOrigin;
+struct MetadataStoreRuntime;
 class MetricsRegistry;
 class CacheReclaimer;
 class SchedulePlanExecutor;
@@ -124,6 +128,11 @@ public:
               CacheReclaimerGroupLruConfig group_lru_config = {},
               WriteLocationManager::Config write_location_manager_config = {},
               std::optional<DeleteLimits> delete_limits = std::nullopt);
+    ErrorCode ValidateHotReplica(const std::vector<MetadataReplicationOrigin> &origins,
+                                 bool verify_persistent_catalog = false) const;
+    ErrorCode AdoptHotReplica(MetadataReplicaStore &store,
+                              const std::vector<MetadataReplicationOrigin> &origins,
+                              bool *fully_adopted = nullptr);
     ErrorCode DoRecover();
     ErrorCode DoRecoverOnce();
     void StartRecoverRetryLoop();
@@ -161,7 +170,8 @@ public:
                                                            const KeyVector &keys,
                                                            const TokenIdsVector &tokens,
                                                            const BlockMask &block_mask,
-                                                           int32_t detail_level /*TODO*/);
+                                                           int32_t detail_level /*TODO*/,
+                                                           MetadataReplicaStore *replica = nullptr);
 
     std::pair<ErrorCode, CacheMetaDetailVec> GetCacheMetaDetail(RequestContext *request_context,
                                                                 const std::string &instance_id,
@@ -178,7 +188,8 @@ public:
                      const TokenIdsVector &tokens,
                      const BlockMask &block_mask,
                      int32_t sw_size,
-                     const std::vector<std::string> &location_spec_names);
+                     const std::vector<std::string> &location_spec_names,
+                     MetadataReplicaStore *replica = nullptr);
 
     ErrorCode ReportOptimizerEvent(RequestContext *request_context,
                                    const std::string &instance_id,
@@ -197,14 +208,16 @@ public:
                                const BlockMask &block_mask,
                                int32_t sw_size,
                                const std::vector<std::string> &location_spec_names,
-                               const std::vector<BackendSelector> &backend_selectors = {});
+                               const std::vector<BackendSelector> &backend_selectors = {},
+                               MetadataReplicaStore *replica = nullptr);
 
     std::pair<ErrorCode, int64_t> GetCacheLocationLen(RequestContext *request_context,
                                                       const std::string &instance_id,
                                                       QueryType query_type,
                                                       const KeyVector &keys,
                                                       const TokenIdsVector &tokens,
-                                                      int32_t sw_size);
+                                                      int32_t sw_size,
+                                                      MetadataReplicaStore *replica = nullptr);
 
     std::pair<ErrorCode, StartWriteCacheInfo>
     StartWriteCache(RequestContext *request_context,
@@ -296,8 +309,11 @@ public:
                         std::int32_t begin_ts = -1,
                         std::int32_t end_ts = -1) const noexcept;
 
+    static constexpr int64_t kDefaultCleanupDrainTimeoutMs = 2000;
     void PauseReclaimer();
     void ResumeReclaimer();
+    void SetCleanupDrainTimeoutMs(int64_t timeout_ms) noexcept;
+    int64_t GetCleanupDrainTimeoutMs() const noexcept;
     ErrorCode StartCacheGarbageCollector();
     void EnableIdleInstanceReclaim(std::function<bool()> leader_ready = {}) noexcept {
         idle_leader_ready_ = std::move(leader_ready);
@@ -315,6 +331,15 @@ public:
     // 多层存储迁移控制面随 leader 生命周期启停（OnBecomeLeader/OnNoLongerLeader）。
     void StartMigrationManager();
     void StopMigrationManager();
+    // After the request gate closes, freeze an invalidated replication source
+    // without running session-abort or event-cleanup mutations.
+    void SetPrimaryEpochProvider(PrimaryEpochGuard::Provider provider);
+    bool PrimaryEpochIsCurrent(uint64_t epoch) const noexcept;
+    // During a planned handoff, retain pending work and poll until active callbacks have finished.
+    bool SetPrimaryTasksPaused(bool paused);
+    void StopPrimaryCallbacks();
+    ErrorCode ResumePrimaryCallbacks();
+    void SuspendEventCleanupCallbacks(bool suspended);
 
     // 副本复制触发器随 leader 生命周期启停。复制通过 MigrationManager 提交，
     // 因此启动必须晚于 StartMigrationManager、停止必须早于 StopMigrationManager。
@@ -394,6 +419,9 @@ private:
     std::string idle_scan_after_;
     class ReportEventProcessor;
     ErrorCode CheckFixedBlockInstance(RequestContext *request_context, const std::string &instance_id) const;
+    uint64_t CapturePrimaryEpoch() const noexcept;
+    // No cleanup: shared authorization observation outlives delayed callbacks.
+    std::shared_ptr<PrimaryEpochGuard> primary_epoch_guard_ = std::make_shared<PrimaryEpochGuard>();
 
     ErrorCode TrimCacheWithIndexer(RequestContext *request_context,
                                    const std::string &instance_id,
@@ -403,6 +431,7 @@ private:
     struct EventCleanupCallbackState {
         std::shared_mutex mutex;
         bool accepting = true;
+        bool suspended = false;
         // Advances whenever cleanup is deactivated. A task admitted before a
         // leader cleanup must stay stale even if the same CacheManager is later
         // activated again during recovery.
@@ -461,11 +490,22 @@ private:
                                         DataStorageType storage_type,
                                         CacheLocationVector &out_locations,
                                         const std::vector<std::string_view> &cache_key_metas = {});
+    struct WriteRollback;
     void RollbackAddLocations(RequestContext *request_context,
                               const std::string &instance_id,
-                              const KeyVector &keys,
-                              const CacheLocationVector &locations,
-                              const std::vector<MetaSearcher::AddLocationResult> &add_results);
+                              const std::shared_ptr<MetaSearcher> &searcher,
+                              KeyVector keys,
+                              CacheLocationVector locations,
+                              const std::vector<MetaSearcher::AddLocationResult> &add_results,
+                              uint64_t primary_epoch);
+    static void DeleteRollbackUris(RequestContext *request_context,
+                                   const std::string &instance_id,
+                                   const KeyVector &keys,
+                                   const CacheLocationVector &locations,
+                                   const std::vector<size_t> &indices,
+                                   const std::shared_ptr<DataStorageManager> &storage,
+                                   const PrimaryEpochGuard &guard,
+                                   uint64_t primary_epoch);
     ErrorCode CreateInSingleBatch(RequestContext *request_context,
                                   const std::string &instance_id,
                                   const CacheManager::KeyVector &keys,
@@ -493,7 +533,8 @@ private:
     CheckInputAndGetMetaSearcher(RequestContext *request_context,
                                  const std::string &instance_id,
                                  const KeyVector &keys,
-                                 const TokenIdsVector &tokens) const;
+                                 const TokenIdsVector &tokens,
+                                 MetadataReplicaStore *replica = nullptr) const;
     std::pair<ErrorCode, int64_t> GetBlockSize(RequestContext *request_context, const std::string &instance_id) const;
     void FilterLocationSpecByName(CacheLocationVector &locations, const std::vector<std::string> &location_spec_names);
     ErrorCode CheckLocationSpecGroupNames(RequestContext *request_context,
@@ -567,6 +608,8 @@ private:
 
     // 需要清理
     std::shared_ptr<MetaIndexerManager> meta_indexer_manager_;
+    // Failed hot adoption retains ownership until explicit cleanup; demotion never waits for disk teardown.
+    std::vector<std::unique_ptr<MetadataStoreRuntime>> pending_hot_runtimes_;
     // 需要清理 - 所有正在执行的写入均按失败处理
     std::shared_ptr<WriteLocationManager> write_location_manager_;
     // 需要清理
@@ -577,12 +620,13 @@ private:
     std::shared_ptr<MetricsRegistry> metrics_registry_;
     // 无需清理 - RegistryManager单独进行了清理，不由CacheManager负责
     std::shared_ptr<RegistryManager> registry_manager_;
-    // 无需清理 - 让遗留的Plan自行跑完
+    // 需要清理 - 在DoCleanup()中取消并有界排空旧代次删除任务及延迟prune
     std::shared_ptr<SchedulePlanExecutor> schedule_plan_executor_;
     // leader demotion 和析构时先停止 GC 线程；已接受的删除任务由 Executor best effort 继续执行
     std::shared_ptr<CacheGarbageCollector> cache_garbage_collector_;
     // 无需清理 - 仅需要暂停
     std::shared_ptr<CacheReclaimer> cache_reclaimer_;
+    std::shared_ptr<LoopThread> index_budget_monitor_;
     // 无需清理 - 随 leader 生命周期 Start/Stop；活跃任务在切主时由 Reclaimer 孤儿检测兜底
     std::shared_ptr<MigrationManager> migration_manager_;
     // 需要清理 - 声明在 migration_manager_ 之后，反向析构时先于其依赖销毁；
@@ -616,6 +660,8 @@ private:
     // 需要清理 - recover 重试线程相关，在DoCleanup()中StopRecoverRetryLoop()
     std::thread recover_retry_thread_;
     std::atomic<bool> recover_retry_stop_{false};
+    // 无需清理 - DoCleanup() 共享有界排空超时配置
+    std::atomic<int64_t> cleanup_drain_timeout_ms_{kDefaultCleanupDrainTimeoutMs};
 };
 
 } // namespace kv_cache_manager

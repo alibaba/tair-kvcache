@@ -1,5 +1,112 @@
 package(default_visibility = ["//visibility:public"])
 
+cc_binary(
+    name = "metadata_replication_benchmark",
+    testonly = True,
+    srcs = ["metadata_replication_benchmark.cc"],
+    tags = ["manual"],
+    deps = [
+        "//src/master/meta:metadata_replication",
+        "//src/master/meta:utils",
+    ],
+)
+
+cc_test(
+    name = "metadata_hot_replication_test",
+    srcs = ["metadata_hot_replication_test.cc"],
+    copts = ["-fno-access-control"],
+    deps = [
+        "//src/master/common:request_context",
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/meta:meta_indexer",
+        "//src/master/meta:meta_indexer_manager",
+        "//src/master/meta:metadata_encoding_pipeline",
+        "//src/master/meta:metadata_replica_store",
+        "//src/master/meta:utils",
+    ],
+)
+
+cc_test(
+    name = "metadata_hot_adoption_test",
+    srcs = ["metadata_hot_adoption_test.cc"],
+    copts = ["-fno-access-control"],
+    deps = [
+        "//src/master/common:request_context",
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/meta:meta_indexer",
+        "//src/master/meta:meta_indexer_manager",
+        "//src/master/meta:meta_local_backend",
+        "//src/master/meta:meta_rocks_backend",
+        "//src/master/meta:metadata_replica_store",
+        "//src/master/meta:metadata_store_runtime",
+        "//src/master/meta:utils",
+    ],
+)
+
+cc_test(
+    name = "metadata_replication_source_test",
+    srcs = ["metadata_replication_source_test.cc"],
+    copts = ["-fno-access-control"],
+    deps = [
+        "//src/master/common:request_context",
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/meta:meta_indexer",
+        "//src/master/meta:meta_indexer_manager",
+        "//src/master/meta:metadata_encoding_pipeline",
+        "//src/master/meta:metadata_replication",
+        "//src/master/meta:utils",
+        "@rocksdb",
+    ],
+)
+
+cc_test(
+    name = "metadata_replication_test",
+    srcs = ["metadata_replication_test.cc"],
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/meta:metadata_replication",
+        "//src/master/meta:utils",
+    ],
+)
+
+cc_test(
+    name = "meta_storage_backend_replication_test",
+    srcs = [
+        "meta_storage_backend_replication_test.cc",
+        "metadata_encoding_test_util.h",
+    ],
+    copts = ["-fno-access-control"],
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/meta:cache_location",
+        "//src/master/meta:common",
+        "//src/master/meta:meta_local_backend",
+        "//src/master/meta:meta_rocks_backend",
+        "//src/master/meta:meta_storage_backend_manager",
+        "//src/master/meta:metadata_encoding_pipeline",
+        "//src/master/meta:metadata_replication",
+        "//src/master/meta:utils",
+        "@rocksdb",
+    ],
+)
+
+cc_test(
+    name = "metadata_replica_store_test",
+    srcs = ["metadata_replica_store_test.cc"],
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/meta:meta_rocks_backend",
+        "//src/master/meta:metadata_replica_store",
+        "//src/master/meta:utils",
+        "@rocksdb",
+    ],
+)
+
 cc_test(
     name = "MetaDeleteConfirmationTest",
     srcs = ["meta_delete_confirmation_test.cc"],
@@ -145,8 +252,9 @@ cc_test(
     data = [],
     deps = [
         ":meta_storage_backend_testlib",
-        "//src/master/common:memory_util",
+        "//src/master/common:standard_uri",
         "//src/master/common:unittest",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/meta:meta_local_backend",
     ],
 )
@@ -210,10 +318,12 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [],
     deps = [
+        "//src/master/common/cache",
         ":meta_storage_backend_testlib",
         "//src/master/common:env_util",
-        "//src/master/common:memory_util",
+        "//src/master/common:standard_uri",
         "//src/master/common:unittest",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/meta:cache_location",
         "//src/master/meta:common",
         "//src/master/meta:meta_dummy_backend",
@@ -340,8 +450,58 @@ cc_test(
         "//src/master/common:request_context",
         "//src/master/common:unittest",
         "//src/master/config",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/meta:common",
         "//src/master/meta:meta_indexer",
+        "//src/master/meta:meta_local_backend",
+        "//src/master/meta:meta_rocks_backend",
+    ],
+)
+
+cc_test(
+    name = "metadata_encoding_pipeline_test",
+    srcs = [
+        "metadata_encoding_pipeline_test.cc",
+        "metadata_encoding_test_util.h",
+    ],
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/meta:cache_location",
+        "//src/master/meta:common",
+        "//src/master/meta:meta_rocks_backend",
+        "//src/master/meta:metadata_encoding_pipeline",
+        "//src/master/meta:metadata_replication",
+        "//src/master/meta:utils",
+        "@rocksdb",
+    ],
+)
+
+cc_test(
+    name = "metadata_recovery_test",
+    srcs = ["metadata_recovery_test.cc"],
+    deps = [
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/meta:meta_rocks_backend",
+        "//src/master/meta:metadata_recovery",
+        "//src/master/meta:metadata_replica_store",
+        "//src/master/meta:utils",
+    ],
+)
+
+cc_test(
+    name = "meta_cache_sizing_test",
+    srcs = ["meta_cache_sizing_test.cc"],
+    linkstatic = True,
+    deps = [
+        "//src/master/common/cache",
+        "//src/master/common:cgroup_memory",
+        "//src/master/common:env_util",
+        "//src/master/common:standard_uri",
+        "//src/master/common:unittest",
+        "//src/master/config",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/meta:meta_local_backend",
     ],
 )

@@ -242,6 +242,14 @@ void LocalMetricsReporter::ReportInterval() {
             for (const auto &[name, metric] : cache_manager_metrics_recorder->group_quota_metric_map()) {
                 const MetricsTags tags{{"instance_group", name}};
                 REPORT_DYNAMIC_GAUGE_(
+                    metrics_registry_, "cache_manager_group.index_capacity_bytes", tags, metric.index_capacity_bytes);
+                REPORT_DYNAMIC_GAUGE_(
+                    metrics_registry_, "cache_manager_group.index_usage_bytes", tags, metric.index_usage_bytes);
+                REPORT_DYNAMIC_GAUGE_(metrics_registry_,
+                                      "cache_manager_group.index_write_stopped",
+                                      tags,
+                                      metric.index_write_stopped ? 1 : 0);
+                REPORT_DYNAMIC_GAUGE_(
                     metrics_registry_, "cache_manager_group.reference_capacity", tags, metric.quota.reference_capacity);
                 REPORT_DYNAMIC_GAUGE_(metrics_registry_,
                                       "cache_manager_group.total_bytes_limit_enabled",
@@ -325,6 +333,18 @@ void LocalMetricsReporter::ReportInterval() {
                                  cache_manager_instance,
                                  async_flush_key_count,
                                  static_cast<double>(instance_metric.async_flush_key_count));
+                    SET_METRICS_(p,
+                                 cache_manager_instance,
+                                 async_flush_batch_count,
+                                 static_cast<double>(instance_metric.async_flush_batch_count));
+                    SET_METRICS_(p,
+                                 cache_manager_instance,
+                                 async_flush_batch_bytes,
+                                 static_cast<double>(instance_metric.async_flush_batch_bytes));
+                    SET_METRICS_(p,
+                                 cache_manager_instance,
+                                 async_db_write_time_us,
+                                 static_cast<double>(instance_metric.async_db_write_time_us));
                     SET_METRICS_(p,
                                  cache_manager_instance,
                                  async_batch_flush_time_us,

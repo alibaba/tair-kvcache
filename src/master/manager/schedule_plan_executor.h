@@ -23,8 +23,10 @@
 #include "src/master/data_storage/data_storage_backend.h"
 #include "src/master/data_storage/data_storage_uri.h"
 #include "src/master/data_storage/event_report_backend.h"
+#include "src/master/manager/active_delete_tracker.h"
 #include "src/master/manager/delete_admission.h"
 #include "src/master/manager/meta_searcher.h"
+#include "src/master/manager/primary_epoch_guard.h"
 #include "src/master/metrics/metrics_registry.h"
 
 namespace kv_cache_manager {
@@ -134,6 +136,10 @@ struct CacheLocationDelRequest {
     // Nonzero owners authorize one explicit location at the corresponding block index.
     std::vector<std::uint64_t> migration_cleanup_task_ids;
     std::optional<std::uint64_t> deferred_prune_generation;
+    // GC keeps replays in a separate request with the full reader grace period.
+    bool replay_deleting{false};
+    // Managed location deletes and online RemoveCache carry their admission generation.
+    std::optional<uint64_t> generation;
 };
 
 struct EventReportMetadataDeleteTarget {
@@ -191,6 +197,8 @@ struct ScheduledTask {
     std::function<void()> cancel_task;
     std::chrono::steady_clock::time_point execute_time;
     uint64_t sequence_id;
+    uint64_t primary_epoch = 1;
+    std::optional<uint64_t> generation;
 
     bool operator<(const ScheduledTask &other) const {
         if (execute_time != other.execute_time) {
@@ -211,11 +219,22 @@ public:
                                   DeleteLimits delete_limits = {});
     ~SchedulePlanExecutor();
     void Stop();
-    void DrainDeferredPrunes();
+    bool DrainDeferredPrunes(std::chrono::milliseconds timeout = std::chrono::milliseconds(-1));
+    // Pause delete admission, evict queued tasks from stale delete generations,
+    // and wait boundedly for running generation-scoped worker tasks to finish.
+    bool CancelPendingDeletesAndDrain(std::chrono::milliseconds drain_timeout = std::chrono::milliseconds(-1));
     DeleteAdmission &Deletes() const { return *delete_admission_; }
     using CopyFenceSnapshotReader = std::function<CopyLocationFenceSnapshot(const std::string &, const KeyVector &)>;
     // Configure before submitting work.
     void SetCopyFenceSnapshotReader(CopyFenceSnapshotReader reader) { copy_fence_snapshot_reader_ = std::move(reader); }
+    bool IsLocationDeleteActive(const std::string &instance, int64_t key, const std::string &id) {
+        return active_deletes_.Active(instance, key, id);
+    }
+    bool HasActiveDeletes(const std::string &instance) { return active_deletes_.HasActiveDeletes(instance); }
+    using DeleteBackendCache = std::unordered_map<std::string, std::shared_ptr<DataStorageBackend>>;
+    bool CanReplayDelete(const CacheLocation &location,
+                         DeleteBackendCache &backends,
+                         const DeleteReservation *reservation = nullptr) const;
     ErrorCode SubmitTrimPage(RequestContext *context,
                              const CacheMetaDelRequest &page,
                              const std::shared_ptr<MetaIndexer> &indexer,
@@ -223,11 +242,20 @@ public:
                              const std::function<bool(std::future<PlanExecuteResult>)> &on_submit,
                              ReclaimScale scale = {},
                              bool adaptive = true);
+    void SetPrimaryEpochProvider(PrimaryEpochGuard::Provider provider) {
+        primary_epoch_guard_->SetProvider(std::move(provider));
+    }
 
     std::future<PlanExecuteResult> Submit(const CacheMetaDelRequest &task, ErrorCode *admission_ec = nullptr);
     // RemoveInstance supplies the indexer after extracting it from MetaIndexerManager.
     std::future<PlanExecuteResult> Submit(const CacheMetaDelRequest &task, std::shared_ptr<MetaIndexer> indexer);
     std::future<PlanExecuteResult> Submit(const CacheLocationDelRequest &task);
+    // Hide failed writes before returning to the caller. Sync and all physical
+    // cleanup share one worker task and the originating primary epoch.
+    bool SubmitWriteRollback(uint64_t primary_epoch,
+                             const std::shared_ptr<MetaIndexer> &indexer,
+                             const CacheLocationDelRequest &request,
+                             std::function<void()> cleanup);
     std::future<PlanExecuteResult> Submit(const CacheLocationCopyRequest &task);
     // Coalesce already prepared locations before acquiring executor workers.
     // Each future still belongs to exactly one original location.
@@ -252,22 +280,39 @@ public:
                     std::function<void()> task,
                     std::chrono::microseconds delay = std::chrono::microseconds(0),
                     std::function<void()> cancel_task = {});
+    bool SubmitGenerationScopedTask(ScheduleTaskClass task_class,
+                                    uint64_t generation,
+                                    std::function<void()> task,
+                                    std::chrono::microseconds delay = std::chrono::microseconds(0),
+                                    std::function<void()> cancel_task = {});
 
     std::size_t GetWorkerCount() const noexcept { return workers_.size(); }
+    bool TaskEpochIsCurrent() const noexcept;
+    // Keep queued work in place and report whether previously dequeued work has finished.
+    bool SetWorkersPaused(bool paused);
 
 private:
     struct PromiseCompletion;
+    class EpochScope;
+    uint64_t CaptureTaskEpoch() const noexcept;
+    static thread_local const SchedulePlanExecutor *current_executor_;
+    static thread_local uint64_t current_primary_epoch_;
+    std::shared_ptr<PrimaryEpochGuard> primary_epoch_guard_ = std::make_shared<PrimaryEpochGuard>();
     struct LocationDelAdmissionResult {
         PlanExecuteResult result{ErrorCode::EC_OK, ""};
         CacheLocationDelRequest actual_task;
         std::shared_ptr<MetaIndexer> indexer;
         bool needs_physical_delete{false};
+        std::unique_ptr<ActiveDeleteTracker::Lease> lease;
+        bool skipped{false};
     };
 
-    bool AcquireDeferredPruneLease(const CacheLocationDelRequest &task, std::shared_lock<std::shared_mutex> &lease);
+    bool AcquireDeferredPruneLease(const CacheLocationDelRequest &task,
+                                   std::shared_lock<std::shared_timed_mutex> &lease);
 
+    ActiveDeleteTracker active_deletes_;
     const std::shared_ptr<DeleteAdmission> delete_admission_;
-    std::shared_mutex deferred_prune_lifecycle_mutex_;
+    std::shared_timed_mutex deferred_prune_lifecycle_mutex_;
     std::shared_ptr<MetaIndexerManager> meta_manager_;
     std::shared_ptr<DataStorageManager> data_storage_manager_;
     CopyFenceSnapshotReader copy_fence_snapshot_reader_;
@@ -279,8 +324,12 @@ private:
     std::array<std::multiset<ScheduledTask>, kTaskClassCount> task_queues_;
     std::size_t migration_worker_budget_{0};
     std::size_t running_migration_tasks_{0};
+    std::size_t running_generation_tasks_{0};
+    std::atomic<std::size_t> running_tasks_{0};
+    bool workers_paused_ = false;
     std::mutex queue_mutex_;
     std::condition_variable condition_;
+    std::condition_variable drain_cv_;
     std::atomic<uint64_t> sequence_counter_{0};
 
     void WorkerRoutine();
@@ -288,7 +337,8 @@ private:
     bool SubmitRaw(std::function<void()> task,
                    std::chrono::microseconds delay,
                    std::function<void()> cancel_task = {},
-                   ScheduleTaskClass task_class = ScheduleTaskClass::kSystem);
+                   ScheduleTaskClass task_class = ScheduleTaskClass::kSystem,
+                   std::optional<uint64_t> generation = std::nullopt);
     static bool IsMigrationTaskClass(ScheduleTaskClass task_class);
     static std::size_t TaskClassIndex(ScheduleTaskClass task_class);
     std::size_t WaitingTaskCountLocked() const;
@@ -316,7 +366,7 @@ private:
         std::shared_ptr<MetaIndexer> indexer;
         CacheLocationMapVector locations;
     };
-    LocationDelAdmissionResult PrepareDeleteTask(const CacheMetaDelRequest &task);
+    LocationDelAdmissionResult PrepareDeleteTask(const CacheMetaDelRequest &task, uint64_t generation);
     LocationDelAdmissionResult PrepareDeleteTask(const CacheLocationDelRequest &task,
                                                  const TrimBatch *trim_batch = nullptr);
     LocationDelAdmissionResult
@@ -325,7 +375,11 @@ private:
                           const std::vector<std::vector<std::string>> *target_location_ids,
                           const std::vector<std::vector<std::string>> *expected_location_values,
                           std::chrono::microseconds delay,
+                          std::optional<uint64_t> generation,
+                          const MetaIndexer *deferred_rollback_indexer,
+                          bool replay_deleting = false,
                           bool authoritative_read = false,
+                          bool metadata_only = false,
                           const FreeBusyTask *free_busy = nullptr,
                           const DeleteReservation *reservation = nullptr,
                           const TrimBatch *trim_batch = nullptr,
@@ -338,10 +392,12 @@ private:
     AsyncDeleteSubmitResult SubmitDeleteTaskAsync(std::chrono::microseconds delay,
                                                   std::function<LocationDelAdmissionResult()> prepare,
                                                   std::shared_ptr<DeleteReservation> reservation = {},
-                                                  ScheduleTaskClass admission_class = ScheduleTaskClass::kReclaim);
+                                                  ScheduleTaskClass admission_class = ScheduleTaskClass::kReclaim,
+                                                  std::optional<uint64_t> generation = std::nullopt);
     std::future<PlanExecuteResult> SubmitMetaDelete(const CacheMetaDelRequest &task,
                                                     ScheduleTaskClass task_class,
                                                     std::shared_ptr<MetaIndexer> indexer,
+                                                    std::optional<uint64_t> generation,
                                                     bool reject_fenced,
                                                     ErrorCode *admission_ec = nullptr);
     std::future<PlanExecuteResult> SubmitLocationDelete(const CacheLocationDelRequest &task,

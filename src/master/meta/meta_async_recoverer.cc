@@ -26,7 +26,8 @@ MetaAsyncRecoverer::MetaAsyncRecoverer(const std::string &instance_id,
                                        MetaStorageBackend &source,
                                        int32_t pool_cap,
                                        Backfill backfill,
-                                       std::function<void()> on_complete)
+                                       std::function<void()> on_complete,
+                                       std::function<bool()> pause_backfill)
     : instance_id_(instance_id)
     , source_(source)
     , scan_count_(std::clamp<int64_t>(EnvUtil::GetEnv<int64_t>("KVCM_RECOVER_SCAN_COUNT", 4096), 1, 16384))
@@ -38,7 +39,8 @@ MetaAsyncRecoverer::MetaAsyncRecoverer(const std::string &instance_id,
           kBytesPerMB)
     , arena_rotation_enabled_(EnvUtil::GetEnv("KVCM_RECOVER_ARENA_ROTATION_ENABLED", true))
     , backfill_(std::move(backfill))
-    , on_complete_(std::move(on_complete)) {}
+    , on_complete_(std::move(on_complete))
+    , pause_backfill_(std::move(pause_backfill)) {}
 
 MetaAsyncRecoverer::~MetaAsyncRecoverer() { Stop(); }
 
@@ -415,6 +417,17 @@ bool MetaAsyncRecoverer::FetchAndBackfill(const KeyTypeVec &batch, int64_t *shar
     int64_t skipped_dirty_keys = 0;
     bool success = false;
     for (int attempt = 1; attempt <= kRecoverAttempts && IsRoundActive(); ++attempt) {
+        // Wait outside index locks and before fetching a batch. Pressure is not a
+        // failed recovery attempt. Stop() and topology changes must still interrupt it.
+        if (pause_backfill_ && pause_backfill_()) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            while (IsRoundActive() && pause_backfill_()) {
+                not_empty_.wait_for(lock, std::chrono::milliseconds(100), [this] { return !IsRoundActive(); });
+            }
+            if (!IsRoundActive()) {
+                return false;
+            }
+        }
         const int64_t batch_start_us = max_bytes_per_sec_ > 0 ? TimestampUtil::GetSteadyTimeUs() : 0;
         int64_t target_us = 0;
         {

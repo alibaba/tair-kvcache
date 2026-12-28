@@ -165,6 +165,18 @@ tf_proto_library_cc(
 )
 
 tf_proto_library_cc(
+    name = "metadata_replication",
+    srcs = ["metadata_replication.proto"],
+    cc_grpc_version = True,
+    default_header = True,
+)
+
+cc_library(
+    name = "metadata_replication_grpc",
+    deps = [":metadata_replication_cc_impl"],
+)
+
+tf_proto_library_cc(
     name = "optimizer_service",
     srcs = [
         "optimizer_service.proto",

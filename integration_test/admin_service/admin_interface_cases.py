@@ -195,7 +195,7 @@ class AdminServiceTestBase(abc.ABC, TestBase, unittest.TestCase):
                     "mutex_shard_num": 16,
                     "meta_storage_backend_config": {
                         "storage_type": "local",
-                        "storage_uri": "file:///tmp/meta_storage"
+                        "storage_uri": "local://?capacity=64"
                     }
                 }
             },

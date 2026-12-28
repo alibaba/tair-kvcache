@@ -1,6 +1,11 @@
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "primary_epoch_guard",
+    hdrs = ["primary_epoch_guard.h"],
+)
+
+cc_library(
     name = "replication_audit",
     hdrs = ["replication_audit.h"],
     deps = [
@@ -29,9 +34,6 @@ cc_library(
         "cache_manager.h",
     ],
     deps = [
-        ":replication_audit",
-        "//src/master/meta:meta_indexer",
-        "//src/master/meta:types",
         ":cache_garbage_collector",
         ":cache_location_view",
         ":cache_manager_metrics_recorder",
@@ -40,7 +42,9 @@ cc_library(
         ":hash_util",
         ":meta_searcher",
         ":migration_manager",
+        ":primary_epoch_guard",
         ":reclaimer_task_supervisor",
+        ":replication_audit",
         ":replication_trigger",
         ":write_location_manager",
         "//src/master/common",
@@ -48,8 +52,12 @@ cc_library(
         "//src/master/common:concurrent_hash_map",
         "//src/master/common:loop_thread",
         "//src/master/config",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/data_storage",
         "//src/master/event:event_publisher",
+        "//src/master/meta:meta_indexer",
+        "//src/master/meta:metadata_replica_store",
+        "//src/master/meta:types",
         "//src/master/metrics:metrics_collector",
         "//src/master/metrics:metrics_lifecycle",
         "//src/master/metrics:metrics_registry",
@@ -63,10 +71,11 @@ cc_library(
     deps = [
         ":cache_manager",
         ":data_storage_selector",
-        "//src/master/config:instance_info",
         ":meta_searcher",
         "//src/master/common",
         "//src/master/config",
+        "//src/master/config:instance_info",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/data_storage",
         "//src/master/meta",
         "//src/master/meta:cache_location",
@@ -87,18 +96,19 @@ cc_library(
         "event_report_cleanup_util.h",
     ],
     deps = [
-        "//src/master/meta:meta_indexer",
-        "//src/master/config:instance_info",
         ":meta_searcher",
         ":migration_manager",
+        ":primary_epoch_guard",
         ":schedule_plan_executor",
         "//src/master/common",
         "//src/master/common:loop_thread",
         "//src/master/common:timestamp_util",
         "//src/master/config",
+        "//src/master/config:instance_info",
         "//src/master/data_storage",
         "//src/master/meta",
         "//src/master/meta:cache_location",
+        "//src/master/meta:meta_indexer",
         "//src/master/meta:types",
         "//src/master/metrics:metrics_registry",
     ],
@@ -139,9 +149,10 @@ cc_library(
     ],
     hdrs = ["cache_reclaimer.h"],
     deps = [
-        "//src/master/meta:meta_indexer",
-        "//src/master/config:instance_info",
+        ":primary_epoch_guard",
         "//src/master/config",
+        "//src/master/config:instance_info",
+        "//src/master/config:meta_cache_sizing",
         "//src/master/data_storage",
         "//src/master/event:event_publisher",
         "//src/master/manager:meta_searcher",
@@ -149,6 +160,7 @@ cc_library(
         "//src/master/manager:schedule_plan_executor",
         "//src/master/manager:write_location_manager",
         "//src/master/meta",
+        "//src/master/meta:meta_indexer",
         "//src/master/metrics:metrics_registry",
     ],
 )
@@ -158,9 +170,9 @@ cc_library(
     srcs = ["data_storage_selector.cc"],
     hdrs = ["data_storage_selector.h"],
     deps = [
-        "//src/master/meta:meta_indexer",
         "//src/master/config",
         "//src/master/data_storage",
+        "//src/master/meta:meta_indexer",
         "//src/master/meta:meta_indexer_manager",
     ],
 )
@@ -177,25 +189,38 @@ cc_library(
     ],
     deps = [
         ":replication_audit",
-        "//src/master/meta:meta_indexer",
         ":select_location_policy",
         "//src/master/common",
         "//src/master/meta",
         "//src/master/meta:cache_location",
+        "//src/master/meta:meta_indexer",
+        "//src/master/meta:metadata_replica_store",
     ],
 )
 
 cc_library(
     name = "schedule_plan_executor",
-    srcs = ["delete_admission.cc", "reclaim_delete_task.cc", "schedule_plan_executor.cc"],
-    hdrs = ["delete_admission.h", "delete_limits.h", "free_busy.h", "schedule_plan_executor.h"],
+    srcs = [
+        "active_delete_tracker.cc",
+        "delete_admission.cc",
+        "reclaim_delete_task.cc",
+        "schedule_plan_executor.cc",
+    ],
+    hdrs = [
+        "active_delete_tracker.h",
+        "delete_admission.h",
+        "delete_limits.h",
+        "free_busy.h",
+        "schedule_plan_executor.h",
+    ],
     deps = [
-        "//src/master/meta:meta_indexer",
+        ":primary_epoch_guard",
         "//src/master/common",
         "//src/master/config",
         "//src/master/data_storage",
         "//src/master/manager:meta_searcher",
         "//src/master/meta",
+        "//src/master/meta:meta_indexer",
         "//src/master/metrics:metrics_registry",
     ],
 )
@@ -205,10 +230,10 @@ cc_library(
     srcs = ["migration_manager.cc"],
     hdrs = ["migration_manager.h"],
     deps = [
-        ":replication_audit",
-        "//src/master/meta:meta_indexer",
         ":data_storage_selector",
         ":meta_searcher",
+        ":primary_epoch_guard",
+        ":replication_audit",
         ":schedule_plan_executor",
         "//src/master/common",
         "//src/master/config",
@@ -217,6 +242,7 @@ cc_library(
         "//src/master/event/spec_events",
         "//src/master/meta",
         "//src/master/meta:cache_location",
+        "//src/master/meta:meta_indexer",
         "//src/master/metrics:metrics_registry",
     ],
 )
@@ -265,9 +291,10 @@ cc_library(
     srcs = ["cache_manager_metrics_recorder.cc"],
     hdrs = ["cache_manager_metrics_recorder.h"],
     deps = [
-        "//src/master/meta:meta_indexer",
         ":write_location_manager",
         "//src/master/config",
+        "//src/master/config:meta_cache_sizing",
+        "//src/master/meta:meta_indexer",
         "//src/master/meta:meta_indexer_manager",
         "//src/master/metrics:metrics_lifecycle",
     ],

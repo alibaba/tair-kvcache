@@ -19,16 +19,16 @@ struct ServiceRequestExecutor::State {
         std::chrono::steady_clock::time_point enqueued_at;
     };
 
-    State(std::size_t capacity, std::size_t finalizer_reserve)
-        : queue_capacity(capacity), finalizer_reserve(finalizer_reserve) {}
+    State(std::size_t workers, std::size_t capacity) : worker_count(workers), queue_capacity(capacity) {}
 
     std::optional<SubmitResult> RejectIfUnavailable(bool over_protocol_limit, Admission admission) {
         if (closed) {
             ++rejected;
             return SubmitResult::kClosed;
         }
+        // Reserve one extra finalizer slot per worker when the regular queue is full.
         const bool full = queue_capacity != 0 && queue.size() >= queue_capacity &&
-                          (admission == Admission::kRegular || queue.size() - queue_capacity >= finalizer_reserve);
+                          (admission == Admission::kRegular || queue.size() - queue_capacity >= worker_count);
         if (over_protocol_limit || full) {
             ++rejected;
             return SubmitResult::kFull;
@@ -65,8 +65,9 @@ struct ServiceRequestExecutor::State {
     std::condition_variable work_available;
     std::condition_variable changed;
     std::deque<Entry> queue;
+    const std::size_t worker_count;
     const std::size_t queue_capacity;
-    const std::size_t finalizer_reserve;
+    Clock::time_point last_dequeue{};
     bool closed = false;
     std::size_t running = 0;
     std::size_t waiting_workers = 0;
@@ -112,7 +113,7 @@ bool ServiceRequestExecutor::InitWithThreadFactory(std::size_t worker_count,
     if (worker_count == 0 || state_) {
         return false;
     }
-    state_ = std::make_shared<State>(queue_capacity, worker_count);
+    state_ = std::make_shared<State>(worker_count, queue_capacity);
     workers_.reserve(worker_count);
     for (std::size_t i = 0; i < worker_count; ++i) {
         try {
@@ -175,6 +176,18 @@ ServiceRequestExecutor::RejectIfUnavailable(bool over_protocol_limit, Admission 
     }
     std::lock_guard<std::mutex> lock(state_->mutex);
     return state_->RejectIfUnavailable(over_protocol_limit, admission);
+}
+
+bool ServiceRequestExecutor::IsStalled(std::chrono::milliseconds timeout) const {
+    if (!state_ || timeout.count() <= 0) {
+        return false;
+    }
+    std::lock_guard lock(state_->mutex);
+    if (state_->closed || state_->running != state_->worker_count || state_->queue.empty()) {
+        return false;
+    }
+    const auto since = std::max(state_->last_dequeue, state_->queue.front().enqueued_at);
+    return std::chrono::duration_cast<std::chrono::milliseconds>(State::Clock::now() - since) >= timeout;
 }
 
 void ServiceRequestExecutor::CloseAdmission(ShutdownMode mode) {
@@ -276,6 +289,7 @@ void ServiceRequestExecutor::WorkerLoop(const std::shared_ptr<State> &state) {
                     return;
                 }
                 started_at = State::Clock::now();
+                state->last_dequeue = started_at;
                 state->AccumulateQueueDepth(started_at);
                 entry = std::move(state->queue.front());
                 state->queue.pop_front();

@@ -37,10 +37,16 @@ public:
         // Local metadata LRU charge in bytes, using MetaIndexer::GetMemUsage().
         size_t meta_cache_usage = 0;
         size_t location_count = 0;
+        int64_t async_flush_batch_count = 0;
+        int64_t async_flush_batch_bytes = 0;
+        int64_t async_db_write_time_us = 0;
     };
     using GroupUsageRatioMap = std::map<std::string, double>;
     struct GroupQuotaMetric {
         EffectiveGroupQuota quota;
+        size_t index_capacity_bytes = 0;
+        size_t index_usage_bytes = 0;
+        bool index_write_stopped = false;
         std::map<DataStorageType, uint64_t> usage;
     };
     using GroupQuotaMetricMap = std::map<std::string, GroupQuotaMetric>;

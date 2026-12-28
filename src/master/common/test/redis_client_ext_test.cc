@@ -45,6 +45,9 @@ private:
             return MakeFakeReply(REDIS_REPLY_ERROR, error);
         }
         if (cmd[0] == "EVAL" || cmd[0] == "EVALSHA") {
+            if (cmd[0] == "EVALSHA") {
+                EXPECT_FALSE(cmd[1].empty());
+            }
             return MakeFakeReplyInteger(1);
         }
         if (cmd[0] == "SCRIPT" && cmd[1] == "LOAD") {
@@ -145,6 +148,14 @@ TEST(RedisClientExtTest, EvalShaReportsMissingCachedScript) {
 
     std::string result;
     EXPECT_EQ(EC_NOSCRIPT, client.EvalSha("stale_sha1", {"key"}, {"arg"}, result));
+}
+
+TEST(RedisClientExtTest, FirstUseLoadsScriptBeforeEvalSha) {
+    RecoverableRedisClientExt client(StandardUri::FromUri("redis://localhost:6379"));
+    std::string cached_sha1, result;
+    EXPECT_EQ(EC_OK, client.ExecuteScriptWithFallback("return 1", {"key"}, {"arg"}, cached_sha1, result));
+    EXPECT_EQ("script_sha1", cached_sha1);
+    EXPECT_EQ("1", result);
 }
 
 TEST(RedisClientExtTest, ExecuteScriptReloadsMissingCachedScript) {

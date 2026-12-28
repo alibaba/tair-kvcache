@@ -10,10 +10,15 @@
 #include "async_simple/coro/FutureAwaiter.h"
 #include "google/protobuf/wrappers.pb.h"
 #include "src/master/common/unittest.h"
+#include "src/master/config/coordination_memory_backend.h"
+#include "src/master/config/leader_elector.h"
 #include "src/master/config/registry_manager.h"
+#include "src/master/manager/cache_manager.h"
 #include "src/master/metrics/metrics_lifecycle.h"
 #include "src/master/service/http_service/coro_http_service.h"
 #include "src/master/service/http_service/meta_service_http.h"
+#include "src/master/service/meta_service_impl.h"
+#include "src/master/service/util/proto_message_json_util.h"
 #include "src/master/service/util/report_event_body_budget.h"
 
 namespace kv_cache_manager {
@@ -274,7 +279,45 @@ public:
         return GetHandler<MetaServiceHttp, proto::meta::GetCacheMetaRequest, proto::meta::GetCacheMetaResponse>(
             &MetaServiceHttp::GetCacheMeta);
     }
+    HandlerType DiscoveryHandler() {
+        return GetHandler<MetaServiceHttp, proto::meta::GetClusterInfoRequest, proto::meta::GetClusterInfoResponse>(
+            &MetaServiceHttp::GetClusterInfo);
+    }
 };
+
+TEST(CoroHttpDispatchTest, ReplicaRejectsBeforeRegistryBindingAndDiscoveryRemainsAvailable) {
+    for (const bool early_guard : {false, true}) {
+        auto executor = std::make_shared<ServiceRequestExecutor>();
+        ASSERT_TRUE(executor->Init(1));
+        auto metrics = std::make_shared<MetricsRegistry>();
+        auto registry = std::make_shared<RegistryManager>("", metrics);
+        auto cache = std::make_shared<CacheManager>(metrics, registry);
+        auto backend = std::make_shared<CoordinationMemoryBackend>();
+        ASSERT_EQ(EC_OK, backend->Init(StandardUri("memory://")));
+        auto elector = std::make_shared<LeaderElector>(backend, "lock", "standby", 10000, 100);
+        auto impl = std::make_shared<MetaServiceImpl>(cache, nullptr, elector, MetaServiceImpl::AccessLogOptions{});
+        impl->DisableLeaderOnlyRequests();
+        auto budget = std::make_shared<ReportEventBodyBudget>(64 * 1024 * 1024);
+        MetaDispatchService service(metrics, impl, registry, executor, nullptr, budget, nullptr);
+        service.SetLeaderGuardBeforeRegistryBinding(early_guard);
+        service.Init();
+        IoLoop io;
+        auto pending = io.Start(service.MissingInstanceHandler(), R"({"instance_id":"missing"})");
+        ASSERT_EQ(std::future_status::ready, pending.wait_for(5s));
+        proto::meta::GetCacheMetaResponse response;
+        ASSERT_TRUE(ProtoMessageJsonUtil::FromJson(pending.get().body, &response));
+        EXPECT_EQ(early_guard ? proto::meta::SERVER_NOT_LEADER : proto::meta::INSTANCE_NOT_EXIST,
+                  response.header().status().code());
+        auto discovery = io.Start(service.DiscoveryHandler(), R"({"trace_id":"replica-discovery"})");
+        ASSERT_EQ(std::future_status::ready, discovery.wait_for(5s));
+        proto::meta::GetClusterInfoResponse cluster;
+        ASSERT_TRUE(ProtoMessageJsonUtil::FromJson(discovery.get().body, &cluster));
+        EXPECT_EQ(proto::meta::OK, cluster.header().status().code());
+        EXPECT_EQ("standby", cluster.self_node_id());
+        executor->CloseAdmission(ServiceRequestExecutor::ShutdownMode::kDrain);
+        executor->Drain();
+    }
+}
 
 TEST(CoroHttpDispatchTest, ShutdownHandlesAcceptedSocketWritesAndDisconnects) {
     using ShutdownMode = ServiceRequestExecutor::ShutdownMode;

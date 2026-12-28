@@ -10,6 +10,7 @@
 #include "src/master/manager/cache_manager.h"
 #include "src/master/metrics/metrics_registry.h"
 #include "src/master/service/debug_service_impl.h"
+#include "src/master/service/service_impl_base.h"
 #include "stub.h"
 
 namespace kv_cache_manager {
@@ -31,6 +32,24 @@ GetCacheMetaDetailAllFailedStub(void * /*obj*/,
 }
 
 } // namespace
+
+TEST(DebugServiceImplTest, MetadataLookupRespectsRevocationAndHandoffPause) {
+    auto gate = std::make_shared<ServiceImplBase>();
+    DebugServiceImpl service(nullptr);
+    service.SetMetadataRequestGate(gate);
+    proto::debug::GetCacheMetaDetailRequest request;
+    request.set_instance_id("test_instance");
+    request.add_block_keys(22);
+    gate->SetLeaderRequestEpochProvider([] { return uint64_t{0}; });
+    proto::debug::GetCacheMetaDetailResponse revoked;
+    service.GetCacheMetaDetail(&request, &revoked);
+    EXPECT_EQ(proto::debug::SERVER_NOT_LEADER, revoked.header().status().code());
+    gate->SetLeaderRequestEpochProvider([] { return uint64_t{7}; });
+    gate->PauseLeaderOnlyAdmission(true);
+    proto::debug::GetCacheMetaDetailResponse paused;
+    service.GetCacheMetaDetail(&request, &paused);
+    EXPECT_EQ(proto::debug::SERVER_NOT_LEADER, paused.header().status().code());
+}
 
 TEST(DebugServiceImplTest, PreservesPerKeyDetailsWhenEveryLookupFails) {
     auto metrics_registry = std::make_shared<MetricsRegistry>();

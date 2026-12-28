@@ -1,6 +1,6 @@
 # Prometheus Metrics 端点
 
-KVCacheManager 在 Admin HTTP 服务端口（默认 6492）上提供了兼容 Prometheus
+KVCacheManager 在 Admin HTTP 服务端口（以 `kvcm.service.admin_http_port` 配置为准，示例为 6492）上提供了兼容 Prometheus
 的指标抓取端点 `GET /metrics`。
 
 每个存储后端通过 `data_storage.total_capacity_bytes` 上报总字节数，首次取得有效容量前为 -1。按 Group 和存储类型查看 `cache_manager_group_storage.usage_bytes`、`effective_quota` 和 `usage_ratio`，分别为用量、当前有效额度和两者之比。自动额度还提供 `refresh_success` 和 `last_success_time_s`。Group 总额度不限时，总水位用各类型有效额度之和作分母。
@@ -204,7 +204,7 @@ Prometheus 指标名将点替换为下划线，并添加配置的前缀。
 | `is_leader` | gauge | 本节点是否持有 leader 租约（1/0），导出为 `kvcm_is_leader` |
 | `role_state` | gauge | 选主生命周期阶段，导出为 `kvcm_role_state`；`state` 标签为 `follower`、`promoting`、`leader`、`demoting`，当前采样阶段为 1，其余为 0 |
 | `meta_indexer.total_key_count` | gauge | 所有索引器的 key 总数 |
-| `meta_indexer.total_cache_usage` | gauge | 所有索引器的本地元数据估算内存总量（LRU charge，字节） |
+| `meta_indexer.total_cache_usage` | gauge | 所有活跃索引器的本地元数据估算内存总量（字节） |
 | `data_storage.healthy_status` | gauge | 存储后端读取可用状态（1/0） |
 | `data_storage.writable_status` | gauge | 存储后端写入可用状态（1/0）；只读降级时为 0 |
 | `data_storage.storage_usage_ratio` | gauge | 存储使用率，1 表示已满。TairMempool 上报缓存的水位，首次采样前或样本无法计算水位时为 -1。Meta 请求失败时保留最近一次水位。未实现容量查询的后端返回负值时跳过更新。follower 在降级后的下一次上报周期移除该指标。健康状态及可写状态独立上报 |
@@ -212,19 +212,20 @@ Prometheus 指标名将点替换为下划线，并添加配置的前缀。
 | `cache_manager_group.usage_ratio` | gauge | 实例组 KVCM 配额容量使用率（不含 EventReport） |
 | `cache_manager_instance.key_count` | gauge | 单实例 key 数量 |
 | `cache_manager_instance.byte_size` | gauge | 单实例 KVCM 配额字节大小（不含 EventReport） |
-| `cache_manager_instance.meta_cache_usage` | gauge | 单实例本地元数据估算内存（LRU charge，字节），标签为 `instance_group`、`instance_id` |
+| `cache_manager_instance.meta_cache_usage` | gauge | 单实例本地元数据估算内存（字节），标签为 `instance_group`、`instance_id` |
 
-`cache_manager_instance.meta_cache_usage` 复用 `MetaIndexer::GetMemUsage()`，由现有 Recorder 约每 5 秒采集一次。
-Prometheus 名称为 `kvcm_cache_manager_instance_meta_cache_usage`。local 模式统计该实例的 LRU charge，
-cached 模式统计本地部分，纯 Redis 模式为 0。该口径与 `meta_indexer.total_cache_usage` 一致，
-但两者采样时刻不同，并发写入时不保证瞬时加总相等。charge 不代表 RSS 或容器实际内存，
-不包含完整的固定锁数组、分配器等开销；`byte_size` 则是 KVCache 数据的配额用量。
+`cache_manager_instance.meta_cache_usage` 约每 5 秒采集一次，Prometheus 名称为
+`kvcm_cache_manager_instance_meta_cache_usage`。该指标与 `meta_indexer.total_cache_usage` 都读取
+Group 最近一次巡检记录的实例 LRU 用量。首次巡检前该值为 0，未绑定 Group 预算的缓存按实时用量统计。
+启用 RocksDB 时，两项指标还会加上单独采集的 RocksDB 内存用量，这部分不计入 Group 水位。纯 Redis 模式为 0。
+两项指标的上报时间不同，实例之和与总量可能暂时有差异。估算值不包含全部锁和分配器开销，不能用于推算进程 RSS。
+`byte_size` 表示 KVCache 数据的配额用量。
 
 `is_leader` 是无存储标签的节点级指标，表示是否持有 leader 租约（1/0），包含晋升恢复阶段，
 不代表业务 API 已就绪。采集只观察角色状态，不改变请求准入；未安装 leader 状态回调的离线工具不导出该指标。
 
 `role_state` 由独立轻量线程读取 `LeaderElector::GetRoleState()`，周期为
-`kvcm.metrics.report_interval_ms`（默认 20 秒）。不访问网络、不持业务或生命周期锁，
+`kvcm.metrics.report_interval_ms`（默认 20 秒），启用主备复制后该采样周期最多为 1 秒。不访问网络、不持业务或生命周期锁，
 恢复、清理或普通指标采集阻塞时仍可采样。每轮刷新固定的四条序列，旧阶段归零。
 短于上报/抓取周期的阶段可能采不到；这是当前状态的周期采样，不是状态切换事件记录。
 `is_leader` 保留原有采集路径，两者是独立采样，不是事务性的服务就绪快照。
@@ -265,6 +266,38 @@ and ignoring(state) (kvcm_role_state{state="leader"} == 1)
 `meta_searcher.indexer_get_time_us` 内，后者与 projection/reduce 又位于
 `manager.prefix_match_time_us` 内。渐进 local 查询会流水化 backend read 与 projection，两者可能重叠，排障时
 不能把它们相加。`get_io_time_us` 是历史命名；当实例使用 `storage_type=local` 时没有 Redis 网络调用。
+
+## 主备监控
+
+开启 `kvcm.meta_replication.enabled` 后，分别抓取每列两台 KVS-Meta 的 Admin HTTP 端点。只抓 Ready 地址会漏掉备机恢复和失主事件。已有采集任务时先检查两台机器的 `up`，再检查采集白名单和指标前缀，避免重复配置。
+
+```yaml
+scrape_configs:
+  - job_name: kvcm-meta
+    scrape_interval: 15s
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["meta-a:6492", "meta-b:6492"]
+rule_files:
+  - /etc/prometheus/rules/kvcm_meta_alerts.yml
+```
+
+1. 将示例地址替换为两个节点的实际地址，合并到现有 Prometheus 配置。使用平台托管采集时，配置等价的两个采集目标。默认前缀为 `kvcm`。同一 job 中各列的 `replication_group` 必须唯一，多集群部署可按集群拆分 job。
+2. 查询 `up{job="kvcm-meta"}` 和 `kvcm_meta_replication_node_phase{job="kvcm-meta"}`。每列应看到两个不同的 `instance`。正常主机处于阶段 3、`serving_epoch` 为正且 `accepting_requests=1`。热备处于阶段 1 且 `campaign_eligible=1`。单独查看 `kvcm_meta_replication_read_ready` 判断是否可接收查询。可读热备的 `read_ready=1`，`accepting_requests=0`。
+3. 在 Grafana 导入[面板模板](examples/kvcm_meta_dashboard.json)，选择 Prometheus 数据源、job 和复制组。将[示例规则](examples/kvcm_meta_alerts.yml)放入配置的规则路径并加载，或导入平台规则管理器。告警接收人和通知渠道单独配置。若使用其他 job 名或前缀，同步调整模板和规则。
+4. 在测试列做一次[计划交接](api/admin_service.md#leader-demote)，核对两个节点的角色互换、旧主手动降级计数和新主激活计数。首次启动也可能产生激活，进程重启会重置计数，使用 `increase` 在各节点上分别计算后再按列汇总。
+
+```promql
+sum by (job, replication_group) (
+  increase(kvcm_meta_replication_leader_activations_total{job="kvcm-meta"}[15m])
+)
+```
+
+示例规则以 15 分钟激活至少 3 次、磁盘水位 85% 和 90%、连续恢复失败至少 3 次为起点。请根据磁盘容量、最大快照和恢复耗时调整。两端都无法采集时优先排查采集失败，不能仅凭缺少样本断定主备均无法服务。服务发现已移除的目标不会持续产生 `up=0`，应额外核对平台部署清单。
+
+角色与请求准入在进程内独立采样，其他周期指标按 `kvcm.metrics.report_interval_ms` 更新。单线程 Admin HTTP 忙时抓取可能延迟。短暂切换可能发生在两次抓取之间。事件计数可以补充判断，无法追溯进程被强杀前未被采集的数据。完整字段与故障码见[主备监控说明](design/metadata_failover_recovery.md#主备监控)。
+
+从 `docs/examples` 运行 `promtool check rules kvcm_meta_alerts.yml` 和 `promtool test rules kvcm_meta_alerts_test.yml` 可校验规则。部署服务只会暴露指标，采集、面板和告警通知均由监控平台管理。
 
 ## QPS 类指标
 

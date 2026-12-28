@@ -1,3 +1,5 @@
+#include <future>
+
 #include "src/master/common/unittest.h"
 #include "src/master/manager/write_location_manager.h"
 
@@ -108,6 +110,30 @@ TEST_F(WriteLocationManagerTest, ExpireLoopTest) {
     ASSERT_EQ(1, manager_.ExpireSize());
     std::this_thread::sleep_for(std::chrono::seconds(6));
     ASSERT_EQ(0, manager_.ExpireSize());
+}
+
+TEST_F(WriteLocationManagerTest, HandoffRetainsExpiredSessionAndDrainsInFlightCallback) {
+    using namespace std::chrono_literals;
+    auto entered = std::make_shared<std::promise<void>>();
+    auto expired = entered->get_future();
+    std::promise<void> release;
+    auto resumed = release.get_future().share();
+    manager_.Put("session", {1}, {"location"}, 0, [entered, resumed](WriteLocationInfoPtr) {
+        entered->set_value();
+        resumed.wait();
+    });
+    ASSERT_TRUE(manager_.SetExpirationPaused(true));
+    manager_.Start();
+    EXPECT_EQ(std::future_status::timeout, expired.wait_for(30ms));
+    EXPECT_TRUE(manager_.HasLocationId("location"));
+    manager_.SetExpirationPaused(false);
+    EXPECT_EQ(std::future_status::ready, expired.wait_for(2s));
+    EXPECT_FALSE(manager_.SetExpirationPaused(true));
+    release.set_value();
+    manager_.Stop();
+    EXPECT_TRUE(manager_.SetExpirationPaused(false));
+    EXPECT_FALSE(manager_.HasLocationId("location"));
+    EXPECT_EQ(0, manager_.ExpireSize());
 }
 
 TEST_F(WriteLocationManagerTest, MultiThreadTest) {
@@ -590,6 +616,47 @@ TEST_F(WriteLocationManagerTest, ConcurrentExpireAndPutWithSharedLocationId) {
     for (int k = 0; k < kSharedLocCount; ++k) {
         EXPECT_FALSE(manager.HasLocationId("shared_loc_" + std::to_string(k)));
     }
+}
+
+TEST_F(WriteLocationManagerTest, DrainExpirationRespectsBoundedTimeoutAndClearSkipsCallbacks) {
+    using namespace std::chrono_literals;
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_future = entered->get_future();
+    std::promise<void> release;
+    auto release_future = release.get_future().share();
+    std::atomic<int> callback_count{0};
+
+    manager_.Put("inflight", {1}, {"loc_1"}, 0, [entered, release_future, &callback_count](WriteLocationInfoPtr) {
+        callback_count.fetch_add(1);
+        entered->set_value();
+        release_future.wait();
+    });
+    manager_.Put(
+        "future_session", {2}, {"loc_2"}, 60, [&callback_count](WriteLocationInfoPtr) { callback_count.fetch_add(1); });
+    manager_.Start();
+
+    ASSERT_EQ(std::future_status::ready, entered_future.wait_for(2s));
+    // Bounded drain must time out while the callback is still blocked.
+    EXPECT_FALSE(manager_.DrainExpiration(50ms));
+
+    release.set_value();
+    EXPECT_TRUE(manager_.DrainExpiration(2s));
+
+    // ClearSessionsWithoutCallbacks drops remaining sessions without firing callbacks.
+    EXPECT_TRUE(manager_.HasLocationId("loc_2"));
+    manager_.ClearSessionsWithoutCallbacks();
+    EXPECT_EQ(0u, manager_.ExpireSize());
+    EXPECT_FALSE(manager_.HasLocationId("loc_2"));
+    EXPECT_EQ(1, callback_count.load());
+
+    // DoCleanup() still invokes callbacks for explicit runtime cleanup use cases.
+    std::atomic<int> cleanup_callbacks{0};
+    manager_.Put("runtime_cleanup", {3}, {"loc_3"}, 60, [&cleanup_callbacks](WriteLocationInfoPtr) {
+        cleanup_callbacks.fetch_add(1);
+    });
+    manager_.DoCleanup();
+    EXPECT_EQ(1, cleanup_callbacks.load());
+    EXPECT_EQ(0u, manager_.ExpireSize());
 }
 
 } // namespace kv_cache_manager

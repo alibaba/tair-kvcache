@@ -119,9 +119,12 @@ public:
         auto group = std::make_shared<InstanceGroup>();
         group->cache_config_ = std::make_shared<CacheConfig>();
         group->cache_config_->meta_indexer_config_ = std::make_shared<MetaIndexerConfig>();
-        group->cache_config_->meta_indexer_config_->meta_storage_backend_config_->storage_type_ =
-            META_LOCAL_BACKEND_TYPE_STR;
-        server_.registry_manager_->instance_group_configs_[kGroup] = group;
+        const auto backend = group->cache_config_->meta_indexer_config_->GetMetaStorageBackendConfig();
+        backend->SetStorageType(META_LOCAL_BACKEND_TYPE_STR);
+        backend->SetStorageUri("local://?index_capacity_ratio=0.4");
+        group->set_name(kGroup);
+        RequestContext context("create-group");
+        ASSERT_EQ(EC_OK, server_.registry_manager_->CreateInstanceGroup(&context, *group));
         server_.cache_manager_ = std::make_shared<CacheManager>(server_.metrics_registry_, server_.registry_manager_);
         ASSERT_TRUE(server_.cache_manager_->Init());
         SeedInstance(kInstance);
@@ -162,6 +165,8 @@ public:
         return true;
     }
 
+    void CheckRemovalDuringDemotion(proto::admin::ErrorCode expected_status);
+
     Stub clock_stub_;
     Server server_;
     const std::string kGroup = "test_group";
@@ -170,6 +175,15 @@ public:
 };
 
 TEST_F(ServerInstanceRemovalDrainTest, DemotionDrainsRemoveTimeoutAndResponseBeforeCleanup) {
+    CheckRemovalDuringDemotion(proto::admin::INTERNAL_ERROR);
+}
+
+TEST_F(ServerInstanceRemovalDrainTest, EpochFencedDemotionDrainsRevokedResponseBeforeCleanup) {
+    server_.admin_impl_->SetLeaderRequestEpochProvider([] { return uint64_t{7}; });
+    CheckRemovalDuringDemotion(proto::admin::SERVER_NOT_LEADER);
+}
+
+void ServerInstanceRemovalDrainTest::CheckRemovalDuringDemotion(proto::admin::ErrorCode expected_status) {
     auto searchers = server_.cache_manager_->meta_searcher_manager_;
     auto other_owner = searchers->GetMetaSearcher(kInstance);
     ASSERT_NE(nullptr, other_owner);
@@ -204,7 +218,11 @@ TEST_F(ServerInstanceRemovalDrainTest, DemotionDrainsRemoveTimeoutAndResponseBef
     EXPECT_EQ(1, server_.admin_impl_->active_leader_only_request_count_.load());
 
     control.owner_wait.Release();
-    EXPECT_TRUE(control.response_materialization.WaitForEntered());
+    const bool materializing = control.response_materialization.WaitForEntered();
+    EXPECT_TRUE(materializing);
+    if (materializing) {
+        EXPECT_EQ(expected_status, response.header().status().code());
+    }
     // The actual timeout branch has restored the old searcher, but the Admin
     // guard has not completed admission accounting during response generation.
     EXPECT_EQ(1, server_.admin_impl_->active_leader_only_request_count_.load());
@@ -222,7 +240,7 @@ TEST_F(ServerInstanceRemovalDrainTest, DemotionDrainsRemoveTimeoutAndResponseBef
     control.response_materialization.Release();
     removal.get();
     demotion.get();
-    EXPECT_EQ(proto::admin::INTERNAL_ERROR, response.header().status().code());
+    EXPECT_EQ(expected_status, response.header().status().code());
     EXPECT_EQ(0, server_.admin_impl_->active_leader_only_request_count_.load());
     {
         std::shared_lock lock(searchers->mutex_);

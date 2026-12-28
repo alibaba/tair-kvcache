@@ -119,6 +119,10 @@ class ParseInstanceGroupArgsTest(unittest.TestCase):
             args = self._parse(False, "--adaptive_reclaim_enabled", value)
             self.assertIs(expected, args.adaptive_reclaim_enabled)
 
+    def test_gc_deleting_cleanup_override(self):
+        self.assertTrue(self._parse(True).gc_deleting_cleanup_enabled)
+        self.assertFalse(self._parse(False, "--gc_deleting_cleanup_enabled", "false").gc_deleting_cleanup_enabled)
+
     def test_reclaim_scale_creation_and_update(self):
         args = self._parse(True, "--adaptive_reclaim_locations_scale", "0.5",
                            "--adaptive_reclaim_bytes_scale", "2.25",
@@ -205,14 +209,18 @@ class UpdateInstanceGroupTest(unittest.TestCase):
     def test_adaptive_reclaim_off_survives_unrelated_updates(self):
         group = _make_instance_group().to_json_data()
         group["adaptive_reclaim_enabled"] = False
-        for args, expected in ((["--user_data", "update"], False), (["--adaptive_reclaim_enabled", "true"], True)):
+        group["gc_deleting_cleanup_enabled"] = False
+        for args, adaptive, cleanup in ((["--user_data", "update"], False, False),
+                                        (["--adaptive_reclaim_enabled", "true"], True, False),
+                                        (["--gc_deleting_cleanup_enabled", "true"], False, True)):
             with patch("sys.argv", ["prog", "--name", "g1", *args]), \
                  patch.object(update_instance_group, "http_post") as post:
                 post.side_effect = [{"header": {"status": {"code": "OK"}}, "instance_group": group},
                                     {"header": {"status": {"code": "OK"}}}]
                 update_instance_group.main()
                 updated = post.call_args_list[1].args[2]["instance_group"]
-                self.assertIs(expected, updated["adaptive_reclaim_enabled"])
+                self.assertIs(adaptive, updated["adaptive_reclaim_enabled"])
+                self.assertIs(cleanup, updated["gc_deleting_cleanup_enabled"])
 
     def test_omitted_preserves_fixed_per_instance_from_server(self):
         self.assertEqual(
