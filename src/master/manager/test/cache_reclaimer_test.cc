@@ -722,8 +722,12 @@ public:
         spe_ = std::make_shared<SchedulePlanExecutor>(0, mim_, dsm_, mr_);
         mm_ = std::make_shared<MigrationManager>(spe_, mim_, dsm_, mr_, em_, rm_);
 
-        cache_reclaimer_ = std::make_unique<CacheReclaimer>(
-            10, 100, 1, 10, 16, rm_, mim_, msm_, spe_, mr_, em_, nullptr, CacheReclaimerAsyncDeleteConfig{}, mm_);
+        SetUpReclaimer(nullptr);
+    }
+
+    void SetUpReclaimer(std::shared_ptr<WriteLocationManager> writes, CacheReclaimerAsyncDeleteConfig config = {}) {
+        cache_reclaimer_ =
+            std::make_unique<CacheReclaimer>(10, 100, 1, 10, 16, rm_, mim_, msm_, spe_, mr_, em_, writes, config, mm_);
 
         // avoid nullptr issue when testing methods that involve metrics
         // counter but no need to start the working thread
@@ -4863,6 +4867,29 @@ TEST_F(CacheReclaimerTest, TestRealLocalEventReportPrefixYieldsAcrossBoundedRoun
     EXPECT_EQ(700, times[6]);
 }
 
+TEST_F(CacheReclaimerTest, TestYoungOrphanWritesYieldToServingKeysAfterFailover) {
+    // The new leader has no sessions for the previous leader's in-flight writes.
+    SetUpReclaimer(std::make_shared<WriteLocationManager>());
+    const auto group = SetUpGroupLruScenario({"a"});
+    const auto now_us = TimestampUtil::GetCurrentTimeUs();
+    UseRealLocalReclaimBackend("a", 0, false, [now_us](KeyType key) {
+        return MakeCacheLocation("loc",
+                                 key <= 3 ? CLS_WRITING : CLS_SERVING,
+                                 DataStorageType::DATA_STORAGE_TYPE_NFS,
+                                 "nfs://store/key?size=1",
+                                 now_us);
+    });
+    cache_reclaimer_->sampling_size_.store(3);
+    cache_reclaimer_->batching_size_.store(1);
+    cache_reclaimer_->group_lru_config_.max_sampling_size = 3;
+
+    EXPECT_FALSE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_TRUE(GroupLruSubmittedBlocks().empty());
+    EXPECT_EQ(3, cache_reclaimer_->get_cache_reclaimer_maintenance_touch_key_count_metrics());
+    ASSERT_TRUE(cache_reclaimer_->TryReclaimOnGroup(request_context_, group).made_progress);
+    EXPECT_EQ((std::vector<std::pair<std::string, std::int64_t>>{{"a", 4}}), GroupLruSubmittedBlocks());
+}
+
 TEST_F(CacheReclaimerTest, TestRealLocalOrdinaryRejectedPrefixYieldsAcrossBoundedRounds) {
     const auto group = SetUpGroupLruScenario({"a"});
     auto *backend = UseRealLocalReclaimBackend("a", 5);
@@ -8297,22 +8324,34 @@ TEST_F(CacheReclaimerTest, TestFilterLocIDDoesNotSkipActiveMigrationTask) {
     }
 }
 
+TEST_F(CacheReclaimerTest, TestOrphanWritingRespectsConfiguredGrace) {
+    constexpr int64_t hour_us = 3600LL * 1000 * 1000;
+    CacheReclaimerAsyncDeleteConfig config;
+    config.orphan_writing_grace_period_ms = 2 * hour_us / 1000;
+    SetUpReclaimer(std::make_shared<WriteLocationManager>(), config);
+    const auto now_us = TimestampUtil::GetCurrentTimeUs();
+    auto writing = [](int64_t created) {
+        return MakeCacheLocation("w", CLS_WRITING, DataStorageType::DATA_STORAGE_TYPE_NFS, "nfs://store/w", created);
+    };
+    batch_get_loc_out_maps = {
+        {{"w", writing(now_us - 2 * hour_us)}},
+        {{"w", writing(now_us - hour_us)},
+         {"s", MakeCacheLocation("s", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_NFS, "nfs://store/s")}},
+        {{"w", writing(0)}},
+        {{"w", writing(now_us + hour_us)}},
+    };
+
+    CacheReclaimer::WaterLevelExceed wl;
+    wl.SetGroupBytesWaterLevelExceed(true);
+    std::vector<std::vector<std::string>> out;
+    CacheReclaimer::AgeStats ages;
+    ASSERT_TRUE(FilterLocations(InstanceInfoFactory(), {1, 2, 3, 4}, wl, out, ages));
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"w"}, {"s"}, {}, {}}), out);
+}
+
 TEST_F(CacheReclaimerTest, TestFilterLocIDSkipsActiveWritingLocations) {
     auto write_location_manager = std::make_shared<WriteLocationManager>();
-    cache_reclaimer_ = std::make_unique<CacheReclaimer>(10,
-                                                        100,
-                                                        1,
-                                                        10,
-                                                        16,
-                                                        rm_,
-                                                        mim_,
-                                                        msm_,
-                                                        spe_,
-                                                        mr_,
-                                                        em_,
-                                                        write_location_manager,
-                                                        CacheReclaimerAsyncDeleteConfig{},
-                                                        mm_);
+    SetUpReclaimer(write_location_manager);
 
     const auto ins_info = InstanceInfoFactory();
     mm_->DebugInsertActiveCopyTask(ins_info->instance_id(), 42, "migration_writing");
@@ -8336,6 +8375,7 @@ TEST_F(CacheReclaimerTest, TestFilterLocIDSkipsActiveWritingLocations) {
                                             DataStorageType::DATA_STORAGE_TYPE_DUMMY,
                                             1,
                                             std::vector<LocationSpec>{LocationSpec("TP0", "dummy://d/" + loc_id)});
+        loc->set_create_time(1); // Old enough to exercise the session and copy fences.
         m.emplace(loc_id, loc);
         return m;
     };
@@ -8376,6 +8416,7 @@ TEST_F(CacheReclaimerTest, TestFilterLocIDAllowsSourceAndAbandonedCopyTargetWith
         DataStorageType::DATA_STORAGE_TYPE_DUMMY,
         1,
         std::vector<LocationSpec>{LocationSpec("TP0", "dummy://cold/persistent_target")});
+    target->set_create_time(source_create_time);
 
     CacheLocationMap loc_map;
     loc_map.emplace(source->id(), source);
@@ -8674,7 +8715,9 @@ TEST_F(CacheReclaimerTest, TestFilterLocIDDoesNotPreserveColdOrphanWriting) {
 
     CacheLocationMap loc_map;
     loc_map.emplace("hot_serving", make_loc("hot_serving", "hot_01", CacheLocationStatus::CLS_SERVING));
-    loc_map.emplace("cold_orphan", make_loc("cold_orphan", "cold_01", CacheLocationStatus::CLS_WRITING));
+    auto orphan = make_loc("cold_orphan", "cold_01", CacheLocationStatus::CLS_WRITING);
+    orphan->set_create_time(1);
+    loc_map.emplace("cold_orphan", orphan);
     batch_get_loc_out_maps = {std::move(loc_map)};
     batch_get_loc_result = ErrorCode::EC_OK;
 
