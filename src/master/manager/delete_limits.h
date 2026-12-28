@@ -36,7 +36,8 @@ struct DeleteLimits {
     static constexpr uint64_t kDefaultPendingLocationLimitPerGroupType = 300000;
     static constexpr uint64_t kDefaultPendingBytesLimitPerGroupType = 2ULL << 40;
     static constexpr uint32_t kDefaultMaxBackoffMs = 5000;
-    static constexpr uint64_t kDefaultRetryMemoryLimitBytes = 512ULL << 20;
+    // Four typical 40k-Location windows at ~235 MiB each (20 specs, 90-byte URIs).
+    static constexpr uint64_t kDefaultRetryMemoryLimitBytes = 1ULL << 30;
     DeleteSize reclaimer_per_group_type{kDefaultPendingLocationLimitPerGroupType,
                                         kDefaultPendingBytesLimitPerGroupType};
     std::array<DeleteSourceLimit, 3> sources{{{1024, {0, 4ULL << 40}}, {32, {}}, {32, {}}}};

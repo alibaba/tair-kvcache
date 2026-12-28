@@ -89,7 +89,7 @@ KVCM 将分配回包中的可选 `alloc_generation` 原样写入 URI。旧分配
 
 ### 重试记录的进程级内存上限
 
-可选配置 `kvcm.cache_reclaimer.free_busy_retry_memory_limit_bytes` 以字节为单位，默认 **512 MiB**。每个 KVCM 进程按需预留，三路删除、所有实例组和 Tair Mempool 存储共用这份预算。
+可选配置 `kvcm.cache_reclaimer.free_busy_retry_memory_limit_bytes` 以字节为单位，默认 **1 GiB**。每个 KVCM 进程按需预留，三路删除、所有实例组和 Tair Mempool 存储共用这份预算。
 
 退避期间复用原 Location 的只读快照，重发时再解析 URI。预算沿用完整 URI 长度、记录关联、容器容量和每批固定开销的估算。
 
@@ -106,7 +106,7 @@ KVCM 将分配回包中的可选 `alloc_generation` 原样写入 URI。旧分配
 
 以上只计这批记录持有的堆内存。进程峰值还包含已有 pending、发送时的临时对象和分配器碎片。在途字节按 URI 的 `size` 累加后端待删数据量，一个 Location 也可以关联多个 GA。这些配额只能间接约束重试记录。[pending 字节计量](../../src/master/manager/delete_admission.cc)
 
-Linux/libstdc++ 容器中的校准使用 8 字符 Location ID、30 字符实例名，每批 100 个 Location。用 90 字节 URI 时，2 万个单 spec Location 预留 29.1 MiB，20 spec 时预留 **117.5 MiB**。20 spec 的记录实际堆增量约 57.4 MiB。用分层存储集成测试中的 72–77 字节 URI 长度代入同一 20 spec 场景，预留为 103.1–107.1 MiB。按每个 Location 有 20 个 spec、每个 URI 长 90 字节估算，单个集群的 40,000 个在途 Location 约预留 235 MiB，低于 512 MiB 的进程上限。多个集群同时回收时，预留量累加。[Location ID 的生成](../../src/master/manager/meta_searcher.cc) · [预留公式](../../src/master/manager/free_busy.h)
+Linux/libstdc++ 容器中的校准使用 8 字符 Location ID、30 字符实例名，每批 100 个 Location。用 90 字节 URI 时，2 万个单 spec Location 预留 29.1 MiB，20 spec 时预留 **117.5 MiB**。20 spec 的记录实际堆增量约 57.4 MiB。用分层存储集成测试中的 72–77 字节 URI 长度代入同一 20 spec 场景，预留为 103.1–107.1 MiB。按每个 Location 有 20 个 spec、每个 URI 长 90 字节估算，单个集群的 40,000 个在途 Location 约预留 235 MiB，四个同等规模的集群同时回收约预留 940 MiB，共享 1 GiB 的进程上限。[Location ID 的生成](../../src/master/manager/meta_searcher.cc) · [预留公式](../../src/master/manager/free_busy.h)
 
 早期仅水位驱逐的版本在同一 Linux 环境，使用真实删除执行器、本地元数据和始终成功的测试后端做了三轮对照。每轮删除 2 万个 Location、40 万个 GA，使用 8 个 worker 和 1 秒读者宽限期。从开始提交到所有 Future 完成，64 MiB 预算约需 2.17 秒，128 MiB 和关闭协议均约需 1.19 秒。128 MiB 在三轮中都没有等待预算。该对照衡量 KVCM 在此工作负载下的排空时间，线上端到端耗时还取决于 Meta 和 Provider。
 

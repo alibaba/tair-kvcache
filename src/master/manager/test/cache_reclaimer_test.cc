@@ -4239,13 +4239,14 @@ TEST_F(CacheReclaimerTest, DefaultFreeBusyBudgetAdmitsMultipleGroupsOfTwentySpec
     }
     const CacheLocation location(
         "12345678", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, specs.size(), specs);
-    // 512 MiB covers multiple typical 40k-Location adaptive storage windows while 300k is the hard ceiling.
+    // The shared 1 GiB budget covers four typical 40k-Location adaptive storage windows.
     constexpr uint64_t kTypicalAdaptiveWindowLocations = 40000;
     const auto group_bytes = FreeBusyTask::RecordBytes(location, 30) * kTypicalAdaptiveWindowLocations;
     FreeBusyResources budget(config.free_busy_retry_memory_limit_bytes);
-    ASSERT_TRUE(budget.Reserve(group_bytes));
-    ASSERT_TRUE(budget.Reserve(group_bytes));
-    ASSERT_TRUE(budget.Reserve(config.free_busy_retry_memory_limit_bytes - 2 * group_bytes));
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(budget.Reserve(group_bytes));
+    }
+    ASSERT_TRUE(budget.Reserve(config.free_busy_retry_memory_limit_bytes - 4 * group_bytes));
     EXPECT_FALSE(budget.Reserve(1));
 }
 

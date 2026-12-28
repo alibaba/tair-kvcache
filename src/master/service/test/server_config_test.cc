@@ -340,8 +340,8 @@ TEST_F(ServerConfigTest, TestSimple) {
         ASSERT_EQ(60000, config.GetCacheReclaimerInflightDeleteTimeoutMs());
         EXPECT_EQ(50, config.GetFreeBusyInitialBackoffMs());
         EXPECT_EQ(5000u, config.GetDeleteLimits().max_backoff_ms);
-        EXPECT_EQ(512ULL << 20, config.GetFreeBusyRetryMemoryLimitBytes());
-        EXPECT_EQ(512ULL << 20, config.GetDeleteLimits().retry_memory_bytes);
+        EXPECT_EQ(1ULL << 30, config.GetFreeBusyRetryMemoryLimitBytes());
+        EXPECT_EQ(1ULL << 30, config.GetDeleteLimits().retry_memory_bytes);
         ASSERT_EQ(300000, config.GetCacheReclaimerPendingLocationLimitPerGroupType());
         ASSERT_EQ(2ULL * 1024 * 1024 * 1024 * 1024, config.GetCacheReclaimerPendingBytesLimitPerGroupType());
         ASSERT_EQ(1024, config.GetCacheReclaimerPendingDeleteHandlerLimit());
