@@ -5819,19 +5819,51 @@ TEST_F(MigrationManagerTest, ParallelReplicaPreparationReservesBudgetAtomically)
     running.get();
 }
 
-TEST_F(MigrationManagerTest, ReplicaCapacityWaitWakesWhenActiveTaskIsReleased) {
+TEST_F(MigrationManagerTest, ReplicaCapacityWaitWakesForOneSlot) {
     MigrationManager manager(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
+    manager.DebugEnableCopySubmissionsForTest();
+    std::atomic<bool> trigger_running{true};
     {
         std::lock_guard<std::mutex> lock(manager.task_mutex_);
-        auto &task = manager.active_tasks_by_instance_[kInstance][90001];
+        MigrationManager::CopyTaskContext task;
+        task.instance_id = kInstance;
         task.is_replica_request = true;
+        task.block_key = 90001;
+        ASSERT_TRUE(manager.InsertActiveTaskLocked(task));
+        task.block_key = 90002;
+        ASSERT_TRUE(manager.InsertActiveTaskLocked(task));
     }
-    auto waiter =
-        std::async(std::launch::async, [&] { manager.WaitForReplicaCapacity(1, 1, std::chrono::seconds(2)); });
+    auto waiter = std::async(std::launch::async, [&] {
+        return manager.AcquireReplicaSlots(2, 32, trigger_running).size();
+    });
     EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
     {
         std::lock_guard<std::mutex> lock(manager.task_mutex_);
-        ASSERT_TRUE(manager.RemoveActiveTaskLocked(kInstance, 90001));
+        EXPECT_TRUE(manager.RemoveActiveTaskLocked(kInstance, 90001));
     }
-    EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds(200)), std::future_status::ready);
+    const auto ready = waiter.wait_for(std::chrono::seconds(2));
+    trigger_running.store(false);
+    manager.WakeReplicaCapacityWaiters();
+    EXPECT_EQ(ready, std::future_status::ready);
+    EXPECT_EQ(1u, waiter.get());
+    EXPECT_EQ(1u, manager.ActiveReplicaCount());
+}
+
+TEST_F(MigrationManagerTest, ReplicaCapacityWaitWakesOnStop) {
+    MigrationManager manager(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
+    manager.DebugEnableCopySubmissionsForTest();
+    std::atomic<bool> trigger_running{true};
+    auto held = manager.AcquireReplicaSlots(1, 1, trigger_running);
+    ASSERT_EQ(1u, held.size());
+    auto waiter = std::async(std::launch::async, [&] {
+        return manager.AcquireReplicaSlots(1, 1, trigger_running).size();
+    });
+    EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+    manager.Stop();
+    if (waiter.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        ADD_FAILURE() << "Replica waiter did not wake on stop";
+        trigger_running.store(false);
+        manager.WakeReplicaCapacityWaiters();
+    }
+    EXPECT_EQ(0u, waiter.get());
 }

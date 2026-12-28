@@ -149,7 +149,8 @@ void Reset() {
 std::vector<ErrorCode> SubmitReplicaBatch_stub(void * /*obj*/,
                                                const std::string & /*trace_id*/,
                                                std::vector<MigrationManager::MigrationRequest> requests,
-                                               const MigrationManager::CopyConcurrencyLimit &limit) {
+                                               const MigrationManager::CopyConcurrencyLimit &limit,
+                                               ReplicaSlots *) {
     ++g_calls;
     g_limit = limit;
     if (g_handler)
@@ -177,7 +178,8 @@ State *state = nullptr;
 std::vector<ErrorCode> Submit(void *,
                               const std::string &,
                               std::vector<MigrationManager::MigrationRequest> requests,
-                              const MigrationManager::CopyConcurrencyLimit &) {
+                              const MigrationManager::CopyConcurrencyLimit &,
+                              ReplicaSlots *) {
     std::unique_lock<std::mutex> lock(state->mutex);
     for (const auto &request : requests)
         state->keys.push_back(request.block_key);
@@ -208,6 +210,7 @@ public:
         // SubmitBatch 需要一个 MigrationManager 实例；请求形状由 stub 捕获，因此这里
         // 只要求它可构造，不要求它有 meta indexer。
         migration_manager_ = std::make_shared<MigrationManager>(nullptr, nullptr, data_storage_manager_);
+        migration_manager_->DebugEnableCopySubmissionsForTest();
         replication_capture_stub::Reset();
     }
 
@@ -280,9 +283,11 @@ public:
         return task;
     }
 
-    std::vector<ReplicationTrigger::ReplicationTask> TakeQueuedBatch() {
+    std::vector<ReplicationTrigger::ReplicationTask>
+    TakeQueuedBatch(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::time_point::max()) {
         std::vector<ReplicationTrigger::ReplicationTask> batch;
         std::lock_guard<std::mutex> lock(trigger_->queue_mutex_);
+        trigger_->PromoteReadyRetriesLocked(now);
         while (!trigger_->queue_.empty()) {
             batch.push_back(std::move(trigger_->queue_.front()));
             trigger_->queue_.pop_front();
@@ -927,13 +932,15 @@ TEST_F(ReplicationTriggerTest, TestDedupLifecycleFollowsSubmissionResult) {
 
     Serve({42}, {MakeLocation("loc_42", MakeBackendUri(42, 3))});
     replication_capture_stub::g_results = {EC_OUT_OF_LIMIT};
-    EXPECT_TRUE(trigger_->SubmitBatch(TakeQueuedBatch()));
-    EXPECT_EQ(1u, GetAdmission()->marks.size());
-    EXPECT_EQ(1u, trigger_->queue_.size());
-    EXPECT_EQ(1u, GetAdmission()->pending.size());
+    EXPECT_FALSE(trigger_->SubmitBatch(TakeQueuedBatch()));
+    EXPECT_TRUE(GetAdmission()->marks.empty());
+    EXPECT_TRUE(trigger_->queue_.empty());
+    EXPECT_TRUE(trigger_->delayed_retries_.empty());
+    EXPECT_TRUE(GetAdmission()->pending.empty());
 
+    Serve({42}, {MakeLocation("loc_42", MakeBackendUri(42, 3))});
     replication_capture_stub::g_results = {EC_OK};
-    EXPECT_FALSE(trigger_->SubmitBatch(TakeQueuedBatch())); // No intervening read.
+    EXPECT_FALSE(trigger_->SubmitBatch(TakeQueuedBatch()));
     EXPECT_TRUE(GetAdmission()->pending.empty());
     EXPECT_TRUE(trigger_->queue_.empty());
     EXPECT_EQ(1u, GetAdmission()->marks.size());
@@ -946,10 +953,11 @@ TEST_F(ReplicationTriggerTest, TestRetryExpiresWithoutAnotherRead) {
     Serve({7}, {MakeLocation("n0", MakeBackendUri(7, 3))});
     Stub stub;
     stub.set(ADDR(MigrationManager, SubmitReplicaBatch), replication_capture_stub::SubmitReplicaBatch_stub);
-    replication_capture_stub::g_results = {EC_OUT_OF_LIMIT};
+    replication_capture_stub::g_results = {EC_EXIST};
     EXPECT_TRUE(trigger_->SubmitBatch(TakeQueuedBatch()));
-    ASSERT_EQ(1u, trigger_->queue_.size());
-    trigger_->queue_.front().deadline_ms = TimestampUtil::GetCurrentTimeMs() + trigger_->min_remaining_ms_ - 1;
+    ASSERT_EQ(1u, trigger_->delayed_retries_.size());
+    trigger_->delayed_retries_.begin()->second.deadline_ms =
+        TimestampUtil::GetCurrentTimeMs() + trigger_->min_remaining_ms_ - 1;
     EXPECT_FALSE(trigger_->SubmitBatch(TakeQueuedBatch()));
     EXPECT_EQ(1, replication_capture_stub::g_calls);
     EXPECT_TRUE(trigger_->queue_.empty());
@@ -965,13 +973,33 @@ TEST_F(ReplicationTriggerTest, TestBusySourceRetriesWithoutAnotherRead) {
     Serve({44, 44}, {MakeLocation("a", MakeBackendUri(44, 3)), MakeLocation("b", MakeBackendUri(45, 3))});
     replication_capture_stub::g_results = {EC_OK, EC_EXIST};
     EXPECT_TRUE(trigger_->SubmitBatch(TakeQueuedBatch()));
-    ASSERT_EQ(1u, trigger_->queue_.size());
-    EXPECT_EQ("b", trigger_->queue_.front().src_location_id);
+    ASSERT_EQ(1u, trigger_->delayed_retries_.size());
+    const auto due = trigger_->delayed_retries_.begin()->first;
+    EXPECT_EQ("b", trigger_->delayed_retries_.begin()->second.src_location_id);
+    EXPECT_TRUE(TakeQueuedBatch(due - std::chrono::milliseconds(1)).empty());
     replication_capture_stub::g_results = {EC_OK};
     EXPECT_FALSE(trigger_->SubmitBatch(TakeQueuedBatch()));
     EXPECT_TRUE(GetAdmission()->pending.empty());
     EXPECT_TRUE(trigger_->queue_.empty());
     EXPECT_EQ(2u, GetAdmission()->marks.size());
+}
+
+TEST_F(ReplicationTriggerTest, BusyRetriesAreCapped) {
+    ASSERT_TRUE(MakeTrigger(true, TimestampUtil::GetCurrentTimeMs() + 600000) != nullptr);
+    Stub stub;
+    stub.set(ADDR(MigrationManager, SubmitReplicaBatch), replication_capture_stub::SubmitReplicaBatch_stub);
+    replication_capture_stub::g_results = {EC_EXIST};
+    Serve({7}, {MakeLocation("n0", MakeBackendUri(7, 3))});
+    for (uint32_t retry = 1; retry <= 5; ++retry) {
+        ASSERT_TRUE(trigger_->SubmitBatch(TakeQueuedBatch()));
+        ASSERT_EQ(1u, trigger_->delayed_retries_.size());
+        EXPECT_EQ(retry, trigger_->delayed_retries_.begin()->second.retry_count);
+        EXPECT_EQ(1u, GetAdmission()->pending.size());
+    }
+    EXPECT_FALSE(trigger_->SubmitBatch(TakeQueuedBatch()));
+    EXPECT_EQ(6, replication_capture_stub::g_calls);
+    EXPECT_TRUE(trigger_->delayed_retries_.empty());
+    EXPECT_TRUE(GetAdmission()->pending.empty());
 }
 
 // 受理后异步终态失败/取消须经回调释放去重键：SubmitReplicaBatch 返回 EC_OK 只代表受理，
@@ -1056,11 +1084,11 @@ TEST_F(ReplicationTriggerTest, TestRetryReservationCannotBeStolenByNewReads) {
         EXPECT_TRUE(trigger_->queue_.empty()); // The original task is in flight.
         Serve({8}, {MakeLocation("other", MakeBackendUri(8, 3))});
         EXPECT_TRUE(trigger_->queue_.empty()); // Capacity includes the in-flight reservation.
-        return std::vector<ErrorCode>(requests.size(), EC_OUT_OF_LIMIT);
+        return std::vector<ErrorCode>(requests.size(), EC_EXIST);
     };
     EXPECT_TRUE(trigger_->SubmitBatch(TakeQueuedBatch()));
-    ASSERT_EQ(1u, trigger_->queue_.size());
-    EXPECT_EQ(7, trigger_->queue_.front().block_key);
+    ASSERT_EQ(1u, trigger_->delayed_retries_.size());
+    EXPECT_EQ(7, trigger_->delayed_retries_.begin()->second.block_key);
     EXPECT_EQ(1u, CounterValue("replication.mark_dropped_total"));
 }
 
@@ -1068,7 +1096,7 @@ TEST_F(ReplicationTriggerTest, TestClearedBatchCannotRetryOrEraseNewGeneration) 
     ASSERT_TRUE(MakeTrigger(true, TimestampUtil::GetCurrentTimeMs() + 600000) != nullptr);
     Stub stub;
     stub.set(ADDR(MigrationManager, SubmitReplicaBatch), replication_capture_stub::SubmitReplicaBatch_stub);
-    for (const auto result : {EC_OUT_OF_LIMIT, EC_ERROR, EC_OK}) {
+    for (const auto result : {EC_EXIST, EC_ERROR, EC_OK}) {
         trigger_->ResetDrainingState();
         trigger_->RefreshDrainingSnapshot();
         Serve({7}, {MakeLocation("n0", MakeBackendUri(7, 3))});

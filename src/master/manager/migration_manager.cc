@@ -498,6 +498,7 @@ void MigrationManager::Start() {
 void MigrationManager::Stop() {
     // Drain admitted preparation and reconciliation without waiting for data-copy futures.
     accepting_copy_submissions_.store(false, std::memory_order_release);
+    WakeReplicaCapacityWaiters();
     copy_submission_generation_.fetch_add(1, std::memory_order_acq_rel);
     {
         std::lock_guard<std::mutex> lock(async_prepare_mutex_);
@@ -527,6 +528,7 @@ void MigrationManager::Stop() {
             }
         }
         active_tasks_by_instance_.clear();
+        active_replica_count_ = 0;
         scheduled_replica_resolution_generation_.reset();
         UpdateActiveTasksGauge();
     }
@@ -913,7 +915,8 @@ ErrorCode MigrationManager::Submit(const std::string &trace_id, MigrationRequest
 
 std::vector<ErrorCode> MigrationManager::SubmitReplicaBatch(const std::string &trace_id,
                                                             std::vector<MigrationRequest> requests,
-                                                            const CopyConcurrencyLimit &copy_limit) {
+                                                            const CopyConcurrencyLimit &copy_limit,
+                                                            ReplicaSlots *slots) {
     if (requests.empty()) {
         return {};
     }
@@ -966,7 +969,7 @@ std::vector<ErrorCode> MigrationManager::SubmitReplicaBatch(const std::string &t
         for (std::size_t i = 0; i < submit_count; ++i) {
             batch.push_back(std::move(group.batch[i]));
         }
-        const auto submitted = BatchSubmit(trace_id, std::move(batch), replica_copy_limit, false, true);
+        const auto submitted = BatchSubmit(trace_id, std::move(batch), replica_copy_limit, false, true, slots);
         for (std::size_t i = 0; i < submit_count && i < submitted.size(); ++i) {
             results[group.slots[i]] = submitted[i];
         }
@@ -978,7 +981,8 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                                                      std::vector<MigrationRequest> requests,
                                                      CopyConcurrencyLimit copy_limit,
                                                      bool lifecycle_lock_held,
-                                                     bool replica_limit) {
+                                                     bool replica_limit,
+                                                     ReplicaSlots *replica_slots) {
     const auto primary_epoch = primary_epoch_guard_.Capture();
     if (!primary_epoch_guard_.IsCurrent(primary_epoch)) {
         return std::vector<ErrorCode>(requests.size(), EC_ERROR);
@@ -1172,8 +1176,10 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         }
         std::lock_guard<std::mutex> lock(task_mutex_);
         std::size_t available_group_slots = SIZE_MAX;
-        if (copy_limit.enabled() || (replica_limit && copy_limit.max_concurrency != SIZE_MAX)) {
-            const auto active = replica_limit ? ActiveReplicaCountForGroupUnsafe(std::string())
+        if (replica_slots != nullptr) {
+            available_group_slots = replica_slots->remaining_;
+        } else if (copy_limit.enabled() || (replica_limit && copy_limit.max_concurrency != SIZE_MAX)) {
+            const auto active = replica_limit ? active_replica_count_ + reserved_replica_slots_
                                              : ActiveTaskCountForGroupUnsafe(copy_limit.instance_group_name);
             available_group_slots = copy_limit.max_concurrency > active ? copy_limit.max_concurrency - active : 0;
         }
@@ -1220,7 +1226,11 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
             }
             // 只有并发和字节两项准入都成功才占用本批次 slot；较大的请求因字节不足
             // 被拒绝时，后续较小请求仍可使用这个 slot。
-            if (copy_limit.enabled() || (replica_limit && copy_limit.max_concurrency != SIZE_MAX)) {
+            if (replica_slots != nullptr) {
+                --replica_slots->remaining_;
+                --reserved_replica_slots_;
+            }
+            if (available_group_slots != SIZE_MAX) {
                 --available_group_slots;
             }
         }
@@ -3029,7 +3039,9 @@ bool MigrationManager::InsertActiveTaskLocked(CopyTaskContext ctx) {
     if (instance_tasks.count(block_key) > 0) {
         return false; // 已存在：调用方决定如何处理（回滚等）
     }
+    const bool replica = ctx.is_replica_request;
     instance_tasks[block_key] = std::move(ctx);
+    active_replica_count_ += replica;
     UpdateActiveTasksGauge();
     return true;
 }
@@ -3105,15 +3117,20 @@ bool MigrationManager::RemoveActiveTaskLocked(const std::string &instance_id, in
     if (instance_iter == active_tasks_by_instance_.end()) {
         return false;
     }
-    const size_t erased = instance_iter->second.erase(block_key);
-    if (erased == 0) {
+    const auto task = instance_iter->second.find(block_key);
+    if (task == instance_iter->second.end()) {
         return false;
     }
+    const bool replica = task->second.is_replica_request;
+    instance_iter->second.erase(task);
     if (instance_iter->second.empty()) {
-        active_tasks_by_instance_.erase(instance_iter); // 内层空则收回外层，避免 stale 空 map
+        active_tasks_by_instance_.erase(instance_iter);
+    }
+    if (replica) {
+        --active_replica_count_;
+        replica_capacity_cv_.notify_one();
     }
     UpdateActiveTasksGauge();
-    replica_capacity_cv_.notify_all();
     return true;
 }
 
@@ -3284,30 +3301,50 @@ size_t MigrationManager::ActiveTaskCountForGroup(const std::string &instance_gro
     return ActiveTaskCountForGroupUnsafe(instance_group_name);
 }
 
-size_t MigrationManager::ActiveReplicaCountForGroupUnsafe(const std::string &instance_group_name) const {
-    size_t total = 0;
-    for (const auto &instance_entry : active_tasks_by_instance_) {
-        for (const auto &task_entry : instance_entry.second) {
-            if (task_entry.second.is_replica_request && task_entry.second.instance_group_name == instance_group_name) {
-                ++total;
-            }
-        }
+ReplicaSlots::~ReplicaSlots() {
+    if (remaining_ != 0) {
+        owner_.ReleaseReplicaSlots(remaining_);
     }
-    return total;
 }
 
-void MigrationManager::WaitForReplicaCapacity(size_t limit, size_t free_slots, std::chrono::microseconds timeout) {
-    free_slots = std::min(limit, std::max<size_t>(1, free_slots));
+ReplicaSlots MigrationManager::AcquireReplicaSlots(size_t limit, size_t want, const std::atomic<bool> &trigger_running) {
     std::unique_lock<std::mutex> lock(task_mutex_);
-    replica_capacity_cv_.wait_for(lock, timeout, [&] {
-        const auto active = ActiveReplicaCountForGroupUnsafe(std::string());
-        return active <= limit && free_slots <= limit - active;
+    const auto stopped = [&] {
+        return !trigger_running.load(std::memory_order_acquire) ||
+               !accepting_copy_submissions_.load(std::memory_order_acquire);
+    };
+    replica_capacity_cv_.wait(lock, [&] {
+        return stopped() || active_replica_count_ + reserved_replica_slots_ < limit;
     });
+    if (stopped()) {
+        return ReplicaSlots(*this, 0);
+    }
+    const auto count = std::min(want, limit - active_replica_count_ - reserved_replica_slots_);
+    reserved_replica_slots_ += count;
+    return ReplicaSlots(*this, count);
+}
+
+void MigrationManager::ReleaseReplicaSlots(size_t count) {
+    {
+        std::lock_guard<std::mutex> lock(task_mutex_);
+        reserved_replica_slots_ -= count;
+    }
+    if (count == 1) {
+        replica_capacity_cv_.notify_one();
+    } else {
+        replica_capacity_cv_.notify_all();
+    }
+}
+
+void MigrationManager::WakeReplicaCapacityWaiters() {
+    // Synchronize with waiters between their stop check and sleeping.
+    { std::lock_guard<std::mutex> lock(task_mutex_); }
+    replica_capacity_cv_.notify_all();
 }
 
 size_t MigrationManager::ActiveReplicaCount() const {
     std::lock_guard<std::mutex> lock(task_mutex_);
-    return ActiveReplicaCountForGroupUnsafe(std::string());
+    return active_replica_count_;
 }
 
 size_t MigrationManager::ActiveTaskCountForInstances(const std::vector<std::string> &instance_ids) const {

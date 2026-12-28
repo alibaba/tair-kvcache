@@ -2,9 +2,11 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -24,6 +26,7 @@ namespace kv_cache_manager {
 class DataStorageManager;
 class LoopThread;
 class MigrationManager;
+class ReplicaSlots;
 
 /**
  * ReplicationTrigger —— 后端节点排空窗口内的热块副本复制触发器（leader 本地）。
@@ -194,7 +197,8 @@ private:
 
     void RefreshDrainingSnapshot();
     void WorkerLoop();
-    bool SubmitBatch(std::vector<ReplicationTask> batch);
+    bool SubmitBatch(std::vector<ReplicationTask> batch, ReplicaSlots *slots = nullptr);
+    void PromoteReadyRetriesLocked(std::chrono::steady_clock::time_point now);
     enum class EnqueueResult {
         kAccepted,
         kDuplicate, // 已标记过（成功态是粘性的），不计入丢弃
@@ -208,7 +212,7 @@ private:
                     uint64_t generation);
     static DedupKey TaskKey(const ReplicationTask &task);
     static void FinishTask(AdmissionGeneration &admission, const ReplicationTask &task, bool keep_mark);
-    bool RetryTask(const AdmissionGeneration &admission, ReplicationTask task, const char *reason);
+    bool RetryTask(const AdmissionGeneration &admission, const ReplicationTask &task);
     void ResetDrainingState();
 
     // 向 MigrationManager 注册去重键释放回调：终态失败、取消，以及副本完成时新地址已换入源。
@@ -239,6 +243,7 @@ private:
     mutable std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
     std::deque<ReplicationTask> queue_;
+    std::multimap<std::chrono::steady_clock::time_point, ReplicationTask> delayed_retries_;
     std::atomic<uint64_t> generation_{0};
 
     std::shared_ptr<LoopThread> snapshot_loop_;

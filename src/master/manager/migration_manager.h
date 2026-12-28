@@ -33,6 +33,21 @@ class DataStorageSelector;
 class EventManager;
 class RegistryManager;
 class RequestContext;
+class MigrationManager;
+
+class ReplicaSlots {
+public:
+    ~ReplicaSlots();
+    ReplicaSlots(const ReplicaSlots &) = delete;
+    ReplicaSlots &operator=(const ReplicaSlots &) = delete;
+    std::size_t size() const { return remaining_; }
+
+private:
+    friend class MigrationManager;
+    ReplicaSlots(MigrationManager &owner, std::size_t count) : owner_(owner), remaining_(count) {}
+    MigrationManager &owner_;
+    std::size_t remaining_;
+};
 
 /**
  * MigrationManager —— 多层存储迁移统一控制面。
@@ -139,11 +154,12 @@ public:
     // 强制 retention=KEEP_BOTH、is_replica_request=true、copy_execution_mode=SYNC；
     // src_storage_name != dst_storage_name 的项按 EC_BADARGS 逐项拒绝。
     // copy_limit 只用 max_concurrency：复制任务的 instance_group_name 恒为空，
-    // 额度按「全部复制任务」统计（见 ActiveReplicaCountForGroupUnsafe）。
+    // 额度按全部复制任务统计，已占用但尚未提交的名额也纳入并发上限。
     // 返回值与 requests 逐项对齐。
     std::vector<ErrorCode> SubmitReplicaBatch(const std::string &trace_id,
                                               std::vector<MigrationRequest> requests,
-                                              const CopyConcurrencyLimit &copy_limit);
+                                              const CopyConcurrencyLimit &copy_limit,
+                                              ReplicaSlots *slots = nullptr);
 
     using ReplicaMarkReleaseCallback = std::function<void(const std::string &, int64_t, const std::string &, uint64_t)>;
     // 通知 ReplicationTrigger 释放某个源 location 的去重键，参数为
@@ -238,8 +254,8 @@ public:
     size_t ActiveTaskCountForGroup(const std::string &instance_group_name) const;
     // 副本复制的独立计数：只统计 is_replica_request 的活跃任务，不参与上面的 group 预算。
     size_t ActiveReplicaCount() const;
-    // Wait only for capacity notification; actual admission remains atomic in BatchSubmit.
-    void WaitForReplicaCapacity(size_t limit, size_t free_slots, std::chrono::microseconds timeout);
+    ReplicaSlots AcquireReplicaSlots(size_t limit, size_t want, const std::atomic<bool> &trigger_running);
+    void WakeReplicaCapacityWaiters();
     // 仅供诊断/测试；生产 group 并发预算统一使用 ActiveTaskCountForGroup。
     size_t ActiveTaskCountForInstances(const std::vector<std::string> &instance_ids) const;
     // 取指定 instance 的活跃 copy task block_key 列表（用于 drain 前 BatchCancel）。
@@ -365,6 +381,8 @@ public:
     MigrationStats GetStats() const;
 
 private:
+    friend class ReplicaSlots;
+    void ReleaseReplicaSlots(size_t count);
     PrimaryEpochGuard primary_epoch_guard_;
     // 仅供 DispatchMigrationBatch 使用的 prepared-request API，返回结果与 requests 逐项对齐。
     // 前置条件：同批 request 属于同一 instance、目标 storage 相同、block_key 已去重，且每项已经
@@ -374,7 +392,8 @@ private:
                                        std::vector<MigrationRequest> requests,
                                        CopyConcurrencyLimit copy_limit = CopyConcurrencyLimit(),
                                        bool lifecycle_lock_held = false,
-                                       bool replica_limit = false);
+                                       bool replica_limit = false,
+                                       ReplicaSlots *replica_slots = nullptr);
 
     // ---- 仅供测试/诊断（BUILD 通过 -fno-access-control 访问）----
     std::string GetActiveTaskDstLocation(const std::string &instance_id, int64_t block_key) const;
@@ -534,7 +553,6 @@ private:
     // 副本复制专用计数：只统计 is_replica_request 的活跃任务，且要求 group 名相等。
     // 复制请求的 instance_group_name 恒为空，因此与真实迁移（group 名非空）天然不重叠，
     // 两条路径各自独立核算额度，互不蚕食。调用方持有 task_mutex_。
-    size_t ActiveReplicaCountForGroupUnsafe(const std::string &instance_group_name) const;
 
     // ---- 活跃任务表操作收口（均要求调用方持有 task_mutex_）----
     // 统一处理"内层 map 空则 erase 外层 + 更新 active gauge"，避免各业务路径重复手写、遗漏。
@@ -661,6 +679,8 @@ private:
     // 活跃 Copy 任务表。
     mutable std::mutex task_mutex_;
     std::condition_variable replica_capacity_cv_;
+    size_t active_replica_count_ = 0;
+    size_t reserved_replica_slots_ = 0;
     std::uint64_t next_copy_task_id_ = 0;
     std::optional<std::uint64_t> scheduled_replica_resolution_generation_;
     std::unordered_map<std::string, std::unordered_map<int64_t, CopyTaskContext>> active_tasks_by_instance_;
