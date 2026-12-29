@@ -1434,6 +1434,42 @@ TEST_F(NacosBackendTest, OnlyRenewalExtendsObservationAndHistorySurvivesRelease)
     EXPECT_TRUE(standby.empty());
 }
 
+TEST_F(NacosBackendTest, RestartReleaseRequiresThePreviousOwnerAndEpochButNoLocalLease) {
+    auto a = MakeBackend();
+    auto restarted = MakeBackend();
+    auto b = MakeBackend();
+    uint64_t first = 0, next = 0;
+    ASSERT_EQ(EC_OK, a->UpdateEpochLease("key", "A", Action::Acquire, 30000, first));
+    ASSERT_EQ(EC_EXIST, b->UpdateEpochLease("key", "B", Action::Acquire, 30000, next));
+    EXPECT_EQ(EC_MISMATCH, restarted->UpdateEpochLease("key", "A", Action::Release, 0, first));
+    EXPECT_EQ(EC_MISMATCH, restarted->ReleaseRestartedEpochLease("key", "other", first));
+    EXPECT_EQ(EC_MISMATCH, restarted->ReleaseRestartedEpochLease("key", "A", first + 1));
+    EXPECT_EQ(EC_MISMATCH, a->ReleaseRestartedEpochLease("key", "A", first));
+    ASSERT_EQ(EC_OK, restarted->ReleaseRestartedEpochLease("key", "A", first));
+    EXPECT_FALSE(restarted->BindLease("key")->IsValid());
+    ASSERT_EQ(EC_OK, b->UpdateEpochLease("key", "B", Action::Acquire, 30000, next));
+    EXPECT_GT(next, first);
+    EXPECT_EQ(EC_MISMATCH, restarted->ReleaseRestartedEpochLease("key", "A", first));
+    EXPECT_EQ(EC_OK, b->ValidateEpochLease("key", "B", next));
+}
+
+TEST_F(NacosBackendTest, DelayedRestartReleaseCannotEraseNextTerm) {
+    auto a = MakeBackend();
+    auto restarted = MakeBackend();
+    auto b = MakeBackend();
+    uint64_t first = 0, next = 0;
+    ASSERT_EQ(EC_OK, a->UpdateEpochLease("key", "A", Action::Acquire, 1000, first));
+    ASSERT_EQ(EC_OK, b->ValidateEpochLease("key", "A", first));
+    hold_request = true;
+    auto late = std::async(std::launch::async, [&] { return restarted->ReleaseRestartedEpochLease("key", "A", first); });
+    EXPECT_EQ(std::future_status::ready, pending.get_future().wait_for(std::chrono::seconds(2)));
+    now += 1101;
+    EXPECT_EQ(EC_OK, b->UpdateEpochLease("key", "B", Action::Acquire, 1000, next));
+    ReleaseDelayedWrite();
+    EXPECT_EQ(EC_MISMATCH, late.get());
+    EXPECT_EQ(EC_OK, restarted->ValidateEpochLease("key", "B", next));
+}
+
 TEST_F(NacosBackendTest, RestartedObserverWaitsAFullWindowAndRejectsRegressions) {
     auto a = MakeBackend();
     uint64_t epoch = 0;

@@ -131,6 +131,11 @@ public:
         const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) {
         return EC_UNIMPLEMENTED;
     }
+    // Only after the restart file proves local ownership of a previous process.
+    // Remote ownership and epoch must still match at the time of release.
+    virtual ErrorCode ReleaseRestartedEpochLease(const std::string &key, const std::string &owner, uint64_t epoch) {
+        return UpdateEpochLease(key, owner, LeaseAction::Release, 0, epoch);
+    }
     // Read-only authorization check. A replica must never renew its source's lease.
     virtual ErrorCode ValidateEpochLease(const std::string &key, const std::string &owner, uint64_t epoch) {
         return EC_UNIMPLEMENTED;

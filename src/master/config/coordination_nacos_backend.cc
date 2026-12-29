@@ -118,6 +118,21 @@ ErrorCode CoordinationNacosBackend::GetLockHolder(const std::string &key, std::s
 
 ErrorCode CoordinationNacosBackend::UpdateEpochLease(
     const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) {
+    return UpdateLease(key, owner, action, ttl_ms, epoch, false);
+}
+
+ErrorCode CoordinationNacosBackend::ReleaseRestartedEpochLease(const std::string &key,
+                                                              const std::string &owner,
+                                                              uint64_t epoch) {
+    return UpdateLease(key, owner, LeaseAction::Release, 0, epoch, true);
+}
+
+ErrorCode CoordinationNacosBackend::UpdateLease(const std::string &key,
+                                               const std::string &owner,
+                                               LeaseAction action,
+                                               int64_t ttl_ms,
+                                               uint64_t &epoch,
+                                               bool restart_release) {
     if (key.empty() || owner.empty() || (action != LeaseAction::Release && (ttl_ms <= 0 || ttl_ms > 86400000))) {
         return EC_BADARGS;
     }
@@ -165,7 +180,10 @@ ErrorCode CoordinationNacosBackend::UpdateEpochLease(
         if (lease.owner.empty()) {
             return EC_NOENT;
         }
-        if (lease.owner != owner || lease.epoch != epoch || epoch != seen.local_epoch) {
+        // A fresh process cannot have the previous process's local Lease. Keep
+        // the same owner/epoch comparison and versioned CAS for both releases.
+        const bool local_match = restart_release ? seen.local_epoch == 0 : epoch == seen.local_epoch;
+        if (!epoch || lease.owner != owner || lease.epoch != epoch || !local_match) {
             return EC_MISMATCH;
         }
         if (action == LeaseAction::Renew && !seen.lease->IsValid()) {

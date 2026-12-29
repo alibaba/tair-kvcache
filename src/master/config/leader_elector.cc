@@ -84,9 +84,28 @@ uint64_t LeaderElector::ReadyEpoch() const {
 uint64_t LeaderElector::CurrentLeaseEpoch() const {
     std::lock_guard lock(transition_mutex_);
     const auto now = LeaseNowUs();
-    return now >= 0 && IsLeader() && now <= lease_expiration_time_us_.load() - loop_interval_us_
+    return now >= 0 && !PromotionStalledLocked(now) && IsLeader() &&
+                   now <= lease_expiration_time_us_.load() - loop_interval_us_
                ? granted_epoch_
                : 0;
+}
+
+bool LeaderElector::PromotionStalledLocked(int64_t now) const {
+    // Check the time since the last completed step, not total recovery time.
+    constexpr int64_t kMinStepUs = 5000000;
+    return promotion_progress_us_ >= 0 &&
+           now - promotion_progress_us_ >= std::max(kMinStepUs, 2 * lease_timeout_us_);
+}
+
+bool LeaderElector::AdvancePromotion(uint64_t epoch) {
+    std::lock_guard lock(transition_mutex_);
+    const auto now = LeaseNowUs();
+    if (!epoch || epoch != granted_epoch_ || promotion_epoch_ != lock_epoch_ || stop_flag_ ||
+        role_state_.load() != RoleState::PROMOTING || PromotionStalledLocked(now) || !CheckLeaseLocked(now)) {
+        return false;
+    }
+    promotion_progress_us_ = now;
+    return true;
 }
 
 void LeaderElector::SetCampaignEnabled(bool enabled) {
@@ -373,7 +392,7 @@ void LeaderElector::HoldLeader(int64_t current_time) {
     uint64_t request_epoch, granted_epoch;
     {
         std::lock_guard guard(transition_mutex_);
-        if (!CheckLeaseLocked(current_time)) {
+        if (PromotionStalledLocked(current_time) || !CheckLeaseLocked(current_time)) {
             return;
         }
         request_epoch = lock_epoch_;
@@ -388,6 +407,10 @@ void LeaderElector::HoldLeader(int64_t current_time) {
                             : coordination_backend_->RenewLock(lock_key_, lock_value_, lease_timeout_us_ / 1000);
     std::unique_lock<std::mutex> lock(transition_mutex_);
     int64_t now = std::max(current_time, LeaseNowUs());
+    if (request_epoch == lock_epoch_ && PromotionStalledLocked(now)) {
+        AbortPromotionLocked(lock, now);
+        return;
+    }
     if (request_epoch != lock_epoch_ || !CheckLeaseLocked(now)) {
         // A successful late renewal must not resurrect a revoked lease or race
         // with an active graceful/handoff release.
@@ -436,7 +459,11 @@ void LeaderElector::CheckLeaseTimeout() {
 }
 
 bool LeaderElector::DoCheckLeaseTimeout(int64_t current_time) {
-    std::lock_guard guard(transition_mutex_);
+    std::unique_lock guard(transition_mutex_);
+    if (PromotionStalledLocked(current_time)) {
+        AbortPromotionLocked(guard, current_time);
+        return false;
+    }
     return CheckLeaseLocked(current_time);
 }
 
@@ -599,6 +626,25 @@ bool LeaderElector::TransitionToState(RoleState target_state) {
 
 // ==================== 当前状态收敛 ====================
 
+void LeaderElector::AbortPromotionLocked(std::unique_lock<std::mutex> &lock, int64_t now) {
+    if (PromotionStalledLocked(now)) {
+        KVCM_LOG_WARN("promotion stalled, epoch=%lu idle_ms=%ld", granted_epoch_, (now - promotion_progress_us_) / 1000);
+    }
+    const auto failed_epoch = granted_epoch_;
+    release_in_progress_ = true;
+    LoseLeaseLocked(now);
+    next_can_campaign_time_us_.store(std::max(next_can_campaign_time_us_.load(), now + lease_timeout_us_));
+    lock.unlock();
+    try {
+        ReleaseLock(failed_epoch);
+    } catch (...) {
+        KVCM_LOG_WARN("failed to release promotion lease, epoch=%lu", failed_epoch);
+    }
+    lock.lock();
+    release_in_progress_ = false;
+    transition_cv_.notify_all();
+}
+
 bool LeaderElector::ReconcileState() {
     uint64_t epoch = 0;
     bool recover = false;
@@ -613,6 +659,8 @@ bool LeaderElector::ReconcileState() {
                 return false;
             }
             promotion_epoch_ = epoch = lock_epoch_;
+            // Only replication promotions publish epochs and report activation progress.
+            promotion_progress_us_ = publish_epoch_ ? LeaseNowUs() : -1;
             TransitionToState(RoleState::PROMOTING);
         } else {
             TransitionToState(RoleState::DEMOTING);
@@ -629,16 +677,12 @@ bool LeaderElector::ReconcileState() {
             KVCM_LOG_ERROR("unknown promotion failure");
         }
         std::unique_lock guard(transition_mutex_);
-        if (!promoted && epoch == lock_epoch_ && lock_acquired_) {
-            const auto failed_epoch = granted_epoch_;
-            const auto now = LeaseNowUs();
-            LoseLeaseLocked(now);
-            next_can_campaign_time_us_.store(std::max(next_can_campaign_time_us_.load(), now + lease_timeout_us_));
-            guard.unlock();
-            ReleaseLock(failed_epoch);
-            guard.lock();
+        const auto now = LeaseNowUs();
+        if (epoch == lock_epoch_ && lock_acquired_ && (!promoted || PromotionStalledLocked(now))) {
+            AbortPromotionLocked(guard, now);
         }
-        if (epoch == lock_epoch_ && !stop_flag_ && CheckLeaseLocked(LeaseNowUs())) {
+        if (epoch == lock_epoch_ && !stop_flag_ && CheckLeaseLocked(now)) {
+            promotion_progress_us_ = -1;
             TransitionToState(RoleState::LEADER);
             lease_snapshot_version_.fetch_add(1, std::memory_order_acq_rel);
             serving_epoch_.store(granted_epoch_, std::memory_order_release);
@@ -733,6 +777,7 @@ bool LeaderElector::AcceptLease(int64_t current_time,
 }
 
 void LeaderElector::LoseLeaseLocked(int64_t current_time) {
+    promotion_progress_us_ = -1;
     lease_snapshot_version_.fetch_add(1, std::memory_order_acq_rel);
     serving_epoch_.store(0, std::memory_order_release);
     lease_epoch_snapshot_.store(0, std::memory_order_release);
@@ -873,8 +918,9 @@ void LeaderElector::SetLeadershipLostHandler(const HandlerFuncType &handler) { l
 
 bool LeaderElector::RunIfCurrentPromotionValid(const HandlerFuncType &handler) {
     std::lock_guard guard(transition_mutex_);
+    const auto now = LeaseNowUs();
     if (role_state_.load() != RoleState::PROMOTING || promotion_epoch_ != lock_epoch_ || stop_flag_ ||
-        !CheckLeaseLocked(LeaseNowUs())) {
+        PromotionStalledLocked(now) || !CheckLeaseLocked(now)) {
         return false;
     }
     handler();

@@ -1124,7 +1124,7 @@ bool Server::PromoteMetadataPrimary() {
         if (origins.empty() ||
             ReadMetadataReady(false, last_owner, last_epoch, last_payload, nullptr, &standby, &roster,
                               metadata_local_recovered_.load()) != EC_OK ||
-            leader_elector_->CurrentLeaseEpoch() != epoch) {
+            !leader_elector_->AdvancePromotion(epoch)) {
             return fail();
         }
         // A replacement may have completed after the last campaign check.
@@ -1176,7 +1176,7 @@ bool Server::PromoteMetadataPrimary() {
             }
         }
         if (registry_manager_->ActivateReplica(term, nullptr, &retired) != EC_OK ||
-            leader_elector_->CurrentLeaseEpoch() != epoch) {
+            !leader_elector_->AdvancePromotion(epoch)) {
             return fail();
         }
         if (!retired.empty() && !adopted) {
@@ -1214,9 +1214,9 @@ bool Server::PromoteMetadataPrimary() {
             return fail();
         }
         const auto *instance = startup.bootstrap_instance();
-        if (leader_elector_->CurrentLeaseEpoch() != epoch ||
+        if (!leader_elector_->AdvancePromotion(epoch) ||
             registry_manager_->ActivateReplica(term, instance ? &startup : nullptr) != EC_OK ||
-            leader_elector_->CurrentLeaseEpoch() != epoch) {
+            !leader_elector_->AdvancePromotion(epoch)) {
             return fail();
         }
         if (instance) {
@@ -1232,12 +1232,12 @@ bool Server::PromoteMetadataPrimary() {
                 return fail();
             }
         }
-        if (cache_manager_->DoRecoverOnce() != EC_OK) {
+        if (!leader_elector_->AdvancePromotion(epoch) || cache_manager_->DoRecoverOnce() != EC_OK) {
             return fail();
         }
     }
-    if (leader_elector_->CurrentLeaseEpoch() != epoch || !StartMetadataReplication() ||
-        cache_manager_->ResumePrimaryCallbacks() != EC_OK) {
+    if (!leader_elector_->AdvancePromotion(epoch) || !StartMetadataReplication() ||
+        !leader_elector_->AdvancePromotion(epoch) || cache_manager_->ResumePrimaryCallbacks() != EC_OK) {
         return fail();
     }
     const auto &key = replication_lock_key_;
@@ -1245,6 +1245,9 @@ bool Server::PromoteMetadataPrimary() {
     const auto payload = metadata_history_id_ + "\n" + config_.MetaReplicationBaselineId();
     if (restart_lease_file_.IsOpen() && !restart_lease_file_.Write(key, owner, epoch)) {
         KVCM_LOG_WARN("could not record metadata lease for crash restart");
+    }
+    if (!leader_elector_->AdvancePromotion(epoch)) {
+        return fail();
     }
     auto published = config_.MetaReplicationMulti()
                          ? coordination_backend_->PublishReplicaReady(key, owner, epoch, payload,
@@ -1260,6 +1263,9 @@ bool Server::PromoteMetadataPrimary() {
         }
     }
     if (published == EC_OK) {
+        if (!leader_elector_->AdvancePromotion(epoch)) {
+            return fail();
+        }
         cache_manager_->meta_indexer_manager()->RecordReplicationRecoveryOrigins();
         // Keep the marker for other candidates until this primary has published Ready.
         if (!retired.empty() && registry_manager_->FinishReplicaRetirements(term, retired) != EC_OK) {
@@ -1484,8 +1490,7 @@ void Server::ReleaseRestartedMetadataLease(const std::string &lock_key) {
     if (key != lock_key) {
         return;
     }
-    const auto released =
-        coordination_backend_->UpdateEpochLease(key, owner, CoordinationBackend::LeaseAction::Release, 0, epoch);
+    const auto released = coordination_backend_->ReleaseRestartedEpochLease(key, owner, epoch);
     if (released == EC_OK) {
         const auto now = leader_elector_->GetLeaseClockTimeUs();
         if (now >= 0) {
