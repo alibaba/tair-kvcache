@@ -26,17 +26,17 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Compare ASan allocation cost in both images
+      - name: Compare ASan runtimes on the same arm64 binary
         run: |
-          set -euo pipefail
-          for tag in 2026_09_15_04_41_9b2e152 2026_12_29_11_30_4b00d37; do
-            echo "$tag"
-            docker run --rm -i "ghcr.io/alibaba/tair-kvcache-kvcm-dev:$tag" bash -s <<'SCRIPT'
+          docker run --rm -i ghcr.io/alibaba/tair-kvcache-kvcm-dev:2026_12_29_11_30_4b00d37 bash -s <<'SCRIPT'
           set -euo pipefail
           cd /tmp
           g++ -dumpfullversion
           cat > alloc.cpp <<'CPP'
+          #include <sys/time.h>
+
           #include <chrono>
+          #include <cstdlib>
           #include <cstdio>
           #include <memory>
           #include <initializer_list>
@@ -54,6 +54,10 @@ jobs:
           }
 
           int main() {
+              if (std::getenv("SAMPLE")) {
+                  itimerval interval{{0, 3000}, {0, 3000}};
+                  setitimer(ITIMER_PROF, &interval, nullptr);
+              }
               for (int level : {0, 16, 48}) {
                   auto start = std::chrono::steady_clock::now();
                   int result = allocate(level, 40000);
@@ -62,16 +66,33 @@ jobs:
               }
           }
           CPP
-          g++ -std=c++17 -O0 -g -fPIC -fno-omit-frame-pointer -fsanitize=address -fuse-ld=gold alloc.cpp -o alloc
-          ldd ./alloc | grep -E 'libasan|libgcc'
-          ASAN_OPTIONS=help=1 ./alloc > settings.txt 2>&1
-          grep -A1 -E '^\s*(fast_unwind_on_malloc|malloc_context_size|protect_shadow_gap|detect_stack_use_after_return|intercept_tls_get_addr)$' settings.txt
-          for flags in protect_shadow_gap=0 protect_shadow_gap=1 protect_shadow_gap=0:fast_unwind_on_malloc=1 protect_shadow_gap=0:malloc_context_size=8 protect_shadow_gap=0:malloc_context_size=1; do
-              echo "$flags"
-              time ASAN_OPTIONS="detect_odr_violation=0:$flags" timeout 60 ./alloc
-          done
+          rpm -q libasan8 gcc-toolset-12-libasan-devel
+          export ASAN_OPTIONS=detect_odr_violation=0:protect_shadow_gap=0
+          g++ -std=c++17 -O0 -g -fPIC -fno-omit-frame-pointer -fsanitize=address -c alloc.cpp
+          g++ -fuse-ld=gold -fsanitize=address alloc.o -o shared
+          g++ -fuse-ld=gold -fsanitize=address -static-libasan alloc.o -o static
+          echo "Shared runtime"
+          ./shared
+          echo "Static runtime"
+          ./static
+          echo "CPU samples in shared runtime"
+          gdb -q -nx -batch -ex 'set env SAMPLE=1' -ex 'handle SIGPROF stop nopass' \
+              -ex run -ex 'bt 8' -ex continue -ex 'bt 8' -ex continue -ex 'bt 8' -ex continue -ex 'bt 8' \
+              -ex continue -ex 'bt 8' ./shared || echo "Debugger unavailable"
+          while read -r release digest; do
+              echo "Testing libasan8-$release"
+              url="https://mirrors.aliyun.com/alinux/3/updates/aarch64/Packages/libasan8-$release.al8.aarch64.rpm"
+              curl --retry 2 -fsSL --max-time 80 -o runtime.rpm "$url"
+              echo "$digest  runtime.rpm" | sha256sum -c -
+              mkdir "$release"
+              (cd "$release" && rpm2cpio ../runtime.rpm | cpio -idm './usr/lib64/libasan.so.8*')
+              LD_LIBRARY_PATH="$PWD/$release/usr/lib64" ldd ./shared | grep libasan
+              LD_LIBRARY_PATH="$PWD/$release/usr/lib64" ./shared
+          done <<'VERSIONS'
+          12.3.0-1.2 b55f56e4948f95a37d2fa152f4b302d391094ecce5a55bb681cb41715abf7721
+          13.3.1-2.1.0.1.1 ec0857a6833b89726226996b212aca0197781f8f6e731ee2d45bf3a0198ec3e1
+          VERSIONS
           SCRIPT
-          done
 
   build:
     if: ${{ inputs.flavor != 'integration' }}
