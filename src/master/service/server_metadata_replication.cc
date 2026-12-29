@@ -202,7 +202,8 @@ bool Server::InitMetadataReplication() {
     store_options.recovery_scan_batch_size = config_.MetaRecoveryScanBatchSize();
     store_options.recovery_cancelled = [this] { return stop_.load(); };
     metadata_replica_store_ = std::make_shared<MetadataReplicaStore>(std::move(store_options));
-    cache_manager_->SetReplicaStore(metadata_replica_store_);
+    cache_manager_->SetReplicaStore(metadata_replica_store_,
+                                    StandardUri::FromUri(config_.GetRegistryStorageUri()).GetProtocol() == "nacos");
     MetadataReplicationBuffer::Options buffer_options;
     buffer_options.max_bytes = static_cast<size_t>(config_.MetaReplicationBufferBytes());
     buffer_options.max_batch_bytes = config_.MetaReplicationMaxBatchBytes();

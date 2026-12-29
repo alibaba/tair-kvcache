@@ -56,6 +56,7 @@ cc_library(
         "//src/master/data_storage",
         "//src/master/event:event_publisher",
         "//src/master/meta:meta_indexer",
+        "//src/master/meta:meta_rocks_backend",
         "//src/master/meta:metadata_replica_store",
         "//src/master/meta:types",
         "//src/master/metrics:metrics_collector",

@@ -149,7 +149,10 @@ public:
     // callees must not re-enter CacheManager methods.
     using OnInstanceRemovedFn = std::function<void(const std::string &instance_id)>;
     void SetOnInstanceRemoved(OnInstanceRemovedFn fn) { on_instance_removed_ = std::move(fn); }
-    void SetReplicaStore(const std::shared_ptr<MetadataReplicaStore> &store) { replica_store_ = store; }
+    void SetReplicaStore(const std::shared_ptr<MetadataReplicaStore> &store, bool nacos_registry = false) {
+        replica_store_ = store;
+        nacos_replica_registry_ = nacos_registry;
+    }
 
     std::string GetExtraInfo(RequestContext *request_context, const std::string &instance_id);
 
@@ -615,6 +618,7 @@ private:
     std::vector<std::unique_ptr<MetadataStoreRuntime>> pending_hot_runtimes_;
     // Kept across role changes to prevent reusing a directory while the old copy is closing.
     std::weak_ptr<MetadataReplicaStore> replica_store_;
+    bool nacos_replica_registry_ = false;
     // 需要清理 - 所有正在执行的写入均按失败处理
     std::shared_ptr<WriteLocationManager> write_location_manager_;
     // 需要清理

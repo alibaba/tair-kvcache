@@ -194,8 +194,7 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
         removed = self.RETIRED_INSTANCE
         with patch.object(self, "INSTANCE", removed):
             self._write_replicated(0, self.KEY + 1)
-            if restart:
-                self._wait(lambda: self._progress(0, peer_slot=1))
+            self._wait(lambda: self._progress(0, peer_slot=1))
         if restart:
             self._wait(lambda: self._progress(0, peer_slot=1))
         standby = self._ready(0)["members"][1]
@@ -236,6 +235,32 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
         self.assertEqual("OK", self._status(result), result)
         self.assertEqual([self.INSTANCE], [info["instance_id"] for info in result["instance_info"]])
         self._write(1, self.KEY + 2)
+
+        # Registration opens the group database, which differs from the standby's replica directory.
+        seed = json.loads(self.startup.read_text())["bootstrap_instance"]
+        registration = {
+            "instance_group": self.GROUP, "instance_id": removed, "block_size": seed["block_size"],
+            "location_spec_infos": seed["location_spec_infos"], "model_deployment": seed["model_deployment"],
+        }
+
+        def register_after_cleanup():
+            reply = self._post(1, "registerInstance", registration, meta=True)
+            if self._status(reply) == "OK":
+                return True
+            self.assertIn("previous replica is still closing", reply["header"]["status"]["message"], reply)
+            return False
+
+        self._wait(register_after_cleanup)
+        with patch.object(self, "INSTANCE", removed):
+            missing = self._query(1, self.KEY + 1)
+            self.assertEqual("OK", self._status(missing), missing)
+            self.assertFalse(missing.get("locations"), missing)
+            fresh = self._write(1, self.KEY + 3)
+            retry = self._post(1, "registerInstance", registration, meta=True)
+            self.assertEqual("OK", self._status(retry), retry)
+            found = self._query(1, self.KEY + 3)
+            self.assertEqual("OK", self._status(found), found)
+            self.assertEqual(fresh, found.get("locations"))
 
     def test_invalid_startup_budget_does_not_consume_bootstrap(self):
         self._prepare_nodes(2)

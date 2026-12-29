@@ -24,6 +24,9 @@ public:
                    const std::shared_ptr<MetaStorageBackendConfig> &config) noexcept override;
     ErrorCode Open() noexcept override;
     ErrorCode Close() noexcept override;
+    // For a retired local copy only. The caller must fence reuse of this instance ID.
+    static ErrorCode ClearRetiredInstance(const std::string &instance_id,
+                                          const std::shared_ptr<MetaStorageBackendConfig> &config) noexcept;
 
     std::vector<ErrorCode> Put(RequestContext *request_context,
                                const KeyVector &keys,

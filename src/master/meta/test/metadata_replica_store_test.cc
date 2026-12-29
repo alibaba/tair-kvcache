@@ -146,7 +146,37 @@ TEST_F(MetadataReplicaStoreTest, DiscardRetiredDoesNotWaitForBlockedWriterDuring
     // Stop drains the cleanup worker and releases the database lock.
     MetaRocksBackend reopened;
     ASSERT_EQ(EC_OK, reopened.Init("old", Config()));
-    EXPECT_EQ(EC_OK, reopened.Open());
+    ASSERT_EQ(EC_OK, reopened.Open());
+    PropertyMapVector properties;
+    EXPECT_EQ((std::vector<ErrorCode>{EC_NOENT}), reopened.GetProperties(nullptr, {8}, {"BP#value"}, properties));
+    EXPECT_EQ(EC_OK, reopened.InitializeReplication("next"));
+}
+
+TEST_F(MetadataReplicaStoreTest, ColdRetirementClearsDiskKeysOriginAndLanePositions) {
+    origin.registration_fingerprint = "schema";
+    origin.local_copy_id = "copy";
+    {
+        MetadataReplicaStore previous(Options());
+        ASSERT_EQ(EC_OK, previous.OpenInstance(origin));
+        previous.ConfirmInitialOrigin(origin);
+        ASSERT_EQ(EC_OK, previous.ApplyBatch("instance", 0, 1, {Upsert(7, "old")}));
+        ASSERT_TRUE(WaitDurable(previous, {1}));
+    }
+    MetadataReplicaStore store(Options());
+    MetadataReplicationOrigin disk;
+    ASSERT_EQ(EC_OK, store.ReadLocalOrigin("instance", disk));
+    store.DiscardRetired({"instance"});
+    store.Stop();
+    EXPECT_EQ(EC_NOENT, store.ReadLocalOrigin("instance", disk));
+    MetaRocksBackend reopened;
+    ASSERT_EQ(EC_OK, reopened.Init("instance", Config()));
+    ASSERT_EQ(EC_OK, reopened.Open());
+    ASSERT_EQ(EC_OK, reopened.InitializeReplication("next"));
+    std::string history;
+    uint64_t sequence = 1;
+    ASSERT_EQ(EC_OK, reopened.GetReplicationProgress(0, history, sequence));
+    EXPECT_EQ("next", history);
+    EXPECT_EQ(0u, sequence);
 }
 
 TEST_F(MetadataReplicaStoreTest, AppliesHotMemoryAndDurablyPersistsSourcePosition) {

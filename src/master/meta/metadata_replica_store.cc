@@ -10,6 +10,7 @@
 #include <shared_mutex>
 #include <thread>
 
+#include "src/master/common/logger.h"
 #include "src/master/common/standard_uri.h"
 #include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/meta/common.h"
@@ -97,7 +98,10 @@ struct MetadataReplicaStore::Impl {
         std::atomic<bool> baseline_loaded{false};
     };
 
-    explicit Impl(Options value) : options(std::move(value)) {}
+    explicit Impl(Options value) : options(std::move(value)) {
+        replica_config->SetStorageUri(options.storage_uri);
+        replica_config->SetMemoryPrimary(true);
+    }
     std::shared_ptr<Instance> Find(const std::string &id) const {
         std::lock_guard lock(mutex);
         const auto it = instances.find(id);
@@ -158,14 +162,24 @@ struct MetadataReplicaStore::Impl {
             auto entry = retiring.begin();
             auto instance = std::move(entry->second);
             lock.unlock();
-            ReleaseRetired(*instance);
-            instance.reset();
+            if (instance) {
+                ReleaseRetired(*instance);
+                instance.reset();
+            }
+            // A cold takeover may only have a disk copy. New registrations
+            // recheck their own target even if this cleanup failed or crashed.
+            const auto ec = MetaRocksBackend::ClearRetiredInstance(entry->first, replica_config);
+            if (ec != EC_OK) {
+                KVCM_LOG_WARN("failed to clear retired replica [%s], ec[%d]", entry->first.c_str(), ec);
+            }
             lock.lock();
             retiring.erase(entry);
         }
     }
 
     Options options;
+    const std::shared_ptr<MetaStorageBackendConfig> replica_config =
+        std::make_shared<MetaStorageBackendConfig>("rocksdb");
     mutable std::mutex mutex;
     std::mutex open_mutex;
     bool stopped = false;
@@ -269,10 +283,7 @@ ErrorCode MetadataReplicaStore::ReadLocalOrigin(const std::string &instance_id,
         if (instance_id.empty()) {
             return EC_BADARGS;
         }
-        auto config = std::make_shared<MetaStorageBackendConfig>("rocksdb");
-        config->SetStorageUri(impl_->options.storage_uri);
-        config->SetMemoryPrimary(true);
-        return MetaRocksBackend::ProbeRecoveryOrigin(instance_id, config, out);
+        return MetaRocksBackend::ProbeRecoveryOrigin(instance_id, impl_->replica_config, out);
     } catch (...) {
         return EC_ERROR;
     }
@@ -362,14 +373,15 @@ void MetadataReplicaStore::DiscardRetired(const std::vector<std::string> &ids) {
         std::lock_guard lock(impl_->mutex);
         for (const auto &id : ids) {
             auto entry = impl_->instances.find(id);
-            if (entry == impl_->instances.end()) {
-                continue;
-            }
             if (!impl_->cleanup.joinable()) {
                 impl_->cleanup = std::thread(&Impl::DrainRetired, impl_.get());
             }
-            entry->second->admission_closed.store(true);
-            impl_->retiring.insert(impl_->instances.extract(entry));
+            if (entry == impl_->instances.end()) {
+                impl_->retiring.try_emplace(id, nullptr);
+            } else {
+                entry->second->admission_closed.store(true);
+                impl_->retiring.insert(impl_->instances.extract(entry));
+            }
         }
     }
     impl_->cleanup_ready.notify_one();

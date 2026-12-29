@@ -1111,6 +1111,98 @@ ErrorCode MetaRocksBackend::Close() noexcept {
     return runtime.failure.load();
 }
 
+ErrorCode MetaRocksBackend::ClearRetiredInstance(const std::string &instance_id,
+                                                 const std::shared_ptr<MetaStorageBackendConfig> &config) noexcept {
+    try {
+        MetaRocksBackend probe;
+        if (const auto ec = probe.Init(instance_id, config); ec != EC_OK) {
+            return ec;
+        }
+        const auto path = probe.GetDatabasePath();
+        const auto type = std::filesystem::symlink_status(path);
+        if (!std::filesystem::exists(type)) {
+            return EC_OK;
+        }
+        if (!std::filesystem::is_directory(type)) {
+            return EC_BADARGS;
+        }
+        // Open exclusively after the old writer has drained. Never create a missing
+        // database or clear a directory belonging to another instance.
+        rocksdb::Options options;
+        options.merge_operator = rocks_meta_detail::CreateFieldMergeOperator();
+        rocksdb::DB *raw = nullptr;
+        auto status = rocksdb::DB::Open(options, path, &raw);
+        std::unique_ptr<rocksdb::DB> database(raw);
+        if (!status.ok()) {
+            return StatusCode(status);
+        }
+        std::string format, stored;
+        status = database->Get(rocksdb::ReadOptions{}, kFormatKey, &format);
+        if (!status.ok() || (format != kFormatVersion && format != kMultiQueueFormatVersion)) {
+            return EC_CORRUPTION;
+        }
+        status = database->Get(rocksdb::ReadOptions{}, kInstanceKey, &stored);
+        if (!status.ok() || stored != instance_id) {
+            return EC_MISMATCH;
+        }
+        // Standbys persist the replication history. A former primary may have
+        // only the recovery origin recorded after publishing Ready.
+        std::string history;
+        status = database->Get(rocksdb::ReadOptions{}, kReplicationHistoryKey, &history);
+        if (status.IsNotFound()) {
+            std::string encoded;
+            status = database->Get(rocksdb::ReadOptions{}, kRecoveryOriginKey, &encoded);
+            if (status.ok()) {
+                FieldMap fields;
+                MetadataReplicationOrigin origin;
+                if (!rocks_meta_detail::DecodeFields(encoded, &fields) || !RecoveryOriginFromFields(fields, origin) ||
+                    origin.lane_count == 0 || origin.lane_count > kMaxQueueCount ||
+                    !ValidRecoveryOrigin(origin, instance_id, origin.lane_count)) {
+                    return EC_CORRUPTION;
+                }
+                history = std::move(origin.history_id);
+            }
+        }
+        if (status.IsNotFound()) {
+            // A matching name alone does not authorize erasing an unrelated index.
+            // An empty database may retain the queue count and local WAL counters.
+            std::unique_ptr<rocksdb::Iterator> it(database->NewIterator(rocksdb::ReadOptions{}));
+            it->Seek("K");
+            if (it->Valid() && it->key() == kQueueCountKey) {
+                it->Next();
+            }
+            if (it->Valid() && it->key().compare(kSequenceKey) < 0) {
+                return EC_MISMATCH;
+            }
+            return StatusCode(it->status());
+        }
+        if (!status.ok() || history.empty()) {
+            return status.ok() ? EC_CORRUPTION : StatusCode(status);
+        }
+        // One durable batch removes block keys, counters, the recovery identity
+        // and all source cursors. Preserve the format and local WAL counters.
+        rocksdb::WriteBatch batch;
+        status = batch.DeleteRange("K", "L");
+        if (status.ok()) {
+            status = batch.Delete(kMetadataKey);
+        }
+        if (status.ok()) {
+            status = batch.Delete(kRecoveryOriginKey);
+        }
+        if (status.ok()) {
+            status = batch.DeleteRange(kReplicationHistoryKey, kSequenceKey);
+        }
+        if (!status.ok()) {
+            return StatusCode(status);
+        }
+        rocksdb::WriteOptions write;
+        write.sync = true;
+        return StatusCode(database->Write(write, &batch));
+    } catch (...) {
+        return EC_IO_ERROR;
+    }
+}
+
 std::vector<ErrorCode> MetaRocksBackend::Submit(WriteKind kind,
                                                 RequestContext *,
                                                 const KeyVector &keys,

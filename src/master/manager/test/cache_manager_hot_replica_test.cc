@@ -426,6 +426,77 @@ TEST_F(CacheManagerHotReplicaTest, RetiringWriterBlocksOnlySameNameRegistrationB
     EXPECT_FALSE(store->IsRetiring("old"));
 }
 
+TEST_F(CacheManagerHotReplicaTest, RegisterAfterRetirementDoesNotRestoreOldReplicaLocations) {
+    auto store = std::make_shared<MetadataReplicaStore>(MetadataReplicaStore::Options{Uri(), 8});
+    manager->SetReplicaStore(store, /*nacos_registry=*/true);
+    auto old = origin;
+    old.instance_id = "old";
+    ASSERT_EQ(EC_OK, store->OpenInstance(origin));
+    ASSERT_EQ(EC_OK, store->OpenInstance(old));
+    auto location = std::make_shared<CacheLocation>("loc",
+                                                    CLS_SERVING,
+                                                    DataStorageType::DATA_STORAGE_TYPE_NFS,
+                                                    1,
+                                                    std::vector<LocationSpec>{{"tp0", "nfs://test/retired"}});
+    auto fields = RedisLocationCodec().SerializeToFieldMap({{"loc", location}}, {});
+    ASSERT_EQ(EC_OK, store->ApplyBatch("old", 0, 1, {{MetadataMutationKind::kPut, 7, std::move(fields)}}));
+    const auto wait_until = [](auto done) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!done() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return done();
+    };
+    // The old primary retired this instance before its deletion reached the standby disk.
+    ASSERT_TRUE(wait_until([&] { return store->GetProgress("old").second == std::vector<uint64_t>{1}; }));
+    store->DiscardRetired({"old"});
+    ASSERT_EQ(EC_OK, manager->AdoptHotReplica(*store, {origin}));
+    ASSERT_TRUE(wait_until([&] { return !store->IsRetiring("old"); }));
+
+    RequestContext context("register-after-retirement");
+    const auto query = CacheManager::QueryType::QT_BATCH_GET;
+    const auto result =
+        manager->RegisterInstance(&context, "group", "old", 128, instance->location_spec_infos(), {}, {}, query);
+    ASSERT_EQ(EC_OK, result.first);
+    const auto fresh = manager->meta_indexer_manager()->GetMetaIndexer("old");
+    ASSERT_NE(nullptr, fresh);
+    ASSERT_TRUE(wait_until([&] { return !fresh->IsRecovering(); }));
+    CacheLocationMapVector locations;
+    EXPECT_EQ(std::vector<ErrorCode>{EC_NOENT}, fresh->GetLocations(&context, {7}, locations).error_codes);
+    ASSERT_EQ(1u, locations.size());
+    EXPECT_TRUE(locations.front().empty());
+}
+
+TEST_F(CacheManagerHotReplicaTest, RestartWithoutRetirementListChecksDiskBeforePublishing) {
+    auto store = std::make_shared<MetadataReplicaStore>(MetadataReplicaStore::Options{Uri(), 8});
+    manager->SetReplicaStore(store, /*nacos_registry=*/true);
+    RequestContext context("retry-after-restart");
+    auto register_old = [&] {
+        return manager
+            ->RegisterInstance(&context,
+                               "group",
+                               "old",
+                               128,
+                               instance->location_spec_infos(),
+                               {},
+                               {},
+                               CacheManager::QueryType::QT_BATCH_GET)
+            .first;
+    };
+    {
+        MetadataReplicaStore previous({Uri(), 8});
+        auto old = origin;
+        old.instance_id = "old";
+        ASSERT_EQ(EC_OK, previous.OpenInstance(old));
+        ASSERT_EQ(EC_OK, previous.ApplyBatch("old", 0, 1, {{MetadataMutationKind::kUpsert, 7, {{"BP#value", "old"}}}}));
+        // An unavailable database must not publish a registration that a retry could reuse.
+        EXPECT_NE(EC_OK, register_old());
+        EXPECT_EQ(nullptr, registry->GetInstanceInfo(&context, "old"));
+    }
+    ASSERT_EQ(EC_OK, register_old());
+    EXPECT_EQ(EC_OK, register_old());
+}
+
 TEST_F(CacheManagerHotReplicaTest, FinalCatalogTimeoutReportsThatTheHotMemoryWasFullyInstalled) {
     std::ofstream(root) << "not a directory";
     MetadataReplicaStore store({Uri(), 8});

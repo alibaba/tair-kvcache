@@ -96,7 +96,8 @@ public:
                                const std::vector<LocationSpecInfo> &location_spec_infos,
                                const ModelDeployment &model_deployment,
                                const std::vector<LocationSpecGroup> &location_spec_groups,
-                               int32_t default_query_type);
+                               int32_t default_query_type,
+                               const std::shared_ptr<const InstanceGroup> &prepared_group = nullptr);
 
     ErrorCode
     RemoveInstance(RequestContext *request_context, const std::string &instance_group, const std::string &instance_id);

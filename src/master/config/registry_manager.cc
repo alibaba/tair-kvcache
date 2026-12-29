@@ -654,7 +654,8 @@ ErrorCode RegistryManager::RegisterInstance(RequestContext *request_context,
                                             const std::vector<LocationSpecInfo> &location_spec_infos,
                                             const ModelDeployment &model_deployment,
                                             const std::vector<LocationSpecGroup> &location_spec_groups,
-                                            int32_t default_query_type) {
+                                            int32_t default_query_type,
+                                            const std::shared_ptr<const InstanceGroup> &prepared_group) {
     const auto &trace_id = request_context->trace_id();
     std::unique_lock<std::shared_mutex> lock(mutex_);
     if (instance_id.empty() || instance_id == kRegistryStorageKey || instance_id == kRegistryAccountKey ||
@@ -691,6 +692,10 @@ ErrorCode RegistryManager::RegisterInstance(RequestContext *request_context,
                                            mismatched_str.c_str());
         }
         return EC_OK;
+    }
+    // Disk preparation ran without the registry lock. Reject a changed storage binding.
+    if (prepared_group && prepared_group != instance_group_iter->second) {
+        return EC_MISMATCH;
     }
     auto instance_info = std::make_shared<InstanceInfo>(instance_group_iter->second->global_quota_group_name(),
                                                         instance_group,

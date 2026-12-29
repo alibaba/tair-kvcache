@@ -58,6 +58,7 @@
 #include "src/master/meta/common.h"
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/meta_indexer_manager.h"
+#include "src/master/meta/meta_rocks_backend.h"
 #include "src/master/meta/metadata_replica_store.h"
 #include "src/master/meta/types.h"
 #include "src/master/metrics/metrics_collector.h"
@@ -1042,6 +1043,36 @@ CacheManager::RegisterInstance(RequestContext *request_context,
         request_context->error_tracer()->AddErrorMsg("previous replica is still closing, retry registration");
         return {EC_MISMATCH, {}};
     }
+    std::shared_ptr<const InstanceGroup> prepared_group;
+    std::shared_ptr<std::mutex> instance_mutex;
+    std::unique_lock<std::mutex> registration;
+    if (nacos_replica_registry_) {
+        // A restart can lose the in-memory retirement list. The group may also
+        // use a different directory from the replica. Clear only a new binding,
+        // before publishing it, never a concurrent registration or a retry.
+        instance_mutex = meta_searcher_manager_->GetInstanceMutex(instance_id);
+        registration = std::unique_lock<std::mutex>(*instance_mutex);
+        if (registry_manager_->GetRemovingInstanceInfo(instance_id)) {
+            request_context->error_tracer()->AddErrorMsg("register instance failed: instance removal pending");
+            return {EC_ERROR, {}};
+        }
+        if (!registry_manager_->GetInstanceInfo(request_context, instance_id)) {
+            prepared_group = registry_manager_->GetInstanceGroupConfig(instance_group);
+            if (!prepared_group) {
+                request_context->error_tracer()->AddErrorMsg("register instance failed: instance group not found");
+                return {EC_NOENT, {}};
+            }
+            const auto cache = prepared_group->cache_config();
+            const auto index = cache ? cache->meta_indexer_config() : nullptr;
+            const auto backend = index ? index->GetMetaStorageBackendConfig() : nullptr;
+            if (backend && backend->GetMemoryPrimary() && backend->GetStorageType() == META_CACHED_BACKEND_TYPE_STR &&
+                StandardUri::FromUri(backend->GetStorageUri()).GetParam("persistent_type") ==
+                    META_ROCKS_BACKEND_TYPE_STR) {
+                const auto ec = MetaRocksBackend::ClearRetiredInstance(instance_id, backend);
+                RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, std::string, "failed to clear old replica, ec[%d]", ec);
+            }
+        }
+    }
     auto ec = registry_manager_->RegisterInstance(request_context,
                                                   instance_group,
                                                   instance_id,
@@ -1049,7 +1080,11 @@ CacheManager::RegisterInstance(RequestContext *request_context,
                                                   location_spec_infos,
                                                   model_deployment,
                                                   location_spec_groups,
-                                                  static_cast<int32_t>(default_query_type));
+                                                  static_cast<int32_t>(default_query_type),
+                                                  prepared_group);
+    if (registration.owns_lock()) {
+        registration.unlock();
+    }
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, std::string, "register instance failed with errorcode: %d", ec);
     ec = TryCreateMetaSearcher(request_context, instance_id);
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, std::string, "register instance failed with errorcode: %d", ec);
