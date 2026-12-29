@@ -385,10 +385,12 @@ bool ReplicationTrigger::RetryTask(const AdmissionGeneration &admission, const R
 }
 
 void ReplicationTrigger::PromoteReadyRetriesLocked(std::chrono::steady_clock::time_point now) {
-    while (queue_.size() < static_cast<size_t>(batch_size_) && !delayed_retries_.empty() &&
+    size_t moved = 0;
+    while (moved < static_cast<size_t>(batch_size_) && !delayed_retries_.empty() &&
            delayed_retries_.begin()->first <= now) {
         auto retry = delayed_retries_.extract(delayed_retries_.begin());
         queue_.push_back(std::move(retry.mapped()));
+        ++moved;
     }
 }
 

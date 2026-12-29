@@ -984,6 +984,34 @@ TEST_F(ReplicationTriggerTest, TestBusySourceRetriesWithoutAnotherRead) {
     EXPECT_EQ(2u, GetAdmission()->marks.size());
 }
 
+TEST_F(ReplicationTriggerTest, DueRetriesJoinBackloggedQueueInBoundedBatches) {
+    const ScopedEnv batch_size("kvcm.replication.batch_size", "2");
+    const auto deadline_ms = TimestampUtil::GetCurrentTimeMs() + 600000;
+    ASSERT_NE(nullptr, MakeTrigger(true, deadline_ms));
+    const auto now = std::chrono::steady_clock::time_point{};
+    for (int64_t key : {1, 2, 3}) {
+        trigger_->queue_.push_back(MakeTask(key, deadline_ms));
+    }
+    for (int64_t key : {4, 5, 6}) {
+        trigger_->delayed_retries_.emplace(now, MakeTask(key, deadline_ms));
+    }
+    trigger_->delayed_retries_.emplace(now + std::chrono::milliseconds(1), MakeTask(7, deadline_ms));
+
+    trigger_->PromoteReadyRetriesLocked(now);
+    ASSERT_EQ(5u, trigger_->queue_.size());
+    EXPECT_EQ(1, trigger_->queue_.front().block_key);
+    EXPECT_EQ(4, trigger_->queue_[3].block_key);
+    EXPECT_EQ(5, trigger_->queue_.back().block_key);
+    ASSERT_EQ(2u, trigger_->delayed_retries_.size());
+    EXPECT_EQ(6, trigger_->delayed_retries_.begin()->second.block_key);
+
+    trigger_->PromoteReadyRetriesLocked(now);
+    ASSERT_EQ(6u, trigger_->queue_.size());
+    EXPECT_EQ(6, trigger_->queue_.back().block_key);
+    ASSERT_EQ(1u, trigger_->delayed_retries_.size());
+    EXPECT_EQ(7, trigger_->delayed_retries_.begin()->second.block_key);
+}
+
 TEST_F(ReplicationTriggerTest, BusyRetriesAreCapped) {
     ASSERT_TRUE(MakeTrigger(true, TimestampUtil::GetCurrentTimeMs() + 600000) != nullptr);
     Stub stub;
