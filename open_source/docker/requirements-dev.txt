@@ -4,6 +4,8 @@ packaging==25.0
 
 # Python connector quality gates; hook activation remains opt-in.
 pre-commit==4.6.2
+# Avoid pip backtracking through virtualenv releases that require packaging >= 26.3.
+virtualenv==21.14.5
 ruff==0.16.7
 ty==0.0.80
 
