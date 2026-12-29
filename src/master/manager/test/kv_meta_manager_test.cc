@@ -394,13 +394,22 @@ public:
             result.items.back() = {DataStorageDeleteOutcome::kBusy, EC_ERROR, nullptr};
         }
         reclaimed.push_back(uris);
-        if (throw_on_first_reclaim && reclaimed.size() == 1) {
-            throw std::runtime_error("injected expiry failure");
+        if (throw_on_first_reclaim) {
+            if (reclaimed.size() == 1 && !uris.empty()) {
+                released_uri = uris.front().ToUriString();
+                throw std::runtime_error("injected expiry failure after first release");
+            }
+            for (std::size_t i = 0; i < uris.size(); ++i) {
+                if (uris[i].ToUriString() == released_uri) {
+                    result.items[i].error = EC_NOENT;
+                }
+            }
         }
         return result;
     }
     bool allow_expired_reclaim = false;
     bool throw_on_first_reclaim = false;
+    std::string released_uri;
     std::mutex reclaim_mutex;
     std::vector<std::vector<DataStorageUri>> reclaimed;
     std::vector<ErrorCode> Lock(const std::vector<DataStorageUri> &uris) override {
@@ -562,6 +571,15 @@ protected:
         EXPECT_TRUE(values[0].location.specs.empty());
         EXPECT_EQ(0u, values[0].location.value_size);
         EXPECT_EQ(replace ? 29u : 0u, Indexer(kDefaultInstance)->GetStorageUsage());
+    }
+
+    bool WaitForReclaims(size_t count) {
+        return WaitUntil(
+            [&]() {
+                std::lock_guard<std::mutex> lock(pace_backend_->reclaim_mutex);
+                return pace_backend_->reclaimed.size() >= count;
+            },
+            std::chrono::seconds(5));
     }
 
     static bool WaitUntil(const std::function<bool()> &predicate, std::chrono::milliseconds timeout) {
@@ -2007,24 +2025,34 @@ TEST_F(KvMetaManagerTest, ExpiredSessionRetriesCleanupWithoutReleasingAllocation
     EXPECT_EQ(0u, pace_backend_->delete_count());
 }
 
-TEST_F(KvMetaManagerTest, ExpiredWriteRetriesTheOriginalAllocationAfterBackendException) {
+TEST_F(KvMetaManagerTest, PartialReclaimExceptionDoesNotDelayOtherSessionsOrDeleteRefills) {
     pace_backend_->allow_expired_reclaim = true;
     pace_backend_->throw_on_first_reclaim = true;
-    const auto start = Start(kDefaultInstance, {"expires"}, {29}, 1);
-    ASSERT_EQ(1u, start.locations.size());
-    ASSERT_TRUE(WaitUntil(
-        [&]() {
-            std::lock_guard<std::mutex> lock(pace_backend_->reclaim_mutex);
-            return pace_backend_->reclaimed.size() >= 2;
-        },
-        std::chrono::seconds(5)));
+    const auto batch = Start(kDefaultInstance, {"replace", "second"}, {29, 29}, 1);
+    const auto other = Start(kDefaultInstance, {"other"}, {29}, 1);
+    ASSERT_EQ(2u, batch.locations.size());
+    ASSERT_EQ(1u, other.locations.size());
+    ASSERT_TRUE(WaitForReclaims(1));
+    Commit(kDefaultInstance, "replace", 29);
+    ASSERT_TRUE(WaitForReclaims(3));
+    const auto [ec, hit] = manager_->Get(&context_, kDefaultInstance, {"replace", "second", "other"});
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(3u, hit.size());
+    ASSERT_TRUE(hit[0].found);
+    EXPECT_NE(batch.locations[0].specs.front().second, hit[0].location.specs.front().second);
+    EXPECT_FALSE(hit[1].found);
+    EXPECT_FALSE(hit[2].found);
+    EXPECT_EQ(29u, Indexer(kDefaultInstance)->GetStorageUsage());
     manager_->CancelMaintenance();
     std::lock_guard<std::mutex> lock(pace_backend_->reclaim_mutex);
     const auto &calls = pace_backend_->reclaimed;
-    ASSERT_EQ(2u, calls.size());
-    for (const auto &uris : calls) {
-        ASSERT_EQ(1u, uris.size());
-        EXPECT_EQ(start.locations[0].specs.front().second, uris[0].ToUriString());
+    ASSERT_EQ(3u, calls.size());
+    ASSERT_EQ(1u, calls[1].size());
+    EXPECT_EQ(other.locations[0].specs.front().second, calls[1][0].ToUriString());
+    for (const auto i : {0, 2}) {
+        ASSERT_EQ(2u, calls[i].size());
+        EXPECT_EQ(batch.locations[0].specs.front().second, calls[i][0].ToUriString());
+        EXPECT_EQ(batch.locations[1].specs.front().second, calls[i][1].ToUriString());
     }
     EXPECT_EQ(0u, pace_backend_->delete_count());
 }
@@ -2033,18 +2061,10 @@ TEST_F(KvMetaManagerTest, ExpiredWritesRetryOnlyBusyAllocationsAfterSameKeyRefil
     pace_backend_->allow_expired_reclaim = true;
     const auto start = Start(kDefaultInstance, {"one", "two"}, {31, 31}, 1);
     ASSERT_EQ(2u, start.locations.size());
-    const auto wait_for_calls = [&](size_t count) {
-        return WaitUntil(
-            [&]() {
-                std::lock_guard<std::mutex> lock(pace_backend_->reclaim_mutex);
-                return pace_backend_->reclaimed.size() >= count;
-            },
-            std::chrono::seconds(5));
-    };
-    ASSERT_TRUE(wait_for_calls(1));
+    ASSERT_TRUE(WaitForReclaims(1));
     Commit(kDefaultInstance, "two", 31);
     EXPECT_EQ(EC_NOENT, manager_->FinishWrite(&context_, kDefaultInstance, start.write_session_id, {true, true}));
-    ASSERT_TRUE(wait_for_calls(2));
+    ASSERT_TRUE(WaitForReclaims(2));
     const auto [ec, hit] = manager_->Get(&context_, kDefaultInstance, {"one", "two"});
     ASSERT_EQ(EC_OK, ec);
     ASSERT_EQ(2u, hit.size());
