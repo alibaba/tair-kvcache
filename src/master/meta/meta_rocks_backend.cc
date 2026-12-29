@@ -282,6 +282,20 @@ bool RecoveryOriginFromFields(const FieldMap &fields, MetadataReplicationOrigin 
            number("lanes", out.lane_count) && number("hash", out.hash_version);
 }
 
+ErrorCode PrepareReplicationRebase(const MetadataReplicationOrigin &origin, rocksdb::WriteBatch &batch) {
+    std::string encoded;
+    if (!rocks_meta_detail::EncodeFields(RecoveryOriginFields(origin), &encoded)) {
+        return EC_BADARGS;
+    }
+    auto status = batch.Put(kRecoveryOriginKey, encoded);
+    if (status.ok()) {
+        status = batch.Put(kReplicationHistoryKey, origin.history_id);
+    }
+    for (size_t lane = 0; status.ok() && lane < origin.lane_count; ++lane) {
+        status = batch.Put("R/" + std::to_string(lane), "0");
+    }
+    return StatusCode(status);
+}
 } // namespace
 struct MetaRocksBackend::Impl {
     struct State;
@@ -323,7 +337,12 @@ struct MetaRocksBackend::Impl {
         std::string key;
         std::string payload;
     };
+    struct Rebase {
+        std::vector<uint64_t> markers;
+        rocksdb::WriteBatch batch;
+    };
     struct Job {
+        std::shared_ptr<Rebase> rebase;
         WriteKind kind = WriteKind::kPut;
         std::vector<Entry> entries;
         std::shared_ptr<const std::vector<MetadataMutation>> replication_mutations;
@@ -335,6 +354,9 @@ struct MetaRocksBackend::Impl {
         bool completed = false;
         ErrorCode result = EC_OK;
         uint64_t KeyCount() const {
+            if (rebase) {
+                return 0;
+            }
             return std::max<uint64_t>(replication_mutations ? replication_mutations->size() : entries.size(), 1);
         }
     };
@@ -380,7 +402,31 @@ struct MetaRocksBackend::Impl {
             changed.wait(lock, [&] { return job->completed || !runtime->opened.load(); });
             return job->completed ? job->result : EC_ERROR;
         }
+        // Only the writers wait. Lane zero drains the old prefixes and commits all new
+        // cursors together. Every other lane waits for that commit before writing new data.
+        ErrorCode WriteRebase(Rebase &rebase, size_t &bytes, int64_t &write_us) {
+            const auto wait = [&](size_t index, uint64_t sequence) {
+                auto lane = runtime->lanes[index].lock();
+                if (!lane) {
+                    return EC_ERROR;
+                }
+                std::unique_lock lock(lane->mutex);
+                return lane->WaitForSequence(sequence, lock);
+            };
+            if (queue_index != 0) {
+                return wait(0, rebase.markers.front());
+            }
+            for (size_t i = 1; i < rebase.markers.size(); ++i) {
+                if (auto ec = wait(i, rebase.markers[i] - 1); ec != EC_OK) {
+                    return ec;
+                }
+            }
+            return Commit(rebase.batch, bytes, write_us);
+        }
         ErrorCode WriteBatch(const std::function<ErrorCode()> &hook, size_t &bytes, int64_t &write_us) {
+            if (auto &rebase = batch_jobs.front()->rebase) {
+                return WriteRebase(*rebase, bytes, write_us);
+            }
             rocksdb::WriteBatch batch;
             uint64_t next_replication_durable = replication_durable;
             for (const auto &job : batch_jobs) {
@@ -452,6 +498,9 @@ struct MetaRocksBackend::Impl {
                     return error;
                 }
             }
+            return Commit(batch, bytes, write_us);
+        }
+        ErrorCode Commit(rocksdb::WriteBatch &batch, size_t &bytes, int64_t &write_us) {
             rocksdb::WriteOptions options;
             options.sync = true;
             bytes = batch.GetDataSize();
@@ -473,7 +522,8 @@ struct MetaRocksBackend::Impl {
                     }
                     uint64_t keys = 0, bytes = 0;
                     for (const auto &job : queue) {
-                        if (batch_jobs.size() == kMaxBatchJobs) {
+                        if (batch_jobs.size() == kMaxBatchJobs ||
+                            (!batch_jobs.empty() && (job->rebase || batch_jobs.front()->rebase))) {
                             break;
                         }
                         // An admitted job progresses even if it exceeds a batch limit alone.
@@ -515,7 +565,7 @@ struct MetaRocksBackend::Impl {
                         durable = batch_jobs.back()->sequence;
                         for (const auto &job : batch_jobs) {
                             stats.flush_key_count += job->KeyCount();
-                            if (job->replication_mutations) {
+                            if (job->replication_mutations || job->rebase) {
                                 replication_durable = job->replication_durable;
                             }
                         }
@@ -1029,6 +1079,98 @@ ErrorCode MetaRocksBackend::Close() noexcept {
     runtime.database.reset();
     runtime.NotifyAll();
     return runtime.failure.load();
+}
+
+ErrorCode MetaRocksBackend::ClearRetiredInstance(const std::string &instance_id,
+                                                 const std::shared_ptr<MetaStorageBackendConfig> &config) noexcept {
+    try {
+        MetaRocksBackend probe;
+        if (const auto ec = probe.Init(instance_id, config); ec != EC_OK) {
+            return ec;
+        }
+        const auto path = probe.GetDatabasePath();
+        const auto type = std::filesystem::symlink_status(path);
+        if (!std::filesystem::exists(type)) {
+            return EC_OK;
+        }
+        if (!std::filesystem::is_directory(type)) {
+            return EC_BADARGS;
+        }
+        // Open exclusively after the old writer has drained. Never create a missing
+        // database or clear a directory belonging to another instance.
+        rocksdb::Options options;
+        options.merge_operator = rocks_meta_detail::CreateFieldMergeOperator();
+        rocksdb::DB *raw = nullptr;
+        auto status = rocksdb::DB::Open(options, path, &raw);
+        std::unique_ptr<rocksdb::DB> database(raw);
+        if (!status.ok()) {
+            return StatusCode(status);
+        }
+        std::string format, stored;
+        status = database->Get(rocksdb::ReadOptions{}, kFormatKey, &format);
+        if (!status.ok() || (format != kFormatVersion && format != kMultiQueueFormatVersion)) {
+            return EC_CORRUPTION;
+        }
+        status = database->Get(rocksdb::ReadOptions{}, kInstanceKey, &stored);
+        if (!status.ok() || stored != instance_id) {
+            return EC_MISMATCH;
+        }
+        // Standbys persist the replication history. A former primary may have
+        // only the recovery origin recorded after publishing Ready.
+        std::string history;
+        status = database->Get(rocksdb::ReadOptions{}, kReplicationHistoryKey, &history);
+        if (status.IsNotFound()) {
+            std::string encoded;
+            status = database->Get(rocksdb::ReadOptions{}, kRecoveryOriginKey, &encoded);
+            if (status.ok()) {
+                FieldMap fields;
+                MetadataReplicationOrigin origin;
+                if (!rocks_meta_detail::DecodeFields(encoded, &fields) || !RecoveryOriginFromFields(fields, origin) ||
+                    origin.lane_count == 0 || origin.lane_count > kMaxQueueCount ||
+                    !ValidRecoveryOrigin(origin, instance_id, origin.lane_count)) {
+                    return EC_CORRUPTION;
+                }
+                history = std::move(origin.history_id);
+            }
+        }
+        if (status.IsNotFound()) {
+            // A matching name alone does not authorize erasing an unrelated index.
+            // An empty database may retain the queue count and local WAL counters.
+            std::unique_ptr<rocksdb::Iterator> it(database->NewIterator(rocksdb::ReadOptions{}));
+            it->Seek("K");
+            if (it->Valid() && it->key() == kQueueCountKey) {
+                it->Next();
+            }
+            if (it->Valid() && it->key().compare(kSequenceKey) < 0) {
+                return EC_MISMATCH;
+            }
+            return StatusCode(it->status());
+        }
+        if (!status.ok() || history.empty()) {
+            return status.ok() ? EC_CORRUPTION : StatusCode(status);
+        }
+        // One durable batch removes block keys, counters, the recovery identity
+        // and all source cursors. Preserve the format and local WAL counters.
+        rocksdb::WriteBatch batch;
+        status = batch.DeleteRange("K", "L");
+        if (status.ok()) {
+            status = batch.Delete(kMetadataKey);
+        }
+        if (status.ok()) {
+            status = batch.Delete(kRecoveryOriginKey);
+        }
+        if (status.ok()) {
+            status = batch.DeleteRange(kReplicationHistoryKey, kSequenceKey);
+        }
+        if (!status.ok()) {
+            return StatusCode(status);
+        }
+        rocksdb::WriteOptions write;
+        write.sync = true;
+        return StatusCode(database->Write(write, &batch));
+    } catch (...) {
+        return EC_IO_ERROR;
+    }
 }
 
 std::vector<ErrorCode> MetaRocksBackend::Submit(WriteKind kind,
@@ -1918,20 +2060,23 @@ MetaRocksBackend::GetReplicationProgress(uint32_t lane_id, std::string &history_
         if (lane_id >= impl_->lanes.size()) {
             return EC_BADARGS;
         }
-        const auto found = runtime.database->Get(rocksdb::ReadOptions{}, kReplicationHistoryKey, &history_id);
-        if (!found.ok()) {
-            return StatusCode(found);
+        // A writer can change the epoch between two independent reads.
+        const auto key = "R/" + std::to_string(lane_id);
+        std::vector<std::string> values;
+        const auto status = runtime.database->MultiGet(
+            rocksdb::ReadOptions{}, std::vector<rocksdb::Slice>{kReplicationHistoryKey, key}, &values);
+        if (!status[0].ok()) {
+            return StatusCode(status[0]);
         }
+        history_id = std::move(values[0]);
         sequence = 0;
-        std::string text;
-        const auto status = runtime.database->Get(rocksdb::ReadOptions{}, "R/" + std::to_string(lane_id), &text);
-        if (status.IsNotFound()) {
+        if (status[1].IsNotFound()) {
             return EC_OK;
         }
-        if (!status.ok()) {
-            return StatusCode(status);
+        if (!status[1].ok()) {
+            return StatusCode(status[1]);
         }
-        return Impl::DecodeUnsigned(text, sequence) ? EC_OK : EC_CORRUPTION;
+        return Impl::DecodeUnsigned(values[1], sequence) ? EC_OK : EC_CORRUPTION;
     } catch (...) {
         return EC_ERROR;
     }
@@ -2311,6 +2456,51 @@ ErrorCode MetaRocksBackend::SubmitRecoveryOrigin(const MetadataReplicationOrigin
     }
 }
 
+ErrorCode MetaRocksBackend::SubmitReplicationRebase(const MetadataReplicationOrigin &origin) noexcept {
+    auto &runtime = *impl_->state;
+    const auto fail = [&](ErrorCode ec) {
+        // A partial submission must also wake writers already waiting on lane zero.
+        runtime.Fail(ec);
+        runtime.NotifyAll();
+        return ec;
+    };
+    try {
+        std::unique_lock lock(runtime.lifecycle_mutex);
+        if (const auto ec = runtime.Health(); ec != EC_OK) {
+            return ec;
+        }
+        if (runtime.replication_sealed || !ValidRecoveryOrigin(origin, runtime.instance, impl_->lanes.size())) {
+            return fail(EC_BADARGS);
+        }
+        auto rebase = std::make_shared<Impl::Rebase>();
+        if (auto ec = PrepareReplicationRebase(origin, rebase->batch); ec != EC_OK) {
+            return fail(ec);
+        }
+        // Exclusive admission keeps these positions stable without waiting for disk I/O.
+        for (const auto &lane : impl_->lanes) {
+            if (lane->accepted == std::numeric_limits<uint64_t>::max()) {
+                return fail(EC_OUT_OF_RANGE);
+            }
+            rebase->markers.push_back(lane->accepted + 1);
+            auto status = rebase->batch.Put(lane->sequence_key, std::to_string(rebase->markers.back()));
+            if (!status.ok()) {
+                return fail(StatusCode(status));
+            }
+        }
+        runtime.replication_history = origin.history_id;
+        for (auto it = impl_->lanes.rbegin(); it != impl_->lanes.rend(); ++it) {
+            auto job = std::make_shared<Impl::Job>();
+            job->rebase = rebase;
+            if (auto ec = impl_->Enqueue(*it, job, true); ec != EC_OK) {
+                return fail(ec);
+            }
+        }
+        return EC_OK;
+    } catch (...) {
+        return fail(EC_ERROR);
+    }
+}
+
 ErrorCode MetaRocksBackend::RebaseReplication(const MetadataReplicationOrigin &origin,
                                               const std::vector<uint64_t> &memory_start) noexcept {
     try {
@@ -2330,14 +2520,8 @@ ErrorCode MetaRocksBackend::RebaseReplication(const MetadataReplicationOrigin &o
             }
         }
         rocksdb::WriteBatch batch;
-        std::string encoded;
-        if (!rocks_meta_detail::EncodeFields(RecoveryOriginFields(origin), &encoded)) {
-            return EC_BADARGS;
-        }
-        batch.Put(kRecoveryOriginKey, encoded);
-        batch.Put(kReplicationHistoryKey, origin.history_id);
-        for (size_t lane = 0; lane < impl_->lanes.size(); ++lane) {
-            batch.Put("R/" + std::to_string(lane), "0");
+        if (auto ec = PrepareReplicationRebase(origin, batch); ec != EC_OK) {
+            return ec;
         }
         rocksdb::WriteOptions options;
         options.sync = true;

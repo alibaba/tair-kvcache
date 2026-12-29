@@ -6,6 +6,7 @@
 #include <grpcpp/grpcpp.h>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 #include "src/master/common/build_version.h"
 #include "src/master/common/loop_thread.h"
@@ -310,13 +311,29 @@ void Server::OnNoLongerLeader() {
         metadata_replication_->StopSource();
         cache_manager_->StopPrimaryCallbacks();
         std::atomic_load(&metadata_replication_buffer_)->Stop();
-        if (!stop_.load() && !metadata_ever_served_.load() && metadata_retry_adopted_.load() &&
-            std::atomic_load(&metadata_adopted_replica_)) {
-            metadata_role_.store(MetadataRole::kHotStandby);
-        } else if (!stop_.load()) {
-            metadata_cleanup_required_.store(true);
-            metadata_role_.store(MetadataRole::kNeedsRecovery);
+        if (stop_.load()) {
+            return;
         }
+        if (!metadata_ever_served_.load() && !metadata_cleanup_required_.load()) {
+            const auto adopted = std::atomic_load(&metadata_adopted_replica_);
+            if (adopted && metadata_retry_adopted_.load()) {
+                metadata_role_.store(MetadataRole::kHotStandby);
+                return;
+            }
+            // A failed Nacos read or registry claim can precede adoption. Preserve the frozen
+            // copy for a new campaign, but never reuse a partly transferred set of instances.
+            if (!adopted && metadata_bound_source_.load() &&
+                config_.GetRegistryStorageUri().rfind("nacos://", 0) == 0) {
+                std::vector<MetadataReplicationOrigin> origins;
+                if (metadata_replica_store_->GetHotOrigins(origins) == EC_OK &&
+                    (metadata_local_recovered_.load() || metadata_replication_->HasHealthyReceiverStreams(origins))) {
+                    metadata_role_.store(MetadataRole::kHotStandby);
+                    return;
+                }
+            }
+        }
+        metadata_cleanup_required_.store(true);
+        metadata_role_.store(MetadataRole::kNeedsRecovery);
         return;
     }
 
@@ -743,7 +760,7 @@ bool Server::CreateLeaderElector() {
             if (restart_lease_file_.Open(restart_file)) {
                 ReleaseRestartedMetadataLease(replication_lock_key_);
             } else {
-                KVCM_LOG_WARN("metadata restart lease file unavailable, using Redis lease expiration");
+                KVCM_LOG_WARN("metadata restart lease file unavailable, waiting for lease expiration");
             }
         }
     }

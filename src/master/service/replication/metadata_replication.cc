@@ -1006,54 +1006,72 @@ void MetadataReplicationController::SetRecoveryCallbacks(RecoveryCallbacks callb
         impl_->shared->wake.notify_all();
     };
     hooks.admit_receiver = [this](const auto &origins) {
-        std::vector<std::shared_ptr<Impl::ReceiverStream>> streams;
-        std::unordered_map<std::string, std::shared_ptr<Impl::ReceiverStream>> receivers;
-        for (const auto &origin : origins) {
-            if (!ValidOrigin(origin) || !impl_->callbacks.get_progress ||
-                !ValidProgress(impl_->callbacks.get_progress(origin.instance_id), origin.lane_count) ||
-                (impl_->callbacks.validate_stream && !impl_->callbacks.validate_stream(origin)))
-                return false;
-            auto stream = std::make_shared<Impl::ReceiverStream>();
-            stream->origin = origin;
-            stream->session_id = StringUtil::GenerateRandomString(32);
-            stream->published = true;
-            // This identity was installed by the recovery protocol, not an empty handshake.
-            stream->confirmed.store(true);
-            for (uint32_t lane = 0; lane < origin.lane_count; ++lane)
-                stream->lanes.push_back(std::make_unique<Impl::ReceiverLane>());
-            if (!receivers.emplace(origin.instance_id, stream).second)
-                return false;
-            streams.push_back(std::move(stream));
-        }
-        if (streams.empty())
-            return false;
-        std::sort(streams.begin(), streams.end(), [](const auto &left, const auto &right) {
-            return left->origin.instance_id < right->origin.instance_id;
-        });
-        {
-            std::lock_guard lock(impl_->receiver_mutex);
-            std::unique_lock memory(impl_->receiver_memory_mutex);
-            const auto generation = impl_->recovery_receiver_generation.load();
-            if (impl_->stopped.load() || impl_->receiver_generation.load() != generation)
-                return false;
-            impl_->receivers.swap(receivers);
-            std::atomic_store(
-                &impl_->receiver_directory,
-                Impl::PrepareReceiverDirectory(std::make_shared<const Impl::ReceiverSnapshot>(std::move(streams))));
-            impl_->receiver_enabled.store(true, std::memory_order_release);
-            if (impl_->receiver_generation.load() != generation) {
-                RevokeReceiver();
-                return false;
-            }
-        }
-        if (impl_->callbacks.source_accepted) {
-            for (const auto &origin : origins)
-                impl_->callbacks.source_accepted(origin);
-        }
-        return true;
+        return InstallReceiver(origins, impl_->recovery_receiver_generation.load(), {});
     };
     std::atomic_store(&impl_->bootstrap,
                       std::make_shared<MetadataBootstrap>(impl_->options, std::move(callbacks), std::move(hooks)));
+}
+
+bool MetadataReplicationController::InstallReceiver(const std::vector<MetadataReplicationOrigin> &origins,
+                                                    uint64_t generation,
+                                                    const std::function<bool()> &rebind) {
+    std::vector<std::shared_ptr<Impl::ReceiverStream>> streams;
+    std::unordered_map<std::string, std::shared_ptr<Impl::ReceiverStream>> receivers;
+    for (const auto &origin : origins) {
+        if (!ValidOrigin(origin) || !impl_->callbacks.get_progress ||
+            !ValidProgress(impl_->callbacks.get_progress(origin.instance_id), origin.lane_count) ||
+            (impl_->callbacks.validate_stream && !impl_->callbacks.validate_stream(origin)))
+            return false;
+        auto stream = std::make_shared<Impl::ReceiverStream>();
+        stream->origin = origin;
+        stream->session_id = StringUtil::GenerateRandomString(32);
+        stream->published = true;
+        // This identity was installed by the recovery protocol, not an empty handshake.
+        stream->confirmed.store(true);
+        for (uint32_t lane = 0; lane < origin.lane_count; ++lane)
+            stream->lanes.push_back(std::make_unique<Impl::ReceiverLane>());
+        if (!receivers.emplace(origin.instance_id, stream).second)
+            return false;
+        streams.push_back(std::move(stream));
+    }
+    if (streams.empty())
+        return false;
+    std::sort(streams.begin(), streams.end(), [](const auto &left, const auto &right) {
+        return left->origin.instance_id < right->origin.instance_id;
+    });
+    {
+        std::lock_guard lock(impl_->receiver_mutex);
+        std::unique_lock memory(impl_->receiver_memory_mutex);
+        if (impl_->stopped.load() || impl_->receiver_generation.load() != generation)
+            return false;
+        auto directory =
+            Impl::PrepareReceiverDirectory(std::make_shared<const Impl::ReceiverSnapshot>(std::move(streams)));
+        if (rebind && !rebind()) {
+            return false;
+        }
+        impl_->receivers.swap(receivers);
+        std::atomic_store(&impl_->receiver_directory, std::move(directory));
+        impl_->receiver_enabled.store(true, std::memory_order_release);
+        if (impl_->receiver_generation.load() != generation) {
+            RevokeReceiver();
+            return false;
+        }
+    }
+    if (impl_->callbacks.source_accepted) {
+        for (const auto &origin : origins) {
+            impl_->callbacks.source_accepted(origin);
+        }
+    }
+    return true;
+}
+
+bool MetadataReplicationController::RebindReceiver(const std::vector<MetadataReplicationOrigin> &origins,
+                                                   const std::function<bool()> &rebind) {
+    if (!rebind || !impl_->options.local_slot || RecoveryRunning()) {
+        return false;
+    }
+    FreezeReceiver();
+    return InstallReceiver(origins, impl_->receiver_generation.load(), rebind);
 }
 
 bool MetadataReplicationController::StartRecovery(const std::string &source_endpoint,

@@ -1,6 +1,6 @@
 # 元数据异步复制
 
-同一组由一个主节点和 1 至 5 个热备组成。主节点处理读写，热备可选承接四类查询。每台机器都有独立的 Local 内存索引和本地 RocksDB。Redis 协调选主与服务发现。复制默认关闭，开启后仅支持固定块元数据，与 KVMeta 变长对象接口互斥。
+同一组由一个主节点和 1 至 5 个热备组成。主节点处理读写，热备可选承接四类查询。每台机器都有独立的 Local 内存索引和本地 RocksDB。Redis 或 [Nacos](nacos.md#元数据主备复制) 协调选主与服务发现。复制默认关闭，开启后仅支持固定块元数据，与 KVMeta 变长对象接口互斥。
 
 主节点的普通写请求无需等待备机。**主机故障时，已经返回成功但尚未复制的修改可能丢失。** 备机内存与磁盘分别记录进度，磁盘落后不妨碍健康内存接管。关于启动、选主和恢复，见[元数据故障切换与恢复](metadata_failover_recovery.md)。
 
@@ -90,7 +90,7 @@ NFS 和 HF3FS 每次分配都生成新文件路径，同一 Key 的迟到写入�
 
 ## 5. 配置
 
-同组节点使用相同的 `group_id`、`baseline_id` 和 Redis 协调服务，各自设置独立的本地目录。不同组使用不同的 `group_id`。需配置一致的 Registry 和 Instance，初始索引使用 [Local 与 RocksDB 组合后端](local_rocksdb_metadata.md)，启用 `memory_primary`。以下示例为一主一备。
+同组节点使用相同的 `group_id`、`baseline_id` 和协调服务，各自设置独立的本地目录。不同组使用不同的 `group_id`。需配置一致的 Registry 和 Instance，初始索引使用 [Local 与 RocksDB 组合后端](local_rocksdb_metadata.md)，启用 `memory_primary`。以下示例为一主一备。
 
 ```properties
 kvcm.meta_replication.enabled=true
@@ -111,7 +111,7 @@ kvcm.meta_recovery.enabled=true
 
 每条修改只编码一次，所有目标共享有界窗口，各自确认内存进度。正常退窗取仍有效的消费者中最慢的进度。超过窗口容量的副本单独重建；主机一次准备一个恢复会话，其他健康备机继续接收变更。按 `peer_slot` 区分各备机的复制指标。
 
-**首次创建复制组**时，若注册表已预置 Storage、InstanceGroup 和 Instance，节点直接加载这些配置，忽略本地启动文件。若注册表为空，各节点需通过 `kvcm.registry_storage.uri` 指向同一个 Redis 注册表，并使用相同的 `kvcm.startup_config`。将下面的 `bootstrap_instance` 配置添加到文件中，与 `storage_config`、`instance_group` 同级。
+**首次创建复制组**时，若注册表已预置 Storage、InstanceGroup 和 Instance，节点直接加载这些配置，忽略本地启动文件。若注册表为空，各节点需通过 `kvcm.registry_storage.uri` 指向同一个注册表，并使用相同的 `kvcm.startup_config`。将下面的 `bootstrap_instance` 配置添加到文件中，与 `storage_config`、`instance_group` 同级。
 
 ```json
 {
@@ -155,7 +155,7 @@ kvcm.meta_recovery.enabled=true
 
 ## 7. 验证入口
 
-在仓库根目录运行以下目标。集成测试需要可执行的 Redis 或 Valkey，可通过测试环境变量 `REDIS_SERVER_BIN` 指定路径。
+在仓库根目录运行以下目标。[Nacos 切主测试](nacos.md#验证)使用独立的 Nacos 实例。下列 Redis 集成测试需要可执行的 Redis 或 Valkey，可通过测试环境变量 `REDIS_SERVER_BIN` 指定路径。
 
 ```bash
 bazelisk test \

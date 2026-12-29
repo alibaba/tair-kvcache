@@ -58,6 +58,7 @@
 #include "src/master/meta/common.h"
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/meta_indexer_manager.h"
+#include "src/master/meta/meta_rocks_backend.h"
 #include "src/master/meta/metadata_replica_store.h"
 #include "src/master/meta/types.h"
 #include "src/master/metrics/metrics_collector.h"
@@ -1038,6 +1039,40 @@ CacheManager::RegisterInstance(RequestContext *request_context,
         PREFIX_LOG(INFO, "register instance OK");
         return {ec, GetStorageConfigStr(request_context, instance_id)};
     }
+    if (auto store = replica_store_.lock(); store && store->IsRetiring(instance_id)) {
+        request_context->error_tracer()->AddErrorMsg("previous replica is still closing, retry registration");
+        return {EC_MISMATCH, {}};
+    }
+    std::shared_ptr<const InstanceGroup> prepared_group;
+    std::shared_ptr<std::mutex> instance_mutex;
+    std::unique_lock<std::mutex> registration;
+    if (nacos_replica_registry_) {
+        // A restart can lose the in-memory retirement list. The group may also
+        // use a different directory from the replica. Clear only a new binding,
+        // before publishing it, never a concurrent registration or a retry.
+        instance_mutex = meta_searcher_manager_->GetInstanceMutex(instance_id);
+        registration = std::unique_lock<std::mutex>(*instance_mutex);
+        if (registry_manager_->GetRemovingInstanceInfo(instance_id)) {
+            request_context->error_tracer()->AddErrorMsg("register instance failed: instance removal pending");
+            return {EC_ERROR, {}};
+        }
+        if (!registry_manager_->GetInstanceInfo(request_context, instance_id)) {
+            prepared_group = registry_manager_->GetInstanceGroupConfig(instance_group);
+            if (!prepared_group) {
+                request_context->error_tracer()->AddErrorMsg("register instance failed: instance group not found");
+                return {EC_NOENT, {}};
+            }
+            const auto cache = prepared_group->cache_config();
+            const auto index = cache ? cache->meta_indexer_config() : nullptr;
+            const auto backend = index ? index->GetMetaStorageBackendConfig() : nullptr;
+            if (backend && backend->GetMemoryPrimary() && backend->GetStorageType() == META_CACHED_BACKEND_TYPE_STR &&
+                StandardUri::FromUri(backend->GetStorageUri()).GetParam("persistent_type") ==
+                    META_ROCKS_BACKEND_TYPE_STR) {
+                const auto ec = MetaRocksBackend::ClearRetiredInstance(instance_id, backend);
+                RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, std::string, "failed to clear old replica, ec[%d]", ec);
+            }
+        }
+    }
     auto ec = registry_manager_->RegisterInstance(request_context,
                                                   instance_group,
                                                   instance_id,
@@ -1045,7 +1080,11 @@ CacheManager::RegisterInstance(RequestContext *request_context,
                                                   location_spec_infos,
                                                   model_deployment,
                                                   location_spec_groups,
-                                                  static_cast<int32_t>(default_query_type));
+                                                  static_cast<int32_t>(default_query_type),
+                                                  prepared_group);
+    if (registration.owns_lock()) {
+        registration.unlock();
+    }
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, std::string, "register instance failed with errorcode: %d", ec);
     ec = TryCreateMetaSearcher(request_context, instance_id);
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, std::string, "register instance failed with errorcode: %d", ec);
@@ -6503,7 +6542,8 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
 }
 
 ErrorCode CacheManager::ValidateHotReplica(const std::vector<MetadataReplicationOrigin> &origins,
-                                           bool verify_persistent_catalog) const {
+                                           bool verify_persistent_catalog,
+                                           const std::vector<std::string> &retired) const {
     if (!registry_manager_ || !registry_manager_->IsRecoverComplete()) {
         return EC_TIMEOUT;
     }
@@ -6527,17 +6567,23 @@ ErrorCode CacheManager::ValidateHotReplica(const std::vector<MetadataReplication
             }
         }
     }
-    if (instances.size() != origins.size()) {
-        return EC_MISMATCH;
-    }
     if (verify_persistent_catalog) {
         RegistryManager::InstanceCatalog persisted_instances;
         RegistryManager::GroupCatalog persisted_groups;
         std::map<std::string, StorageConfig> persisted_storages;
+        std::vector<std::string> observed;
         const auto ec = registry_manager_->ReadPersistentInstanceCatalog(
-            persisted_instances, persisted_groups, &persisted_storages);
+            persisted_instances, persisted_groups, &persisted_storages, &observed);
         if (ec != EC_OK) {
             return ec;
+        }
+        if (!retired.empty()) {
+            if (observed != retired) {
+                return EC_MISMATCH;
+            }
+            for (const auto &id : retired) {
+                instances.erase(id);
+            }
         }
         if (persisted_instances.size() != instances.size() || persisted_groups.size() != groups.size()) {
             return EC_MISMATCH;
@@ -6564,6 +6610,9 @@ ErrorCode CacheManager::ValidateHotReplica(const std::vector<MetadataReplication
                 return EC_MISMATCH;
             }
         }
+    }
+    if (instances.size() != origins.size()) {
+        return EC_MISMATCH;
     }
     std::unordered_set<std::string> seen;
     const auto &source = origins.front();
@@ -6598,12 +6647,13 @@ ErrorCode CacheManager::ValidateHotReplica(const std::vector<MetadataReplication
 
 ErrorCode CacheManager::AdoptHotReplica(MetadataReplicaStore &store,
                                         const std::vector<MetadataReplicationOrigin> &origins,
-                                        bool *fully_adopted) {
+                                        bool *fully_adopted,
+                                        const std::vector<std::string> &retired) {
     if (fully_adopted) {
         *fully_adopted = false;
     }
     std::lock_guard recover_guard(recover_run_mutex_);
-    auto ec = ValidateHotReplica(origins, true);
+    auto ec = ValidateHotReplica(origins, true, retired);
     if (ec != EC_OK) {
         return ec;
     }
@@ -6612,6 +6662,12 @@ ErrorCode CacheManager::AdoptHotReplica(MetadataReplicaStore &store,
     }
     std::vector<MetadataReplicationOrigin> current;
     ec = store.GetHotOrigins(current);
+    if (!retired.empty()) {
+        current.erase(std::remove_if(current.begin(), current.end(), [&](const auto &origin) {
+                          return std::find(retired.begin(), retired.end(), origin.instance_id) != retired.end();
+                      }),
+                      current.end());
+    }
     if (ec != EC_OK || current.size() != origins.size()) {
         return ec == EC_OK ? EC_MISMATCH : ec;
     }
@@ -6661,6 +6717,11 @@ ErrorCode CacheManager::AdoptHotReplica(MetadataReplicaStore &store,
         if (ec != EC_OK) {
             return ec;
         }
+    }
+    // A failed catalog read before transfer must leave the entire frozen copy eligible for retry.
+    if (!retired.empty()) {
+        registry_manager_->DiscardRetired(retired);
+        store.DiscardRetired(retired);
     }
     // Sample once per group before serving, including data received while on standby.
     for (const auto &budget : budgets) {

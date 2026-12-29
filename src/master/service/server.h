@@ -110,6 +110,7 @@ private:
     bool StartMetadataRoleMonitor();
     uint64_t StandbyReadGeneration() const noexcept;
     void RefreshMetadataRole();
+    bool GetAppliedCount(const std::vector<MetadataReplicationOrigin> &origins, uint64_t &applied) const;
     bool PreferMetadataCandidate() const;
     void CheckStalledPrimary(uint64_t epoch, const CoordinationBackend::ReplicaReady &roster);
     bool CheckMetadataBootstrap(StartupConfig &startup) const;
@@ -140,6 +141,16 @@ private:
         std::vector<MetadataReplicationOrigin> origins;
         CoordinationBackend::ReplicaActivation activation;
     };
+    // In the interval between rebinding the receiver and a successful roster update,
+    // only the previous roster identity is electable. Never compare different histories.
+    struct InheritedReplica {
+        CoordinationBackend::ReplicaFallback::Origin source;
+        CoordinationBackend::ReplicaMember member;
+        uint64_t applied = 0;
+    };
+    std::shared_ptr<const InheritedReplica> inherited_replica_;
+    bool RebindMetadataReplica(const std::vector<MetadataReplicationOrigin> &copies,
+                               const CoordinationBackend::ReplicaReady &ready);
     bool MatchesReplicaFallback(const std::vector<MetadataReplicationOrigin> &origins,
                                 const CoordinationBackend::ReplicaReady &ready,
                                 const AdoptedReplica *adopted = nullptr) const;

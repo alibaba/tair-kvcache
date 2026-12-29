@@ -15,6 +15,13 @@ class RegistryNacosBackend final : public RegistryStorageBackend {
 public:
     ErrorCode Init(const StandardUri &uri) noexcept override { return InitMasterNacosClient(client_, uri); }
     ErrorCode LoadAll(LeaseTerm lease, Snapshot &out) override;
+    // Hot promotion must never create a missing registry.
+    ErrorCode ClaimExisting(LeaseTerm lease, Snapshot &out);
+    // Size the writes of a fresh registry without claiming its buckets.
+    static ErrorCode CheckSeed(const std::string &seed, const InstanceInfo *instance = nullptr);
+    ErrorCode ClearRetired(const std::string &id);
+    // Standby observation does not claim the writer or repair missing buckets.
+    ErrorCode ReadSnapshot(Snapshot &out);
     ErrorCode Load(const std::string &key, Fields &out) noexcept override;
     ErrorCode Save(const std::string &key, const Fields &value) noexcept override;
     ErrorCode Delete(const std::string &key) noexcept override;
@@ -25,6 +32,12 @@ public:
 
 private:
     struct Bucket;
+    enum class Access {
+        Observe,
+        Recover,
+        TakeOver
+    };
+    ErrorCode LoadSnapshot(Access access, LeaseTerm lease, Snapshot &out);
     using Table = std::map<std::string, Fields>;
     // Only acknowledged metadata is a valid precondition for the next write.
     Table confirmed_;
@@ -38,7 +51,6 @@ private:
     std::map<std::string, Registration> uncertain_instances_;
     std::set<std::string> uncertain_groups_;
     ErrorCode CheckRegistrations(const std::string &group, const InstanceInfo *incoming);
-    ErrorCode CheckSeed(const std::string &seed) const;
     ErrorCode Read(size_t slot, Bucket &bucket, std::string &version);
     ErrorCode Update(size_t slot,
                      const std::function<ErrorCode(Table &)> &change,

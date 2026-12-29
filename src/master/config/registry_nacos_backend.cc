@@ -1,5 +1,7 @@
 #include "src/master/config/registry_nacos_backend.h"
 
+#include <array>
+
 #include "src/master/common/jsonizable.h"
 #include "src/master/common/logger.h"
 #include "src/master/common/string_util.h"
@@ -10,6 +12,7 @@ namespace {
 // Persistent layout. Keep the instance index entry and its detail in the
 // same bucket, so registering independent instances does not publish one hot ID.
 constexpr size_t kSlots = 16;
+constexpr size_t kTokenBytes = 32;
 constexpr char kIndex[] = "instance";
 constexpr char kStartup[] = ""; // Reserved. Instance identifiers cannot be empty.
 constexpr char kLayout[] = "registry-layout";
@@ -80,17 +83,60 @@ ErrorCode RegistryNacosBackend::Read(size_t slot, Bucket &bucket, std::string &v
 }
 
 ErrorCode RegistryNacosBackend::LoadAll(LeaseTerm lease, Snapshot &out) {
+    return LoadSnapshot(Access::Recover, std::move(lease), out);
+}
+
+ErrorCode RegistryNacosBackend::ClaimExisting(LeaseTerm lease, Snapshot &out) {
+    if (!lease.IsBound() || !lease.IsValid()) {
+        return EC_MISMATCH;
+    }
+    return LoadSnapshot(Access::TakeOver, std::move(lease), out);
+}
+
+ErrorCode RegistryNacosBackend::ReadSnapshot(Snapshot &out) { return LoadSnapshot(Access::Observe, {}, out); }
+
+ErrorCode RegistryNacosBackend::ClearRetired(const std::string &id) {
     std::lock_guard guard(mutex_);
-    lease_ = std::move(lease);
+    if (!lease_.IsBound() || !lease_.IsValid() || !ValidId(id)) {
+        return EC_MISMATCH;
+    }
+    // Recheck the marker on each CAS attempt. Never erase a replacement registration.
+    return Update(Slot(id), [&](Table &table) {
+        auto index = table.find(kIndex);
+        if (index == table.end() || !index->second.count(id)) {
+            return EC_EXIST;
+        }
+        if (index->second.at(id) != id + ":retired") {
+            return EC_MISMATCH;
+        }
+        table.erase(id);
+        index->second.erase(id);
+        if (index->second.empty()) {
+            table.erase(index);
+        }
+        return EC_OK;
+    });
+}
+
+ErrorCode RegistryNacosBackend::LoadSnapshot(Access access, LeaseTerm lease, Snapshot &out) {
+    std::lock_guard guard(mutex_);
+    const bool claim = access != Access::Observe;
+    if (claim) {
+        lease_ = std::move(lease);
+        confirmed_.clear();
+        pending_versions_.clear();
+        uncertain_instances_.clear();
+        uncertain_groups_.clear();
+        writer_ = StringUtil::GenerateRandomString(kTokenBytes);
+    }
     out = {};
-    confirmed_.clear();
-    pending_versions_.clear();
-    uncertain_instances_.clear();
-    uncertain_groups_.clear();
-    writer_ = StringUtil::GenerateRandomString(32);
+    Table metadata;
     NacosConfigClient::Record layout;
     auto ec = client_.Read(kLayout, layout);
     const bool bootstrap = ec == EC_NOENT;
+    if (bootstrap && access == Access::TakeOver) {
+        return EC_MISMATCH;
+    }
     if (!bootstrap && ec != EC_OK) {
         return ec;
     }
@@ -98,16 +144,30 @@ ErrorCode RegistryNacosBackend::LoadAll(LeaseTerm lease, Snapshot &out) {
         KVCM_LOG_ERROR("Unsupported Nacos registry layout expected=%s", kFormat);
         return EC_CONFIG_ERROR;
     }
-    // Claim each bucket before using its data. A previous writer's
+    // A primary claims each bucket before using its data. A previous writer's
     // delayed CAS cannot overwrite the new owner's revision. Never physically
     // delete a bucket: Nacos can insert a missing row even with a stale MD5.
     for (size_t slot = 0; slot < kSlots; ++slot) {
         Table table;
-        ec = Update(slot, {}, &table);
-        if (ec == EC_NOENT && bootstrap && lease_.IsValid()) {
+        if (claim) {
+            ec = Update(slot, {}, &table);
+        } else {
+            Bucket bucket;
+            std::string version;
+            ec = Read(slot, bucket, version);
+            if (bootstrap) {
+                // Empty before first publication. A partial layout cannot authorize a fresh cluster.
+                if (ec == EC_NOENT) {
+                    continue;
+                }
+                return ec == EC_OK ? EC_MISMATCH : ec;
+            }
+            table = std::move(bucket.table);
+        }
+        if (access == Access::Recover && ec == EC_NOENT && bootstrap && lease_.IsValid()) {
             Bucket empty;
             empty.writer = writer_;
-            empty.revision = StringUtil::GenerateRandomString(32);
+            empty.revision = StringUtil::GenerateRandomString(kTokenBytes);
             ec = client_.CompareExchange(BucketKey(slot), "", empty.ToJsonString());
         }
         if (ec != EC_OK) {
@@ -116,8 +176,7 @@ ErrorCode RegistryNacosBackend::LoadAll(LeaseTerm lease, Snapshot &out) {
             }
             return ec;
         }
-        // The successful CAS returns this bucket's exact contents. Decode
-        // the index and details together, without per-instance network reads.
+        // Decode the index and details together, without per-instance network reads.
         if (auto index = table.extract(kIndex); index) {
             for (const auto &[id, entry] : index.mapped()) {
                 if (!ValidId(id) || Slot(id) != slot) {
@@ -145,23 +204,29 @@ ErrorCode RegistryNacosBackend::LoadAll(LeaseTerm lease, Snapshot &out) {
                 KVCM_LOG_ERROR("Unexpected registry record bucket=%zu key=[%s]", slot, key.c_str());
                 return EC_CONFIG_ERROR;
             }
-            confirmed_.emplace(key, std::move(fields));
+            metadata.emplace(key, std::move(fields));
         }
     }
-    if (!lease_.IsValid()) {
+    if (claim && !lease_.IsValid()) {
         return EC_MISMATCH;
     }
-    if (bootstrap) {
+    if (access == Access::Recover && bootstrap) {
         ec = client_.CompareExchange(kLayout, "", kFormat);
         if (ec != EC_OK) {
             return ec;
         }
     }
-    out.storages = confirmed_["storage"];
-    out.accounts = confirmed_["account"];
-    out.groups = confirmed_["instance_group"];
-    if (auto marker = confirmed_.extract(kStartup); marker) {
-        return out.startup.Decode(marker.mapped());
+    out.storages = metadata["storage"];
+    out.accounts = metadata["account"];
+    out.groups = metadata["instance_group"];
+    if (auto marker = metadata.extract(kStartup); marker) {
+        ec = out.startup.Decode(marker.mapped());
+        if (ec != EC_OK) {
+            return ec;
+        }
+    }
+    if (claim) {
+        confirmed_.swap(metadata);
     }
     return EC_OK;
 }
@@ -202,7 +267,7 @@ ErrorCode RegistryNacosBackend::Update(size_t slot,
             }
         }
         bucket.writer = writer_;
-        bucket.revision = StringUtil::GenerateRandomString(32);
+        bucket.revision = StringUtil::GenerateRandomString(kTokenBytes);
         const auto content = bucket.ToJsonString();
         ec = client_.CompareExchange(BucketKey(slot), version, content);
         if (ec == EC_IO_ERROR) {
@@ -262,12 +327,36 @@ ErrorCode RegistryNacosBackend::Load(const std::string &key, Fields &out) noexce
     return found ? EC_OK : EC_NOENT;
 }
 
-// A fresh v1 registry has separate empty buckets for the seed, storage and group.
-// The final records repeat the name as a key and escape the JSON one more time.
-ErrorCode RegistryNacosBackend::CheckSeed(const std::string &seed) const {
+ErrorCode RegistryNacosBackend::CheckSeed(const std::string &seed, const InstanceInfo *instance) {
+    // Replay the writes in order. The instance can share a bucket with a previous
+    // record, and its details and index are published in a single CAS.
+    std::array<Bucket, kSlots> buckets;
+    auto check = [&](const char *stage, size_t slot) {
+        auto &bucket = buckets[slot];
+        // The writer and revision are fixed-width alphanumeric strings.
+        bucket.writer.assign(kTokenBytes, 'w');
+        bucket.revision.assign(kTokenBytes, 'r');
+        const size_t size = bucket.ToJsonString().size();
+        if (size > NacosConfigClient::kMaxContentBytes) {
+            KVCM_INTERVAL_LOG_ERROR(100,
+                                    "Nacos startup %s exceeds capacity bucket=%zu bytes=%zu limit=%zu",
+                                    stage,
+                                    slot,
+                                    size,
+                                    NacosConfigClient::kMaxContentBytes);
+            return EC_BADARGS;
+        }
+        return EC_OK;
+    };
+    auto &marker = buckets[Slot(kStartup)].table[kStartup];
+    marker = {{"pending", seed}};
+    auto ec = check("pending", Slot(kStartup));
+    if (ec != EC_OK) {
+        return ec;
+    }
     rapidjson::Document doc;
     doc.Parse(seed.data(), seed.size());
-    auto check = [&](const char *section, const char *key, const char *field) {
+    auto insert = [&](const char *section, const char *key, const char *field) {
         if (!doc.IsObject() || !doc.HasMember(section) || !doc[section].IsObject() || !doc[section].HasMember(field) ||
             !doc[section][field].IsString()) {
             return EC_CONFIG_ERROR;
@@ -276,23 +365,34 @@ ErrorCode RegistryNacosBackend::CheckSeed(const std::string &seed) const {
         rapidjson::StringBuffer buffer;
         rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
         doc[section].Accept(writer);
-        Bucket bucket;
-        bucket.writer = writer_;
-        bucket.revision = writer_; // Same fixed width as a fresh revision.
-        bucket.table[key][std::string(name.GetString(), name.GetStringLength())] = buffer.GetString();
-        auto size = bucket.ToJsonString().size();
-        if (size > NacosConfigClient::kMaxContentBytes) {
-            KVCM_LOG_ERROR("Nacos startup %s exceeds capacity bucket=%zu bytes=%zu limit=%zu",
-                           key,
-                           Slot(key),
-                           size,
-                           NacosConfigClient::kMaxContentBytes);
-            return EC_BADARGS;
-        }
-        return EC_OK;
+        const auto slot = Slot(key);
+        buckets[slot].table[key][std::string(name.GetString(), name.GetStringLength())] = buffer.GetString();
+        return check(key, slot);
     };
-    auto ec = check("storage_config", "storage", "global_unique_name");
-    return ec == EC_OK ? check("instance_group", "instance_group", "name") : ec;
+    ec = insert("storage_config", "storage", "global_unique_name");
+    if (ec != EC_OK) {
+        return ec;
+    }
+    ec = insert("instance_group", "instance_group", "name");
+    if (ec != EC_OK) {
+        return ec;
+    }
+    marker = {{"complete", "1"}};
+    ec = check("complete", Slot(kStartup));
+    if (ec != EC_OK || !instance) {
+        return ec;
+    }
+    const auto &id = instance->instance_id();
+    if (!ValidId(id)) {
+        return EC_BADARGS;
+    }
+    // RegisterInstance creates a fresh serving record without any previous deletion state.
+    auto registered = *instance;
+    registered.set_idle_removal_id({});
+    const auto slot = Slot(id);
+    buckets[slot].table[id][id] = registered.ToJsonString();
+    buckets[slot].table[kIndex][id] = id;
+    return check(kIndex, slot);
 }
 
 ErrorCode RegistryNacosBackend::Save(const std::string &key, const Fields &value) noexcept {

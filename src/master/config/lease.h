@@ -53,6 +53,7 @@ public:
     LeaseTerm() = default;
     explicit LeaseTerm(std::shared_ptr<const Lease> lease)
         : lease_(std::move(lease)), epoch_(lease_ ? lease_->Epoch() : 0) {}
+    bool IsBound() const { return static_cast<bool>(lease_); }
     bool IsValid() const { return !lease_ || (lease_->IsValid() && lease_->Epoch() == epoch_); }
 
 private:

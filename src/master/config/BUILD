@@ -138,6 +138,8 @@ cc_library(
         "coordination_file_backend.cc",
         "coordination_memory_backend.cc",
         "coordination_nacos_backend.cc",
+        "nacos_lease_record.cc",
+        "nacos_replica_state.cc",
         "coordination_redis_backend.cc",
     ],
     hdrs = [
@@ -146,6 +148,8 @@ cc_library(
         "coordination_file_backend.h",
         "coordination_memory_backend.h",
         "coordination_nacos_backend.h",
+        "nacos_lease_record.h",
+        "nacos_replica_state.h",
         "coordination_redis_backend.h",
     ],
     deps = [

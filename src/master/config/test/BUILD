@@ -260,3 +260,12 @@ cc_test(
         "//src/master/config:leader_elector_base",
     ],
 )
+
+cc_test(
+    name = "nacos_replica_state_test",
+    srcs = ["nacos_replica_state_test.cc"],
+    deps = [
+        "//src/master/config:coordination_backend",
+        "//src/master/common:unittest",
+    ],
+)
