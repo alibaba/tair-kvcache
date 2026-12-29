@@ -22,55 +22,56 @@ env:
 jobs:
   integration:
     if: ${{ inputs.flavor == 'integration' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
-      packages: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Build server package
-        env:
-          BUILD_IMAGE: ghcr.io/alibaba/tair-kvcache-kvcm-dev:2026_09_15_04_41_9b2e152
+      - name: Compare ASan allocation cost in both images
         run: |
-          docker run --rm --privileged \
-            -v "${GITHUB_WORKSPACE}:/workspace" \
-            -w /workspace \
-            "${BUILD_IMAGE}" \
-            bash -lc '
-              git config --global --add safe.directory /workspace &&
-              bazelisk build //package:kv_cache_manager_server --config=ci_fast &&
-              cp bazel-bin/package/kv_cache_manager_server.tar.gz open_source/docker/ &&
-              chown "$(stat -c %u /workspace):$(stat -c %g /workspace)" \
-                open_source/docker/kv_cache_manager_server.tar.gz
-            '
+          set -euo pipefail
+          for tag in 2026_09_15_04_41_9b2e152 2026_12_29_11_30_4b00d37; do
+            echo "$tag"
+            docker run --rm -i "ghcr.io/alibaba/tair-kvcache-kvcm-dev:$tag" bash -s <<'SCRIPT'
+          set -euo pipefail
+          cd /tmp
+          g++ -dumpfullversion
+          cat > alloc.cpp <<'CPP'
+          #include <chrono>
+          #include <cstdio>
+          #include <memory>
+          #include <initializer_list>
 
-      - name: Prepare image tag and context
-        id: integration_image
-        run: |
-          VERSION="integration-$(date -u '+%Y_%m_%d_%H_%M')-${GITHUB_SHA::7}"
-          IMAGE="${REGISTRY}/${IMAGE_NAME}:${VERSION}"
-          test -r open_source/docker/kv_cache_manager_server.tar.gz
-          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
-          echo "KVCM integration image: ${IMAGE}" >> "$GITHUB_STEP_SUMMARY"
+          __attribute__((noinline)) int allocate(int level, int count) {
+              if (level != 0) {
+                  return allocate(level - 1, count) + 1;
+              }
+              int result = 0;
+              for (int i = 0; i < count; ++i) {
+                  auto value = std::make_unique<int>(i);
+                  result += *value % 2;
+              }
+              return result;
+          }
 
-      - name: Log in to the Container registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and publish integration image
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
-        with:
-          context: open_source/docker
-          file: open_source/docker/Dockerfile.prod
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.integration_image.outputs.image }}
-          build-args: BINARY_PACKAGE_TAR=kv_cache_manager_server.tar.gz
+          int main() {
+              for (int level : {0, 16, 48}) {
+                  auto start = std::chrono::steady_clock::now();
+                  int result = allocate(level, 40000);
+                  auto elapsed = std::chrono::steady_clock::now() - start;
+                  std::printf("depth=%d result=%d elapsed=%.3fs\n", level, result, std::chrono::duration<double>(elapsed).count());
+              }
+          }
+          CPP
+          g++ -std=c++17 -O0 -g -fPIC -fno-omit-frame-pointer -fsanitize=address -fuse-ld=gold alloc.cpp -o alloc
+          ldd ./alloc | grep -E 'libasan|libgcc'
+          ASAN_OPTIONS=help=1 ./alloc > settings.txt 2>&1
+          grep -A1 -E '^\s*(fast_unwind_on_malloc|malloc_context_size|protect_shadow_gap|detect_stack_use_after_return|intercept_tls_get_addr)$' settings.txt
+          for flags in protect_shadow_gap=0 protect_shadow_gap=1 protect_shadow_gap=0:fast_unwind_on_malloc=1 protect_shadow_gap=0:malloc_context_size=8 protect_shadow_gap=0:malloc_context_size=1; do
+              echo "$flags"
+              time ASAN_OPTIONS="detect_odr_violation=0:$flags" timeout 60 ./alloc
+          done
+          SCRIPT
+          done
 
   build:
     if: ${{ inputs.flavor != 'integration' }}
