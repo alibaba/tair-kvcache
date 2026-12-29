@@ -7,6 +7,7 @@
 #include <map>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "src/master/common/loop_thread.h"
 #include "src/master/common/request_context.h"
@@ -34,6 +35,20 @@
 
 namespace kv_cache_manager {
 namespace {
+
+// A rebound copy can miss older writes, but must prove the same current-epoch barrier as any other target.
+std::vector<uint32_t> HandoffCandidates(const CoordinationBackend::ReplicaReady &roster, size_t count) {
+    std::vector<uint32_t> slots;
+    for (bool degraded : {false, true}) {
+        for (uint32_t slot = 0; slot < count; ++slot) {
+            const auto &member = roster.members[slot];
+            if (!member.owner.empty() && member.degraded == degraded) {
+                slots.push_back(slot);
+            }
+        }
+    }
+    return slots;
+}
 
 std::string EncodeHandoffPositions(std::vector<std::pair<std::string, std::vector<uint64_t>>> positions) {
     std::sort(positions.begin(), positions.end());
@@ -554,49 +569,51 @@ void Server::CheckStalledPrimary(uint64_t epoch, const CoordinationBackend::Repl
     // A normal handoff drains the very requests which are stuck. Probe the live
     // standby directly, and keep the incumbent if the peer cannot take over.
     std::unique_lock handoff_lock(metadata_handoff_mutex_, std::try_to_lock);
-    MetadataReplicationController::HandoffTarget target;
     if (!handoff_lock.owns_lock()) {
         return;
     }
-    if (config_.MetaReplicationMulti()) {
-        if (roster.epoch != epoch || roster.owner != leader_elector_->GetSelfNodeID() || roster.handoff) {
-            return;
-        }
-        for (uint32_t slot = 0; slot < config_.MetaReplicationMembers().size(); ++slot) {
-            const auto &member = roster.members[slot];
-            if (member.owner.empty() || member.degraded ||
-                metadata_replication_->CaptureHandoffTarget(epoch, target, slot) != EC_OK) {
-                continue;
-            }
-            if (target.PeerOwner() == member.owner && target.ReplicaCopyId() == member.copy_id) {
-                break;
-            }
-            metadata_replication_->CancelHandoffTarget(target);
-            target = {};
-        }
-        if (!target.PeerSlot()) {
-            return;
-        }
-    } else if (metadata_replication_->CaptureHandoffTarget(epoch, target) != EC_OK) {
+    const bool multi = config_.MetaReplicationMulti();
+    if (multi && (roster.epoch != epoch || roster.owner != leader_elector_->GetSelfNodeID() || roster.handoff)) {
         return;
     }
-    struct CancelProbe {
-        MetadataReplicationController &controller;
-        MetadataReplicationController::HandoffTarget &target;
-        ~CancelProbe() { controller.CancelHandoffTarget(target); }
-    } cancel{*metadata_replication_, target};
+    const auto slots = multi ? HandoffCandidates(roster, config_.MetaReplicationMembers().size())
+                             : std::vector<uint32_t>{0};
     const auto deadline = Clock::now() + std::min(timeout, std::chrono::milliseconds(500));
-    while (!stop_.load() && leader_elector_->IsServingEpoch(epoch) && Clock::now() < deadline) {
-        const auto result = metadata_replication_->CheckHandoffTarget(target);
-        if (result == EC_OK && request_executor_->IsStalled(timeout)) {
-            KVCM_LOG_WARN("request pool stalled for a full lease, yielding metadata epoch=%" PRIu64, epoch);
-            LeadershipMetrics::ReleaseScope release(leadership_metrics_->stalled);
-            leader_elector_->HandoffRelease(epoch);
-        }
-        if (result != EC_NOENT) {
+    for (size_t i = 0; i < slots.size(); ++i) {
+        if (stop_.load() || !leader_elector_->IsServingEpoch(epoch) || !request_executor_->IsStalled(timeout)) {
             return;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const auto slot = slots[i];
+        MetadataReplicationController::HandoffTarget target;
+        if (metadata_replication_->CaptureHandoffTarget(epoch, target, multi ? std::optional{slot} : std::nullopt) !=
+            EC_OK) {
+            continue;
+        }
+        struct CancelProbe {
+            MetadataReplicationController &controller;
+            MetadataReplicationController::HandoffTarget &target;
+            ~CancelProbe() { controller.CancelHandoffTarget(target); }
+        } cancel{*metadata_replication_, target};
+        const auto &member = roster.members[slot];
+        if (multi && (target.PeerOwner() != member.owner || target.ReplicaCopyId() != member.copy_id)) {
+            continue;
+        }
+        // A slow first peer must not consume the entire monitor tick.
+        const auto now = Clock::now();
+        const auto until = now + (deadline - now) / static_cast<int>(slots.size() - i);
+        while (!stop_.load() && leader_elector_->IsServingEpoch(epoch) && Clock::now() < until) {
+            const auto result = metadata_replication_->CheckHandoffTarget(target);
+            if (result == EC_OK && request_executor_->IsStalled(timeout)) {
+                KVCM_LOG_WARN("request pool stalled for a full lease, yielding metadata epoch=%" PRIu64, epoch);
+                LeadershipMetrics::ReleaseScope release(leadership_metrics_->stalled);
+                leader_elector_->HandoffRelease(epoch);
+                return;
+            }
+            if (result != EC_NOENT) {
+                break;
+            }
+            std::this_thread::sleep_until(std::min(until, Clock::now() + std::chrono::milliseconds(10)));
+        }
     }
 }
 
@@ -974,9 +991,7 @@ void Server::RefreshMetadataRole() {
             if (metadata_role_.compare_exchange_strong(expected_role, MetadataRole::kHotStandby)) {
                 // A local or adopted copy can campaign but cannot serve standby reads.
                 // Reuse the role monitor's verified source, copy selection and lease deadline.
-                const bool degraded =
-                    config_.MetaReplicationMulti() && roster.members[*config_.MetaReplicationLocalSlot()].degraded;
-                const bool readable = authority && !degraded && !adopted && !metadata_local_recovered_.load() &&
+                const bool readable = authority && !adopted && !metadata_local_recovered_.load() &&
                                       generation && metadata_replication_->HasRecentReceiverContact();
                 metadata_read_authority_ = readable ? authority : nullptr;
                 metadata_read_deadline_us_.store(readable ? authority->deadline_us : 0);
@@ -1036,9 +1051,7 @@ bool Server::ValidateMetadataHandoff(const MetadataReplicationOrigin &origin) {
     const auto &key = replication_lock_key_;
     std::string owner, payload, standby;
     uint64_t epoch = 0;
-    CoordinationBackend::ReplicaReady roster;
-    return !key.empty() && ReadMetadataReady(true, owner, epoch, payload, nullptr, &standby, &roster) == EC_OK &&
-           (!config_.MetaReplicationMulti() || !roster.members[*config_.MetaReplicationLocalSlot()].degraded) &&
+    return !key.empty() && ReadMetadataReady(true, owner, epoch, payload, nullptr, &standby) == EC_OK &&
            IsSelectedCopy(origin, standby, false) && owner == origin.source_id && epoch == origin.leader_epoch &&
            payload == origin.history_id + "\n" + origin.baseline_id &&
            metadata_role_.load() == MetadataRole::kHotStandby && metadata_campaign_eligible_.load() &&
@@ -1313,6 +1326,11 @@ ErrorCode Server::HandoffMetadataPrimary(std::string &message) {
             return EC_MISMATCH;
         }
     }
+    const auto candidates = HandoffCandidates(roster, config_.MetaReplicationMembers().size());
+    if (multi && candidates.empty()) {
+        message = "No registered metadata standby";
+        return EC_NOENT;
+    }
     meta_impl_->PauseLeaderOnlyAdmission(true);
     admin_impl_->PauseLeaderOnlyAdmission(true);
     const char *pending = "active leader requests";
@@ -1345,11 +1363,8 @@ ErrorCode Server::HandoffMetadataPrimary(std::string &message) {
                             return capture != EC_NOENT;
                         }
                         const auto snapshot = metadata_replication_->GetSnapshot();
-                        for (uint32_t slot = 0; slot < config_.MetaReplicationMembers().size(); ++slot) {
+                        for (const auto slot : candidates) {
                             const auto &member = roster.members[slot];
-                            if (member.owner.empty() || member.degraded) {
-                                continue;
-                            }
                             const auto ready_streams = std::count_if(snapshot.begin(), snapshot.end(), [&](const auto &stream) {
                                 return stream.peer_slot == slot && stream.peer_owner == member.owner &&
                                        stream.copy_id == member.copy_id && stream.confirmed &&

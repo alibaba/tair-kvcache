@@ -438,12 +438,17 @@ TEST_F(MultiStandbyHotRetryTest, NacosFallbackPromotionAllowsLagButRequiresTheRe
     EXPECT_EQ(barrier_, backend_->last_activation.barrier);
 }
 
-TEST_F(MultiStandbyHotRetryTest, RegisteredDegradedCopyCanCampaignButCannotServeReadsOrAcceptHandoff) {
+TEST_F(MultiStandbyHotRetryTest, RegisteredDegradedCopyCanReadAndAcceptHandoffUntilRevoked) {
     backend_->allow_degraded = true;
     backend_->roster.remaining_ttl_ms = 10000;
     backend_->roster.members[1].degraded = true;
     server_->RefreshMetadataRole();
     EXPECT_TRUE(server_->metadata_campaign_eligible_.load());
+    EXPECT_TRUE(server_->ReadReady());
+    EXPECT_TRUE(server_->ValidateMetadataHandoff(origin_));
+    backend_->roster.members[1].copy_id = "replacement";
+    server_->RefreshMetadataRole();
+    EXPECT_FALSE(server_->metadata_campaign_eligible_.load());
     EXPECT_FALSE(server_->ReadReady());
     EXPECT_FALSE(server_->ValidateMetadataHandoff(origin_));
 }

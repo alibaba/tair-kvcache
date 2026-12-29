@@ -315,6 +315,24 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
         self._assert_write_rejected(0, self.KEY + 1)
         self._verify_group(1, self.KEY, initial)
 
+    def test_planned_handoff_to_registered_degraded_copy(self):
+        initial = self._boot(3)
+        with self._paused(2):
+            previous = self._write(0, self.KEY + 1)
+            self._wait(lambda: self._query(1, self.KEY + 1).get("locations") == previous)
+            self._crash(0)
+            self._expect_promotion(1, {self.KEY: initial, self.KEY + 1: previous})
+
+        self._wait(lambda: self._ready(1)["members"][2].get("degraded"))
+        self._wait(lambda: self._post(2, "checkHealth")["read_ready"])
+        self._assert_write_rejected(2, self.KEY + 100)
+        fresh = self._write(1, self.KEY + 2)
+        self._wait(lambda: self._query(2, self.KEY + 2).get("locations") == fresh)
+        result = self._post(1, "leaderDemote")
+        self.assertEqual("OK", self._status(result), result)
+        self._expect_promotion(2, {self.KEY: initial, self.KEY + 2: fresh})
+        self._assert_write_rejected(1, self.KEY + 3)
+
     def test_stalled_primary_and_concurrent_candidates(self):
         initial = self._boot(4)
         with self._paused(0):
@@ -393,10 +411,10 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
                     stream["published_records"] == stream.get("replica_memory_records"))
 
         self._wait(replicated)
-        # D retained its copy without a checkpoint. It may take over, but
-        # serving standby reads would hide the gap between the two histories.
+        # A registered rebound copy can serve current writes despite older gaps.
         self.assertEqual(attempts, self._node_values(3)["recovery_attempts_total"])
-        self.assertFalse(self._post(3, "checkHealth")["read_ready"])
+        self._wait(lambda: self._post(3, "checkHealth")["read_ready"])
+        self.assertEqual(fresh, self._query(3, self.KEY + 3).get("locations"))
         self._crash(2)
         self._expect_promotion(3, {self.KEY: initial, self.KEY + 3: fresh})
         self._write(3, self.KEY + 4)
