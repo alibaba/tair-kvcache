@@ -4634,6 +4634,9 @@ std::vector<ErrorCode> CopyBatchTestBackend(void *,
         return {};
     std::vector<ErrorCode> results(src.size(), EC_OK);
     for (size_t i = 0; i < src.size(); ++i) {
+        if (src[i].GetPath() == "/throws") {
+            throw std::runtime_error("injected storage Copy exception");
+        }
         if (src[i].GetPath() == "/failed")
             results[i] = EC_ERROR;
     }
@@ -4658,13 +4661,16 @@ TEST_F(SchedulePlanExecutorTest, CopyBatchCoalescesAndSplitsBeforeWorkerAcquisit
     copy_batch_test_sizes.clear();
     SchedulePlanExecutor executor(2, meta_manager_, data_storage_manager_, metrics_registry_, 1);
     std::vector<CacheLocationCopyRequest> requests;
-    for (size_t i = 0; i < 65; ++i)
-        requests.push_back(MakeCopyBatchTestRequest(i));
+    for (size_t i = 0; i < 65; ++i) {
+        auto request = MakeCopyBatchTestRequest(i);
+        request.total_bytes = 50ULL * 1024 * 1024;
+        requests.push_back(std::move(request));
+    }
     auto futures = executor.SubmitCopyBatch(requests);
     for (auto &future : futures)
         ASSERT_EQ(EC_OK, future.get().status);
     std::sort(copy_batch_test_sizes.begin(), copy_batch_test_sizes.end());
-    EXPECT_EQ((std::vector<size_t>{1, 32, 32}), copy_batch_test_sizes);
+    EXPECT_EQ((std::vector<size_t>{1, 64}), copy_batch_test_sizes);
 }
 
 TEST_F(SchedulePlanExecutorTest, CopyBatchIsolatesInstancesAndHonoursBytes) {
@@ -4681,6 +4687,25 @@ TEST_F(SchedulePlanExecutorTest, CopyBatchIsolatesInstancesAndHonoursBytes) {
         ASSERT_EQ(EC_OK, future.get().status);
     std::sort(copy_batch_test_sizes.begin(), copy_batch_test_sizes.end());
     EXPECT_EQ((std::vector<size_t>{1, 2, 2}), copy_batch_test_sizes);
+}
+
+TEST_F(SchedulePlanExecutorTest, CopyBatchDefaultByteLimitFitsTwoTwoGiBLocations) {
+    Stub stub;
+    stub.set(ADDR(DataStorageManager, Copy), CopyBatchTestBackend);
+    copy_batch_test_short = false;
+    copy_batch_test_sizes.clear();
+    SchedulePlanExecutor executor(2, meta_manager_, data_storage_manager_, metrics_registry_, 1);
+    auto first = MakeCopyBatchTestRequest(1);
+    auto second = MakeCopyBatchTestRequest(2);
+    auto oversized = MakeCopyBatchTestRequest(3);
+    first.total_bytes = second.total_bytes = 2ULL * 1024 * 1024 * 1024;
+    oversized.total_bytes = 4294967297ULL;
+    auto futures = executor.SubmitCopyBatch({first, second, oversized});
+    for (auto &future : futures) {
+        EXPECT_EQ(EC_OK, future.get().status);
+    }
+    std::sort(copy_batch_test_sizes.begin(), copy_batch_test_sizes.end());
+    EXPECT_EQ((std::vector<size_t>{1, 2}), copy_batch_test_sizes);
 }
 
 TEST_F(SchedulePlanExecutorTest, CopyBatchDoesNotCrossInstanceOrStorageBoundaries) {
@@ -4708,12 +4733,22 @@ TEST_F(SchedulePlanExecutorTest, CopyBatchQueuedStopCompletesEveryLocation) {
         gate.wait();
     }));
     entered.get_future().wait();
-    auto futures = executor.SubmitCopyBatch({MakeCopyBatchTestRequest(1), MakeCopyBatchTestRequest(2)});
+    std::promise<void> notified;
+    auto notification = notified.get_future();
+    int notifications = 0;
+    auto first = MakeCopyBatchTestRequest(1), second = MakeCopyBatchTestRequest(2);
+    first.on_ready = [&] { ++notifications; };
+    second.on_ready = [&] {
+        ++notifications;
+        notified.set_value();
+    };
+    auto futures = executor.SubmitCopyBatch({first, second});
     std::thread stop([&] { executor.Stop(); });
-    auto ready = futures[0].wait_for(std::chrono::seconds(1));
+    const auto ready = notification.wait_for(std::chrono::seconds(1));
     release.set_value();
     stop.join();
     EXPECT_EQ(std::future_status::ready, ready);
+    EXPECT_EQ(2, notifications);
     for (auto &future : futures)
         EXPECT_NE(EC_OK, future.get().status);
 }
@@ -4724,14 +4759,54 @@ TEST_F(SchedulePlanExecutorTest, CopyBatchFailureDoesNotFailSuccessfulNeighbour)
     copy_batch_test_short = false;
     copy_batch_test_sizes.clear();
     SchedulePlanExecutor executor(2, meta_manager_, data_storage_manager_, metrics_registry_, 1);
+    size_t good_notifications = 0, bad_notifications = 0;
     auto good = MakeCopyBatchTestRequest(1), bad = MakeCopyBatchTestRequest(2);
+    good.on_ready = [&] { ++good_notifications; };
+    bad.on_ready = [&] { ++bad_notifications; };
     bad.src_uris = {DataStorageUri("file:///failed")};
     auto futures = executor.SubmitCopyBatch({good, bad});
     EXPECT_EQ(EC_OK, futures[0].get().status);
     auto failed = futures[1].get();
     EXPECT_NE(EC_OK, failed.status);
+    EXPECT_EQ("copy_failed:" + std::to_string(EC_ERROR), failed.error_message);
+    EXPECT_FALSE(failed.terminal);
     EXPECT_FALSE(failed.safe_to_reuse_dst);
+    executor.Stop();
+    EXPECT_EQ(1u, good_notifications);
+    EXPECT_EQ(1u, bad_notifications);
     EXPECT_EQ((std::vector<size_t>{2}), copy_batch_test_sizes);
+}
+
+TEST_F(SchedulePlanExecutorTest, SingleCopyExceptionNotifiesAfterPromiseDrop) {
+    Stub stub;
+    stub.set(ADDR(DataStorageManager, Copy), CopyBatchTestBackend);
+    copy_batch_test_short = false;
+    copy_batch_test_sizes.clear();
+    std::promise<void> notified;
+    auto notification = notified.get_future();
+    SchedulePlanExecutor executor(1, meta_manager_, data_storage_manager_, metrics_registry_);
+    auto request = MakeCopyBatchTestRequest(1);
+    request.src_uris = {DataStorageUri("file:///throws")};
+    request.on_ready = [&] { notified.set_value(); };
+    auto result = executor.Submit(request);
+    ASSERT_EQ(std::future_status::ready, notification.wait_for(std::chrono::seconds(5)));
+    ASSERT_EQ(std::future_status::ready, result.wait_for(std::chrono::seconds(1)));
+    EXPECT_THROW(result.get(), std::future_error);
+}
+
+TEST_F(SchedulePlanExecutorTest, SingleCopyFailurePreservesBackendError) {
+    Stub stub;
+    stub.set(ADDR(DataStorageManager, Copy), CopyBatchTestBackend);
+    copy_batch_test_short = false;
+    copy_batch_test_sizes.clear();
+    SchedulePlanExecutor executor(2, meta_manager_, data_storage_manager_, metrics_registry_, 1);
+    auto request = MakeCopyBatchTestRequest(1);
+    request.src_uris = {DataStorageUri("file:///failed")};
+    auto result = executor.Submit(request).get();
+    EXPECT_NE(EC_OK, result.status);
+    EXPECT_EQ("copy_failed:" + std::to_string(EC_ERROR), result.error_message);
+    EXPECT_FALSE(result.terminal);
+    EXPECT_FALSE(result.safe_to_reuse_dst);
 }
 
 TEST_F(SchedulePlanExecutorTest, CopyBatchShortReplyIsUnknownAndStoppedBatchCompletes) {
@@ -5312,10 +5387,12 @@ TEST_F(SchedulePlanExecutorTest, TestMemoryAsyncCopyHandoffDoesNotWaitOrRequireA
         .src_uris = {DataStorageUri("dummy://memory_async/src?size=128")},
         .dst_uris = {DataStorageUri("dummy://memory_async/dst?size=128")},
     };
+    int notifications = 0;
+    request.on_ready = [&] { ++notifications; };
     auto submitted = executor.SubmitAsyncCopy(request, "memory-op", AsyncCopyOptions{});
     ASSERT_TRUE(submitted.submit_result.accepted);
     ASSERT_TRUE(submitted.future.valid());
-    EXPECT_EQ(std::future_status::timeout, submitted.future.wait_for(std::chrono::milliseconds(0)));
+    EXPECT_EQ(0, notifications);
     std::promise<void> worker_ran;
     ASSERT_TRUE(executor.SubmitTask([&worker_ran] { worker_ran.set_value(); }));
     EXPECT_EQ(std::future_status::ready, worker_ran.get_future().wait_for(std::chrono::seconds(1)));
@@ -5330,8 +5407,31 @@ TEST_F(SchedulePlanExecutorTest, TestMemoryAsyncCopyHandoffDoesNotWaitOrRequireA
     auto completion = std::move(backend->completion_);
     completion(result);
     completion(result); // Executor's promise still resolves once.
+    EXPECT_EQ(1, notifications);
     ASSERT_EQ(std::future_status::ready, submitted.future.wait_for(std::chrono::seconds(1)));
     EXPECT_EQ(EC_OK, submitted.future.get().status);
+}
+
+TEST_F(SchedulePlanExecutorTest, TestMemoryAsyncCopyDropAndRejectionSignalReadiness) {
+    int notifications = 0;
+    auto backend = std::make_shared<MemoryAsyncCopyBackend>();
+    data_storage_manager_->storage_map_["memory_async"] = backend;
+    SchedulePlanExecutor executor(1, meta_manager_, data_storage_manager_, metrics_registry_);
+    auto request = MakeCopyBatchTestRequest(1);
+    request.exec_storage_name = "memory_async";
+    request.on_ready = [&] { ++notifications; };
+    auto submitted = executor.SubmitAsyncCopy(request, "drop", AsyncCopyOptions{});
+    ASSERT_TRUE(submitted.submit_result.accepted);
+    EXPECT_EQ(0, notifications);
+    backend->completion_ = {};
+    EXPECT_EQ(1, notifications);
+    ASSERT_EQ(std::future_status::ready, submitted.future.wait_for(std::chrono::seconds(1)));
+    EXPECT_THROW(submitted.future.get(), std::future_error);
+
+    auto rejected = executor.SubmitAsyncCopy(request, "", AsyncCopyOptions{});
+    EXPECT_FALSE(rejected.submit_result.accepted);
+    EXPECT_EQ(2, notifications);
+    EXPECT_EQ(EC_BADARGS, rejected.future.get().status);
 }
 
 TEST_F(SchedulePlanExecutorTest, TestMemoryAsyncCopyShortOrUnknownCompletionCannotSucceed) {
