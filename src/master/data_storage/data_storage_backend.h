@@ -187,6 +187,9 @@ public:
     virtual StorageReclaimCapacity GetReclaimCapacity() const { return {}; }
     // True only when replaying this URI cannot free a different allocation at the same address.
     virtual bool SupportsIdempotentDelete(std::string_view /*raw_uri*/) const { return false; }
+    // Opt in only when structured Delete fences late writes, protects in-flight
+    // buffers and can be retried without affecting a replacement allocation.
+    virtual bool SupportsExpiredWriteReclaim(const DataStorageUri & /*uri*/) const { return false; }
     // Whether ordinary Delete(uris, trace_id, cb) can safely release `raw_uri`.
     // Backends whose ordinary Delete drops allocation identity override this to reject identified URIs.
     virtual bool SupportsOrdinaryDelete(const std::string &raw_uri) const {

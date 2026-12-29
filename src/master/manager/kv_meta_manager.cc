@@ -276,6 +276,18 @@ bool KvMetaManager::HasUncertainUsage(const std::string &instance_id, const Sess
     return !uncertain_usage_.empty() && uncertain_usage_.count(UsageReservationKey(instance_id, item)) != 0;
 }
 
+struct KvMetaManager::WriteSession {
+    std::string internal_instance_id;
+    std::chrono::steady_clock::time_point deadline;
+    std::vector<SessionItem> items;
+    bool cleanup_only = false;
+    bool release_allocation = false;
+    std::shared_ptr<const InstanceInfo> registration;
+    std::weak_ptr<DataStorageBackend> allocation_backend;
+    std::vector<DataStorageUri> pending_reclaim;
+    std::chrono::steady_clock::time_point reclaim_deadline{};
+};
+
 class KvMetaWriteSessionManager {
 public:
     using Clock = std::chrono::steady_clock;
@@ -288,14 +300,7 @@ public:
         kExpired
     };
 
-    struct Session {
-        std::string internal_instance_id;
-        Clock::time_point deadline;
-        std::vector<KvMetaManager::SessionItem> items;
-        bool cleanup_only = false;
-        bool release_allocation = false;
-        std::shared_ptr<const InstanceInfo> registration;
-    };
+    using Session = KvMetaManager::WriteSession;
 
     KvMetaWriteSessionManager(KvMetaManager *owner, std::size_t max_sessions)
         : owner_(owner), max_sessions_(max_sessions) {
@@ -472,13 +477,7 @@ private:
             }
             for (auto &[session_id, session] : expired) {
                 const bool release_allocation = session.release_allocation;
-                if (owner_ && !owner_->ExpireSession(session_id,
-                                                     session.internal_instance_id,
-                                                     session.items,
-                                                     release_allocation,
-                                                     session.registration)) {
-                    // A retry must not turn an unacknowledged write into a
-                    // physically reclaimable allocation.
+                if (owner_ && !owner_->ExpireSession(session_id, session)) {
                     ScheduleCleanup(session_id, std::move(session), release_allocation);
                 }
             }
@@ -2142,6 +2141,7 @@ KvMetaManager::StartWrite(RequestContext *request_context,
         session_id = StringUtil::GenerateRandomString(32);
         KvMetaWriteSessionManager::Session session{internal_instance_id, deadline, candidates};
         session.registration = instance;
+        session.allocation_backend = backend;
         put_result = write_session_manager_->Put(session_id, std::move(session));
     }
     if (put_result != KvMetaWriteSessionManager::PutResult::kOk) {
@@ -2368,19 +2368,77 @@ bool KvMetaManager::WaitForDeletionDelay(std::int32_t delay_ms) {
     });
 }
 
-bool KvMetaManager::ExpireSession(const std::string &session_id,
-                                  const std::string &internal_instance_id,
-                                  const std::vector<SessionItem> &items,
-                                  bool delete_physical,
-                                  const std::shared_ptr<const InstanceInfo> &registration) noexcept {
+bool KvMetaManager::ReclaimExpiredWrites(RequestContext &context, WriteSession &session) {
+    auto &uris = session.pending_reclaim;
+    if (uris.empty()) {
+        return true;
+    }
+    using Clock = std::chrono::steady_clock;
+    if (session.reclaim_deadline == Clock::time_point{}) {
+        session.reclaim_deadline = Clock::now() + std::chrono::seconds(30);
+    }
+    if (Clock::now() >= session.reclaim_deadline) {
+        KVCM_LOG_WARN("expired write reclaim timed out, remaining [%zu]", uris.size());
+        uris.clear();
+        return true;
+    }
+    // Never replay an old allocation against a replacement with the same name.
+    const auto storage = registry_manager_->data_storage_manager();
+    const auto backend = session.allocation_backend.lock();
+    if (!backend || !storage || storage->GetDataStorageBackend(uris.front().GetHostName()) != backend) {
+        KVCM_LOG_WARN("expired write reclaim lost the original backend, remaining [%zu]", uris.size());
+        uris.clear();
+        return true;
+    }
+    const auto &name = backend->GetStorageConfig().global_unique_name();
+    uris.erase(std::remove_if(uris.begin(), uris.end(), [&](const auto &uri) {
+                   return !uri.Valid() || uri.GetHostName() != name || !backend->SupportsExpiredWriteReclaim(uri);
+               }),
+               uris.end());
+    if (uris.empty()) {
+        return true;
+    }
+    DataStorageDeleteOptions options([this]() { return !maintenance_cancelled_.load(); });
+    options.retry_deadline = session.reclaim_deadline;
+    const auto result = backend->Delete(uris, context.trace_id(), options);
+    if (result.items.size() != uris.size()) {
+        return false;
+    }
+    std::vector<DataStorageUri> retry;
+    for (std::size_t i = 0; i < uris.size(); ++i) {
+        const auto &item = result.items[i];
+        if (item.outcome != DataStorageDeleteOutcome::kDeleted || (item.error != EC_OK && item.error != EC_NOENT)) {
+            retry.push_back(std::move(uris[i]));
+        }
+    }
+    uris.swap(retry);
+    return uris.empty();
+}
+
+bool KvMetaManager::ExpireSession(const std::string &session_id, WriteSession &session) noexcept {
     try {
         RequestContext context("kv_meta_session_expire_" + session_id);
-        if (registration && registry_manager_->GetInstanceInfo(&context, internal_instance_id) != registration) {
+        const auto &instance = session.internal_instance_id;
+        if (session.registration && registry_manager_->GetInstanceInfo(&context, instance) != session.registration) {
             return true;
         }
-        // A lease timeout does not fence an outstanding PACE write. Only
-        // acknowledged or never-published allocations may be released.
-        return DeleteItems(&context, internal_instance_id, items, delete_physical, true) == EC_OK;
+        if (session.release_allocation) {
+            return DeleteItems(&context, instance, session.items, true, true) == EC_OK;
+        }
+        // The lease alone cannot fence outstanding writes. Only offer the
+        // exact WRITING generations whose removal was durably acknowledged.
+        std::vector<SessionItem> removed;
+        const auto ec = DeleteItems(&context, instance, session.items, false, true, &removed);
+        if (ec == EC_OK) {
+            session.items.clear();
+        }
+        std::string scratch;
+        for (const auto &item : removed) {
+            if (item.location && item.location->status() == CLS_WRITING && item.location->SpecCount() == 1) {
+                session.pending_reclaim.emplace_back(item.location->SpecUriView(0, scratch));
+            }
+        }
+        return ReclaimExpiredWrites(context, session) && ec == EC_OK;
     } catch (const std::exception &e) {
         KVCM_LOG_WARN("KVMeta session expiry failed: %s", e.what());
     } catch (...) {
