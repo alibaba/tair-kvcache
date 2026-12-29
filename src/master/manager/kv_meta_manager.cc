@@ -423,30 +423,34 @@ public:
     }
 
     void ScheduleCleanup(const std::string &session_id, Session session, bool release_allocation = true) noexcept {
+        session.deadline = Clock::now() + std::chrono::seconds(1);
+        session.cleanup_only = true;
+        session.release_allocation = release_allocation;
         try {
-            session.deadline = Clock::now() + std::chrono::seconds(1);
-            session.cleanup_only = true;
-            session.release_allocation = release_allocation;
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (stopping_) {
-                return;
-            }
-            const auto deadline = session.deadline;
-            if (!sessions_.emplace(session_id, std::move(session)).second) {
-                KVCM_LOG_ERROR("failed to reschedule KVMeta session cleanup for [%s]", session_id.c_str());
-                return;
-            }
-            active_sessions_ = sessions_.size();
-            expirations_.emplace(deadline, session_id);
-            condition_.notify_one();
+            EnqueueCleanup(session_id, std::move(session));
         } catch (const std::exception &e) {
-            KVCM_LOG_ERROR("failed to schedule KVMeta session cleanup: %s", e.what());
+            KVCM_LOG_ERROR("failed to schedule KVMeta cleanup [%s]: %s", session_id.c_str(), e.what());
         } catch (...) {
-            KVCM_LOG_ERROR("failed to schedule KVMeta session cleanup with unknown exception");
+            KVCM_LOG_ERROR("failed to schedule KVMeta cleanup [%s]: unknown exception", session_id.c_str());
         }
     }
 
 private:
+    void EnqueueCleanup(const std::string &session_id, Session session) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopping_) {
+            return;
+        }
+        const auto deadline = session.deadline;
+        if (!sessions_.emplace(session_id, std::move(session)).second) {
+            KVCM_LOG_ERROR("failed to reschedule KVMeta session cleanup for [%s]", session_id.c_str());
+            return;
+        }
+        active_sessions_ = sessions_.size();
+        expirations_.emplace(deadline, session_id);
+        condition_.notify_one();
+    }
+
     void ExpireLoop() noexcept {
         while (true) {
             std::vector<std::pair<std::string, Session>> expired;
@@ -476,10 +480,18 @@ private:
                 active_sessions_ = sessions_.size();
             }
             for (auto &[session_id, session] : expired) {
-                const bool release_allocation = session.release_allocation;
-                if (owner_ && !owner_->ExpireSession(session_id, session)) {
-                    ScheduleCleanup(session_id, std::move(session), release_allocation);
+                // A backend exception must not stop expiry for the other sessions.
+                try {
+                    if (!owner_ || owner_->ExpireSession(session_id, session)) {
+                        continue;
+                    }
+                } catch (const std::exception &e) {
+                    KVCM_LOG_ERROR("KVMeta expiry failed [%s]: %s", session_id.c_str(), e.what());
+                } catch (...) {
+                    KVCM_LOG_ERROR("KVMeta expiry failed [%s]: unknown exception", session_id.c_str());
                 }
+                const bool release_allocation = session.release_allocation;
+                ScheduleCleanup(session_id, std::move(session), release_allocation);
             }
         }
     }
@@ -2391,10 +2403,10 @@ bool KvMetaManager::ReclaimExpiredWrites(RequestContext &context, WriteSession &
         return true;
     }
     const auto &name = backend->GetStorageConfig().global_unique_name();
-    uris.erase(std::remove_if(uris.begin(), uris.end(), [&](const auto &uri) {
-                   return !uri.Valid() || uri.GetHostName() != name || !backend->SupportsExpiredWriteReclaim(uri);
-               }),
-               uris.end());
+    const auto unsafe = [&](const auto &uri) {
+        return !uri.Valid() || uri.GetHostName() != name || !backend->SupportsExpiredWriteReclaim(uri);
+    };
+    uris.erase(std::remove_if(uris.begin(), uris.end(), unsafe), uris.end());
     if (uris.empty()) {
         return true;
     }
@@ -2415,36 +2427,29 @@ bool KvMetaManager::ReclaimExpiredWrites(RequestContext &context, WriteSession &
     return uris.empty();
 }
 
-bool KvMetaManager::ExpireSession(const std::string &session_id, WriteSession &session) noexcept {
-    try {
-        RequestContext context("kv_meta_session_expire_" + session_id);
-        const auto &instance = session.internal_instance_id;
-        if (session.registration && registry_manager_->GetInstanceInfo(&context, instance) != session.registration) {
-            return true;
-        }
-        if (session.release_allocation) {
-            return DeleteItems(&context, instance, session.items, true, true) == EC_OK;
-        }
-        // The lease alone cannot fence outstanding writes. Only offer the
-        // exact WRITING generations whose removal was durably acknowledged.
-        std::vector<SessionItem> removed;
-        const auto ec = DeleteItems(&context, instance, session.items, false, true, &removed);
-        if (ec == EC_OK) {
-            session.items.clear();
-        }
-        std::string scratch;
-        for (const auto &item : removed) {
-            if (item.location && item.location->status() == CLS_WRITING && item.location->SpecCount() == 1) {
-                session.pending_reclaim.emplace_back(item.location->SpecUriView(0, scratch));
-            }
-        }
-        return ReclaimExpiredWrites(context, session) && ec == EC_OK;
-    } catch (const std::exception &e) {
-        KVCM_LOG_WARN("KVMeta session expiry failed: %s", e.what());
-    } catch (...) {
-        KVCM_LOG_WARN("KVMeta session expiry failed with unknown exception");
+bool KvMetaManager::ExpireSession(const std::string &session_id, WriteSession &session) {
+    RequestContext context("kv_meta_session_expire_" + session_id);
+    const auto &instance = session.internal_instance_id;
+    if (session.registration && registry_manager_->GetInstanceInfo(&context, instance) != session.registration) {
+        return true;
     }
-    return false;
+    if (session.release_allocation) {
+        return DeleteItems(&context, instance, session.items, true, true) == EC_OK;
+    }
+    // The lease alone cannot fence outstanding writes. Only offer the
+    // exact WRITING generations whose removal was durably acknowledged.
+    std::vector<SessionItem> removed;
+    const auto ec = DeleteItems(&context, instance, session.items, false, true, &removed);
+    if (ec == EC_OK) {
+        session.items.clear();
+    }
+    std::string scratch;
+    for (const auto &item : removed) {
+        if (item.location && item.location->status() == CLS_WRITING && item.location->SpecCount() == 1) {
+            session.pending_reclaim.emplace_back(item.location->SpecUriView(0, scratch));
+        }
+    }
+    return ReclaimExpiredWrites(context, session) && ec == EC_OK;
 }
 
 ErrorCode KvMetaManager::DoRecover() {

@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -393,9 +394,13 @@ public:
             result.items.back() = {DataStorageDeleteOutcome::kBusy, EC_ERROR, nullptr};
         }
         reclaimed.push_back(uris);
+        if (throw_on_first_reclaim && reclaimed.size() == 1) {
+            throw std::runtime_error("injected expiry failure");
+        }
         return result;
     }
     bool allow_expired_reclaim = false;
+    bool throw_on_first_reclaim = false;
     std::mutex reclaim_mutex;
     std::vector<std::vector<DataStorageUri>> reclaimed;
     std::vector<ErrorCode> Lock(const std::vector<DataStorageUri> &uris) override {
@@ -1999,6 +2004,28 @@ TEST_F(KvMetaManagerTest, ExpiredSessionRetriesCleanupWithoutReleasingAllocation
     EXPECT_GE(retry_backend->delete_attempts.load(), 2);
     EXPECT_EQ(0u, Indexer(kDefaultInstance)->GetStorageUsage());
     // The SDK timeout is advisory; the old writer may still hold its address.
+    EXPECT_EQ(0u, pace_backend_->delete_count());
+}
+
+TEST_F(KvMetaManagerTest, ExpiredWriteRetriesTheOriginalAllocationAfterBackendException) {
+    pace_backend_->allow_expired_reclaim = true;
+    pace_backend_->throw_on_first_reclaim = true;
+    const auto start = Start(kDefaultInstance, {"expires"}, {29}, 1);
+    ASSERT_EQ(1u, start.locations.size());
+    ASSERT_TRUE(WaitUntil(
+        [&]() {
+            std::lock_guard<std::mutex> lock(pace_backend_->reclaim_mutex);
+            return pace_backend_->reclaimed.size() >= 2;
+        },
+        std::chrono::seconds(5)));
+    manager_->CancelMaintenance();
+    std::lock_guard<std::mutex> lock(pace_backend_->reclaim_mutex);
+    const auto &calls = pace_backend_->reclaimed;
+    ASSERT_EQ(2u, calls.size());
+    for (const auto &uris : calls) {
+        ASSERT_EQ(1u, uris.size());
+        EXPECT_EQ(start.locations[0].specs.front().second, uris[0].ToUriString());
+    }
     EXPECT_EQ(0u, pace_backend_->delete_count());
 }
 

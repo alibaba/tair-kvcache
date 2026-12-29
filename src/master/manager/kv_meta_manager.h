@@ -155,7 +155,7 @@ private:
                            const char *reason = nullptr) const noexcept;
     void ObserveReclaimGauge(const std::string &group, const std::string &name, std::uint64_t value) const noexcept;
     bool WaitForDeletionDelay(std::int32_t delay_ms);
-    bool ExpireSession(const std::string &session_id, WriteSession &session) noexcept;
+    bool ExpireSession(const std::string &session_id, WriteSession &session);
     bool ReclaimExpiredWrites(RequestContext &context, WriteSession &session);
     static std::string UsageReservationKey(const std::string &instance_id, const SessionItem &item);
     void ReserveUncertainUsage(const std::string &instance_id, const SessionItem &item);
