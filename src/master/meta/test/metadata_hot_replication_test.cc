@@ -112,6 +112,22 @@ TEST_F(MetadataHotReplicationTest, StartsNewHistoryFromNonemptyMemoryWithoutDisk
     EXPECT_EQ("new-source", batch.records[0]->mutation.Fields().at("BP#value"));
 }
 
+TEST_F(MetadataHotReplicationTest, RegistryFencedExtractionAndRetryKeepHistoryButOrdinaryExtractionInvalidatesIt) {
+    MetadataReplicaStore store({Uri(), 8});
+    MetaIndexerManager manager;
+    ASSERT_TRUE(Adopt(store, manager));
+    auto buffer = std::make_shared<MetadataReplicationBuffer>();
+    std::vector<MetadataReplicationOrigin> origins;
+    ASSERT_EQ(EC_OK, manager.PrepareHotReplicationSource(base, buffer, origins));
+    auto indexer = manager.ExtractMetaIndexer("instance", /*retain_history=*/true);
+    ASSERT_TRUE(indexer);
+    EXPECT_FALSE(buffer->Stats("instance").capture_failed);
+    ASSERT_TRUE(manager.RestoreMetaIndexer("instance", indexer, /*retain_history=*/true));
+    EXPECT_FALSE(buffer->Stats("instance").capture_failed);
+    EXPECT_EQ(indexer, manager.ExtractMetaIndexer("instance"));
+    EXPECT_TRUE(buffer->Stats("instance").capture_failed);
+}
+
 TEST_F(MetadataHotReplicationTest, BrokenDiskDoesNotPreventNewHistoryOrCapture) {
     MetadataReplicaStore store({Uri(), 8});
     ASSERT_EQ(EC_OK, store.OpenInstance(origin));

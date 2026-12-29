@@ -843,9 +843,20 @@ void MetadataReplicationController::SetRecoveryCallbacks(RecoveryCallbacks callb
     if (impl_->options.local_slot) {
         hooks.receiver_process_id = impl_->receiver_process_id;
     }
-    hooks.prepare_source = [this](const auto &endpoint, uint64_t &token, auto &streams) {
+    hooks.prepare_source = [this, retirements = callbacks.retired_instances](
+                               const auto &endpoint, uint64_t &token, auto &streams) {
         auto &shared = *impl_->shared;
-        std::lock_guard lock(shared.mutex);
+        std::unique_lock lock(shared.mutex);
+        std::vector<std::string> retired;
+        if (retirements) {
+            const auto generation = shared.generation;
+            lock.unlock();
+            retired = retirements();
+            lock.lock();
+            if (generation != shared.generation) {
+                return EC_MISMATCH;
+            }
+        }
         if (!shared.primary || shared.stopped || shared.bootstrapping || shared.recovering_peer)
             return EC_ERROR;
         if (!impl_->options.source_peers.empty()) {
@@ -856,10 +867,32 @@ void MetadataReplicationController::SetRecoveryCallbacks(RecoveryCallbacks callb
                 return EC_MISMATCH;
             }
             const auto peer = (*target)->peer;
+            auto excluded = [&](const auto &stream) {
+                const auto &id = stream->spec.origin.instance_id;
+                return stream->peer == peer && std::find(retired.begin(), retired.end(), id) != retired.end();
+            };
             for (const auto &stream : shared.streams) {
-                if (stream->peer == peer) {
+                if (stream->peer == peer && !excluded(stream)) {
                     streams.push_back({stream->spec, {}, {}, peer->consumer_slot});
                 }
+            }
+            if (streams.empty() || (!retired.empty() && shared.active_handoff)) {
+                return EC_MISMATCH;
+            }
+            // A restarted peer recovers only live instances. Existing peers keep their
+            // full stream sets and handoff barriers until they too replace their copies.
+            if (!retired.empty()) {
+                for (auto it = shared.by_instance.begin(); it != shared.by_instance.end();) {
+                    if (excluded(it->second)) {
+                        ++it->second->session_generation;
+                        Impl::ReleaseConsumers(*it->second);
+                        it = shared.by_instance.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                shared.streams.erase(std::remove_if(shared.streams.begin(), shared.streams.end(), excluded),
+                                     shared.streams.end());
             }
             shared.recovering_peer = peer;
             token = shared.recovery_token = ++shared.next_recovery_token;

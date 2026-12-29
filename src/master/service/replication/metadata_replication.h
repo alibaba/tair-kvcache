@@ -154,6 +154,7 @@ public:
         std::function<void(const std::string &, const std::string &)> cancel;
         std::function<void(bool, const std::string &)> finished;
         std::function<bool()> can_retry_prepare;
+        std::function<std::vector<std::string>()> retired_instances;
     };
 
     enum class RecoveryState {

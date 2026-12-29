@@ -511,6 +511,7 @@ TEST_F(NacosBackendTest, PromotionQuarantinesPendingDeleteAndPreservesRetirement
     standby.TrackReplicaRetirements();
     survivor.TrackReplicaRetirements();
     ASSERT_EQ(EC_OK, primary.BeginRemoveInstance(&context, "old"));
+    EXPECT_FALSE(primary.CanRetainReplicaHistoryOnRemoval("old"));
     auto lease = std::make_shared<Lease>([this] { return now.load(); });
     lease->Grant(2, now + 1000);
     const LeaseTerm term(lease);
@@ -522,11 +523,18 @@ TEST_F(NacosBackendTest, PromotionQuarantinesPendingDeleteAndPreservesRetirement
     EXPECT_TRUE(retired.empty());
     EXPECT_FALSE(standby.GetInstanceInfo(&context, "old"));
     ASSERT_TRUE(standby.GetRemovingInstanceInfo("old"));
+    EXPECT_TRUE(standby.CanRetainReplicaHistoryOnRemoval("old"));
+    EXPECT_FALSE(standby.CanRetainReplicaHistoryOnRemoval("live"));
     ASSERT_EQ(EC_OK, standby.ReadPersistentInstanceCatalog(instances, groups, nullptr, &retired));
     EXPECT_EQ(1u, instances.size());
     EXPECT_TRUE(instances.count("live"));
     EXPECT_NE(EC_OK, standby.RegisterInstance(&context, "group", "old", 16, {}, {}, {}, 0));
     ASSERT_EQ(EC_OK, standby.CompleteRemoveInstance("old"));
+    const auto no_stream = [](const auto &) { return false; };
+    const auto has_old = [](const auto &id) { return id == "old"; };
+    standby.DrainReplicaRetirement(term, has_old);
+    standby.DrainReplicaRetirement(term, has_old);
+    ASSERT_EQ((std::vector<std::string>{"old"}), standby.ReplicaRetirements());
     ASSERT_EQ(EC_OK, MakeRegistry()->ReadSnapshot(snapshot));
     ASSERT_EQ((std::vector<std::string>{"old"}), snapshot.retired);
 
@@ -535,13 +543,25 @@ TEST_F(NacosBackendTest, PromotionQuarantinesPendingDeleteAndPreservesRetirement
     ASSERT_EQ(EC_OK, survivor.ActivateReplica(next, nullptr, &retired));
     ASSERT_EQ((std::vector<std::string>{"old"}), retired);
     survivor.DiscardRetired(retired);
-    standby.DrainReplicaRetirement(term);
+    standby.DrainReplicaRetirement(term, no_stream);
     ASSERT_EQ(EC_OK, MakeRegistry()->ReadSnapshot(snapshot));
     EXPECT_EQ(retired, snapshot.retired);
-    survivor.DrainReplicaRetirement(next);
+    survivor.DrainReplicaRetirement(next, no_stream);
     ASSERT_EQ(EC_OK, MakeRegistry()->ReadSnapshot(snapshot));
     EXPECT_TRUE(snapshot.retired.empty());
+    ASSERT_EQ(EC_OK, survivor.BeginRemoveInstance(&context, "live"));
+    EXPECT_FALSE(survivor.CanRetainReplicaHistoryOnRemoval("live"));
     ASSERT_EQ(EC_OK, survivor.RegisterInstance(&context, "group", "old", 16, {}, {}, {}, 0));
+    ASSERT_EQ(EC_OK, survivor.CompleteRemoveInstance("live"));
+    const auto both = [](const auto &) { return true; };
+    survivor.DrainReplicaRetirement(next, both);
+    ASSERT_EQ(EC_OK, survivor.BeginRemoveInstance(&context, "old"));
+    ASSERT_EQ(EC_OK, survivor.CompleteRemoveInstance("old"));
+    survivor.DrainReplicaRetirement(next, both);
+    survivor.DrainReplicaRetirement(next, both);
+    EXPECT_TRUE(survivor.ReplicaRetirements().empty());
+    ASSERT_EQ(EC_OK, MakeRegistry()->ReadSnapshot(snapshot));
+    EXPECT_TRUE(snapshot.retired.empty());
 }
 
 TEST_F(NacosBackendTest, ReplicaRetirementWaitsForFencedPromotionAndNeverDeletesAReplacement) {

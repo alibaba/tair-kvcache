@@ -762,10 +762,12 @@ void Server::RefreshReplicaRoster(uint64_t epoch, const CoordinationBackend::Rep
         return;
     }
     const auto term = leader_elector_->CurrentTerm();
-    if (!ready.fallback && leader_elector_->IsServingEpoch(epoch)) {
-        registry_manager_->DrainReplicaRetirement(term);
-    }
     const auto snapshot = metadata_replication_->GetSnapshot();
+    if (!ready.fallback && leader_elector_->IsServingEpoch(epoch)) {
+        registry_manager_->DrainReplicaRetirement(term, [&](const auto &id) {
+            return std::any_of(snapshot.begin(), snapshot.end(), [&](const auto &s) { return s.instance_id == id; });
+        });
+    }
     for (uint32_t slot = 0; slot < config_.MetaReplicationMembers().size(); ++slot) {
         if (slot == config_.MetaReplicationLocalSlot()) {
             continue;
@@ -1413,11 +1415,13 @@ ErrorCode Server::HandoffMetadataPrimary(std::string &message) {
                         const auto snapshot = metadata_replication_->GetSnapshot();
                         for (const auto slot : candidates) {
                             const auto &member = roster.members[slot];
-                            const auto ready_streams = std::count_if(snapshot.begin(), snapshot.end(), [&](const auto &stream) {
-                                return stream.peer_slot == slot && stream.peer_owner == member.owner &&
-                                       stream.copy_id == member.copy_id && stream.confirmed &&
-                                       stream.state == MetadataReplicationState::kStreaming && stream.memory == stream.published;
-                            });
+                            const auto ready_streams =
+                                std::count_if(snapshot.begin(), snapshot.end(), [&](const auto &stream) {
+                                    return stream.peer_slot == slot && indexers.count(stream.instance_id) &&
+                                           stream.peer_owner == member.owner && stream.copy_id == member.copy_id &&
+                                           stream.confirmed && stream.state == MetadataReplicationState::kStreaming &&
+                                           stream.memory == stream.published;
+                                });
                             if (static_cast<size_t>(ready_streams) != indexers.size()) {
                                 continue;
                             }

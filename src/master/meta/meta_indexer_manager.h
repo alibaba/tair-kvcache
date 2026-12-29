@@ -59,8 +59,11 @@ public:
                                      const std::shared_ptr<const InstanceInfo> &instance_info,
                                      std::shared_ptr<MetaIndexer> &out_indexer) const;
 
-    std::shared_ptr<MetaIndexer> ExtractMetaIndexer(const std::string &instance_id);
-    bool RestoreMetaIndexer(const std::string &instance_id, std::shared_ptr<MetaIndexer> indexer);
+    // Only a registry-fenced retirement can keep the fixed source history of surviving instances.
+    std::shared_ptr<MetaIndexer> ExtractMetaIndexer(const std::string &instance_id, bool retain_history = false);
+    bool RestoreMetaIndexer(const std::string &instance_id,
+                            std::shared_ptr<MetaIndexer> indexer,
+                            bool retain_history = false);
 
     void RecordReplicationRecoveryOrigins() noexcept;
     size_t GetIndexerSize();

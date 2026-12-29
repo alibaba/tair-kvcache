@@ -423,7 +423,8 @@ ErrorCode MetadataReplicaStore::ReadLocalOrigin(const std::string &instance_id,
     }
 }
 
-ErrorCode MetadataReplicaStore::RebindHotReplica(const std::vector<MetadataReplicationOrigin> &origins) noexcept {
+ErrorCode MetadataReplicaStore::RebindHotReplica(const std::vector<MetadataReplicationOrigin> &origins,
+                                                 const std::vector<std::string> &retired) noexcept {
     try {
         if (origins.empty()) {
             return EC_BADARGS;
@@ -478,8 +479,17 @@ ErrorCode MetadataReplicaStore::RebindHotReplica(const std::vector<MetadataRepli
         }
         {
             std::lock_guard lock(impl_->mutex);
-            if (impl_->stopped || impl_->instances.size() != replacements.size()) {
+            if (impl_->stopped) {
                 return EC_MISMATCH;
+            }
+            for (const auto &[id, instance] : impl_->instances) {
+                if (!replacements.count(id) &&
+                    (std::find(retired.begin(), retired.end(), id) == retired.end() || impl_->retiring.count(id))) {
+                    return EC_MISMATCH;
+                }
+            }
+            if (impl_->instances.size() > replacements.size() && !impl_->cleanup.joinable()) {
+                impl_->cleanup = std::thread(&Impl::DrainRetired, impl_.get());
             }
         }
         for (const auto &old : current) {
@@ -498,6 +508,13 @@ ErrorCode MetadataReplicaStore::RebindHotReplica(const std::vector<MetadataRepli
             replacements.at(old->origin.instance_id)->local = std::move(old->local);
         }
         impl_->instances.swap(replacements);
+        for (const auto &id : retired) {
+            if (auto old = replacements.find(id); old != replacements.end() && !impl_->instances.count(id)) {
+                old->second->admission_closed.store(true);
+                impl_->retiring.insert(replacements.extract(old));
+                impl_->cleanup_ready.notify_one();
+            }
+        }
         return EC_OK;
     } catch (...) {
         return EC_ERROR;

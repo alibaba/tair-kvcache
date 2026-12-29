@@ -86,6 +86,7 @@ void Server::ConfigureMetadataRecovery() {
     };
     callbacks.validate_recovery_source = [this](const auto &origin) { return ValidateRecoverySource(origin); };
     if (config_.MetaReplicationMulti()) {
+        callbacks.retired_instances = [this] { return registry_manager_->ReplicaRetirements(); };
         callbacks.can_retry_prepare = [this] {
             // Prepare has no origin to validate yet. Reuse the role monitor's lease observation.
             const auto authority = std::atomic_load(&metadata_authority_);
@@ -193,11 +194,22 @@ bool Server::RefreshRecoveryRegistry() {
         changed = changed || found == storages.end() || found->second.ToJsonString() != storage.ToJsonString();
     }
     if (!changed && has_retired_copy) {
-        // Keep the only eligible hot copy intact until promotion can fence the registry.
-        // An invalidated stream must still go through normal recovery.
+        // Leave the current source's stream set intact. A new source can drop the
+        // retired streams while rebinding the surviving instances in one generation.
         std::vector<MetadataReplicationOrigin> hot;
         if (metadata_replica_store_->GetHotOrigins(hot) == EC_OK &&
-            (metadata_local_recovered_.load() || metadata_replication_->HasHealthyReceiverStreams(hot))) {
+            (metadata_local_recovered_.load() || CanRetainMetadataReplica(hot) ||
+             metadata_replication_->HasHealthyReceiverStreams(hot))) {
+            if (config_.MetaReplicationMulti() && coordination_backend_->SupportsDegradedTakeover() &&
+                !metadata_local_recovered_.load() && metadata_replication_->HasHealthyReceiverStreams(hot)) {
+                CoordinationBackend::ReplicaReady ready;
+                std::string owner, payload;
+                uint64_t epoch = 0;
+                if (ReadMetadataReady(true, owner, epoch, payload, nullptr, nullptr, &ready) == EC_OK &&
+                    MatchesReplicaFallback(hot, ready)) {
+                    RebindMetadataReplica(hot, ready, retired);
+                }
+            }
             return false;
         }
     }
@@ -223,7 +235,8 @@ void Server::RefreshMetadataRecovery() {
 }
 
 bool Server::RebindMetadataReplica(const std::vector<MetadataReplicationOrigin> &copies,
-                                   const CoordinationBackend::ReplicaReady &ready) {
+                                   const CoordinationBackend::ReplicaReady &ready,
+                                   const std::vector<std::string> &retired) {
     const auto separator = ready.payload.find('\n');
     if (separator == std::string::npos || separator == 0 ||
         ready.payload.substr(separator + 1) != config_.MetaReplicationBaselineId() ||
@@ -232,6 +245,13 @@ bool Server::RebindMetadataReplica(const std::vector<MetadataReplicationOrigin> 
         return false;
     }
     auto replacement = copies;
+    const auto is_retired = [&](const auto &origin) {
+        return std::find(retired.begin(), retired.end(), origin.instance_id) != retired.end();
+    };
+    replacement.erase(std::remove_if(replacement.begin(), replacement.end(), is_retired), replacement.end());
+    if (replacement.empty()) {
+        return false;
+    }
     const auto history = ready.payload.substr(0, separator);
     for (auto &origin : replacement) {
         origin.source_id = ready.owner;
@@ -261,7 +281,11 @@ bool Server::RebindMetadataReplica(const std::vector<MetadataReplicationOrigin> 
             std::atomic_store(&inherited_replica_,
                               std::make_shared<const InheritedReplica>(InheritedReplica{source, member, applied}));
         }
-        return metadata_replica_store_->RebindHotReplica(replacement) == EC_OK;
+        if (metadata_replica_store_->RebindHotReplica(replacement, retired) != EC_OK) {
+            return false;
+        }
+        registry_manager_->DiscardRetired(retired);
+        return true;
     });
 }
 

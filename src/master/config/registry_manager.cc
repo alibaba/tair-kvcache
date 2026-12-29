@@ -897,6 +897,11 @@ ErrorCode RegistryManager::CompleteRemoveInstance(const std::string &instance_id
     return EC_OK;
 }
 
+bool RegistryManager::CanRetainReplicaHistoryOnRemoval(const std::string &instance_id) const {
+    std::shared_lock lock(mutex_);
+    return track_replica_retirements_ && !instance_infos_.empty() && removing_instance_infos_.count(instance_id);
+}
+
 bool RegistryManager::IsInstanceRemovalRetired(const std::string &instance_id) const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     const auto pending = removing_instance_infos_.find(instance_id);
@@ -1373,7 +1378,7 @@ ErrorCode RegistryManager::ActivateReplica(LeaseTerm lease,
         }
         removing_instance_infos_.swap(deleting);
         if (track_replica_retirements_) {
-            pending_retirements_ = snapshot.retired;
+            pending_retirements_.assign(snapshot.retired.begin(), snapshot.retired.end());
         }
         if (retired) {
             retired->swap(snapshot.retired);
@@ -1383,7 +1388,13 @@ ErrorCode RegistryManager::ActivateReplica(LeaseTerm lease,
     return lease.IsValid() ? EC_OK : EC_MISMATCH;
 }
 
-void RegistryManager::DrainReplicaRetirement(LeaseTerm lease) {
+std::vector<std::string> RegistryManager::ReplicaRetirements() const {
+    std::shared_lock lock(mutex_);
+    return {pending_retirements_.begin(), pending_retirements_.end()};
+}
+
+void RegistryManager::DrainReplicaRetirement(LeaseTerm lease,
+                                             const std::function<bool(const std::string &)> &has_stream) {
     if (!track_replica_retirements_) {
         return;
     }
@@ -1392,12 +1403,18 @@ void RegistryManager::DrainReplicaRetirement(LeaseTerm lease) {
     if (!lock.owns_lock() || pending_retirements_.empty()) {
         return;
     }
-    const auto id = pending_retirements_.back();
+    const auto id = pending_retirements_.front();
+    if (!instance_infos_.empty() && has_stream(id)) {
+        // Keep proof of retirement while a peer can still carry this stream.
+        pending_retirements_.push_back(id);
+        pending_retirements_.pop_front();
+        return;
+    }
     lock.unlock();
     if (FinishReplicaRetirements(lease, {id}) == EC_OK) {
         lock.lock();
-        if (lease.IsValid() && !pending_retirements_.empty() && pending_retirements_.back() == id) {
-            pending_retirements_.pop_back();
+        if (lease.IsValid() && !pending_retirements_.empty() && pending_retirements_.front() == id) {
+            pending_retirements_.pop_front();
         }
     }
 }

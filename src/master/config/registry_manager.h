@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -56,7 +58,9 @@ public:
                               std::vector<std::string> *retired = nullptr,
                               bool resume_seed = false);
     void TrackReplicaRetirements() { track_replica_retirements_ = true; }
-    void DrainReplicaRetirement(LeaseTerm lease);
+    bool CanRetainReplicaHistoryOnRemoval(const std::string &instance_id) const;
+    std::vector<std::string> ReplicaRetirements() const;
+    void DrainReplicaRetirement(LeaseTerm lease, const std::function<bool(const std::string &)> &has_stream);
     void DiscardRetired(const std::vector<std::string> &retired);
     ErrorCode FinishReplicaRetirements(LeaseTerm lease, const std::vector<std::string> &retired);
     using InstanceCatalog = std::map<std::string, std::shared_ptr<const InstanceInfo>>;
@@ -206,7 +210,7 @@ private:
     // A multi-standby primary keeps terminal markers until the last inherited copy has been replaced.
     // The setting survives role changes. Activation rebuilds the queue and DoCleanup clears it.
     bool track_replica_retirements_ = false;
-    std::vector<std::string> pending_retirements_;
+    std::deque<std::string> pending_retirements_;
     // 需要清理 - 在DoCleanup()中clear()
     std::unordered_map<std::string, std::shared_ptr<Account>> accounts_;
     // 无需清理 - 主备切换不改变到registry后端存储的配置

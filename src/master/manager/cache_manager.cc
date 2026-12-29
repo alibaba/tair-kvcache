@@ -1058,6 +1058,12 @@ CacheManager::RegisterInstance(RequestContext *request_context,
             request_context->error_tracer()->AddErrorMsg("register instance failed: instance removal pending");
             return {EC_ERROR, {}};
         }
+        const auto retired = registry_manager_->ReplicaRetirements();
+        if (std::find(retired.begin(), retired.end(), instance_id) != retired.end()) {
+            request_context->error_tracer()->AddErrorMsg(
+                "previous replica history is still in use, retry registration");
+            return {EC_MISMATCH, {}};
+        }
         if (!registry_manager_->GetInstanceInfo(request_context, instance_id)) {
             prepared_group = registry_manager_->GetInstanceGroupConfig(instance_group);
             if (!prepared_group) {
@@ -1222,7 +1228,8 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
         return EC_SERVICE_NOT_LEADER;
     }
 
-    auto meta_indexer = meta_indexer_manager_->ExtractMetaIndexer(instance_id);
+    const bool retain_history = !is_kv_meta && registry_manager_->CanRetainReplicaHistoryOnRemoval(instance_id);
+    auto meta_indexer = meta_indexer_manager_->ExtractMetaIndexer(instance_id, retain_history);
     bool from_replica = false;
     if (!meta_indexer) {
         if (auto isolated = deleting_replicas_.extract(instance_id)) {
@@ -1233,7 +1240,7 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
     if (!meta_indexer) {
         ec = meta_searcher_manager_->CreateRegisteredIndexer(request_context, instance_id, /*removing=*/true);
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "remove instance failed: create meta indexer");
-        meta_indexer = meta_indexer_manager_->ExtractMetaIndexer(instance_id);
+        meta_indexer = meta_indexer_manager_->ExtractMetaIndexer(instance_id, retain_history);
     }
     if (!meta_indexer) {
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_ERROR, "remove instance failed: extract meta indexer");
@@ -1360,7 +1367,7 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
         if (from_replica) {
             lifecycle_guard.lock();
             deleting_replicas_.emplace(instance_id, std::move(meta_indexer));
-        } else if (!meta_indexer_manager_->RestoreMetaIndexer(instance_id, meta_indexer)) {
+        } else if (!meta_indexer_manager_->RestoreMetaIndexer(instance_id, meta_indexer, retain_history)) {
             RETURN_IF_EC_NOT_OK_WITH_LOG(
                 ERROR, EC_ERROR, "remove instance failed: restore meta indexer, instance[%s]", instance_id.c_str());
         }

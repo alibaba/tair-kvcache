@@ -152,7 +152,8 @@ private:
     bool CanRetainMetadataReplica(const std::vector<MetadataReplicationOrigin> &origins) const;
     bool ResolveParkedReplica(bool complete);
     bool RebindMetadataReplica(const std::vector<MetadataReplicationOrigin> &copies,
-                               const CoordinationBackend::ReplicaReady &ready);
+                               const CoordinationBackend::ReplicaReady &ready,
+                               const std::vector<std::string> &retired = {});
     bool MatchesReplicaFallback(const std::vector<MetadataReplicationOrigin> &origins,
                                 const CoordinationBackend::ReplicaReady &ready,
                                 const AdoptedReplica *adopted = nullptr) const;

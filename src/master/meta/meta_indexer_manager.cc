@@ -248,7 +248,8 @@ std::shared_ptr<std::mutex> MetaIndexerManager::GetInstanceMutex(const std::stri
     return instance_mutex;
 }
 
-std::shared_ptr<MetaIndexer> MetaIndexerManager::ExtractMetaIndexer(const std::string &instance_id) {
+std::shared_ptr<MetaIndexer> MetaIndexerManager::ExtractMetaIndexer(const std::string &instance_id,
+                                                                    bool retain_history) {
     std::shared_lock lifecycle_guard(lifecycle_mutex_);
     auto instance_mutex = GetInstanceMutex(instance_id);
     std::unique_lock instance_guard(*instance_mutex);
@@ -257,17 +258,21 @@ std::shared_ptr<MetaIndexer> MetaIndexerManager::ExtractMetaIndexer(const std::s
         std::scoped_lock write_guard(mutex_);
         node = meta_indexers_.extract(instance_id);
     }
-    if (!node.empty()) {
+    if (!node.empty() && !retain_history) {
         InvalidateReplicationCatalog();
     }
     return node.empty() ? nullptr : std::move(node.mapped());
 }
 
-bool MetaIndexerManager::RestoreMetaIndexer(const std::string &instance_id, std::shared_ptr<MetaIndexer> indexer) {
+bool MetaIndexerManager::RestoreMetaIndexer(const std::string &instance_id,
+                                            std::shared_ptr<MetaIndexer> indexer,
+                                            bool retain_history) {
     std::shared_lock lifecycle_guard(lifecycle_mutex_);
     auto instance_mutex = GetInstanceMutex(instance_id);
     std::unique_lock instance_guard(*instance_mutex);
-    InvalidateReplicationCatalog();
+    if (!retain_history) {
+        InvalidateReplicationCatalog();
+    }
     std::scoped_lock write_guard(mutex_);
     // Retain the local owner so a rejected indexer's slow teardown runs after releasing the map lock.
     return meta_indexers_.emplace(instance_id, indexer).second;
