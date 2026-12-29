@@ -1,3 +1,5 @@
+load("//bazel:pybind_test.bzl", "pybind_test")
+
 package(default_visibility = ["//visibility:private"])
 
 cc_test(
@@ -106,12 +108,6 @@ cc_test(
     ],
 )
 
-py_binary(
-    name = "asan_runner",
-    srcs = ["asan_runner.py"],
-    visibility = ["//visibility:private"],
-)
-
 py_test(
     name = "MultiInstanceReplayPyTest",
     srcs = [
@@ -123,24 +119,17 @@ py_test(
     ],
 )
 
-py_test(
+pybind_test(
     name = "optimizer_manager_py_test",
     size = "small",
-    main = "asan_runner.py",
-    srcs = [
-        "asan_runner.py",
-        "optimizer_manager_py_test.py",
+    src = "optimizer_manager_py_test.py",
+    data = [
+        "testdata/event_publisher.log",
+        "testdata/optimizer_startup_config_load.json",
     ],
+    extension = "//src/master/optimizer/pybind:kvcm_py_optimizer.so",
     deps = [
         "//src/master/optimizer/pybind:kvcm_py_optimizer_lib",
-    ],
-    data = ["testdata/optimizer_startup_config_load.json",
-            "testdata/event_publisher.log",
-            "lsan_suppressions.txt"],
-    args = [
-        "$(location lsan_suppressions.txt)",     # → argv[1]
-        "$(location optimizer_manager_py_test.py)", # → argv[2]
-        # 后续可加 --test_arg="--verbose" 等，会传给真实测试
     ],
 )
 
