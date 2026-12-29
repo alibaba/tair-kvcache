@@ -26,17 +26,14 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Compare ASan runtimes on the same arm64 binary
+      - name: Isolate stack-use-after-return overhead in the allocation benchmark
         run: |
           docker run --rm -i ghcr.io/alibaba/tair-kvcache-kvcm-dev:2026_12_29_11_30_4b00d37 bash -s <<'SCRIPT'
           set -euo pipefail
           cd /tmp
           g++ -dumpfullversion
           cat > alloc.cpp <<'CPP'
-          #include <sys/time.h>
-
           #include <chrono>
-          #include <cstdlib>
           #include <cstdio>
           #include <memory>
           #include <initializer_list>
@@ -54,10 +51,6 @@ jobs:
           }
 
           int main() {
-              if (std::getenv("SAMPLE")) {
-                  itimerval interval{{0, 3000}, {0, 3000}};
-                  setitimer(ITIMER_PROF, &interval, nullptr);
-              }
               for (int level : {0, 16, 48}) {
                   auto start = std::chrono::steady_clock::now();
                   int result = allocate(level, 40000);
@@ -66,32 +59,30 @@ jobs:
               }
           }
           CPP
-          rpm -q libasan8 gcc-toolset-12-libasan-devel
-          export ASAN_OPTIONS=detect_odr_violation=0:protect_shadow_gap=0
-          g++ -std=c++17 -O0 -g -fPIC -fno-omit-frame-pointer -fsanitize=address -c alloc.cpp
-          g++ -fuse-ld=gold -fsanitize=address alloc.o -o shared
-          g++ -fuse-ld=gold -fsanitize=address -static-libasan alloc.o -o static
-          echo "Shared runtime"
-          ./shared
-          echo "Static runtime"
-          ./static
-          echo "CPU samples in shared runtime"
-          gdb -q -nx -batch -ex 'set env SAMPLE=1' -ex 'handle SIGPROF stop nopass' \
-              -ex run -ex 'bt 8' -ex continue -ex 'bt 8' -ex continue -ex 'bt 8' -ex continue -ex 'bt 8' \
-              -ex continue -ex 'bt 8' ./shared || echo "Debugger unavailable"
-          while read -r release digest; do
-              echo "Testing libasan8-$release"
-              url="https://mirrors.aliyun.com/alinux/3/updates/aarch64/Packages/libasan8-$release.al8.aarch64.rpm"
-              curl --retry 2 -fsSL --max-time 80 -o runtime.rpm "$url"
-              echo "$digest  runtime.rpm" | sha256sum -c -
-              mkdir "$release"
-              (cd "$release" && rpm2cpio ../runtime.rpm | cpio -idm './usr/lib64/libasan.so.8*')
-              LD_LIBRARY_PATH="$PWD/$release/usr/lib64" ldd ./shared | grep libasan
-              LD_LIBRARY_PATH="$PWD/$release/usr/lib64" ./shared
-          done <<'VERSIONS'
-          12.3.0-1.2 b55f56e4948f95a37d2fa152f4b302d391094ecce5a55bb681cb41715abf7721
-          13.3.1-2.1.0.1.1 ec0857a6833b89726226996b212aca0197781f8f6e731ee2d45bf3a0198ec3e1
-          VERSIONS
+          g++ -std=c++17 -O0 -g -fPIC -fno-omit-frame-pointer -fsanitize=address -fuse-ld=gold alloc.cpp -o alloc
+
+          rpm -q libasan8
+          run_cases() {
+              ldd ./alloc | grep libasan
+              for mode in default 1 0; do
+                  options=detect_odr_violation=0:protect_shadow_gap=0
+                  if [ "$mode" != default ]; then
+                      options="$options:detect_stack_use_after_return=$mode"
+                  fi
+                  echo "$options"
+                  ASAN_OPTIONS="$options" ./alloc
+              done
+          }
+          run_cases
+          release=12.3.0-1.2
+          digest=b55f56e4948f95a37d2fa152f4b302d391094ecce5a55bb681cb41715abf7721
+          echo "Testing libasan8-$release"
+          url="https://mirrors.aliyun.com/alinux/3/updates/aarch64/Packages/libasan8-$release.al8.aarch64.rpm"
+          curl --retry 2 -fsSL --max-time 80 -o runtime.rpm "$url"
+          echo "$digest  runtime.rpm" | sha256sum -c -
+          mkdir "$release"
+          (cd "$release" && rpm2cpio ../runtime.rpm | cpio -idm './usr/lib64/libasan.so.8*')
+          LD_LIBRARY_PATH="$PWD/$release/usr/lib64" run_cases
           SCRIPT
 
   build:
