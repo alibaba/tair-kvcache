@@ -225,6 +225,15 @@ jobs:
       image: ghcr.io/alibaba/tair-kvcache-kvcm-dev:2026_12_29_11_30_4b00d37
       options: --privileged
     steps:
+      - name: Install the matching arm64 ASan runtime for this run
+        run: |
+          set -eu
+          url=https://mirrors.aliyun.com/alinux/3/updates/aarch64/Packages/libasan8-12.3.0-1.2.al8.aarch64.rpm
+          curl --retry 2 -fsSL --max-time 90 -o /tmp/libasan8.rpm "$url"
+          echo "b55f56e4948f95a37d2fa152f4b302d391094ecce5a55bb681cb41715abf7721  /tmp/libasan8.rpm" | sha256sum -c -
+          rpm --checksig /tmp/libasan8.rpm
+          rpm -U --oldpackage /tmp/libasan8.rpm
+          rpm -q libasan8
       - *checkout_step
       - *setup_bazel_step
       - *clean_disk_cache_step
