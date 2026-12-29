@@ -224,7 +224,7 @@ cc_test(
     copts = [
         "-fno-access-control",
     ],
-    data = [],
+    data = ["//package/etc:default_server_confs"],
     linkstatic = True,
     shard_count = 10,
     deps = [
@@ -245,6 +245,7 @@ cc_test(
     srcs = ["kv_meta_manager_test.cc"],
     copts = ["-fno-access-control"],
     linkstatic = True,
+    data = ["//package/etc:default_server_confs"],
     deps = [
         "//src/master/common/cache",
         "//src/master/config:meta_cache_sizing",

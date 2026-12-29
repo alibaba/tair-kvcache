@@ -121,7 +121,7 @@ TEST_F(StartupConfigLoaderTest, TestStartupConfigJsonize) {
     ASSERT_EQ(nfs_spec1->key_count_per_file(), nfs_spec2->key_count_per_file());
 }
 
-TEST_F(StartupConfigLoaderTest, EnvironmentBootstrapSkipsOnlyImplicitResources) {
+TEST_F(StartupConfigLoaderTest, ExplicitStartupFileTakesPrecedenceOverEnvironment) {
     ScopedEnv group("KVCM_INSTANCE_GROUP", R"({"name":"example","meta_storage_backend_config":"local"})");
     ScopedEnv lower("KVCM_L1P5_STORAGE", nullptr);
     ScopedEnv upper("KVCM_L2P_STORAGE", nullptr);
@@ -153,52 +153,52 @@ TEST_F(StartupConfigLoaderTest, EnvironmentBootstrapSkipsOnlyImplicitResources) 
     EXPECT_EQ(1u, registry.ListStorage(&context).second.size());
 }
 
-TEST_F(StartupConfigLoaderTest, GroupAloneDoesNotDisableImplicitResources) {
-    ScopedEnv group("KVCM_INSTANCE_GROUP", R"({"name":"example"})");
+TEST_F(StartupConfigLoaderTest, ImplicitStartupReservesFixedDefaultIndex) {
     ScopedEnv lower("KVCM_L1P5_STORAGE", nullptr);
     ScopedEnv upper("KVCM_L2P_STORAGE", " \t\n");
     ScopedEnv pace("KVCM_PACE_STORAGE", "");
-    RegistryManager registry("local://", std::make_shared<MetricsRegistry>());
-    ASSERT_TRUE(registry.Init());
-    ASSERT_EQ(EC_OK, registry.DoRecover({}, ""));
-    EXPECT_TRUE(registry.GetInstanceGroupConfig("default"));
+    RequestContext context("startup");
+    const char *groups[] = {nullptr, R"({"name":"example"})"};
+    for (const char *value : groups) {
+        ScopedEnv group("KVCM_INSTANCE_GROUP", value);
+        RegistryManager registry("local://", std::make_shared<MetricsRegistry>());
+        ASSERT_TRUE(registry.Init());
+        ASSERT_EQ(EC_OK, registry.DoRecover({}, ""));
+        const auto seed = registry.GetInstanceGroupConfig("default");
+        ASSERT_TRUE(seed && seed->cache_budget());
+        EXPECT_EQ(64 * kCacheMiB, seed->cache_budget()->CapacityBytes());
+        const auto storages = registry.ListStorage(&context).second;
+        ASSERT_EQ(1u, storages.size());
+        EXPECT_EQ("nfs_01", storages.front().global_unique_name());
+    }
+}
+
+TEST_F(StartupConfigLoaderTest, BuiltInSeedDefaults) {
+    StartupConfig seed;
+    ASSERT_TRUE(seed.Load(""));
+    const auto &group = seed.instance_group();
+    const auto backend = group.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig();
+    EXPECT_EQ("local://?capacity=64", backend->GetStorageUri());
+    EXPECT_EQ(0, group.empty_instance_idle_timeout_seconds());
+    EXPECT_EQ("nfs_01", group.cache_config()->reclaim_strategy()->storage_unique_name());
+    EXPECT_EQ(InstanceReclaimBudgetPolicy::GROUP_LRU,
+              group.cache_config()->reclaim_strategy()->instance_reclaim_budget_policy());
 }
 
 TEST_F(StartupConfigLoaderTest, TestLoad) {
-    ScopedEnv group("KVCM_INSTANCE_GROUP", "");
-    {
-        std::shared_ptr<RegistryManager> registry_manager(
-            new RegistryManager("local://fake", std::make_shared<MetricsRegistry>()));
-        RequestContext ctx("startup");
-        ASSERT_TRUE(registry_manager->Init());
-        ASSERT_EQ(EC_OK, registry_manager->DoRecover({}, ""));
-        auto [ec, ig] = registry_manager->GetInstanceGroup(&ctx, "default");
-        ASSERT_EQ(ErrorCode::EC_OK, ec);
-        ASSERT_TRUE(ig);
-        EXPECT_EQ(0, ig->empty_instance_idle_timeout_seconds());
-        EXPECT_EQ("nfs_01", ig->cache_config()->reclaim_strategy()->storage_unique_name());
-        ASSERT_EQ(InstanceReclaimBudgetPolicy::GROUP_LRU,
-                  ig->cache_config()->reclaim_strategy()->instance_reclaim_budget_policy());
-        auto [ec2, config_vec] = registry_manager->ListStorage(&ctx);
-        ASSERT_EQ(ErrorCode::EC_OK, ec2);
-        ASSERT_EQ(1, config_vec.size());
-    }
-
-    {
-        std::shared_ptr<RegistryManager> registry_manager(
-            new RegistryManager("local://fake", std::make_shared<MetricsRegistry>()));
-        RequestContext ctx("startup");
-        ASSERT_TRUE(registry_manager->Init());
-        ASSERT_EQ(EC_OK, registry_manager->DoRecover({}, GetPrivateTestDataPath() + "test_startup_config_load.json"));
-        auto [ec, ig] = registry_manager->GetInstanceGroup(&ctx, "default");
-        ASSERT_EQ(ErrorCode::EC_OK, ec);
-        ASSERT_TRUE(ig);
-        ASSERT_EQ(InstanceReclaimBudgetPolicy::GROUP_LRU,
-                  ig->cache_config()->reclaim_strategy()->instance_reclaim_budget_policy());
-        auto [ec2, config_vec] = registry_manager->ListStorage(&ctx);
-        ASSERT_EQ(ErrorCode::EC_OK, ec2);
-        ASSERT_EQ(1, config_vec.size());
-    }
+    std::shared_ptr<RegistryManager> registry_manager(
+        new RegistryManager("local://fake", std::make_shared<MetricsRegistry>()));
+    RequestContext ctx("startup");
+    ASSERT_TRUE(registry_manager->Init());
+    ASSERT_EQ(EC_OK, registry_manager->DoRecover({}, GetPrivateTestDataPath() + "test_startup_config_load.json"));
+    auto [ec, ig] = registry_manager->GetInstanceGroup(&ctx, "default");
+    ASSERT_EQ(ErrorCode::EC_OK, ec);
+    ASSERT_TRUE(ig);
+    ASSERT_EQ(InstanceReclaimBudgetPolicy::GROUP_LRU,
+              ig->cache_config()->reclaim_strategy()->instance_reclaim_budget_policy());
+    auto [ec2, config_vec] = registry_manager->ListStorage(&ctx);
+    ASSERT_EQ(ErrorCode::EC_OK, ec2);
+    ASSERT_EQ(1, config_vec.size());
 }
 
 InstanceGroup StartupConfigLoaderTest::MakeInstanceGroup() {

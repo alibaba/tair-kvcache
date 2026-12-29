@@ -70,7 +70,7 @@ public:
         auto instance_info =
             std::make_shared<InstanceInfo>("test_quota_group", "default", kInstance, 64, spec_infos, md);
         ASSERT_TRUE(registry_manager_->Init());
-        ASSERT_EQ(EC_OK, registry_manager_->DoRecover({}, ""));
+        ASSERT_EQ(EC_OK, registry_manager_->DoRecover({}, "package/etc/default_startup_config.json"));
         registry_manager_->instance_group_configs_["test_group"] = instance_group;
         registry_manager_->instance_infos_[kInstance] = instance_info;
 

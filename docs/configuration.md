@@ -38,7 +38,7 @@ redis://[auth_token@]host:port/?db=<non-negative-integer>[&param=value...]
 
 ### Registry 首次初始化与升级
 
-`kvcm.startup_config` 只用于首次创建 Registry。未指定文件时通常使用内置示例。首次初始化空库时，若已通过环境变量同时指定实例组和存储，则跳过内置示例并标记初始化完成，由运维工具创建资源。新库先校验配置、打开新存储并检查配额，再持久化待完成的配置、写入存储和实例组、标记完成。预检失败时可修正文件重试。待完成状态下，新主只使用持久化的配置，核对已有项并补齐缺失项，遇到同名不同内容拒绝晋升。完成后修改启动文件不会改变集群。请用 Admin 更新。即使删空也会保持为空。
+`kvcm.startup_config` 只用于首次创建 Registry。未指定文件时，Master 在空库中创建 `default` 组和 `nfs_01` 存储，内置组的本地索引容量固定为 64 MiB。若 Master 同时收到非空的 `KVCM_INSTANCE_GROUP` 和至少一个存储环境变量，则跳过内置资源，由 Bootstrap 创建业务资源。指定文件时，新库先校验配置、打开新存储并检查配额，再持久化待完成的配置、写入存储和实例组、标记完成。预检失败时可修正文件重试。待完成状态下，新主只使用持久化的配置，核对已有项并补齐缺失项，遇到同名不同内容拒绝晋升。完成后修改启动文件不会改变集群。请用 Admin 更新。即使删空也会保持为空。
 
 Redis、[Nacos](design/nacos.md) 与本地文件后端使用同一流程。无路径的 local 仅在当前进程的后端生命周期内保留数据。持久化 local 适用于单写者，需对 Registry 所在目录有写权限。恢复时无法读取完整配置或缺失必要引用会阻止晋升。已保存的合法存储暂时打不开时单独重试，其余存储与 Admin 可用。
 
@@ -539,7 +539,7 @@ Redis 主备沿用原有注册表目录格式。注册表快照不完整时，�
                     # "storage_type": "redis",
                     # "storage_uri": "redis://your_auth_token@redis-host:6379/?db=3&client_max_pool_size=16"
                     "storage_type": "local",
-                    "storage_uri": "",
+                    "storage_uri": "local://?capacity=64",
                     "memory_primary": false # 默认关闭；仅 cached + local + async_redis 可开启
                 }
             }
@@ -569,15 +569,15 @@ Redis 主备沿用原有注册表目录格式。注册表快照不完整时，�
 
 **容量计算**
 
-Master 总预算和自动组容量使用相同的内存基数，取 Linux cgroup v1/v2 的最小有限内存上限与 `/proc/meminfo` 中 `MemTotal` 的较小值。cgroup v1 同时检查 `memory.stat` 中的 `hierarchical_memory_limit`。两项都不可用时无法核准本地索引预算。各比例均为大于 0 且不超过 1 的十进制数，最多六位小数，须满足 `index_reclaim_ratio <= index_resume_write_ratio < index_stop_write_ratio`。容量和分片位数可独立省略，省略即自动计算。
+Master 总预算和自动组容量使用相同的内存基数，取 Linux cgroup v1/v2 的最小有限内存上限与 `/proc/meminfo` 中 `MemTotal` 的较小值。cgroup v1 同时检查 `memory.stat` 中的 `hierarchical_memory_limit`。各比例均为大于 0 且不超过 1 的十进制数，最多六位小数，须满足 `index_reclaim_ratio <= index_resume_write_ratio < index_stop_write_ratio`。容量和分片位数可独立省略，省略即自动计算。
 
-Master 通过非空的 `KUBERNETES_SERVICE_HOST` 识别 Kubernetes 环境。若未读到有限的 cgroup 内存上限，在该环境下使用 `capacity=auto` 或省略 `capacity` 会导致建组、更新或恢复校验失败。请为容器设置内存上限或显式指定组容量（MiB）。未检测到 Kubernetes 或使用固定容量时，仍可用 `MemTotal` 核算总预算。容器可能看不到更严格的父级限制，部署时应确保可见上限不超过实际可用预算。
+Master 通过非空的 `KUBERNETES_SERVICE_HOST` 识别 Kubernetes 环境。读不到有限的 cgroup 上限时，只有非 Kubernetes 环境使用 `MemTotal` 作为内存基数。没有可用基数时，每个自动容量组使用 64 GiB，显式容量保持不变。Master 记录告警并跳过总预算比例校验。小容器或多组部署请显式设置合适的容量，避免各组预算之和超过可用内存。
 
 例如内存基数为 100 GiB，总预算默认为 80 GiB。A 组使用 `local://?index_capacity_ratio=0.70`，建组时占用 70 GiB 预算。再创建 20 GiB 的 B 组会返回 `INVALID_ARGUMENT`。若 A 组两个实例合计只用了 20 GiB，可先将 A 组的 URI 更新为 `local://?index_capacity_ratio=0.60&enable_index_watermarks=true`，再创建 B 组。A 组此时的容量为 60 GiB，已启用索引水位。两个实例合计用到 36 GiB 时触发回收，达到 54 GiB 时停写，降至 48 GiB 或以下时恢复写入。
 
 **创建和更新**
 
-建组即预留额度，空组也计入预算，实际内存按需使用。固定和自动容量合并计算，更新时用新额度替换旧额度，允许恰好用完总预算。注册或删除实例不改变组额度。缩容前重新统计组内 LRU 用量，超过新额度时拒绝更新。配置保存成功后，新水位立即生效，已有实例的 LRU 容量上限同步调整为新组额度。删除本地索引组，或在本地索引与纯远端索引之间切换前，需要先移除实例并等待清理完成。
+建组即预留额度，空组也计入预算，实际内存按需使用。固定和自动容量合并计算，更新时用新额度替换旧额度，允许恰好用完总预算。恢复时，配置与旧版内置模板完全一致的 `default` 组按 64 MiB 计入预算，注册表中的原配置保持不变。其他同名组沿用各自的容量策略。缩容前重新统计组内 LRU 用量，超过新额度时拒绝更新。配置保存成功后，新水位立即生效，已有实例的 LRU 容量上限同步调整为新组额度。删除本地索引组，或在本地索引与纯远端索引之间切换前，需要先移除实例并等待清理完成。
 
 启用 [RocksDB 主备复制](design/metadata_replication.md) 时，热接管会将已有的本地索引纳入组预算，并在开放服务前刷新组用量。修改组的存储 URI 会影响接管时的配置校验。主备配置或复制指纹不一致时，接管会被拒绝，需按复制流程重建基线。
 
@@ -607,7 +607,7 @@ Master 约每 5 秒采样各实例的 LRU 用量并按组汇总。新组和升�
 
 **重启和升级**
 
-在线改变容器限额不会自动重算。重启时按当时的内存基数重新核算各组。若各组容量之和超出总预算，注册表会拒绝整批恢复，Master 无法就绪。请在缩减内存前调小组容量，或先恢复足够的内存预算再启动。待删除实例会保留 ID，清理尚未绑定索引时可仅调小原组的 `capacity` 或 `index_capacity_ratio`。升级前检查所有组，包括已持久化的 `default` 和其他空组。滚动升级时先升级所有 Master 再启用新参数。参见[环境变量初始化](design/kvcm_env_startup_bootstrap.md)。
+在线改变容器限额不会自动重算。重启时按当时的内存基数重新核算各组。若各组容量之和超出总预算，注册表会拒绝整批恢复，Master 无法就绪。请在缩减内存前调小组容量，或先恢复足够的内存预算再启动。待删除实例会保留 ID，清理尚未绑定索引时可仅调小原组的 `capacity` 或 `index_capacity_ratio`。升级前请检查所有计入预算的组，包括空组和内置的 `default` 组。滚动升级时先升级所有 Master 再启用新参数。参见[环境变量初始化](design/kvcm_env_startup_bootstrap.md)。
 
 新建组或修改存储类型、URI 时，上表各 URI 参数最多出现一次，参数名不可转义。恢复旧配置时忽略转义参数名，重复参数取最后一个值。旧记录中无法解析的容量或分片位数沿用旧默认值 65536 MiB 或 15，并告警。能解析但越界的值仍会阻止恢复。更新时保留 URI 中其余连接参数和后端选项。用 [get_instance_group](api/admin_service.md#get-instance-group) 查看组策略，用 [get_instance](api/admin_service.md#get-instance-info) 核对已有 LRU 的容量和分片位数。
 
