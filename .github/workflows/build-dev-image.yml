@@ -22,7 +22,7 @@ env:
 jobs:
   integration:
     if: ${{ inputs.flavor == 'integration' }}
-    runs-on: ubuntu-24.04-arm
+    runs-on: aliyun-ecs-arm64
     permissions:
       contents: read
     steps:

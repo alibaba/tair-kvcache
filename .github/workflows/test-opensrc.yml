@@ -18,7 +18,7 @@ on:
         options:
           - ubuntu-24.04-arm
           - ubuntu-latest
-          - aliyun-ecs-x64
+          - aliyun-ecs-arm64
         default: ubuntu-latest
       rebuildDiskCache:
         description: "Rebuild disk cache"
@@ -53,7 +53,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
     container:
-      image: ghcr.io/alibaba/tair-kvcache-kvcm-dev@sha256:f176b56a8d9d959171944a279bc842b4823f1760e02357df3bdaf11b6b72fe6a
+      image: ghcr.io/alibaba/tair-kvcache-kvcm-dev:2026_12_29_11_30_4b00d37
       volumes:
         - /:/host_root/
       options: --privileged
@@ -215,14 +215,14 @@ jobs:
           overwrite: true
 
   test-aliyun:
-    if: ${{ (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') == 'aliyun-ecs-x64' }}
+    if: ${{ (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') == 'aliyun-ecs-arm64' }}
     strategy: *test_strategy
     name: ${{ matrix.name }}
-    runs-on: aliyun-ecs-x64
+    runs-on: aliyun-ecs-arm64
     services:
       valkey: *valkey_service
     container:
-      image: ghcr.io/alibaba/tair-kvcache-kvcm-dev:2026_09_15_04_41_9b2e152
+      image: ghcr.io/alibaba/tair-kvcache-kvcm-dev:2026_12_29_11_30_4b00d37
       options: --privileged
     steps:
       - *checkout_step
@@ -237,11 +237,11 @@ jobs:
       - *upload_artifact_step
 
   validate-runner-selection:
-    if: ${{ (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') != 'ubuntu-latest' && (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') != 'ubuntu-24.04-arm' && (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') != 'aliyun-ecs-x64' }}
+    if: ${{ (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') != 'ubuntu-latest' && (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') != 'ubuntu-24.04-arm' && (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') != 'aliyun-ecs-arm64' }}
     name: validate_runner_selection
     runs-on: ubuntu-latest
     steps:
       - name: fail_invalid_runner_selection
         run: |
-          echo "::error::Invalid runner selection. Set runs-on or TEST_OPEN_SRC_RUNS_ON to one of: ubuntu-latest, ubuntu-24.04-arm, aliyun-ecs-x64."
+          echo "::error::Invalid runner selection. Set runs-on or TEST_OPEN_SRC_RUNS_ON to one of: ubuntu-latest, ubuntu-24.04-arm, aliyun-ecs-arm64."
           exit 1
