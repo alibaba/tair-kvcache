@@ -260,11 +260,13 @@ public:
                              const CacheLocationDelRequest &request,
                              std::function<void()> cleanup);
     std::future<PlanExecuteResult> Submit(const CacheLocationCopyRequest &task);
+    static constexpr size_t kMaxCopyBatchUris = 64;
+    static constexpr uint64_t kDefaultCopyBatchMaxBytes = 4ULL * 1024 * 1024 * 1024;
     // Coalesce already prepared locations before acquiring executor workers.
     // Each future still belongs to exactly one original location.
     std::vector<std::future<PlanExecuteResult>> SubmitCopyBatch(const std::vector<CacheLocationCopyRequest> &tasks,
-                                                                size_t max_uris = 32,
-                                                                uint64_t max_bytes = 8ULL * 1024 * 1024);
+                                                                size_t max_uris = kMaxCopyBatchUris,
+                                                                uint64_t max_bytes = kDefaultCopyBatchMaxBytes);
     AsyncCopyExecuteSubmitResult SubmitAsyncCopy(const CacheLocationCopyRequest &task,
                                                  const std::string &operation_id,
                                                  const AsyncCopyOptions &options);

@@ -12,14 +12,14 @@
 
 | 环境变量 | 默认值 | 约束 |
 | --- | ---: | --- |
-| `KVCM_MIGRATION_COPY_BATCH_MAX_URIS` | 32 | 每批源 URI 数量；有效范围为 1 至 32。 |
-| `KVCM_MIGRATION_COPY_BATCH_MAX_BYTES` | 8 MiB | 每批源数据的总字节数；最小值为 1 字节。 |
+| `KVCM_MIGRATION_COPY_BATCH_MAX_URIS` | 64 | 每批源 URI 数量；有效范围为 1 至 64。 |
+| `KVCM_MIGRATION_COPY_BATCH_MAX_BYTES` | 4 GiB（`4294967296` 字节） | 每批源数据的总字节数；最小值为 1 字节。 |
 
 如果一个 location 单独超过任一上限，执行器会提交单项任务，而不会拆分该 location。这两个值不限制单项复制的大小，也不构成全局在途配额。
 
 例如，三个兼容的 location 分别包含 2、1 和 2 个源 URI。如果 URI 上限设为 3，且字节上限不构成限制，执行器会发出两个调用：第一个包含前两个 location 的 3 对 URI，第二个包含第三个 location 的 2 对 URI。
 
-按默认字节上限，两个各为 4 MiB 的 location 恰好能合入一批，9 MiB 的 location 会单独提交。计算时使用该 location 中所有待复制 spec 的字节总量，而不是单个 spec 的大小。是否调大上限取决于实际 location 大小分布及存储后端的请求限制。
+默认配置以每批 64 对 URI 为目标。按每个 spec 为 50 MiB 估算，64 个 spec 合计 3200 MiB，低于 4 GiB，可为 spec 大小波动留出余量。计算时使用该 location 中所有待复制 spec 的字节总量，而不是单个 spec 的大小。
 
 ## 结果与失败边界
 

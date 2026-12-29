@@ -49,19 +49,19 @@ TEST(MigrationCopyBatchConfigTest, ReadsAliasesOnceAndDefaultsInvalidLimits) {
     EXPECT_EQ(6u, fallback.copy_batch_max_uris_);
     EXPECT_EQ(4096u, fallback.copy_batch_max_bytes_);
 
-    const ScopedEnv uri_override("kvcm.migration.copy_batch_max_uris", "3");
+    const ScopedEnv uri_override("kvcm.migration.copy_batch_max_uris", "64");
     const ScopedEnv bytes_override("kvcm.migration.copy_batch_max_bytes", "8192");
     const MigrationManager overridden(nullptr, nullptr, nullptr);
-    EXPECT_EQ(3u, overridden.copy_batch_max_uris_);
+    EXPECT_EQ(64u, overridden.copy_batch_max_uris_);
     EXPECT_EQ(8192u, overridden.copy_batch_max_bytes_);
     EXPECT_EQ(6u, fallback.copy_batch_max_uris_);
     EXPECT_EQ(4096u, fallback.copy_batch_max_bytes_);
 
-    const ScopedEnv bad_uri("kvcm.migration.copy_batch_max_uris", "33");
-    const ScopedEnv bad_bytes("kvcm.migration.copy_batch_max_bytes", "4MiB");
+    const ScopedEnv bad_uri("kvcm.migration.copy_batch_max_uris", "65");
+    const ScopedEnv bad_bytes("kvcm.migration.copy_batch_max_bytes", "4GiB");
     const MigrationManager invalid(nullptr, nullptr, nullptr);
-    EXPECT_EQ(32u, invalid.copy_batch_max_uris_);
-    EXPECT_EQ(8u * 1024 * 1024, invalid.copy_batch_max_bytes_);
+    EXPECT_EQ(64u, invalid.copy_batch_max_uris_);
+    EXPECT_EQ(4294967296ULL, invalid.copy_batch_max_bytes_);
 }
 
 namespace {

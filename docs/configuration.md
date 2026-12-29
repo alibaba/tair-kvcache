@@ -372,8 +372,8 @@ KVMeta instance 应使用专用 Instance Group。group 必须配置 LRU `reclaim
 
 | 优先名称 | 备用名称 | 默认值 | 有效值 |
 | --- | --- | ---: | --- |
-| `kvcm.migration.copy_batch_max_uris` | `KVCM_MIGRATION_COPY_BATCH_MAX_URIS` | 32 | 1 至 32 个源 URI |
-| `kvcm.migration.copy_batch_max_bytes` | `KVCM_MIGRATION_COPY_BATCH_MAX_BYTES` | 8 MiB | 正整数，单位为字节 |
+| `kvcm.migration.copy_batch_max_uris` | `KVCM_MIGRATION_COPY_BATCH_MAX_URIS` | 64 | 1 至 64 个源 URI |
+| `kvcm.migration.copy_batch_max_bytes` | `KVCM_MIGRATION_COPY_BATCH_MAX_BYTES` | 4 GiB（`4294967296` 字节） | 正整数，单位为字节 |
 
 单个 location 超过任一上限时仍单独提交，不拆分该 location。详见[同步复制合批](design/copyga_batching.md)。
 

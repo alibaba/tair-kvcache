@@ -338,11 +338,13 @@ MigrationManager::MigrationManager(std::shared_ptr<SchedulePlanExecutor> schedul
     , event_manager_(std::move(event_manager))
     , registry_manager_(std::move(registry_manager))
     , data_storage_selector_(std::move(data_storage_selector))
-    , copy_batch_max_uris_(ReadCopyBatchLimit(
-          "kvcm.migration.copy_batch_max_uris", "KVCM_MIGRATION_COPY_BATCH_MAX_URIS", 32, 32))
+    , copy_batch_max_uris_(ReadCopyBatchLimit("kvcm.migration.copy_batch_max_uris",
+                                             "KVCM_MIGRATION_COPY_BATCH_MAX_URIS",
+                                             SchedulePlanExecutor::kMaxCopyBatchUris,
+                                             SchedulePlanExecutor::kMaxCopyBatchUris))
     , copy_batch_max_bytes_(ReadCopyBatchLimit("kvcm.migration.copy_batch_max_bytes",
                                               "KVCM_MIGRATION_COPY_BATCH_MAX_BYTES",
-                                              8ULL * 1024 * 1024,
+                                              SchedulePlanExecutor::kDefaultCopyBatchMaxBytes,
                                               std::numeric_limits<int64_t>::max())) {
     if (metrics_registry_ != nullptr) {
         metrics_enabled_ = true;
