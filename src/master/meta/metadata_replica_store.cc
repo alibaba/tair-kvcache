@@ -174,6 +174,8 @@ struct MetadataReplicaStore::Impl {
         std::atomic<uint64_t> scanned_keys{0};
     };
 
+    using Instances = std::map<std::string, std::shared_ptr<Instance>>;
+
     explicit Impl(Options value) : options(std::move(value)) {
         replica_config->SetStorageUri(options.storage_uri);
         replica_config->SetMemoryPrimary(true);
@@ -206,6 +208,9 @@ struct MetadataReplicaStore::Impl {
             }
             const auto found = instances.find(origin.instance_id);
             if (found == instances.end()) {
+                if (!parked.empty()) {
+                    return EC_MISMATCH;
+                }
                 return instances.size() >= options.max_instances ? std::optional<ErrorCode>(EC_OUT_OF_LIMIT)
                                                                  : std::nullopt;
             }
@@ -237,7 +242,45 @@ struct MetadataReplicaStore::Impl {
             local = std::move(instance.local);
         }
     }
-    // Only this worker waits for old RocksDB writers. Keep the name reserved
+    // Called with open_mutex held. Fence new work before joining any ongoing baseline load.
+    void ResetInstances() {
+        Instances retired;
+        {
+            std::lock_guard lock(mutex);
+            retired.swap(instances);
+        }
+        for (const auto &[id, instance] : retired) {
+            instance->admission_closed.store(true);
+            instance->failed.store(true);
+            if (instance->inbox) {
+                instance->inbox->Cancel();
+            }
+        }
+        for (const auto &[id, instance] : retired) {
+            ReleaseRetired(*instance);
+        }
+    }
+
+    // Keep the old writer through negotiation and download. Once its directory can be replaced,
+    // the parked image must never attach whatever RocksDB is found there on rollback.
+    void DetachParkedWriter(const std::string &id) {
+        std::shared_ptr<Instance> old;
+        {
+            std::lock_guard lock(mutex);
+            const auto it = parked.find(id);
+            if (it == parked.end()) {
+                return;
+            }
+            old = it->second;
+        }
+        old->rocks.reset();
+        old->backup->quality.store(MetadataBackupQuality::kUnavailable);
+        for (const auto &lane : old->lanes) {
+            lane->durable.store(0);
+        }
+    }
+
+    // Only this worker waits for retired RocksDB writers. Keep the name reserved
     // until the database has released its directory, even across role changes.
     void DrainRetired() {
         std::unique_lock lock(mutex);
@@ -273,8 +316,9 @@ struct MetadataReplicaStore::Impl {
     mutable std::mutex mutex;
     std::mutex open_mutex;
     bool stopped = false;
-    std::map<std::string, std::shared_ptr<Instance>> instances;
-    std::map<std::string, std::shared_ptr<Instance>> retiring;
+    Instances instances;
+    Instances parked;
+    Instances retiring;
     std::condition_variable cleanup_ready;
     std::thread cleanup;
 };
@@ -385,6 +429,9 @@ ErrorCode MetadataReplicaStore::RebindHotReplica(const std::vector<MetadataRepli
             return EC_BADARGS;
         }
         std::lock_guard opening(impl_->open_mutex);
+        if (HasParkedReplica()) {
+            return EC_MISMATCH;
+        }
         // Fresh lane objects isolate delayed disk completions and old recovery tokens.
         std::map<std::string, std::shared_ptr<Impl::Instance>> replacements;
         std::vector<std::shared_ptr<Impl::Instance>> current;
@@ -482,29 +529,89 @@ bool MetadataReplicaStore::IsRetiring(const std::string &id) const {
     return impl_->retiring.count(id) != 0;
 }
 
+bool MetadataReplicaStore::ParkForRecovery() noexcept {
+    try {
+        std::lock_guard opening(impl_->open_mutex);
+        Impl::Instances current;
+        {
+            std::lock_guard lock(impl_->mutex);
+            if (impl_->stopped || impl_->instances.empty() || !impl_->parked.empty()) {
+                return false;
+            }
+            current = impl_->instances;
+        }
+        // Prepare every instance before moving any index. Fresh wrappers leave old recovery
+        // tokens, inboxes and outstanding references on the permanently closed side.
+        Impl::Instances parked;
+        std::vector<std::unique_lock<std::shared_mutex>> locks;
+        locks.reserve(current.size());
+        for (const auto &[id, old] : current) {
+            locks.emplace_back(old->lifecycle);
+            if (!old->local || old->taken || old->recovering.load() || old->failed.load() ||
+                old->admission_closed.load()) {
+                return false;
+            }
+            auto copy = std::make_shared<Impl::Instance>();
+            copy->origin = old->origin;
+            copy->config = old->config;
+            copy->lanes = old->lanes;
+            copy->backup = old->backup;
+            parked.emplace(id, std::move(copy));
+        }
+        std::lock_guard lock(impl_->mutex);
+        if (impl_->stopped) {
+            return false;
+        }
+        for (const auto &[id, old] : current) {
+            old->admission_closed.store(true);
+            const auto &copy = parked.at(id);
+            copy->local = std::move(old->local);
+            copy->rocks = std::move(old->rocks);
+        }
+        impl_->instances.clear();
+        impl_->parked.swap(parked);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool MetadataReplicaStore::RestoreParkedReplica() noexcept {
+    try {
+        std::lock_guard opening(impl_->open_mutex);
+        if (!HasParkedReplica()) {
+            return false;
+        }
+        impl_->ResetInstances();
+        std::lock_guard lock(impl_->mutex);
+        if (impl_->stopped) {
+            return false;
+        }
+        impl_->instances.swap(impl_->parked);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void MetadataReplicaStore::DiscardParkedReplica() noexcept {
+    std::lock_guard opening(impl_->open_mutex);
+    Impl::Instances retired;
+    {
+        std::lock_guard lock(impl_->mutex);
+        retired.swap(impl_->parked);
+    }
+}
+
+bool MetadataReplicaStore::HasParkedReplica() const noexcept {
+    std::lock_guard lock(impl_->mutex);
+    return !impl_->stopped && !impl_->parked.empty();
+}
+
 void MetadataReplicaStore::ResetForRecovery() noexcept {
     try {
         std::lock_guard opening(impl_->open_mutex);
-        std::map<std::string, std::shared_ptr<Impl::Instance>> retired;
-        {
-            std::lock_guard lock(impl_->mutex);
-            if (impl_->stopped) {
-                return;
-            }
-            retired.swap(impl_->instances);
-        }
-        for (const auto &[id, instance] : retired) {
-            instance->admission_closed.store(true);
-            instance->failed.store(true);
-            if (instance->inbox) {
-                instance->inbox->Cancel();
-            }
-        }
-        // The recovery worker owns this wait; role/lease callbacks never call it.
-        for (const auto &[id, instance] : retired) {
-            std::lock_guard operation(instance->recovery_operation);
-            std::unique_lock lifecycle(instance->lifecycle);
-        }
+        impl_->ResetInstances();
     } catch (...) {}
 }
 
@@ -676,6 +783,10 @@ ErrorCode MetadataReplicaStore::LoadRecoveryBaseline(const std::string &instance
         auto ec = rocks->Init(instance_id, instance->config);
         if (ec != EC_OK) {
             return ec;
+        }
+        impl_->DetachParkedWriter(instance_id);
+        if (cancelled()) {
+            return EC_MISMATCH;
         }
         if (checkpoint) {
             ec = rocks->RestoreCheckpoint(*checkpoint, /*clear_source_identity=*/true);
@@ -1230,7 +1341,7 @@ ErrorCode MetadataReplicaStore::TakeHotRuntime(const std::string &instance_id, M
         if (!instance) {
             return EC_NOENT;
         }
-        if (instance->recovering.load() || instance->admission_closed.exchange(true)) {
+        if (HasParkedReplica() || instance->recovering.load() || instance->admission_closed.exchange(true)) {
             return EC_MISMATCH;
         }
         std::unique_lock lifecycle(instance->lifecycle);
@@ -1320,12 +1431,13 @@ ErrorCode MetadataReplicaStore::Get(const std::string &instance_id,
 }
 
 void MetadataReplicaStore::Stop() noexcept {
-    std::map<std::string, std::shared_ptr<Impl::Instance>> retired;
+    Impl::Instances retired, parked;
     std::thread cleanup;
     {
         std::lock_guard lock(impl_->mutex);
         impl_->stopped = true;
         retired.swap(impl_->instances);
+        parked.swap(impl_->parked);
         cleanup = std::move(impl_->cleanup);
     }
     impl_->cleanup_ready.notify_one();

@@ -49,6 +49,12 @@ public:
     // After freezing the receiver, remove retired instances now and close their stores off the promotion path.
     void DiscardRetired(const std::vector<std::string> &ids);
     bool IsRetiring(const std::string &id) const;
+    // Called by the recovery worker with the receiver frozen. A reset clears the new attempt only.
+    // Restore rolls it back. Discard commits to the new image and releases the parked one.
+    bool ParkForRecovery() noexcept;
+    bool RestoreParkedReplica() noexcept;
+    void DiscardParkedReplica() noexcept;
+    bool HasParkedReplica() const noexcept;
     void ResetForRecovery() noexcept;
     ErrorCode BeginRecovery(const MetadataReplicationOrigin &origin,
                             const std::vector<uint64_t> &start,

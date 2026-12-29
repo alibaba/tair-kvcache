@@ -240,6 +240,8 @@ public:
     bool HasHealthyReceiverStreams() const;
     bool HasHealthyReceiverStreams(const std::vector<MetadataReplicationOrigin> &expected,
                                    bool require_connection = false) const;
+    // A missing source window stops streaming, but does not invalidate memory already applied.
+    bool CanRetainReceiver(const std::vector<MetadataReplicationOrigin> &expected) const;
     bool AwaitingSourceConfirmation() const;
     void Stop() noexcept;
     grpc::Service *grpc_service() noexcept;

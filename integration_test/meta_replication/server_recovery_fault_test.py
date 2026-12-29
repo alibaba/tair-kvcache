@@ -61,23 +61,24 @@ class ServerRecoveryFaultTestBase(replication.ServerReplicationTestBase):
             shutil.rmtree(path, ignore_errors=True)
             self.assertFalse(path.exists(), f"backup was not removed: {path}")
 
-    def _seed_download_fixture(self, count=256):
+    def _seed_download_fixture(self, count=256, *, leader=1, peer_slots=(None,)):
         for begin in range(0, count, 32):
             keys = [self.KEY + i for i in range(begin, min(begin + 32, count))]
             # Keep a checkpoint file larger than a chunk without allocating
             # large cache payloads. An unflushed checkpoint can contain WALs.
             metadata = [base64.b64encode(os.urandom(256)).decode() for _ in keys]
-            start = self._post(1, "startWriteCache", {
+            start = self._post(leader, "startWriteCache", {
                 "instance_id": self.INSTANCE, "block_keys": keys,
                 "write_timeout_seconds": 30, "cache_key_metas": metadata
             }, meta=True)
             self.assertEqual("OK", self._status(start), start)
-            finish = self._post(1, "finishWriteCache", {
+            finish = self._post(leader, "finishWriteCache", {
                 "instance_id": self.INSTANCE, "write_session_id": start["write_session_id"],
                 "success_blocks": {"bool_masks": {"values": [True] * len(keys)}}
             }, meta=True)
             self.assertEqual("OK", self._status(finish), finish)
-        self._wait(lambda: self._progress() >= 2 * count)
+        for slot in peer_slots:
+            self._wait(lambda: self._progress(leader, peer_slot=slot) >= 2 * count)
 
     def _partial_checkpoint(self, source, receiver):
         if self._node_values(receiver).get("recovery_state") != 1:
@@ -97,9 +98,8 @@ class ServerRecoveryFaultTestBase(replication.ServerReplicationTestBase):
                     return str(path), size, total
         return None
 
-    def _pause_download(self, source, receiver):
-        partial = self._wait(lambda: self._partial_checkpoint(source, receiver))
-        process = self.processes[receiver]
+    def _pause_process(self, node):
+        process = self.processes[node]
         process.send_signal(signal.SIGSTOP)
         self.addCleanup(lambda: process.send_signal(signal.SIGCONT) if process.poll() is None else None)
 
@@ -111,10 +111,72 @@ class ServerRecoveryFaultTestBase(replication.ServerReplicationTestBase):
             return True
 
         self._wait(stopped)
+
+    def _pause_download(self, source, receiver):
+        partial = self._wait(lambda: self._partial_checkpoint(source, receiver))
+        self._pause_process(receiver)
         size = Path(partial[0]).stat().st_size
         self.assertGreater(size, 0)
         self.assertLess(size, partial[2], partial)
         return partial
+
+
+class ConsecutiveFailoverTest(ServerRecoveryFaultTestBase, replication.MultiStandbyReplicationTestBase):
+    def test_second_primary_dies_before_recovery(self):
+        self._exercise_second_failure("before")
+
+    def test_second_primary_dies_during_checkpoint_download(self):
+        self._exercise_second_failure("during")
+
+    def test_second_primary_dies_after_registering_the_new_copy(self):
+        self._exercise_second_failure("after")
+
+    def _start_member(self, node, extra_settings=None):
+        if node == 2:
+            extra_settings = {"kvcm.meta_recovery.chunk_bytes": 4096,
+                              "kvcm.meta_recovery.bytes_per_second": 32 * 1024, **(extra_settings or {})}
+        super()._start_member(node, extra_settings)
+
+    def _exercise_second_failure(self, phase):
+        self._boot_group()
+        if phase == "during":
+            self._seed_download_fixture(count=96, leader=0, peer_slots=(1, 2))
+        key = self.KEY + 1000
+        expected = self._write_replicated(0, key)
+        ready_key, = self.redis.keys("kvcm_epoch:*:kvcm_replication-it_lock:*.ready")
+        initial = self.redis.hgetall(ready_key)
+        self.assertTrue(initial["slot:2"])
+
+        # Hold C until B has published a new Ready, so C cannot win the first election.
+        standby = self.processes[2]
+        self._pause_process(2)
+        self._kill(0)
+        self._wait(lambda: self._status(self._post(1, "listStorage")) == "OK")
+        second = self.redis.hgetall(ready_key)
+        self.assertEqual("1", second["primary_slot"])
+        self.assertGreater(int(second["epoch"]), int(initial["epoch"]))
+        self._expect_locations(1, key, expected)
+        if phase == "during":
+            standby.send_signal(signal.SIGCONT)
+            self._pause_download(1, 2)
+        elif phase == "after":
+            standby.send_signal(signal.SIGCONT)
+            self._wait(lambda: self.redis.hgetall(ready_key).get("slot:2"))
+            self._wait_readable_standby(2)
+            key += 1
+            expected = self._write_replicated(1, key)
+        self.assertEqual(phase == "after", bool(self.redis.hgetall(ready_key).get("slot:2")))
+        self._kill(1)
+        if phase != "after":
+            standby.send_signal(signal.SIGCONT)
+
+        self._wait(lambda: self._status(self._post(2, "listStorage")) == "OK")
+        third = self.redis.hgetall(ready_key)
+        self.assertEqual("2", third["primary_slot"])
+        self.assertGreater(int(third["epoch"]), int(second["epoch"]))
+        self.assertIs(standby, self.processes[2])
+        self._expect_locations(2, key, expected)
+        self._write(2, key + 1)
 
 
 class FreshClusterTest(ServerRecoveryFaultTestBase):

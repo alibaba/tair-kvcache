@@ -204,6 +204,7 @@ struct MetadataReplicationController::Impl {
         MetadataReplicationOrigin origin;
         std::string session_id;
         std::atomic<bool> failed{false};
+        std::atomic<bool> window_gap{false};
         std::atomic<Clock::time_point> last_contact{};
         std::atomic<bool> confirmed{false};
         Clock::time_point confirm_by;
@@ -235,11 +236,31 @@ struct MetadataReplicationController::Impl {
         return active;
     }
 
-    static bool HealthyReceiverDirectory(const std::shared_ptr<const ReceiverDirectory> &directory) {
+    static bool HealthyReceiverDirectory(const std::shared_ptr<const ReceiverDirectory> &directory,
+                                         bool allow_window_gap = false) {
         return directory && !directory->streams->empty() &&
-               std::all_of(directory->streams->begin(), directory->streams->end(), [](const auto &stream) {
-                   return stream->confirmed.load() && !stream->failed.load();
+               std::all_of(directory->streams->begin(), directory->streams->end(), [allow_window_gap](const auto &stream) {
+                   return stream->confirmed.load() && !stream->failed.load() &&
+                          (allow_window_gap || !stream->window_gap.load());
                });
+    }
+
+    bool MatchesReceiver(const std::vector<MetadataReplicationOrigin> &expected,
+                         bool require_connection,
+                         bool allow_window_gap) const {
+        const auto directory = std::atomic_load(&receiver_directory);
+        if (stopped.load() || !HealthyReceiverDirectory(directory, allow_window_gap) ||
+            directory->streams->size() != expected.size()) {
+            return false;
+        }
+        for (const auto &origin : expected) {
+            const auto found = directory->Find(origin.instance_id);
+            if (!found || (require_connection && found->last_contact.load() == Clock::time_point{}) ||
+                !SameOrigin(found->origin, origin)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     enum class TaskKind {
@@ -1370,25 +1391,18 @@ bool MetadataReplicationController::AwaitingSourceConfirmation() const {
     const auto now = Clock::now();
     return impl_->receiver_enabled.load() &&
            std::any_of(directory->streams->begin(), directory->streams->end(), [&](const auto &stream) {
-               return !stream->failed.load() && !stream->confirmed.load() && now < stream->confirm_by;
+               return !stream->failed.load() && !stream->window_gap.load() && !stream->confirmed.load() &&
+                      now < stream->confirm_by;
            });
 }
 
 bool MetadataReplicationController::HasHealthyReceiverStreams(const std::vector<MetadataReplicationOrigin> &expected,
                                                               bool require_connection) const {
-    const auto directory = std::atomic_load(&impl_->receiver_directory);
-    if (impl_->stopped.load() || !Impl::HealthyReceiverDirectory(directory) ||
-        directory->streams->size() != expected.size()) {
-        return false;
-    }
-    for (const auto &origin : expected) {
-        const auto found = directory->Find(origin.instance_id);
-        if (!found || (require_connection && found->last_contact.load() == Clock::time_point{}) ||
-            !SameOrigin(found->origin, origin)) {
-            return false;
-        }
-    }
-    return true;
+    return impl_->MatchesReceiver(expected, require_connection, false);
+}
+
+bool MetadataReplicationController::CanRetainReceiver(const std::vector<MetadataReplicationOrigin> &expected) const {
+    return impl_->MatchesReceiver(expected, false, true);
 }
 
 void MetadataReplicationController::Stop() noexcept {
@@ -1637,7 +1651,9 @@ void MetadataReplicationController::OpenSession(const wire::OpenSessionRequest &
             SetStatus(*response.mutable_status(), wire::STALE_SESSION);
             return;
         }
-        impl_->FailReceiver(*it->second);
+        if (!it->second->window_gap.exchange(true)) {
+            ++impl_->read_generation;
+        }
         SetStatus(*response.mutable_status(), wire::OK);
         return;
     }
@@ -1685,7 +1701,7 @@ void MetadataReplicationController::OpenSession(const wire::OpenSessionRequest &
         }
     }
     const auto stream = it->second;
-    if (!SameOrigin(stream->origin, origin) || stream->failed.load()) {
+    if (!SameOrigin(stream->origin, origin) || stream->failed.load() || stream->window_gap.load()) {
         SetStatus(*response.mutable_status(), wire::NEEDS_BOOTSTRAP);
         return;
     }
@@ -1770,6 +1786,10 @@ void MetadataReplicationController::ApplyBatch(const wire::ApplyBatchRequest &re
         return;
     }
     auto progress = impl_->callbacks.get_progress(request.instance_id());
+    if (stream->window_gap.load()) {
+        SetStatus(*response.mutable_status(), wire::NEEDS_BOOTSTRAP);
+        return;
+    }
     if (stream->failed.load() || !ValidProgress(progress, stream->lanes.size())) {
         impl_->FailReceiver(*stream);
         SetStatus(*response.mutable_status(), wire::NEEDS_BOOTSTRAP);
@@ -1859,6 +1879,10 @@ void MetadataReplicationController::GetProgress(const wire::GetProgressRequest &
         response.set_handoff_ready(ready);
     }
     const auto progress = impl_->callbacks.get_progress(request.instance_id());
+    if (stream->window_gap.load()) {
+        SetStatus(*response.mutable_status(), wire::NEEDS_BOOTSTRAP);
+        return;
+    }
     if (stream->failed.load() || !ValidProgress(progress, stream->lanes.size())) {
         impl_->FailReceiver(*stream);
         SetStatus(*response.mutable_status(), wire::NEEDS_BOOTSTRAP);

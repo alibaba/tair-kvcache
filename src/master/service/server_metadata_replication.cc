@@ -955,7 +955,12 @@ void Server::RefreshMetadataRole() {
         if (metadata_role_.load() != role) {
             return;
         }
-        if (metadata_recovery_loading_.load() || metadata_replication_->RecoveryRunning()) {
+        const bool recovering = metadata_replication_->RecoveryRunning();
+        if (metadata_recovery_loading_.load() || recovering || metadata_replica_store_->HasParkedReplica()) {
+            if (recovering && config_.MetaReplicationMulti() && metadata_recovery_attempt_active_.load() &&
+                (ready == EC_NOENT || (ready == EC_OK && epoch != metadata_recovery_source_epoch_.load()))) {
+                metadata_replication_->CancelRecovery();
+            }
             metadata_campaign_eligible_.store(false);
             leader_elector_->SetCampaignEnabled(false);
             return;
@@ -981,11 +986,16 @@ void Server::RefreshMetadataRole() {
         std::vector<MetadataReplicationOrigin> origins;
         const auto adopted = std::atomic_load(&metadata_adopted_replica_);
         bool hot = false;
+        bool fallback_only = false;
         if (adopted && !metadata_ever_served_.load()) {
             hot = cache_manager_->ValidateHotReplica(adopted->origins) == EC_OK;
         } else {
-            hot = metadata_replica_store_->GetHotOrigins(origins) == EC_OK &&
-                  (metadata_replication_->HasHealthyReceiverStreams(origins) || metadata_local_recovered_.load());
+            hot = metadata_replica_store_->GetHotOrigins(origins) == EC_OK && !origins.empty();
+            if (hot && !metadata_local_recovered_.load() &&
+                (metadata_frozen_fallback_.load() || !metadata_replication_->HasHealthyReceiverStreams(origins))) {
+                fallback_only = true;
+                hot = ready == EC_NOENT && CanRetainMetadataReplica(origins);
+            }
             if (hot && !origins.empty() && role == MetadataRole::kPreparing) {
                 // Both processes may have read the empty registry before the winner registered the first instance.
                 RequestContext context("metadata-bootstrap-standby");
@@ -1009,7 +1019,8 @@ void Server::RefreshMetadataRole() {
                                       return IsSelectedCopy(copy, standby, local);
                                   });
             hot = have_history && (!local || ready == EC_NOENT) &&
-                  (own_retry || selected || (ready == EC_NOENT && MatchesReplicaFallback(copies, roster, adopted.get())));
+                  ((!fallback_only && (own_retry || selected)) ||
+                   (ready == EC_NOENT && MatchesReplicaFallback(copies, roster, adopted.get())));
         }
         if (config_.MetaReplicationMulti() && roster.handoff && roster.handoff->slot != config_.MetaReplicationLocalSlot()) {
             hot = false;
@@ -1137,8 +1148,7 @@ bool Server::PromoteMetadataPrimary() {
                 return fail();
             }
             origins = adopted->origins;
-        } else if (metadata_replica_store_->GetHotOrigins(origins) != EC_OK ||
-                   (!metadata_local_recovered_.load() && !metadata_replication_->HasHealthyReceiverStreams(origins))) {
+        } else if (metadata_replica_store_->GetHotOrigins(origins) != EC_OK) {
             return fail();
         }
         std::string last_owner, last_payload, standby;
@@ -1152,6 +1162,11 @@ bool Server::PromoteMetadataPrimary() {
         }
         // A replacement may have completed after the last campaign check.
         const bool fallback = last_epoch < epoch && MatchesReplicaFallback(origins, roster, adopted.get());
+        if (!adopted && !metadata_local_recovered_.load() &&
+            (metadata_frozen_fallback_.load() || !metadata_replication_->HasHealthyReceiverStreams(origins)) &&
+            !(fallback && CanRetainMetadataReplica(origins))) {
+            return fail();
+        }
         if (!fallback &&
             (!IsHotActivationHistoryCompatible(origins.front(), last_owner, last_epoch, last_payload, epoch) ||
              (last_owner != leader_elector_->GetSelfNodeID() &&

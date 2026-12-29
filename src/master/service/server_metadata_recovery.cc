@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <filesystem>
+#include <stdexcept>
 #include <utility>
 
 #include "src/master/common/loop_thread.h"
@@ -205,6 +206,7 @@ bool Server::RefreshRecoveryRegistry() {
             return false;
         }
         metadata_replication_->FreezeReceiver();
+        metadata_frozen_fallback_.store(false);
         metadata_replica_store_->ResetForRecovery();
         metadata_local_recovered_.store(false);
         registry_manager_->DoCleanup();
@@ -263,6 +265,51 @@ bool Server::RebindMetadataReplica(const std::vector<MetadataReplicationOrigin> 
     });
 }
 
+bool Server::CanRetainMetadataReplica(const std::vector<MetadataReplicationOrigin> &origins) const {
+    return config_.MetaReplicationMulti() &&
+           (metadata_frozen_fallback_.load() || metadata_replication_->CanRetainReceiver(origins));
+}
+
+// Finishing the download does not register the replacement. Keep the previous graph until
+// the source has published this exact copy, or restore it if the source disappears first.
+bool Server::ResolveParkedReplica(bool complete) {
+    if (complete) {
+        std::string owner, payload, standby;
+        uint64_t epoch = 0;
+        CoordinationBackend::ReplicaReady roster;
+        if (ReadMetadataReady(false, owner, epoch, payload, nullptr, &standby, &roster) != EC_OK) {
+            return false;
+        }
+        std::vector<MetadataReplicationOrigin> hot;
+        if (metadata_replica_store_->GetHotOrigins(hot) == EC_OK && !hot.empty() &&
+            metadata_replication_->HasHealthyReceiverStreams(hot) &&
+            ((MatchesActivation(hot.front(), owner, epoch, payload) &&
+              std::all_of(hot.begin(), hot.end(), [&](const auto &copy) { return IsSelectedCopy(copy, standby, false); })) ||
+             MatchesReplicaFallback(hot, roster))) {
+            metadata_replica_store_->DiscardParkedReplica();
+            metadata_frozen_fallback_.store(false);
+            return true;
+        }
+        if (epoch == metadata_recovery_source_epoch_.load() && roster.remaining_ttl_ms > 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (metadata_registration_deadline_ == std::chrono::steady_clock::time_point{}) {
+                metadata_registration_deadline_ = now + std::chrono::milliseconds(config_.GetLeaderElectorLeaseMs());
+            }
+            if (now < metadata_registration_deadline_) {
+                return false;
+            }
+        }
+    }
+    metadata_replication_->FreezeReceiver();
+    if (!metadata_replica_store_->RestoreParkedReplica()) {
+        return false;
+    }
+    metadata_frozen_fallback_.store(true);
+    metadata_bound_source_.store(true);
+    metadata_role_refresh_pending_.store(true);
+    return true;
+}
+
 void Server::TryRecoverMetadata() {
     std::unique_lock recovery_lock(metadata_recovery_mutex_, std::try_to_lock);
     if (!recovery_lock.owns_lock() || stop_.load() || !config_.MetaRecoveryEnabled() || !metadata_replication_ ||
@@ -275,6 +322,12 @@ void Server::TryRecoverMetadata() {
     }
     try {
         const auto recovery = metadata_replication_->GetRecoverySnapshot();
+        if (metadata_replica_store_->HasParkedReplica()) {
+            if (recovery.state == MetadataReplicationController::RecoveryState::kRunning || recovery.finishing ||
+                !ResolveParkedReplica(recovery.state == MetadataReplicationController::RecoveryState::kComplete)) {
+                return;
+            }
+        }
         if (metadata_recovery_attempt_active_.load()) {
             if (recovery.state == MetadataReplicationController::RecoveryState::kComplete &&
                 metadata_role_.load() == MetadataRole::kPreparing && !metadata_cleanup_required_.load()) {
@@ -299,6 +352,10 @@ void Server::TryRecoverMetadata() {
                         return;
                     }
                 } else if (ready != EC_OK) {
+                    return;
+                }
+                if (config_.MetaReplicationMulti() && roster.handoff &&
+                    roster.handoff->slot != config_.MetaReplicationLocalSlot()) {
                     return;
                 }
                 const auto &origins = adopted->origins;
@@ -342,6 +399,7 @@ void Server::TryRecoverMetadata() {
             }
             cache_manager_->DoCleanup();
             registry_manager_->DoCleanup();
+            metadata_frozen_fallback_.store(false);
             metadata_replica_store_->ResetForRecovery();
             std::atomic_store(&metadata_adopted_replica_, std::shared_ptr<const AdoptedReplica>{});
             metadata_retry_adopted_.store(false);
@@ -369,9 +427,19 @@ void Server::TryRecoverMetadata() {
         // Redis may have selected this copy before the source resumed streaming.
         // If the source is gone, keep the completed copy available for takeover.
         const bool require_connection = ready == EC_OK && recovery.finish_unconfirmed;
-        const bool healthy = metadata_replica_store_->GetHotOrigins(hot) == EC_OK &&
-                             metadata_replication_->HasHealthyReceiverStreams(hot, require_connection) &&
-                             cache_manager_->ValidateHotReplica(hot) == EC_OK;
+        if (ready == EC_OK && config_.MetaReplicationMulti() && roster.handoff &&
+            roster.handoff->slot != config_.MetaReplicationLocalSlot()) {
+            return;
+        }
+        const bool compatible = metadata_replica_store_->GetHotOrigins(hot) == EC_OK && !hot.empty() &&
+                                cache_manager_->ValidateHotReplica(hot) == EC_OK;
+        const bool healthy = compatible && !metadata_frozen_fallback_.load() &&
+                             metadata_replication_->HasHealthyReceiverStreams(hot, require_connection);
+        if (ready == EC_NOENT && compatible && !healthy && CanRetainMetadataReplica(hot) &&
+            ReadMetadataReady(false, owner, epoch, payload, nullptr, &standby, &roster) == EC_OK &&
+            (roster.handoff || MatchesReplicaFallback(hot, roster))) {
+            return;
+        }
         if (healthy && (ready == EC_NOENT ||
                         (ready == EC_OK && MatchesActivation(hot.front(), owner, epoch, payload) &&
                          (std::all_of(hot.begin(), hot.end(), [&](const auto &copy) {
@@ -407,13 +475,18 @@ void Server::TryRecoverMetadata() {
             }
             std::function<void()> before_begin;
             metadata_replication_->FreezeReceiver();
-            if (healthy && MatchesReplicaFallback(hot, roster)) {
-                // A dead or busy source must not erase the last eligible in-memory copies.
-                before_begin = [store = metadata_replica_store_] { store->ResetForRecovery(); };
+            if (compatible && CanRetainMetadataReplica(hot) && MatchesReplicaFallback(hot, roster)) {
+                before_begin = [store = metadata_replica_store_] {
+                    if (!store->ParkForRecovery()) {
+                        throw std::runtime_error("cannot retain the previous metadata replica");
+                    }
+                };
             } else {
+                metadata_frozen_fallback_.store(false);
                 metadata_replica_store_->ResetForRecovery();
             }
             metadata_local_recovered_.store(false);
+            metadata_registration_deadline_ = {};
             metadata_recovery_source_epoch_.store(epoch);
             if (metadata_replication_->StartRecovery(source_endpoint, receiver_endpoint, std::move(before_begin))) {
                 metadata_recovery_attempt_active_.store(true);
@@ -502,6 +575,7 @@ MetadataRecoveryFailure Server::RecoverLocalMetadata(const std::string &owner,
         return stop_.load() ? Failure::kCancelled : Failure::kNoBaseline;
     }
     metadata_replication_->FreezeReceiver();
+    metadata_frozen_fallback_.store(false);
     metadata_replica_store_->ResetForRecovery();
     const auto token = StringUtil::GenerateRandomString(32);
     const auto &work = config_.MetaRecoveryWorkDirectory();

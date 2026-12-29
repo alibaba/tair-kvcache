@@ -7,6 +7,7 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -324,6 +325,31 @@ protected:
         roster.payload = "history-C\nbaseline";
     }
 
+    void PrepareLiveFallback() {
+        PrepareFallback();
+        backend_->allow_degraded = true;
+        auto &roster = backend_->roster;
+        roster.remaining_ttl_ms = 10000;
+        roster.fallback->origins[1] = {origin_.source_id, origin_.leader_epoch, origin_.history_id};
+        backend_->last_owner = roster.owner;
+        backend_->last_epoch = roster.epoch;
+        ASSERT_EQ(EC_OK, server_->leader_elector_->SetNodeInfo(
+                             roster.owner, NodeEndpointInfo(roster.owner, "127.0.0.1", 3, 0, 0, 0)));
+    }
+
+    void ExpectRetainedMemory() {
+        auto &store = *server_->metadata_replica_store_;
+        std::vector<MetadataReplicationOrigin> copies;
+        ASSERT_EQ(EC_OK, store.GetHotOrigins(copies));
+        ASSERT_EQ(1u, copies.size());
+        EXPECT_EQ(origin_.local_copy_id, copies.front().local_copy_id);
+        CacheLocationMapVector locations;
+        PropertyMapVector properties;
+        ASSERT_EQ(EC_OK, store.Get(origin_.instance_id, {7}, locations, properties));
+        ASSERT_EQ(1u, properties.size());
+        EXPECT_EQ("retained-memory", properties.front().at("BP#value"));
+    }
+
     void FailPublication() {
         FailFirstActivation(backend_->roster.epoch + 1);
         ASSERT_EQ(1, backend_->publications);
@@ -413,15 +439,81 @@ TEST_F(MultiStandbyHotRetryTest, PreparedRegistrationCannotSwitchDirectoriesOnOp
     EXPECT_EQ(resized, group->cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig()->GetStorageUri());
 }
 
-TEST_F(MultiStandbyHotRetryTest, NacosFallbackRebindFencesOldPacketsAndRetainsEligibilityBeforeRegistration) {
-    PrepareFallback();
-    backend_->allow_degraded = true;
+TEST_F(MultiStandbyHotRetryTest, HandoffToAnotherSlotKeepsInheritedMemoryWithoutGrantingLeadership) {
+    PrepareLiveFallback();
+    ASSERT_FALSE(HasFatalFailure());
     auto &roster = backend_->roster;
-    roster.remaining_ttl_ms = 10000;
-    roster.fallback->origins[1] = {origin_.source_id, origin_.leader_epoch, origin_.history_id};
+    roster.members[3] = {"candidate-D", "copy-D", "revision-D"};
+    roster.handoff_version = 1;
+    roster.handoff = CoordinationBackend::ReplicaHandoff{3, "pin", barrier_, 2000};
+    server_->RefreshMetadataRole();
+    server_->metadata_next_recovery_ = {};
+    server_->RefreshMetadataRecovery();
+    ExpectRetainedMemory();
+    roster.remaining_ttl_ms = 0;
+    server_->RefreshMetadataRole();
+    EXPECT_FALSE(server_->metadata_campaign_eligible_.load());
+    EXPECT_FALSE(server_->leader_elector_->campaign_enabled_.load());
+    EXPECT_FALSE(server_->ReadReady());
+
+    roster.handoff.reset();
+    ++roster.handoff_version;
+    server_->RefreshMetadataRole();
+    EXPECT_TRUE(server_->metadata_campaign_eligible_.load());
+    EXPECT_TRUE(server_->PreferMetadataCandidate());
+}
+
+TEST_F(MultiStandbyHotRetryTest, WindowGapBeforeRegistrationKeepsTheInheritedFallback) {
+    PrepareLiveFallback();
+    ASSERT_FALSE(HasFatalFailure());
+    auto &roster = backend_->roster;
+    server_->RefreshMetadataRole();
+    server_->metadata_next_recovery_ = {};
+    server_->RefreshMetadataRecovery();
+    std::vector<MetadataReplicationOrigin> copies;
+    ASSERT_EQ(EC_OK, server_->metadata_replica_store_->GetHotOrigins(copies));
+    ASSERT_EQ(1u, copies.size());
+    ASSERT_EQ(roster.epoch, copies.front().leader_epoch);
+    proto::replication::OpenSessionRequest open;
+    metadata_replication_detail::EncodeOrigin(copies.front(), *open.mutable_origin());
+    open.mutable_target()->set_slot(1);
+    open.mutable_target()->set_topology_id(roster.topology);
+    open.set_requires_existing_baseline(true);
+    proto::replication::OpenSessionResponse response;
+    server_->metadata_replication_->OpenSession(open, response);
+    ASSERT_EQ(proto::replication::OK, response.status().code());
+
+    open.set_recovery_required(true);
+    open.set_replica_process_id(response.replica_process_id());
+    open.set_replica_session_id(response.session_id());
+    proto::replication::OpenSessionResponse ack;
+    server_->metadata_replication_->OpenSession(open, ack);
+    ASSERT_EQ(proto::replication::OK, ack.status().code());
+    server_->metadata_next_recovery_ = {};
+    server_->RefreshMetadataRecovery();
+    ExpectRetainedMemory();
+    EXPECT_FALSE(server_->ReadReady());
+
+    roster.remaining_ttl_ms = 0;
+    server_->RefreshMetadataRole();
+    // A prepare RPC may already be running. Let cancellation drain before the next election tick.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (server_->metadata_replication_->RecoveryRunning() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_FALSE(server_->metadata_replication_->RecoveryRunning());
+    server_->RefreshMetadataRecovery();
+    server_->RefreshMetadataRole();
+    EXPECT_TRUE(server_->metadata_campaign_eligible_.load());
+    EXPECT_TRUE(server_->PreferMetadataCandidate());
+    EXPECT_EQ(1u, backend_->observed_progress);
+}
+
+TEST_F(MultiStandbyHotRetryTest, NacosFallbackRebindFencesOldPacketsAndRetainsEligibilityBeforeRegistration) {
+    PrepareLiveFallback();
+    ASSERT_FALSE(HasFatalFailure());
+    auto &roster = backend_->roster;
     roster.fallback->barrier = "higher-position";
-    backend_->last_owner = roster.owner;
-    backend_->last_epoch = roster.epoch;
     server_->RefreshMetadataRole();
     server_->metadata_next_recovery_ = {};
     server_->RefreshMetadataRecovery();

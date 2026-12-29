@@ -138,6 +138,149 @@ TEST_F(MetadataReplicaStoreTest, StandbyReadsRejectUnloadedRecoveryAndRetiredSto
     EXPECT_EQ(EC_SERVICE_NOT_LEADER, store.ReadLocations("instance", {7}, locations, errors));
 }
 
+TEST_F(MetadataReplicaStoreTest, ParkAndAbortDuringDownloadRetainsBothLocalAndTheOriginalWriter) {
+    MetadataReplicaStore store(Options());
+    origin.registration_fingerprint = "schema";
+    origin.local_copy_id = "old-copy";
+    ASSERT_FALSE(store.ParkForRecovery());
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    std::promise<void> release;
+    BlockWriter(store, release);
+    ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 1, {Upsert(1, "kept")}));
+    auto rollback = std::async(std::launch::async, [&] {
+        ASSERT_TRUE(store.ParkForRecovery());
+        EXPECT_TRUE(store.HasParkedReplica());
+        EXPECT_FALSE(store.ParkForRecovery());
+        std::vector<MetadataReplicationOrigin> hot;
+        EXPECT_EQ(EC_NOENT, store.GetHotOrigins(hot));
+        EXPECT_EQ(EC_MISMATCH, store.OpenInstance(origin));
+        ASSERT_EQ(EC_OK, store.BeginRecovery(origin, {5}, "attempt"));
+        ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "attempt", 0, 6, {Upsert(1, "queued")}));
+        store.ResetForRecovery();
+        ASSERT_TRUE(store.HasParkedReplica());
+        ASSERT_TRUE(store.RestoreParkedReplica());
+        EXPECT_FALSE(store.HasParkedReplica());
+        EXPECT_FALSE(store.RestoreParkedReplica());
+        ASSERT_EQ(EC_OK, store.GetHotOrigins(hot));
+        ASSERT_EQ(1u, hot.size());
+        EXPECT_EQ("old-copy", hot.front().local_copy_id);
+        EXPECT_EQ((std::vector<uint64_t>{1}), store.GetProgress("instance").first);
+        EXPECT_EQ((std::vector<uint64_t>{0}), store.GetProgress("instance").second);
+    });
+    const auto status = rollback.wait_for(std::chrono::seconds(5));
+    release.set_value();
+    rollback.get();
+    ASSERT_EQ(std::future_status::ready, status);
+    ASSERT_TRUE(WaitDurable(store, {1}));
+    EXPECT_EQ(MetadataBackupQuality::kHealthy, store.GetBackupStatus("instance").quality);
+    EXPECT_EQ(EC_MISMATCH, store.ReceiveRecoveryBatch("instance", "attempt", 0, 7, {Upsert(1, "late")}));
+    ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 2, {Upsert(2, "after")}));
+    ASSERT_TRUE(WaitDurable(store, {2}));
+    CacheLocationMapVector locations;
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, store.Get("instance", {1, 2}, locations, properties));
+    EXPECT_EQ("kept", properties[0].at("BP#value"));
+    EXPECT_EQ("after", properties[1].at("BP#value"));
+}
+
+TEST_F(MetadataReplicaStoreTest, RollbackAfterInstallingCheckpointDoesNotAttachTheReplacementDisk) {
+    origin.registration_fingerprint = "schema";
+    origin.local_copy_id = "old-copy";
+    MetadataReplicaStore store(Options());
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 1, {Upsert(1, "old")}));
+    ASSERT_TRUE(WaitDurable(store, {1}));
+    ASSERT_TRUE(store.ParkForRecovery());
+
+    auto config = Config();
+    config->SetStorageUri("rocksdb://" + root + "/source?async_queue_count=1");
+    MetaRocksBackend source;
+    ASSERT_EQ(EC_OK, source.Init("instance", config));
+    ASSERT_EQ(EC_OK, source.Open());
+    ASSERT_EQ(EC_OK, source.Put(nullptr, {1}, {{}}, {{{"BP#value", "replacement"}}}).front());
+    ASSERT_TRUE(source.SyncAll());
+    MetadataCheckpoint checkpoint;
+    ASSERT_EQ(EC_OK, source.CreateCheckpoint(root + "/checkpoint", checkpoint));
+    auto replacement = origin;
+    replacement.history_id = "other";
+    replacement.leader_epoch = 2;
+    replacement.local_copy_id = "new-copy";
+    ASSERT_EQ(EC_OK, store.BeginRecovery(replacement, {42}, "attempt"));
+    ASSERT_EQ(EC_OK, store.LoadRecoveryBaseline("instance", "attempt", &checkpoint));
+    ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "attempt", 0, 43, {Upsert(1, "queued")}));
+    store.CancelRecovery("instance", "attempt");
+    ASSERT_TRUE(store.RestoreParkedReplica());
+    store.CancelRecovery("instance", "attempt");
+    EXPECT_EQ(EC_MISMATCH, store.ReceiveRecoveryBatch("instance", "attempt", 0, 44, {Upsert(1, "late")}));
+    EXPECT_EQ(MetadataBackupQuality::kUnavailable, store.GetBackupStatus("instance").quality);
+    MetadataStoreRuntime runtime;
+    ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", runtime));
+    ASSERT_TRUE(runtime.local);
+    EXPECT_FALSE(runtime.rocks);
+    EXPECT_EQ("old-copy", runtime.origin.local_copy_id);
+    EXPECT_EQ((std::vector<uint64_t>{1}), runtime.memory_progress);
+    EXPECT_EQ((std::vector<uint64_t>{0}), runtime.durable_progress);
+    EXPECT_EQ(1u, runtime.key_count);
+    PropertyMapVector properties;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, runtime.local->GetProperties(nullptr, {1}, {"BP#value"}, properties));
+    EXPECT_EQ("old", properties[0].at("BP#value"));
+
+    MetaRocksBackend disk;
+    ASSERT_EQ(EC_OK, disk.Init("instance", Config()));
+    ASSERT_EQ(EC_OK, disk.Open());
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, disk.GetProperties(nullptr, {1}, {"BP#value"}, properties));
+    EXPECT_EQ("replacement", properties[0].at("BP#value"));
+}
+
+TEST_F(MetadataReplicaStoreTest, DiscardCommitsOnlyTheReplacementAndInvalidatesOldRecoveryTokens) {
+    MetadataReplicaStore store(Options());
+    ASSERT_NO_FATAL_FAILURE(LoadReplayBaseline(store));
+    ASSERT_EQ(EC_OK, store.CompleteRecovery("instance", "token", {0, 0}));
+    ASSERT_TRUE(store.ParkForRecovery());
+    ASSERT_TRUE(store.RestoreParkedReplica());
+    store.CancelRecovery("instance", "token");
+    EXPECT_EQ(EC_MISMATCH, store.ReceiveRecoveryBatch("instance", "token", 0, 1, {Upsert(ReplayKey(0), "late")}));
+    ASSERT_TRUE(store.ParkForRecovery());
+    ASSERT_EQ(EC_OK, store.BeginRecovery(origin, {1, 0}, "retry"));
+    ASSERT_EQ(EC_OK, store.LoadRecoveryBaseline("instance", "retry"));
+    ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "retry", 0, 2, {Upsert(ReplayKey(0), "new")}));
+    ASSERT_EQ(EC_OK, store.CompleteRecovery("instance", "retry", {2, 0}));
+    MetadataStoreRuntime runtime;
+    EXPECT_EQ(EC_MISMATCH, store.TakeHotRuntime("instance", runtime));
+    store.DiscardParkedReplica();
+    EXPECT_FALSE(store.RestoreParkedReplica());
+    ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", runtime));
+    EXPECT_EQ((std::vector<uint64_t>{2, 0}), runtime.memory_progress);
+    EXPECT_TRUE(runtime.rocks);
+    PropertyMapVector properties;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK},
+              runtime.local->GetProperties(nullptr, {ReplayKey(0)}, {"BP#value"}, properties));
+    EXPECT_EQ("new", properties[0].at("BP#value"));
+}
+
+TEST_F(MetadataReplicaStoreTest, IncompleteReplicaCannotPartiallyParkAndStopDiscardsBothImages) {
+    MetadataReplicaStore store(Options());
+    origin.registration_fingerprint = "schema";
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    auto other = origin;
+    other.instance_id = "second";
+    ASSERT_EQ(EC_OK, store.BeginRecovery(other, {0}, "unfinished"));
+    EXPECT_FALSE(store.ParkForRecovery());
+    EXPECT_FALSE(store.HasParkedReplica());
+    ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 1, {Upsert(1, "kept")}));
+    store.ResetForRecovery();
+    ASSERT_EQ(EC_OK, store.OpenInstance(other));
+    ASSERT_TRUE(store.ParkForRecovery());
+    ASSERT_EQ(EC_OK, store.BeginRecovery(other, {0}, "new"));
+    store.Stop();
+    EXPECT_FALSE(store.HasParkedReplica());
+    EXPECT_FALSE(store.RestoreParkedReplica());
+    EXPECT_FALSE(store.ParkForRecovery());
+    MetaRocksBackend disk;
+    ASSERT_EQ(EC_OK, disk.Init("second", Config()));
+    EXPECT_EQ(EC_OK, disk.Open());
+}
+
 TEST_F(MetadataReplicaStoreTest, DiscardRetiredPreservesTheOtherHotRuntimeAndItsProgress) {
     MetadataReplicaStore store(Options());
     auto removed = origin;
