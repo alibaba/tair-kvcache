@@ -171,6 +171,7 @@ struct MetadataReplicaStore::Impl {
         std::function<void(uint32_t)> before_replay_batch_for_testing;
         std::atomic<bool> recovering{false};
         std::atomic<bool> baseline_loaded{false};
+        std::atomic<uint64_t> scanned_keys{0};
     };
 
     explicit Impl(Options value) : options(std::move(value)) {
@@ -621,6 +622,7 @@ MetadataReplicaStore::RecoveryProgress MetadataReplicaStore::GetRecoveryProgress
     }
     RecoveryProgress result;
     result.baseline_loaded = instance->baseline_loaded.load();
+    result.scanned_keys = instance->scanned_keys.load(std::memory_order_relaxed);
     result.complete = instance->inbox->IsComplete() && !instance->recovering.load();
     result.failed = instance->failed.load() || instance->admission_closed.load() || instance->inbox->IsFailed();
     result.received = instance->inbox->Received();
@@ -747,6 +749,7 @@ ErrorCode MetadataReplicaStore::LoadRecoveryBaseline(const std::string &instance
                         AdjustLocationUsage(location, lane.usage, /*remove=*/false);
                     }
                 }
+                instance->scanned_keys.fetch_add(keys.size(), std::memory_order_relaxed);
                 return EC_OK;
             });
         if (ec != EC_OK) {

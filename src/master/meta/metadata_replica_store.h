@@ -42,13 +42,7 @@ public:
     ErrorCode OpenInstance(const MetadataReplicationOrigin &origin,
                            const std::function<bool()> &admitted = {}) noexcept;
     void ConfirmInitialOrigin(const MetadataReplicationOrigin &origin) noexcept;
-    struct RecoveryProgress {
-        std::vector<uint64_t> received;
-        std::vector<uint64_t> memory;
-        bool baseline_loaded = false;
-        bool complete = false;
-        bool failed = false;
-    };
+    using RecoveryProgress = MetadataRecoveryProgress;
     ErrorCode ReadLocalOrigin(const std::string &instance_id, MetadataReplicationOrigin &out) noexcept;
     // Called after freezing incoming sessions. Keep all indexes and counters, but install new cursors.
     ErrorCode RebindHotReplica(const std::vector<MetadataReplicationOrigin> &origins) noexcept;

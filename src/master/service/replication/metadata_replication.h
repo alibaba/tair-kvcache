@@ -105,6 +105,7 @@ public:
         int64_t rpc_timeout_ms = 1000;
         int64_t retry_interval_ms = 100;
         std::string recovery_work_directory;
+        // Maximum interval without progress during remote bootstrap.
         int64_t recovery_timeout_ms = 300000;
         uint64_t recovery_max_snapshot_bytes = 1ULL << 40;
         uint32_t recovery_chunk_bytes = 1u << 20;
@@ -145,7 +146,7 @@ public:
         std::function<ErrorCode(
             const std::string &, const std::string &, uint32_t, uint64_t, std::vector<MetadataMutation>)>
             receive;
-        std::function<std::vector<uint64_t>(const std::string &, const std::string &)> received;
+        std::function<MetadataRecoveryProgress(const std::string &, const std::string &)> progress;
         std::function<ErrorCode(
             const std::string &, const std::string &, const MetadataCheckpoint *, const std::string *)>
             load_baseline;

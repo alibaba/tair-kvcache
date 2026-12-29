@@ -404,7 +404,9 @@ TEST_F(MetadataRecoveryTest, LocalBaselineThenQueuedChangesAndLiveUpdatesUseTheS
     MetadataStoreRuntime denied;
     EXPECT_EQ(EC_MISMATCH, store.TakeHotRuntime("instance", denied));
     ASSERT_EQ(EC_OK, store.LoadRecoveryBaseline("instance", "token"));
-    EXPECT_EQ((std::vector<uint64_t>{100}), store.GetRecoveryProgress("instance", "token").memory);
+    progress = store.GetRecoveryProgress("instance", "token");
+    EXPECT_EQ((std::vector<uint64_t>{100}), progress.memory);
+    EXPECT_EQ(2u, progress.scanned_keys);
     ASSERT_EQ(EC_OK, store.CompleteRecovery("instance", "token", {102}));
     EXPECT_EQ("latest", Property(store, 1));
     EXPECT_EQ("second", Property(store, 2));

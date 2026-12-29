@@ -220,6 +220,18 @@ struct MetadataBootstrap::Impl {
         kReady,
         kFailed
     };
+    struct LoadProgress {
+        uint64_t scanned = 0;
+        std::vector<uint64_t> applied;
+
+        bool Advance(uint32_t lane, uint64_t keys, uint64_t sequence) {
+            if (keys <= scanned && sequence <= applied[lane])
+                return false;
+            scanned = std::max(scanned, keys);
+            applied[lane] = std::max(applied[lane], sequence);
+            return true;
+        }
+    };
     struct Export {
         MetadataReplicationStreamSpec spec;
         std::string previous_copy_id;
@@ -231,6 +243,9 @@ struct MetadataBootstrap::Impl {
         std::vector<uint64_t> target;
         ExportState state = ExportState::kNone;
         std::shared_ptr<const MetadataCheckpoint> checkpoint;
+        std::unordered_map<std::string, uint64_t> file_offsets;
+        uint64_t sent_bytes = 0;
+        LoadProgress load;
     };
     struct Source {
         std::string token;
@@ -239,7 +254,7 @@ struct MetadataBootstrap::Impl {
         std::string endpoint;
         std::string process_id;
         std::string directory;
-        Clock::time_point deadline;
+        std::atomic<Clock::time_point> deadline{};
         std::atomic<int64_t> last_activity_us{0};
         std::atomic<bool> revoked{false};
         std::vector<Export> instances;
@@ -254,7 +269,7 @@ struct MetadataBootstrap::Impl {
         std::string token;
         std::string endpoint;
         std::string directory;
-        Clock::time_point deadline;
+        std::atomic<Clock::time_point> deadline{};
         std::vector<MetadataReplicationOrigin> origins;
         std::shared_ptr<const std::vector<std::pair<std::string, std::string>>> cancellable;
         std::atomic<bool> cancelled{false};
@@ -299,9 +314,18 @@ struct MetadataBootstrap::Impl {
         return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
     }
 
+    // Concurrent files and the replay monitor can make progress together. A late completion must
+    // neither shorten another worker's deadline nor revive an expired attempt.
+    void Advance(std::atomic<Clock::time_point> &deadline) const {
+        auto previous = deadline.load();
+        const auto now = Clock::now();
+        const auto next = now + std::chrono::milliseconds(options.recovery_timeout_ms);
+        while (now < previous && previous < next && !deadline.compare_exchange_weak(previous, next)) {}
+    }
+
     bool Current(const std::shared_ptr<Source> &session) const {
         const auto idle_limit_us = std::max<int64_t>(5000, options.rpc_timeout_ms * 4) * 1000;
-        if (!session || session->revoked.load() || stopped.load() || Clock::now() >= session->deadline ||
+        if (!session || session->revoked.load() || stopped.load() || Clock::now() >= session->deadline.load() ||
             !callbacks.validate_primary || NowUs() - session->last_activity_us.load() >= idle_limit_us)
             return false;
         for (const auto &entry : session->instances) {
@@ -382,6 +406,7 @@ struct MetadataBootstrap::Impl {
                 entry.checkpoint = std::make_shared<const MetadataCheckpoint>(std::move(checkpoint));
                 entry.target = std::move(target);
                 entry.state = ExportState::kReady;
+                Advance(session->deadline);
             } else {
                 entry.state = ExportState::kFailed;
             }
@@ -390,12 +415,12 @@ struct MetadataBootstrap::Impl {
 
     bool Live(const std::shared_ptr<Client> &work) const {
         return !stopped.load() && !work->cancelled.load() && work->pull_failure.load() == Failure::kNone &&
-               Clock::now() < work->deadline;
+               Clock::now() < work->deadline.load();
     }
 
     void WaitForRetry(const std::shared_ptr<Client> &work) const {
         const auto until =
-            std::min(work->deadline, Clock::now() + std::chrono::milliseconds(options.retry_interval_ms));
+            std::min(work->deadline.load(), Clock::now() + std::chrono::milliseconds(options.retry_interval_ms));
         while (Live(work) && Clock::now() < until) {
             std::this_thread::sleep_until(std::min(until, Clock::now() + std::chrono::milliseconds(100)));
         }
@@ -405,7 +430,7 @@ struct MetadataBootstrap::Impl {
     bool Rpc(const std::shared_ptr<Client> &work, Call call, bool finishing = false) {
         grpc::ClientContext context;
         const auto remaining =
-            std::chrono::duration_cast<std::chrono::milliseconds>(work->deadline - Clock::now()).count();
+            std::chrono::duration_cast<std::chrono::milliseconds>(work->deadline.load() - Clock::now()).count();
         const auto timeout = finishing ? std::min<int64_t>(1000, options.rpc_timeout_ms)
                                        : std::min<int64_t>(options.rpc_timeout_ms, std::max<int64_t>(1, remaining));
         context.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(timeout));
@@ -464,17 +489,22 @@ struct MetadataBootstrap::Impl {
                 FailPull(work);
         });
         try {
+            std::vector<LoadProgress> progress(work->origins.size());
+            for (size_t i = 0; i < progress.size(); ++i)
+                progress[i].applied.resize(work->origins[i].lane_count);
             while (Live(work) && !work->pull_stopped.load()) {
                 bool advanced = false;
-                for (const auto &origin : work->origins) {
+                for (size_t i = 0; i < work->origins.size(); ++i) {
+                    const auto &origin = work->origins[i];
                     if (!Live(work))
                         return;
                     if (!callbacks.validate_recovery_source(origin)) {
                         FailPull(work, Failure::kSource);
                         return;
                     }
-                    auto received = callbacks.received(origin.instance_id, work->token);
-                    if (received.size() != origin.lane_count) {
+                    const auto local = callbacks.progress(origin.instance_id, work->token);
+                    if (local.failed || local.received.size() != origin.lane_count ||
+                        local.memory.size() != origin.lane_count) {
                         FailPull(work, Failure::kInbox);
                         return;
                     }
@@ -483,7 +513,16 @@ struct MetadataBootstrap::Impl {
                         request.set_recovery_token(work->token);
                         request.set_instance_id(origin.instance_id);
                         request.set_lane_id(lane);
-                        request.set_received_sequence(received[lane]);
+                        const auto received = local.received[lane];
+                        request.set_received_sequence(received);
+                        // Inbox receipt can advance while the baseline is stuck. Only scan and replay
+                        // of the unfinished instance count as progress in the local store.
+                        if (!local.complete) {
+                            request.set_scanned_keys(local.scanned_keys);
+                            request.set_applied_sequence(local.memory[lane]);
+                            if (progress[i].Advance(lane, local.scanned_keys, local.memory[lane]))
+                                Advance(work->deadline);
+                        }
                         wire::PullRecoveryResponse response;
                         if (!Rpc(work,
                                  [&](auto &context) { return work->stub->PullRecovery(&context, request, &response); }))
@@ -491,13 +530,13 @@ struct MetadataBootstrap::Impl {
                         if (response.status().code() != wire::OK) {
                             KVCM_LOG_WARN("recovery pull rejected lane[%u] code[%d] received[%llu]",
                                           lane, static_cast<int>(response.status().code()),
-                                          static_cast<unsigned long long>(received[lane]));
+                                          static_cast<unsigned long long>(received));
                             FailPull(work);
                             return;
                         }
                         if (response.mutations_size() == 0)
                             continue;
-                        if (response.first_sequence() != received[lane] + 1 ||
+                        if (response.first_sequence() != received + 1 ||
                             static_cast<size_t>(response.mutations_size()) > options.max_batch_records ||
                             response.ByteSizeLong() > options.max_batch_bytes) {
                             FailPull(work);
@@ -596,6 +635,7 @@ struct MetadataBootstrap::Impl {
                     return Failure::kCheckpoint;
                 offset += response.data().size();
                 downloaded_bytes.fetch_add(response.data().size(), std::memory_order_relaxed);
+                Advance(work->deadline);
                 if (options.recovery_bytes_per_second != 0) {
                     const auto expected = std::chrono::nanoseconds(response.data().size() * 1000000000ULL /
                                                                    options.recovery_bytes_per_second);
@@ -713,7 +753,7 @@ struct MetadataBootstrap::Impl {
                 if (response.status().code() == wire::STALE_SESSION)
                     break;
                 const auto until =
-                    std::min(work->deadline, Clock::now() + std::chrono::milliseconds(options.retry_interval_ms));
+                    std::min(work->deadline.load(), Clock::now() + std::chrono::milliseconds(options.retry_interval_ms));
                 while (!work->cancelled.load() && !stopped.load() && Clock::now() < until)
                     std::this_thread::sleep_for(
                         std::min<Clock::duration>(until - Clock::now(), std::chrono::milliseconds(100)));
@@ -779,6 +819,7 @@ struct MetadataBootstrap::Impl {
                     throw std::runtime_error("recovery source identity was rejected");
                 validated.push_back(std::move(origin));
             }
+            Advance(work->deadline);
             work->origins.reserve(validated.size());
             if (!Live(work))
                 throw std::runtime_error(error);
@@ -844,6 +885,7 @@ struct MetadataBootstrap::Impl {
                 if (!Live(work) || manifest.status().code() != wire::OK ||
                     manifest.target_sequences_size() != static_cast<int>(origin.lane_count))
                     throw std::runtime_error(error);
+                Advance(work->deadline);
                 if (!use_local) {
                     MetadataCheckpoint checkpoint;
                     reason = Download(work, origin, manifest, checkpoint);
@@ -851,12 +893,14 @@ struct MetadataBootstrap::Impl {
                         throw std::runtime_error("insufficient or unavailable disk space for recovery");
                     if (reason != Failure::kNone)
                         throw std::runtime_error("cannot download or validate recovery checkpoint");
+                    Advance(work->deadline);
                     reason = Failure::kLoad;
                     if (callbacks.load_baseline(origin.instance_id, work->token, &checkpoint, nullptr) != EC_OK)
                         throw std::runtime_error("cannot install or load recovery checkpoint");
                     std::error_code ignored;
                     std::filesystem::remove_all(checkpoint.directory, ignored);
                 }
+                Advance(work->deadline);
                 const std::vector<uint64_t> target(manifest.target_sequences().begin(),
                                                    manifest.target_sequences().end());
                 reason = Failure::kSource;
@@ -872,6 +916,7 @@ struct MetadataBootstrap::Impl {
                     }
                     std::this_thread::sleep_for(std::chrono::milliseconds(options.retry_interval_ms));
                 }
+                Advance(work->deadline);
             }
             work->pull_stopped.store(true);
             if (puller.joinable())
@@ -918,7 +963,7 @@ struct MetadataBootstrap::Impl {
                 error = "recovery was cancelled before completion";
             }
         } else {
-            if (Clock::now() >= work->deadline)
+            if (Clock::now() >= work->deadline.load())
                 reason = Failure::kTimeout;
             else if (const auto pull = work->pull_failure.load(); pull != Failure::kNone)
                 reason = pull;
@@ -977,7 +1022,7 @@ bool MetadataBootstrap::Start(const std::string &source_endpoint,
         !ValidEndpoint(source_endpoint) || !ValidEndpoint(receiver_endpoint) ||
         impl_->options.recovery_timeout_ms <= 0 || impl_->options.recovery_chunk_bytes == 0 ||
         impl_->options.recovery_chunk_bytes > (4u << 20) || !impl_->callbacks.validate_recovery_source ||
-        !impl_->callbacks.begin || !impl_->callbacks.receive || !impl_->callbacks.received ||
+        !impl_->callbacks.begin || !impl_->callbacks.receive || !impl_->callbacks.progress ||
         !impl_->callbacks.load_baseline || !impl_->callbacks.complete || !impl_->callbacks.cancel)
         return false;
     if (impl_->client_worker.joinable()) {
@@ -1209,6 +1254,7 @@ void MetadataBootstrap::Prepare(const wire::PrepareRecoveryRequest &request, wir
             entry.start = std::move(start);
             entry.offered = entry.start;
             entry.received = entry.start;
+            entry.load.applied = entry.start;
             prepared->instances.push_back(std::move(entry));
         }
         session = prepared;
@@ -1257,6 +1303,7 @@ void MetadataBootstrap::Manifest(const wire::RecoveryManifestRequest &request,
     }
     if (entry->state == Impl::ExportState::kNone) {
         entry->state = Impl::ExportState::kPending;
+        impl_->Advance(session->deadline);
         impl_->source_wake.notify_all();
     }
     if (entry->state == Impl::ExportState::kFailed) {
@@ -1318,6 +1365,21 @@ void MetadataBootstrap::ReadFile(const wire::RecoveryFileRequest &request, wire:
         Status(*response.mutable_status(), wire::STALE_SESSION);
         return;
     }
+    if (!data.empty()) {
+        std::lock_guard lock(impl_->source_mutex);
+        auto *entry = impl_->FindExport(*session, request.instance_id());
+        if (!entry || !impl_->Current(session)) {
+            Status(*response.mutable_status(), wire::STALE_SESSION);
+            return;
+        }
+        auto &offset = entry->file_offsets[request.name()];
+        const auto end = request.offset() + data.size();
+        if (request.offset() <= offset && end > offset) {
+            entry->sent_bytes += end - offset;
+            offset = end;
+            impl_->Advance(session->deadline);
+        }
+    }
     response.set_data(std::move(data));
     Status(*response.mutable_status(), wire::OK);
 }
@@ -1365,6 +1427,13 @@ void MetadataBootstrap::Pull(const wire::PullRecoveryRequest &request, wire::Pul
         } else if (!spec.buffer->Acknowledge(spec.origin.instance_id, lane, received)) {
             Status(*response.mutable_status(), wire::NEEDS_BOOTSTRAP);
             return;
+        }
+        // Hints may only extend the idle timer. Ignore values outside the delivered image and Q.
+        const auto limit = entry->previous_copy_id.empty() ? entry->sent_bytes
+                                                           : impl_->options.recovery_max_snapshot_bytes;
+        if (request.scanned_keys() <= limit && request.applied_sequence() <= received &&
+            entry->load.Advance(lane, request.scanned_keys(), request.applied_sequence())) {
+            impl_->Advance(session->deadline);
         }
     }
     const auto batch = retained ? std::move(*retained) : spec.buffer->ReadAfter(spec.origin.instance_id,
@@ -1417,7 +1486,7 @@ void MetadataBootstrap::Finish(const wire::FinishRecoveryRequest &request, wire:
             completed = it == impl_->completed_peers.end() ? nullptr : it->second;
         }
         const bool current =
-            completed && completed->token == request.recovery_token() && Clock::now() < completed->deadline &&
+            completed && completed->token == request.recovery_token() && Clock::now() < completed->deadline.load() &&
             impl_->callbacks.validate_primary &&
             std::all_of(completed->instances.begin(), completed->instances.end(), [&](const auto &entry) {
                 return impl_->callbacks.validate_primary(entry.spec.origin);

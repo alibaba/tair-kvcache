@@ -186,6 +186,9 @@ message PullRecoveryRequest {
     uint32 lane_id = 3;
     // Continuous ownership transfer into the bounded recovery inbox, not M or D.
     uint64 received_sequence = 4;
+    // Optional idle-timeout hints scoped to this recovery. Never acknowledge or trim with these fields.
+    uint64 scanned_keys = 5;
+    uint64 applied_sequence = 6;
 }
 
 message PullRecoveryResponse {

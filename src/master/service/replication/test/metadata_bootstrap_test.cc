@@ -9,6 +9,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -168,7 +169,7 @@ protected:
         receiver_endpoint_ = Serve(*receiver_, receiver_server_);
     }
 
-    Controller::Options Options() const {
+    virtual Controller::Options Options() const {
         Controller::Options options;
         options.group_id = origin_.group_id;
         options.baseline_id = origin_.baseline_id;
@@ -195,8 +196,8 @@ protected:
         callbacks.receive = [this](const auto &id, const auto &token, auto lane, auto first, auto mutations) {
             return store_->ReceiveRecoveryBatch(id, token, lane, first, std::move(mutations));
         };
-        callbacks.received = [this](const auto &id, const auto &token) {
-            return store_->GetReceivedProgress(id, token);
+        callbacks.progress = [this](const auto &id, const auto &token) {
+            return store_->GetRecoveryProgress(id, token);
         };
         callbacks.load_baseline =
             [this](const auto &id, const auto &token, const auto *checkpoint, const auto *copy_id) {
@@ -1028,6 +1029,120 @@ TEST_F(MetadataBootstrapTest, ReconnectGapRevokesHealthyReplicaAndCanCompleteRec
     EXPECT_TRUE(receiver_->HasHealthyReceiverStreams());
     Update("after-gap-recovery");
     EXPECT_TRUE(Wait([&] { return Value() == "after-gap-recovery"; }));
+}
+
+class MetadataProgressTimeoutTest : public MetadataBootstrapTest {
+protected:
+    Controller::Options Options() const override {
+        auto options = MetadataBootstrapTest::Options();
+        options.recovery_timeout_ms = 1200;
+        options.recovery_bytes_per_second = 2u << 20;
+        options.recovery_chunk_bytes = 64u << 10;
+        return options;
+    }
+};
+
+TEST_F(MetadataProgressTimeoutTest, ContinuousDownloadOutlivesTheIdleTimeoutOnBothPeers) {
+    std::mt19937 random(42);
+    std::string large(5u << 20, ' ');
+    for (auto &c : large)
+        c = static_cast<char>(random());
+    ASSERT_EQ(EC_OK, rocks_->Put(nullptr, {2}, {{}}, {{{"BP#large", large}}}).front());
+    ASSERT_TRUE(rocks_->SyncAll());
+    const auto begin = std::chrono::steady_clock::now();
+    ASSERT_TRUE(receiver_->StartRecovery(source_endpoint_, receiver_endpoint_));
+    ASSERT_TRUE(Wait([&] { return Complete(); })) << receiver_->GetRecoverySnapshot().error;
+    EXPECT_GT(std::chrono::steady_clock::now() - begin, std::chrono::milliseconds(Options().recovery_timeout_ms));
+    ASSERT_TRUE(Wait([&] { return receiver_->HasHealthyReceiverStreams(); }));
+    CacheLocationMapVector locations;
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, store_->Get(origin_.instance_id, {2}, locations, properties));
+    ASSERT_EQ(1u, properties.size());
+    EXPECT_EQ(large, properties.front().at("BP#large"));
+}
+
+TEST_F(MetadataProgressTimeoutTest, DuplicateBytesAndBogusProgressCannotPinAnExport) {
+    auto stub = wire::MetadataReplicationService::NewStub(
+        grpc::CreateChannel(source_endpoint_, grpc::InsecureChannelCredentials()));
+    wire::PrepareRecoveryRequest request;
+    request.set_group_id(origin_.group_id);
+    request.set_baseline_id(origin_.baseline_id);
+    request.set_receiver_endpoint(receiver_endpoint_);
+    request.set_receiver_process_id("recovery-process");
+    request.set_request_id("request");
+    grpc::ClientContext context;
+    wire::PrepareRecoveryResponse prepared;
+    ASSERT_TRUE(stub->PrepareRecoveryV2(&context, request, &prepared).ok());
+    ASSERT_EQ(wire::OK, prepared.status().code());
+    ASSERT_EQ(1, prepared.instances_size());
+    wire::RecoveryManifestRequest manifest;
+    manifest.set_recovery_token(prepared.recovery_token());
+    manifest.set_instance_id(origin_.instance_id);
+    wire::RecoveryManifestResponse result;
+    ASSERT_TRUE(Wait([&] {
+        grpc::ClientContext rpc;
+        return stub->GetRecoveryManifest(&rpc, manifest, &result).ok() && result.status().code() == wire::OK;
+    }));
+    wire::RecoveryFileRequest file;
+    file.set_recovery_token(prepared.recovery_token());
+    file.set_instance_id(origin_.instance_id);
+    for (const auto &entry : result.files()) {
+        if (entry.size() > 0) {
+            file.set_name(entry.name());
+            break;
+        }
+    }
+    ASSERT_FALSE(file.name().empty());
+    file.set_max_bytes(1);
+    wire::PullRecoveryRequest pull;
+    pull.set_recovery_token(prepared.recovery_token());
+    pull.set_instance_id(origin_.instance_id);
+    pull.set_received_sequence(prepared.instances(0).start_sequences(0));
+    const auto until = std::chrono::steady_clock::now() + 3s;
+    unsigned reads = 0;
+    while (std::chrono::steady_clock::now() < until) {
+        grpc::ClientContext read;
+        wire::RecoveryFileResponse data;
+        ASSERT_TRUE(stub->ReadRecoveryFile(&read, file, &data).ok());
+        if (data.status().code() == wire::STALE_SESSION)
+            break;
+        ASSERT_EQ(wire::OK, data.status().code());
+        ASSERT_EQ(1u, data.data().size());
+        ++reads;
+        pull.set_scanned_keys(reads + 1);
+        pull.set_applied_sequence(pull.received_sequence() + reads);
+        grpc::ClientContext poll;
+        wire::PullRecoveryResponse response;
+        ASSERT_TRUE(stub->PullRecovery(&poll, pull, &response).ok());
+        if (response.status().code() == wire::STALE_SESSION)
+            break;
+        ASSERT_EQ(wire::OK, response.status().code());
+        std::this_thread::sleep_for(100ms);
+    }
+    EXPECT_GT(reads, 1u);
+    EXPECT_LT(std::chrono::steady_clock::now(), until);
+}
+
+TEST_F(MetadataProgressTimeoutTest, LiveInboxTrafficDoesNotKeepAStalledBaselineAlive) {
+    std::promise<void> entered, release;
+    PromiseRelease unlock{release};
+    auto gate = release.get_future().share();
+    before_load_ = [&] {
+        entered.set_value();
+        gate.wait();
+    };
+    ASSERT_TRUE(receiver_->StartRecovery(source_endpoint_, receiver_endpoint_));
+    ASSERT_EQ(std::future_status::ready, entered.get_future().wait_for(5s));
+    const auto until = std::chrono::steady_clock::now() + 3s;
+    for (int i = 0; cancel_calls_.load() == 0 && std::chrono::steady_clock::now() < until; ++i) {
+        Update(std::to_string(i));
+        std::this_thread::sleep_for(100ms);
+    }
+    EXPECT_GT(cancel_calls_.load(), 0u);
+    release.set_value();
+    ASSERT_TRUE(Wait([&] { return !receiver_->RecoveryRunning(); }));
+    EXPECT_EQ(Controller::RecoveryState::kFailed, receiver_->GetRecoverySnapshot().state);
+    EXPECT_FALSE(receiver_->HasHealthyReceiverStreams());
 }
 
 TEST_F(MetadataBootstrapTest, FourMiBFileChunksIncludeProtobufFramingWithinChannelLimit) {

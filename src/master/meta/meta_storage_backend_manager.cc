@@ -82,7 +82,17 @@ MetaStorageBackendManager::~MetaStorageBackendManager() {
 ErrorCode MetaStorageBackendManager::CreateCheckpoint(const std::string &directory, MetadataCheckpoint &out) noexcept {
     std::lock_guard lifecycle(lifecycle_mutex_);
     auto *rocks = dynamic_cast<MetaRocksBackend *>(persistent_backend_.get());
-    return opened_ && rocks ? rocks->CreateCheckpoint(directory, out) : EC_MISMATCH;
+    out = {};
+    if (!opened_ || !rocks) {
+        return EC_MISMATCH;
+    }
+    // The replication window can publish P0 before the encoder has submitted that job to RocksDB.
+    // Only the exporter waits for the captured encoder and writer tickets. Dropped backups stay lost.
+    if (!SyncAll()) {
+        KVCM_LOG_WARN("cannot drain pending metadata backups for checkpoint, instance[%s]", instance_id_.c_str());
+        return EC_ERROR;
+    }
+    return rocks->CreateCheckpoint(directory, out);
 }
 
 void MetaStorageBackendManager::RecordRecoveryOrigin(const MetadataReplicationOrigin &origin) noexcept {

@@ -115,7 +115,7 @@ void Server::ConfigureMetadataRecovery() {
     callbacks.receive = [store](const auto &id, const auto &token, uint32_t lane, uint64_t first, auto changes) {
         return store->ReceiveRecoveryBatch(id, token, lane, first, std::move(changes));
     };
-    callbacks.received = [store](const auto &id, const auto &token) { return store->GetReceivedProgress(id, token); };
+    callbacks.progress = [store](const auto &id, const auto &token) { return store->GetRecoveryProgress(id, token); };
     callbacks.load_baseline = [store](const auto &id, const auto &token, const auto *checkpoint, const auto *copy_id) {
         return store->LoadRecoveryBaseline(id, token, checkpoint, copy_id);
     };
