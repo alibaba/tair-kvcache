@@ -163,6 +163,7 @@ struct MetadataReplicaStore::Impl {
         mutable std::shared_mutex lifecycle;
         std::atomic<bool> failed{false};
         std::atomic<bool> admission_closed{false};
+        std::atomic<bool> reads_retired{false};
         bool taken = false;
         std::string recovery_token;
         std::vector<uint64_t> recovery_start;
@@ -570,6 +571,7 @@ bool MetadataReplicaStore::ParkForRecovery() noexcept {
             }
             auto copy = std::make_shared<Impl::Instance>();
             copy->origin = old->origin;
+            copy->reads_retired.store(old->reads_retired.load());
             copy->config = old->config;
             copy->lanes = old->lanes;
             copy->backup = old->backup;
@@ -1399,6 +1401,17 @@ ErrorCode MetadataReplicaStore::TakeHotRuntime(const std::string &instance_id, M
     }
 }
 
+void MetadataReplicaStore::DisableRetiredReads(const std::vector<std::string> &retired) {
+    // Keep the stream and its progress until the source replaces this generation.
+    std::lock_guard lock(impl_->mutex);
+    for (const auto &id : retired) {
+        auto it = impl_->instances.find(id);
+        if (it != impl_->instances.end()) {
+            it->second->reads_retired.store(true);
+        }
+    }
+}
+
 ErrorCode MetadataReplicaStore::ReadLocations(const std::string &instance_id,
                                               const KeyVector &keys,
                                               CompactLocationsPerKey &locations,
@@ -1413,7 +1426,13 @@ ErrorCode MetadataReplicaStore::ReadLocations(const std::string &instance_id,
         instance->taken || !instance->local) {
         return EC_SERVICE_NOT_LEADER;
     }
+    if (instance->reads_retired.load()) {
+        return EC_INSTANCE_NOT_EXIST;
+    }
     errors = instance->local->PeekLocationValues(keys, locations, prefix_filter);
+    if (instance->reads_retired.load()) {
+        return EC_INSTANCE_NOT_EXIST;
+    }
     if (instance->failed.load() || instance->admission_closed.load()) {
         return EC_SERVICE_NOT_LEADER;
     }

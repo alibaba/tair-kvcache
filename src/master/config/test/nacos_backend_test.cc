@@ -1662,6 +1662,37 @@ TEST_F(NacosBackendTest, LateReadyCannotOverwriteNewTerm) {
     EXPECT_EQ(EC_MISMATCH, a->ValidateEpochLease("key", "A", first));
 }
 
+TEST_F(NacosBackendTest, MultiStandbyPollsAtExpiryAndBoundsTheWaitForMissingVotes) {
+    auto a = MakeBackend();
+    auto b = MakeBackend();
+    const CoordinationBackend::ReplicaMember member_b{"B", "copy-b", "rev-b"};
+    const CoordinationBackend::ReplicaMember member_c{"C", "copy-c", "rev-c"};
+    uint64_t term = 0;
+    ASSERT_EQ(EC_OK, a->UpdateEpochLease("key", "A", Action::Acquire, 1000, term));
+    ASSERT_EQ(EC_OK, a->ClaimEpochBootstrap("key", "A", term, "base"));
+    ASSERT_EQ(EC_OK, a->PublishReplicaReady("key", "A", term, "a\nbase", "base", "group", {}));
+    ASSERT_EQ(EC_OK, a->UpdateReplicaMember("key", "A", term, "group", 1, "", member_b));
+    ASSERT_EQ(EC_OK, a->UpdateReplicaMember("key", "A", term, "group", 2, "", member_c));
+    std::string owner;
+    int64_t expiration = 0;
+    ASSERT_EQ(EC_OK, b->GetLockHolder("key", owner, expiration));
+    now += 1099;
+    ASSERT_EQ(EC_OK, b->GetLockHolder("key", owner, expiration));
+    ++now;
+    ASSERT_EQ(EC_NOENT, b->GetLockHolder("key", owner, expiration));
+    now += 100;
+    ASSERT_EQ(EC_NOENT, b->GetLockHolder("key", owner, expiration));
+    bool preferred = true;
+    ASSERT_EQ(EC_OK, b->PreferReplicaCandidate("key", term, 1, member_b, 97, 200, preferred));
+    EXPECT_FALSE(preferred);
+    now += 200;
+    ASSERT_EQ(EC_OK, b->PreferReplicaCandidate("key", term, 1, member_b, 97, 200, preferred));
+    EXPECT_FALSE(preferred);
+    now += 200;
+    ASSERT_EQ(EC_OK, b->PreferReplicaCandidate("key", term, 1, member_b, 97, 200, preferred));
+    EXPECT_TRUE(preferred);
+}
+
 TEST_F(NacosBackendTest, CandidateScoresAreAdvisoryAndFallbackSurvivesSuccessiveTerms) {
     using Backend = CoordinationBackend;
     auto a = MakeBackend();

@@ -84,6 +84,7 @@ public:
     MetadataBackupStatus GetBackupStatus(const std::string &instance_id) const;
     std::map<std::string, MetaRocksBackend::StorageStats> GetRocksStorageStats() const;
     ErrorCode GetHotOrigins(std::vector<MetadataReplicationOrigin> &out) const;
+    void DisableRetiredReads(const std::vector<std::string> &retired);
     ErrorCode TakeHotRuntime(const std::string &instance_id, MetadataStoreRuntime &out) noexcept;
     // Missing keys keep their slots. With a prefix filter, the first key
     // without a match ends the lookup. Loss of the replica invalidates the query.

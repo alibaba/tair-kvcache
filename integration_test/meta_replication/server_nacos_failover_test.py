@@ -193,6 +193,12 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
         self.assertTrue(original)
         result = self._post(0, "removeInstance", {"instance_group": self.GROUP, "instance_id": removed})
         self.assertEqual("OK", self._status(result), result)
+        # An existing receiver keeps the old stream for takeover, but must stop serving the retired instance.
+        with patch.object(self, "INSTANCE", removed):
+            self._wait(lambda: self._status(self._query(1, self.KEY + 1)) == "INSTANCE_NOT_EXIST")
+            self.assertFalse(self._query(1, self.KEY + 1).get("locations"))
+        self._wait_readable_standby(1)
+        self.assertEqual(initial, self._query(1, self.KEY).get("locations"))
         self._crash(2)
         while_offline = self._write_replicated(0, self.KEY + 2)
         self._start_member(2)
@@ -207,6 +213,44 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
             self.assertEqual("INSTANCE_NOT_EXIST", self._status(reply), reply)
             self.assertFalse(reply.get("locations"), reply)
         self._write_replicated(0, self.KEY + 3)
+
+    def test_window_gap_after_retirement_rebuilds_only_the_lagging_peer(self):
+        self._seed_two_instances()
+        self._prepare_nodes(3)
+        self._start_member(0, {"kvcm.meta_replication.buffer_records": 16})
+        self._wait(lambda: self._status(self._post(0, "listStorage")) == "OK")
+        for node in (1, 2):
+            self._start_member(node)
+            self._wait_readable_standby(node)
+        self.epoch = self._wait(lambda: self._node_values(0).get("serving_epoch"))
+        initial = self._write_replicated(0, self.KEY)
+        self._wait(lambda: self._progress(0, peer_slot=2))
+        with patch.object(self, "INSTANCE", self.RETIRED_INSTANCE):
+            self._write_replicated(0, self.KEY + 1)
+        result = self._post(0, "removeInstance", {"instance_group": self.GROUP, "instance_id": self.RETIRED_INSTANCE})
+        self.assertEqual("OK", self._status(result), result)
+        members = self._ready(0)["members"]
+        self._wait(lambda: "recovery_attempts_total" in self._node_values(2))
+        attempts = self._node_values(2)["recovery_attempts_total"]
+        with self._paused(2):
+            # Keep slot 1 caught up while slot 2 falls beyond the retained window.
+            for key in range(self.KEY + 2, self.KEY + 18):
+                locations = self._write(0, key)
+                self._wait(lambda: self._query(1, key).get("locations") == locations)
+            self._wait(lambda: self._replication_values(0, peer_slot=2).get("memory_lag_records", 0) > 16)
+
+        self._wait(lambda: self._node_values(2).get("recovery_attempts_total", 0) > attempts)
+        self._wait_readable_standby(2)
+        recovered = self._ready(0)["members"]
+        self.assertEqual(members[1]["copy_id"], recovered[1]["copy_id"])
+        self.assertEqual(members[2]["owner"], recovered[2]["owner"])
+        self.assertEqual(initial, self._query(2, self.KEY).get("locations"))
+        self.assertEqual(locations, self._query(2, self.KEY + 17).get("locations"))
+        with patch.object(self, "INSTANCE", self.RETIRED_INSTANCE):
+            reply = self._query(2, self.KEY + 1)
+            self.assertEqual("INSTANCE_NOT_EXIST", self._status(reply), reply)
+            self.assertFalse(reply.get("locations"), reply)
+        self._write_replicated(0, self.KEY + 18)
 
     def test_retirement_history_drains_after_removing_last_instance(self):
         self._seed_two_instances()

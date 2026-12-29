@@ -149,6 +149,9 @@ bool Server::RefreshRecoveryRegistry() {
     if (registry_manager_->ReadPersistentInstanceCatalog(persisted, groups, &storages, &retired) != EC_OK) {
         return false;
     }
+    if (!retired.empty()) {
+        metadata_replica_store_->DisableRetiredReads(retired);
+    }
     RequestContext context("metadata-recovery-catalog");
     const auto [group_ec, local_groups] = registry_manager_->ListInstanceGroup(&context);
     const auto [storage_ec, local_storages] = registry_manager_->ListStorage(&context);
@@ -197,20 +200,38 @@ bool Server::RefreshRecoveryRegistry() {
         // Leave the current source's stream set intact. A new source can drop the
         // retired streams while rebinding the surviving instances in one generation.
         std::vector<MetadataReplicationOrigin> hot;
-        if (metadata_replica_store_->GetHotOrigins(hot) == EC_OK &&
-            (metadata_local_recovered_.load() || CanRetainMetadataReplica(hot) ||
-             metadata_replication_->HasHealthyReceiverStreams(hot))) {
-            if (config_.MetaReplicationMulti() && coordination_backend_->SupportsDegradedTakeover() &&
-                !metadata_local_recovered_.load() && metadata_replication_->HasHealthyReceiverStreams(hot)) {
-                CoordinationBackend::ReplicaReady ready;
-                std::string owner, payload;
-                uint64_t epoch = 0;
-                if (ReadMetadataReady(true, owner, epoch, payload, nullptr, nullptr, &ready) == EC_OK &&
-                    MatchesReplicaFallback(hot, ready)) {
-                    RebindMetadataReplica(hot, ready, retired);
-                }
+        if (metadata_replica_store_->GetHotOrigins(hot) == EC_OK) {
+            if (std::none_of(hot.begin(), hot.end(), [&](const auto &copy) {
+                    return std::find(retired.begin(), retired.end(), copy.instance_id) != retired.end();
+                })) {
+                registry_manager_->DiscardRetired(retired);
+                return true;
             }
-            return false;
+            CoordinationBackend::ReplicaReady ready;
+            std::string owner, payload;
+            uint64_t epoch = 0;
+            const bool healthy = !metadata_local_recovered_.load() && !metadata_frozen_fallback_.load() &&
+                                 metadata_replication_->HasHealthyReceiverStreams(hot);
+            if (healthy || metadata_local_recovered_.load() || CanRetainMetadataReplica(hot)) {
+                if (ReadMetadataReady(true, owner, epoch, payload, nullptr, nullptr, &ready) != EC_OK ||
+                    ready.handoff || owner == leader_elector_->GetSelfNodeID()) {
+                    return false;
+                }
+                if (healthy && MatchesActivation(hot.front(), owner, epoch, payload)) {
+                    // Apply the normal membership and recent-contact checks below.
+                    return true;
+                }
+                if (coordination_backend_->SupportsDegradedTakeover() && MatchesReplicaFallback(hot, ready)) {
+                    if (!healthy) {
+                        // Let TryRecoverMetadata park this copy until its replacement is registered.
+                        return true;
+                    }
+                    RebindMetadataReplica(hot, ready, retired);
+                    return false;
+                }
+                // A gap may still allow a takeover without a primary. With a live source,
+                // rebuild the surviving instances instead of waiting for a retired stream.
+            }
         }
     }
     if (changed || has_retired_copy) {
