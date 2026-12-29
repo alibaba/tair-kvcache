@@ -1,8 +1,10 @@
 #include <atomic>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 #include "src/master/common/unittest.h"
 #include "src/master/config/meta_storage_backend_config.h"
@@ -15,6 +17,207 @@ namespace kv_cache_manager {
 namespace {
 MetadataMutation Upsert(KeyType key, std::string value) {
     return {MetadataMutationKind::kUpsert, key, {{"BP#value", std::move(value)}}};
+}
+
+TEST(MetadataRecoveryInboxTest, SpillBlocksPreserveLaneOrderAndDoNotMakeQDurable) {
+    auto options = MetadataRecoveryInbox::Options::ForByteBudget(64u << 20);
+    options.spill_bytes = 8u << 20;
+    options.spill_directory = std::filesystem::temp_directory_path().string();
+    MetadataRecoveryInbox inbox({5}, options);
+    const std::string data(16000, '\0');
+    for (int i = 0; i < 160; ++i) {
+        auto put = Upsert(i, data + std::to_string(i));
+        put.erase_fields = {"a", std::string("x\0y", 3)};
+        ASSERT_EQ(EC_OK, inbox.Push(0, 6 + i, {put}));
+        ASSERT_EQ(EC_OK, inbox.Push(0, 6 + i, {Upsert(i, "overlap")}));
+    }
+    ASSERT_GT(inbox.GetStats().written, 0u);
+    EXPECT_EQ(EC_EXIST, inbox.Complete({165}, {165}));
+    for (int i = 0; i < 160;) {
+        MetadataRecoveryInbox::ReplayGroup group;
+        ASSERT_EQ(EC_OK, inbox.PopGroup(group, 13));
+        ASSERT_FALSE(group.batches.empty());
+        for (auto &batch : group.batches) {
+            ASSERT_EQ(6 + i, batch.first_sequence);
+            ASSERT_EQ(1u, batch.mutations.size());
+            const auto &item = batch.mutations.front();
+            EXPECT_EQ(i, item.key);
+            EXPECT_EQ(data + std::to_string(i), item.Fields().at("BP#value"));
+            EXPECT_EQ(std::string("x\0y", 3), item.EraseFields().at(1));
+            ++i;
+        }
+        inbox.FinishGroup(group);
+    }
+    ASSERT_EQ(0u, inbox.GetStats().records);
+    EXPECT_EQ(EC_TIMEOUT, inbox.Complete({164}, {165}));
+    EXPECT_EQ(EC_OK, inbox.Complete({165}, {165}));
+}
+TEST(MetadataRecoveryInboxTest, FailedSpillNeverAcknowledgesOrLeasesMissingData) {
+    auto options = MetadataRecoveryInbox::Options::ForByteBudget(64u << 20);
+    options.spill_bytes = 1;
+    options.spill_directory = std::filesystem::temp_directory_path().string();
+    MetadataRecoveryInbox inbox({1}, options);
+    EXPECT_EQ(EC_OUT_OF_LIMIT, inbox.Push(0, 2, {Upsert(42, std::string(1u << 20, 'x'))}));
+    EXPECT_EQ(1u, inbox.Received()[0]);
+    MetadataRecoveryInbox::Batch batch;
+    EXPECT_EQ(EC_MISMATCH, inbox.Pop(batch));
+    EXPECT_EQ(EC_MISMATCH, inbox.Complete({1}, {1}));
+}
+
+TEST(MetadataRecoveryInboxTest, ScalesRecordGuardOnlyForExtraConfiguredMemory) {
+    using Options = MetadataRecoveryInbox::Options;
+    const Options defaults;
+    EXPECT_EQ(1024000u, Options::ForByteBudget(256u << 20).max_records);
+    EXPECT_EQ(1024000u, Options::ForByteBudget(defaults.max_bytes + 1023).max_records);
+    EXPECT_EQ(1024001u, Options::ForByteBudget(defaults.max_bytes + 1024).max_records);
+    if constexpr (sizeof(size_t) >= 8) {
+        const auto large = Options::ForByteBudget(12ull << 30);
+        EXPECT_EQ(12ull << 30, large.max_bytes);
+        EXPECT_EQ(13344768u, large.max_records);
+        EXPECT_EQ(defaults.max_batch_bytes, large.max_batch_bytes);
+        EXPECT_EQ(defaults.max_batch_records, large.max_batch_records);
+    }
+    const auto largest = Options::ForByteBudget(std::numeric_limits<size_t>::max());
+    EXPECT_GT(largest.max_records, defaults.max_records);
+    EXPECT_LT(largest.max_records, largest.max_bytes / 512);
+}
+
+TEST(MetadataRecoveryInboxTest, ByteBudgetAndExplicitRecordLimitStillIncludeInFlightChanges) {
+    auto options = MetadataRecoveryInbox::Options::ForByteBudget(2048);
+    EXPECT_EQ(1024000u, options.max_records);
+    MetadataRecoveryInbox small({0}, options);
+    ASSERT_EQ(EC_OK, small.Push(0, 1, {Upsert(1, std::string(1024, 'a'))}));
+    MetadataRecoveryInbox::Batch active;
+    ASSERT_EQ(EC_OK, small.Pop(active));
+    EXPECT_EQ(EC_OUT_OF_LIMIT, small.Push(0, 2, {Upsert(2, std::string(1024, 'b'))}));
+    EXPECT_EQ((std::vector<uint64_t>{1}), small.Received());
+    EXPECT_TRUE(small.IsFailed());
+    small.FinishBatch(active);
+
+    options = MetadataRecoveryInbox::Options::ForByteBudget(512u << 20);
+    options.max_records = 1;
+    MetadataRecoveryInbox capped({0}, options);
+    ASSERT_EQ(EC_OK, capped.Push(0, 1, {Upsert(1, "first")}));
+    ASSERT_EQ(EC_OK, capped.Pop(active));
+    EXPECT_EQ(EC_OUT_OF_LIMIT, capped.Push(0, 2, {Upsert(2, "second")}));
+    EXPECT_EQ((std::vector<uint64_t>{1}), capped.Received());
+    EXPECT_TRUE(capped.IsFailed());
+    capped.FinishBatch(active);
+}
+
+TEST(MetadataRecoveryInboxTest, ReplayGroupsKeepLaneOrderAndWholeBatches) {
+    MetadataRecoveryInbox inbox({0, 0}, {});
+    MetadataRecoveryInbox::ReplayGroup group;
+    EXPECT_EQ(EC_BADARGS, inbox.PopGroup(group, 0));
+    EXPECT_EQ(EC_NOENT, inbox.PopGroup(group, 1));
+    inbox.FinishGroup(group);
+    KeyType a = 1, b = 2;
+    while (HashKey(a) % 2 == HashKey(b) % 2) {
+        ++b;
+    }
+    const uint32_t first = HashKey(a) % 2, second = 1 - first;
+    ASSERT_EQ(EC_OK, inbox.Push(first, 1, {Upsert(a, "one")}));
+    ASSERT_EQ(EC_OK, inbox.Push(second, 1, {Upsert(b, "two")}));
+    ASSERT_EQ(EC_OK, inbox.Push(first, 2, {Upsert(a, "three"), Upsert(a, "four")}));
+    group.batches.emplace_back();
+    EXPECT_EQ(EC_EXIST, inbox.PopGroup(group, 3));
+    group.batches.clear();
+    ASSERT_EQ(EC_OK, inbox.PopGroup(group, 3));
+    ASSERT_EQ(2u, group.batches.size());
+    EXPECT_NE(0u, group.lease);
+    EXPECT_EQ(first, group.batches[0].lane_id);
+    EXPECT_EQ(second, group.batches[1].lane_id);
+    EXPECT_EQ(0u, group.batches[0].lease);
+    MetadataRecoveryInbox::Batch batch;
+    EXPECT_EQ(EC_EXIST, inbox.Pop(batch));
+    inbox.FinishGroup(group);
+    EXPECT_TRUE(group.batches.empty());
+    EXPECT_EQ(0u, group.lease);
+    ASSERT_EQ(EC_OK, inbox.PopGroup(group, 1));
+    ASSERT_EQ(1u, group.batches.size());
+    EXPECT_EQ(2u, group.batches[0].first_sequence);
+    EXPECT_EQ(2u, group.batches[0].mutations.size());
+    EXPECT_EQ(EC_EXIST, inbox.Complete(inbox.Received(), {0, 0}));
+    inbox.FinishGroup(group);
+    EXPECT_EQ(EC_OK, inbox.Complete(inbox.Received(), {0, 0}));
+}
+
+TEST(MetadataRecoveryInboxTest, CapsReplayGroupsByBatchCountAndChargedBytes) {
+    MetadataRecoveryInbox inbox({0}, {});
+    for (size_t i = 1; i <= 129; ++i) {
+        ASSERT_EQ(EC_OK, inbox.Push(0, i, {Upsert(1, "tiny")}));
+    }
+    MetadataRecoveryInbox::ReplayGroup group;
+    ASSERT_EQ(EC_OK, inbox.PopGroup(group, 256));
+    ASSERT_EQ(128u, group.batches.size());
+    for (size_t i = 0; i < group.batches.size(); ++i) {
+        EXPECT_EQ(i + 1, group.batches[i].first_sequence);
+    }
+    inbox.FinishGroup(group);
+    // Small wire payloads retain large buffers. The second 8 MiB field plus overhead
+    // cannot fit in the first group. The 16 MiB field must make progress by itself.
+    for (size_t i = 130; i <= 132; ++i) {
+        std::vector<MetadataMutation> mutations{Upsert(1, "small")};
+        mutations.front().fields.at("BP#value").reserve((i == 132 ? 16u : 8u) << 20);
+        ASSERT_EQ(EC_OK, inbox.Push(0, i, std::move(mutations)));
+    }
+    ASSERT_EQ(EC_OK, inbox.Push(0, 133, {Upsert(1, "tail")}));
+    ASSERT_EQ(EC_OK, inbox.PopGroup(group, 256));
+    ASSERT_EQ(2u, group.batches.size());
+    EXPECT_EQ(129u, group.batches.front().first_sequence);
+    EXPECT_EQ(130u, group.batches.back().first_sequence);
+    inbox.FinishGroup(group);
+    for (size_t i = 131; i <= 133; ++i) {
+        ASSERT_EQ(EC_OK, inbox.PopGroup(group, 256));
+        ASSERT_EQ(1u, group.batches.size());
+        EXPECT_EQ(i, group.batches.front().first_sequence);
+        inbox.FinishGroup(group);
+    }
+    EXPECT_EQ(EC_NOENT, inbox.PopGroup(group, 256));
+}
+
+TEST(MetadataRecoveryInboxTest, ActiveReplayGroupRemainsChargedThroughMovesAndCancellation) {
+    for (const bool byte_limit : {false, true}) {
+        MetadataRecoveryInbox inbox({0}, {byte_limit ? 8u : 2u, byte_limit ? 4096u : 16384u});
+        ASSERT_EQ(EC_OK, inbox.Push(0, 1, {Upsert(1, std::string(1024, 'a'))}));
+        ASSERT_EQ(EC_OK, inbox.Push(0, 2, {Upsert(2, std::string(1024, 'b'))}));
+        MetadataRecoveryInbox::ReplayGroup group;
+        ASSERT_EQ(EC_OK, inbox.PopGroup(group, 2));
+        ASSERT_EQ(2u, group.batches.size());
+        group.batches.clear();
+        EXPECT_EQ(EC_OUT_OF_LIMIT, inbox.Push(0, 3, {Upsert(3, std::string(2048, 'c'))}));
+        EXPECT_EQ((std::vector<uint64_t>{2}), inbox.Received());
+        inbox.Cancel();
+        inbox.FinishGroup(group);
+        inbox.FinishGroup(group);
+        EXPECT_EQ(EC_MISMATCH, inbox.PopGroup(group, 1));
+        EXPECT_EQ(EC_MISMATCH, inbox.Complete({2}, {2}));
+    }
+}
+
+TEST(MetadataRecoveryInboxTest, ConcurrentGroupAndSinglePopShareOneLease) {
+    MetadataRecoveryInbox inbox({0}, {2, 16384});
+    ASSERT_EQ(EC_OK, inbox.Push(0, 1, {Upsert(1, "first")}));
+    ASSERT_EQ(EC_OK, inbox.Push(0, 2, {Upsert(2, "second")}));
+    MetadataRecoveryInbox::ReplayGroup group;
+    MetadataRecoveryInbox::Batch batch;
+    ErrorCode single = EC_ERROR;
+    std::thread other([&] { single = inbox.Pop(batch); });
+    const auto grouped = inbox.PopGroup(group, 1);
+    other.join();
+    ASSERT_TRUE((single == EC_OK && grouped == EC_EXIST) || (single == EC_EXIST && grouped == EC_OK));
+    inbox.FinishGroup(group);
+    inbox.FinishBatch(batch);
+    ASSERT_EQ(EC_OK, inbox.Push(0, 3, {Upsert(3, "third")}));
+    ASSERT_EQ(EC_OK, inbox.PopGroup(group, 2));
+    ASSERT_EQ(2u, group.batches.size());
+    EXPECT_EQ(2u, group.batches.front().first_sequence);
+    EXPECT_EQ(3u, group.batches.back().first_sequence);
+    std::thread cancel([&] { inbox.Cancel(); });
+    inbox.FinishGroup(group);
+    cancel.join();
+    EXPECT_TRUE(inbox.IsFailed());
+    EXPECT_EQ(EC_MISMATCH, inbox.Pop(batch));
 }
 
 TEST(MetadataRecoveryInboxTest, ReceivesOverlapOnceWithoutClaimingApplication) {
@@ -38,6 +241,41 @@ TEST(MetadataRecoveryInboxTest, ReceivesOverlapOnceWithoutClaimingApplication) {
     EXPECT_EQ(EC_TIMEOUT, inbox.Complete({103}, {104}));
     EXPECT_EQ(EC_OK, inbox.Complete({103}, {103}));
     EXPECT_EQ(EC_EXIST, inbox.Push(0, 104, {Upsert(1, "live")}));
+}
+
+TEST(MetadataRecoveryInboxTest, TransfersDecodedFieldsAndPreservesLiveBatchAfterHandoff) {
+    MetadataRecoveryInbox inbox({0}, {2, 16384});
+    std::vector<MetadataMutation> mutations{Upsert(1, std::string(512, 'a'))};
+    const auto *value = &mutations.front().Fields().at("BP#value");
+    ASSERT_EQ(EC_OK, inbox.Push(0, 1, std::move(mutations)));
+    MetadataRecoveryInbox::Batch batch;
+    ASSERT_EQ(EC_OK, inbox.Pop(batch));
+    ASSERT_EQ(1u, batch.mutations.size());
+    EXPECT_EQ(value, &batch.mutations.front().Fields().at("BP#value"));
+    inbox.FinishBatch(batch);
+    ASSERT_EQ(EC_OK, inbox.Complete({1}, {1}));
+
+    std::vector<MetadataMutation> live{Upsert(1, "live")};
+    ASSERT_EQ(EC_EXIST, inbox.Push(0, 2, std::move(live)));
+    ASSERT_EQ(1u, live.size());
+    EXPECT_EQ("live", live.front().Fields().at("BP#value"));
+}
+
+TEST(MetadataRecoveryInboxTest, ChargesTransferredFieldCapacityButNotSkippedRecords) {
+    MetadataRecoveryInbox inbox({1}, {1, 1024});
+    std::vector<MetadataMutation> overlap{Upsert(1, std::string(4096, 'a')), Upsert(2, "new")};
+    ASSERT_EQ(EC_OK, inbox.Push(0, 1, std::move(overlap)));
+    MetadataRecoveryInbox::Batch batch;
+    ASSERT_EQ(EC_OK, inbox.Pop(batch));
+    ASSERT_EQ(1u, batch.mutations.size());
+    EXPECT_EQ(2u, batch.first_sequence);
+    EXPECT_EQ("new", batch.mutations.front().Fields().at("BP#value"));
+    inbox.FinishBatch(batch);
+
+    std::vector<MetadataMutation> reserved{Upsert(3, "small")};
+    reserved.front().fields.at("BP#value").reserve(4096);
+    EXPECT_EQ(EC_OUT_OF_LIMIT, inbox.Push(0, 3, std::move(reserved)));
+    EXPECT_EQ((std::vector<uint64_t>{2}), inbox.Received());
 }
 
 TEST(MetadataRecoveryInboxTest, OverflowAndGapInvalidateRecoveryWithoutAdvancingReceived) {
@@ -86,7 +324,7 @@ TEST(MetadataRecoveryInboxTest, UsesConfiguredBatchLimitsIndependentlyOfRetained
     options.max_batch_bytes = 8u << 20;
     MetadataRecoveryInbox inbox({0}, options);
     std::vector<MetadataMutation> batch(4097, Upsert(1, std::string(1024, 'a')));
-    EXPECT_EQ(EC_OK, inbox.Push(0, 1, batch));
+    EXPECT_EQ(EC_OK, inbox.Push(0, 1, std::move(batch)));
     EXPECT_EQ((std::vector<uint64_t>{4097}), inbox.Received());
 
     options.max_batch_records = 1;
@@ -183,6 +421,33 @@ TEST_F(MetadataRecoveryTest, LocalBaselineThenQueuedChangesAndLiveUpdatesUseTheS
     EXPECT_EQ(0, runtime.location_count);
     EXPECT_EQ((std::vector<uint64_t>{103}), runtime.memory_progress);
     EXPECT_EQ((std::vector<uint64_t>{0}), runtime.durable_progress);
+}
+
+TEST_F(MetadataRecoveryTest, PersistsOnlyNewRecordsAcrossQueuedAndLiveRecoveryBatches) {
+    Seed();
+    MetadataReplicaStore store(Options());
+    ASSERT_EQ(EC_OK, store.BeginRecovery(origin_, {0}, "token"));
+    ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "token", 0, 1, {Upsert(1, "queued")}));
+    ASSERT_EQ(EC_OK, store.LoadRecoveryBaseline("instance", "token"));
+    ASSERT_EQ(EC_OK, store.CompleteRecovery("instance", "token", {1}));
+    std::vector<MetadataMutation> overlap{Upsert(1, "duplicate"), Upsert(2, "live")};
+    ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "token", 0, 1, std::move(overlap)));
+    EXPECT_EQ("queued", Property(store, 1));
+    EXPECT_EQ("live", Property(store, 2));
+
+    MetadataStoreRuntime runtime;
+    ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", runtime));
+    ASSERT_NE(nullptr, runtime.rocks);
+    ASSERT_TRUE(runtime.rocks->SyncAll());
+    PropertyMapVector properties;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}),
+              runtime.rocks->GetProperties(nullptr, {1, 2}, {"BP#value"}, properties));
+    EXPECT_EQ("queued", properties[0].at("BP#value"));
+    EXPECT_EQ("live", properties[1].at("BP#value"));
+    std::string history;
+    uint64_t durable = 0;
+    ASSERT_EQ(EC_OK, runtime.rocks->GetReplicationProgress(0, history, durable));
+    EXPECT_EQ(2u, durable);
 }
 
 TEST_F(MetadataRecoveryTest, DifferentLocalHistoryCanFallBackToAuthenticatedRemoteCheckpoint) {

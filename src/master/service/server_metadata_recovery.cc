@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <filesystem>
+#include <utility>
 
 #include "src/master/common/loop_thread.h"
 #include "src/master/common/net_util.h"
@@ -111,8 +112,8 @@ void Server::ConfigureMetadataRecovery() {
     callbacks.begin = [store](const auto &origin, const auto &start, const auto &token) {
         return store->BeginRecovery(origin, start, token);
     };
-    callbacks.receive = [store](const auto &id, const auto &token, uint32_t lane, uint64_t first, const auto &changes) {
-        return store->ReceiveRecoveryBatch(id, token, lane, first, changes);
+    callbacks.receive = [store](const auto &id, const auto &token, uint32_t lane, uint64_t first, auto changes) {
+        return store->ReceiveRecoveryBatch(id, token, lane, first, std::move(changes));
     };
     callbacks.received = [store](const auto &id, const auto &token) { return store->GetReceivedProgress(id, token); };
     callbacks.load_baseline = [store](const auto &id, const auto &token, const auto *checkpoint, const auto *copy_id) {

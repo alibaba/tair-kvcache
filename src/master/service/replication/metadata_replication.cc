@@ -1,6 +1,7 @@
 #include "src/master/service/replication/metadata_replication.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -111,14 +112,14 @@ void EncodeProgress(const MetadataReplicationController::Progress &progress, Res
 struct MetadataReplicationController::Impl {
     static constexpr uint32_t kMaxTopologyMembers = 6;
     static constexpr size_t kMaxTopologyIdBytes = 1024;
+    static constexpr size_t kMaxWorkers = 64;
 
     struct PeerTransport {
         uint32_t slot;
         uint32_t consumer_slot;
         std::string endpoint;
         std::shared_ptr<wire::MetadataReplicationService::Stub> stub;
-        bool busy = false;
-        std::shared_ptr<grpc::ClientContext> call;
+        size_t active_tasks = 0;
     };
 
     struct SourceLane {
@@ -176,9 +177,23 @@ struct MetadataReplicationController::Impl {
         Clock::time_point peer_last_success;
         Clock::time_point peer_connect_until;
         size_t next_stream = 0;
+        size_t extra_tasks = 0;
         std::vector<std::shared_ptr<SourceStream>> streams;
         std::unordered_multimap<std::string, std::shared_ptr<SourceStream>> by_instance;
-        std::unordered_map<grpc::ClientContext *, std::shared_ptr<grpc::ClientContext>> calls;
+        // One synchronous call per worker. Register and clear the stack context under mutex.
+        struct ActiveCall {
+            grpc::ClientContext *context = nullptr;
+            const PeerTransport *peer = nullptr;
+        };
+        std::array<ActiveCall, kMaxWorkers> calls{};
+
+        void CancelCalls(const PeerTransport *target = nullptr) const {
+            for (const auto &call : calls) {
+                if (call.context && (!target || call.peer == target)) {
+                    call.context->TryCancel();
+                }
+            }
+        }
     };
 
     struct ReceiverLane {
@@ -247,6 +262,7 @@ struct MetadataReplicationController::Impl {
         bool requires_existing_baseline = false;
         uint64_t session_generation = 0;
         MetadataReplicationBuffer::ConsumerGeneration consumer = 0;
+        size_t worker = 0;
     };
 
     Options options;
@@ -284,9 +300,10 @@ struct MetadataReplicationController::Impl {
 
     bool ValidOptions() const {
         return !options.group_id.empty() && !options.baseline_id.empty() && options.worker_count > 0 &&
-               options.worker_count <= 64 && options.max_batch_records > 0 && options.max_batch_records <= 65536 &&
-               options.max_batch_bytes > 0 && options.max_batch_bytes <= (8u << 20) && options.rpc_timeout_ms > 0 &&
-               options.retry_interval_ms > 0 && options.topology_id.size() <= kMaxTopologyIdBytes &&
+               options.worker_count <= kMaxWorkers && options.max_batch_records > 0 &&
+               options.max_batch_records <= 65536 && options.max_batch_bytes > 0 &&
+               options.max_batch_bytes <= (8u << 20) && options.rpc_timeout_ms > 0 && options.retry_interval_ms > 0 &&
+               options.topology_id.size() <= kMaxTopologyIdBytes &&
                (!options.local_slot || (*options.local_slot < kMaxTopologyMembers && !options.topology_id.empty()));
     }
 
@@ -330,10 +347,14 @@ struct MetadataReplicationController::Impl {
         if (shared->bootstrapping)
             return false;
         const auto now = Clock::now();
+        // Each fixed peer can always use one worker. Only worker_count - peer_count
+        // additional tasks can run across all peers, even if several peers stall.
+        const auto extra_limit = options.worker_count - options.source_peers.size();
         for (size_t n = 0; n < shared->streams.size(); ++n) {
             const size_t index = (shared->next_stream + n) % shared->streams.size();
-            auto stream = shared->streams[index];
-            if (stream->peer && (stream->peer->busy || stream->state == MetadataReplicationState::kRecovering)) {
+            const auto &stream = shared->streams[index];
+            if (stream->state == MetadataReplicationState::kRecovering ||
+                (stream->peer && stream->peer->active_tasks && shared->extra_tasks >= extra_limit)) {
                 continue;
             }
             if (stream->state == MetadataReplicationState::kNeedsBootstrap) {
@@ -389,29 +410,27 @@ struct MetadataReplicationController::Impl {
     }
 
     template <typename Call>
-    bool Rpc(const Task &task, Call call) {
-        auto context = std::make_shared<grpc::ClientContext>();
-        context->set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(options.rpc_timeout_ms));
+    bool Rpc(const Task &task, Call call, uint64_t sent_last = 0) {
+        grpc::ClientContext context;
+        context.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(options.rpc_timeout_ms));
         {
             std::lock_guard lock(shared->mutex);
             if (!Current(task)) {
                 return false;
             }
-            shared->calls.emplace(context.get(), context);
-            if (task.stream->peer) {
-                task.stream->peer->call = context;
+            if (task.kind == TaskKind::kApply && task.stream->peer) {
+                auto &lane = task.stream->lanes[task.lane];
+                lane.sent = std::max(lane.sent, sent_last);
             }
+            shared->calls[task.worker] = {&context, task.stream->peer.get()};
         }
         const auto forget_call = [&] {
             std::lock_guard lock(shared->mutex);
-            shared->calls.erase(context.get());
-            if (task.stream->peer && task.stream->peer->call == context) {
-                task.stream->peer->call.reset();
-            }
+            shared->calls[task.worker] = {};
         };
         grpc::Status status;
         try {
-            status = call(*context);
+            status = call(context);
         } catch (...) {
             forget_call();
             throw;
@@ -624,13 +643,14 @@ struct MetadataReplicationController::Impl {
         request.set_session_id(task.session_id);
         request.set_lane_id(task.lane);
         request.set_first_sequence(batch.records.front()->sequence);
+        request.mutable_mutations()->Reserve(static_cast<int>(batch.records.size()));
         for (const auto &record : batch.records) {
             EncodeMutation(record->mutation, *request.add_mutations());
         }
-        while (request.ByteSizeLong() > options.max_batch_bytes && request.mutations_size() > 1) {
+        while (request.mutations_size() > 1 && request.ByteSizeLong() > options.max_batch_bytes) {
             request.mutable_mutations()->RemoveLast();
         }
-        if (request.ByteSizeLong() > options.max_batch_bytes) {
+        if (request.mutations_size() == 1 && request.ByteSizeLong() > options.max_batch_bytes) {
             std::lock_guard lock(shared->mutex);
             if (Current(task)) {
                 task.stream->lanes[task.lane].busy = false;
@@ -640,16 +660,10 @@ struct MetadataReplicationController::Impl {
         }
         wire::ApplyBatchResponse response;
         const uint64_t sent_last = request.first_sequence() + request.mutations_size() - 1;
-        if (task.stream->peer) {
-            std::lock_guard lock(shared->mutex);
-            if (!Current(task)) {
-                return;
-            }
-            auto &lane = task.stream->lanes[task.lane];
-            lane.sent = std::max(lane.sent, sent_last);
-        }
         const bool ok = Rpc(
-            task, [&](grpc::ClientContext &context) { return task.stub->ApplyBatch(&context, request, &response); });
+            task,
+            [&](grpc::ClientContext &context) { return task.stub->ApplyBatch(&context, request, &response); },
+            sent_last);
         std::lock_guard lock(shared->mutex);
         if (!Current(task)) {
             return;
@@ -674,9 +688,9 @@ struct MetadataReplicationController::Impl {
         lane.memory = std::max(lane.memory, progress.memory_sequence());
         lane.durable = std::max(lane.durable, progress.durable_sequence());
         stream.backup = DecodeBackup(response.backup());
-        lane.dirty = true;
+        // Preserve publications made while the RPC was in flight. A full drain needs no empty read.
+        lane.dirty = lane.dirty || lane.memory < batch.published_sequence;
         stream.next_progress = std::min(stream.next_progress, Clock::now() + ProgressDelay(stream));
-        shared->wake.notify_all();
     }
 
     void ProgressCall(const Task &task) {
@@ -717,11 +731,18 @@ struct MetadataReplicationController::Impl {
             Clock::now() + (probing ? std::chrono::milliseconds(options.retry_interval_ms) : ProgressDelay(stream));
     }
 
-    void Run() {
+    void Run(size_t worker) {
+        std::shared_ptr<PeerTransport> previous;
         for (;;) {
             Task task;
             {
                 std::unique_lock lock(shared->mutex);
+                if (previous) {
+                    if (--previous->active_tasks > 0) {
+                        --shared->extra_tasks;
+                    }
+                    previous.reset();
+                }
                 while (!shared->stopped && (!shared->primary || !SelectTask(task))) {
                     shared->wake.wait_for(lock, std::chrono::milliseconds(options.retry_interval_ms));
                 }
@@ -730,9 +751,12 @@ struct MetadataReplicationController::Impl {
                 }
                 task.transport_generation = shared->transport_generation;
                 task.session_generation = task.stream->session_generation;
+                task.worker = worker;
                 if (const auto &peer = task.stream->peer) {
-                    // 每个目标最多占用一个 worker，慢 RPC 不能占满其他备机的发送资源。
-                    peer->busy = true;
+                    if (peer->active_tasks++ > 0) {
+                        ++shared->extra_tasks;
+                    }
+                    previous = peer;
                     task.stub = peer->stub;
                 } else {
                     task.stub = stub;
@@ -761,11 +785,6 @@ struct MetadataReplicationController::Impl {
                     task.stream->invalidation_busy = false;
                     NeedsBootstrap(*task.stream);
                 }
-            }
-            if (const auto &peer = task.stream->peer) {
-                std::lock_guard lock(shared->mutex);
-                peer->busy = false;
-                shared->wake.notify_all();
             }
         }
     }
@@ -823,9 +842,7 @@ void MetadataReplicationController::SetRecoveryCallbacks(RecoveryCallbacks callb
             }
             shared.recovering_peer = peer;
             token = shared.recovery_token = ++shared.next_recovery_token;
-            if (peer->call) {
-                peer->call->TryCancel();
-            }
+            shared.CancelCalls(peer.get());
             for (const auto &stream : shared.streams) {
                 if (stream->peer == peer) {
                     ++stream->session_generation;
@@ -838,8 +855,7 @@ void MetadataReplicationController::SetRecoveryCallbacks(RecoveryCallbacks callb
             return EC_EXIST;
         impl_->shared->bootstrapping = true;
         token = ++impl_->shared->transport_generation;
-        for (const auto &[_, context] : impl_->shared->calls)
-            context->TryCancel();
+        shared.CancelCalls();
         for (const auto &stream : impl_->shared->streams) {
             auto &recovery = streams.emplace_back();
             recovery.spec = stream->spec;
@@ -1258,7 +1274,7 @@ bool MetadataReplicationController::StartSource(const MetadataReplicationSourceI
     try {
         if (impl_->workers.empty()) {
             for (size_t i = 0; i < impl_->options.worker_count; ++i) {
-                impl_->workers.emplace_back([this] { impl_->Run(); });
+                impl_->workers.emplace_back([this, i] { impl_->Run(i); });
             }
         }
         {
@@ -1281,9 +1297,7 @@ bool MetadataReplicationController::StartSource(const MetadataReplicationSourceI
             for (const auto &stream : shared->streams) {
                 Impl::ReleaseConsumers(*stream);
             }
-            for (const auto &[_, context] : shared->calls) {
-                context->TryCancel();
-            }
+            shared->CancelCalls();
             shared->wake.notify_all();
         }
         for (auto &worker : impl_->workers) {
@@ -1305,9 +1319,7 @@ void MetadataReplicationController::StopSource() noexcept {
     if (const auto bootstrap = std::atomic_load(&impl_->bootstrap))
         bootstrap->RevokeSource();
     ++impl_->shared->generation;
-    for (const auto &[_, context] : impl_->shared->calls) {
-        context->TryCancel();
-    }
+    impl_->shared->CancelCalls();
     for (const auto &stream : impl_->shared->streams) {
         stream->state = MetadataReplicationState::kStopped;
     }
@@ -1785,7 +1797,8 @@ void MetadataReplicationController::ApplyBatch(const wire::ApplyBatchRequest &re
         }
         ErrorCode applied;
         try {
-            applied = impl_->callbacks.apply_batch(request.instance_id(), request.lane_id(), memory + 1, mutations);
+            applied = impl_->callbacks.apply_batch(
+                request.instance_id(), request.lane_id(), memory + 1, std::move(mutations));
         } catch (...) {
             impl_->FailReceiver(*stream);
             throw;

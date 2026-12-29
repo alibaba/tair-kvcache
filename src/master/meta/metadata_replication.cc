@@ -10,6 +10,7 @@
 #include <list>
 #include <mutex>
 #include <shared_mutex>
+#include <stdexcept>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -146,12 +147,50 @@ struct MetadataReplicationBuffer::Impl {
         return !stopped.load() && !failed.load() && !stream.failed.load() && !stream.retired.load();
     }
 
-    // Reservations include records not yet linked and are made only while
-    // holding their destination stripe. A budget holder never waits for a stripe.
-    bool Reserve(size_t records, size_t bytes) {
-        std::lock_guard lock(budget_mutex);
-        if (records > options.max_records - budget.records || bytes > options.max_bytes - budget.bytes) {
-            return false;
+    bool Fits(size_t records, size_t bytes) const {
+        return records <= options.max_records - budget.records && bytes <= options.max_bytes - budget.bytes;
+    }
+
+    // The caller owns the destination stripe, including while linking a successful reservation.
+    // On pressure, one publisher gets first use of reclaimed space. Never wait for another
+    // stripe or for the eviction mutex with the budget mutex or a stripe held.
+    bool Reserve(const Stream &stream,
+                 std::unique_lock<std::mutex> &destination,
+                 size_t records,
+                 size_t bytes,
+                 Entries &retired) {
+        std::unique_lock lock(budget_mutex);
+        if (evicting || !Fits(records, bytes)) {
+            lock.unlock();
+            destination.unlock();
+            std::lock_guard sweep(eviction_mutex);
+            if (!Active(stream)) {
+                return false;
+            }
+            lock.lock();
+            evicting = true;
+            const bool need_space = !Fits(records, bytes);
+            lock.unlock();
+            try {
+                if (need_space) {
+                    EvictFor(records, bytes, retired);
+                }
+                destination.lock();
+            } catch (...) {
+                lock.lock();
+                evicting = false;
+                throw;
+            }
+            lock.lock();
+            evicting = false;
+            if (!Active(stream)) {
+                return false;
+            }
+            // A prior reservation is linked or rolled back before its stripe can be
+            // visited. Only releases can race this sweep. Each input batch fits alone.
+            if (!Fits(records, bytes)) {
+                throw std::logic_error("metadata replication window budget accounting mismatch");
+            }
         }
         budget.records += records;
         budget.bytes += bytes;
@@ -250,26 +289,25 @@ struct MetadataReplicationBuffer::Impl {
         return best;
     }
 
-    void EvictFor(size_t records, size_t bytes) {
-        size_t first = eviction_cursor.fetch_add(1) % kStripeCount;
+    void EvictFor(size_t records, size_t bytes, Entries &retired) {
+        size_t first = eviction_cursor;
         if (options.consumer_slots > 1) {
             first = BackloggedStripe(first);
         }
-        const auto snapshot = BudgetSnapshot();
-        const size_t needed_records =
-            records > options.max_records - snapshot.records ? records - (options.max_records - snapshot.records) : 0;
-        const size_t needed_bytes =
-            bytes > options.max_bytes - snapshot.bytes ? bytes - (options.max_bytes - snapshot.bytes) : 0;
-        if (!needed_records && !needed_bytes) {
-            return;
-        }
-        Entries retired;
-        size_t removed_records = 0, removed_bytes = 0;
         for (size_t offset = 0; offset < kStripeCount; ++offset) {
             auto &stripe = stripes[(first + offset) % kStripeCount];
             std::lock_guard lock(stripe.mutex);
+            if (stripe.entries.empty()) {
+                continue;
+            }
+            // ACKs can free space while we wait. Count their releases before revoking consumers.
+            const auto snapshot = BudgetSnapshot();
+            const size_t free_records = options.max_records - snapshot.records;
+            const size_t free_bytes = options.max_bytes - snapshot.bytes;
+            const size_t needed_records = records > free_records ? records - free_records : 0;
+            const size_t needed_bytes = bytes > free_bytes ? bytes - free_bytes : 0;
             size_t stripe_records = 0, stripe_bytes = 0;
-            while (!stripe.entries.empty() && (removed_records < needed_records || removed_bytes < needed_bytes)) {
+            while (!stripe.entries.empty() && (stripe_records < needed_records || stripe_bytes < needed_bytes)) {
                 const auto entry = stripe.entries.begin();
                 auto &lane = entry->stream->lanes[entry->lane_id];
                 bool invalidated = false;
@@ -287,14 +325,16 @@ struct MetadataReplicationBuffer::Impl {
                     removed.bytes += acknowledged.bytes;
                 }
                 stripe_records += removed.records;
-                removed_records += removed.records;
                 stripe_bytes += removed.bytes;
-                removed_bytes += removed.bytes;
             }
             if (stripe_records) {
                 Release(stripe_records, stripe_bytes);
+                // Resume after the actual victim, not after the starting
+                // position. Otherwise every empty stripe before a live one
+                // would repeatedly evict that same lane's newest history.
+                eviction_cursor = (first + offset + 1) % kStripeCount;
             }
-            if (removed_records >= needed_records && removed_bytes >= needed_bytes) {
+            if (stripe_records >= needed_records && stripe_bytes >= needed_bytes) {
                 return;
             }
         }
@@ -416,57 +456,43 @@ struct MetadataReplicationBuffer::Impl {
                  size_t end,
                  size_t bytes) {
         auto &stripe = stripes[stripe_id];
-        constexpr size_t kMaxAdmissionAttempts = 8;
-        for (size_t attempt = 0; attempt < kMaxAdmissionAttempts; ++attempt) {
-            std::unique_lock lock(stripe.mutex);
-            if (!Active(*stream)) {
-                return false;
-            }
-            if (!Reserve(end - begin, bytes)) {
-                lock.unlock();
-                if (attempt + 1 == kMaxAdmissionAttempts) {
-                    break;
-                }
-                // A concurrent ACK may have freed the budget while the
-                // eviction sweep was running. Always retry admission.
-                EvictFor(end - begin, bytes);
-                continue;
-            }
-            size_t unused_records = end - begin, unused_bytes = bytes;
-            try {
-                for (size_t i = begin; i < end; ++i) {
-                    const auto &prepared = records[i];
-                    const auto &record = prepared.record;
-                    auto &lane = stream->lanes[record->lane_id];
-                    if (lane.published == std::numeric_limits<uint64_t>::max() - 1) {
-                        Release(unused_records, unused_bytes);
-                        lock.unlock();
-                        Fail(stream);
-                        return false;
-                    }
-                    record->sequence = lane.published + 1;
-                    stripe.entries.push_back(
-                        Entry{stream.get(), record->lane_id, record, prepared.bytes, prepared.wire_bytes});
-                    const auto entry = std::prev(stripe.entries.end());
-                    try {
-                        lane.entries.push_back(entry);
-                    } catch (...) {
-                        stripe.entries.erase(entry);
-                        throw;
-                    }
-                    lane.published = record->sequence;
-                    lane.bytes += prepared.bytes;
-                    --unused_records;
-                    unused_bytes -= prepared.bytes;
-                }
-            } catch (...) {
-                Release(unused_records, unused_bytes);
-                throw;
-            }
-            return true;
+        Entries retired;
+        std::unique_lock lock(stripe.mutex);
+        if (!Active(*stream) || !Reserve(*stream, lock, end - begin, bytes, retired)) {
+            return false;
         }
-        Fail(stream);
-        return false;
+        size_t unused_records = end - begin, unused_bytes = bytes;
+        try {
+            for (size_t i = begin; i < end; ++i) {
+                const auto &prepared = records[i];
+                const auto &record = prepared.record;
+                auto &lane = stream->lanes[record->lane_id];
+                if (lane.published == std::numeric_limits<uint64_t>::max() - 1) {
+                    Release(unused_records, unused_bytes);
+                    lock.unlock();
+                    Fail(stream);
+                    return false;
+                }
+                record->sequence = lane.published + 1;
+                stripe.entries.push_back(
+                    Entry{stream.get(), record->lane_id, record, prepared.bytes, prepared.wire_bytes});
+                const auto entry = std::prev(stripe.entries.end());
+                try {
+                    lane.entries.push_back(entry);
+                } catch (...) {
+                    stripe.entries.erase(entry);
+                    throw;
+                }
+                lane.published = record->sequence;
+                lane.bytes += prepared.bytes;
+                --unused_records;
+                unused_bytes -= prepared.bytes;
+            }
+        } catch (...) {
+            Release(unused_records, unused_bytes);
+            throw;
+        }
+        return true;
     }
 
     Options options;
@@ -475,7 +501,9 @@ struct MetadataReplicationBuffer::Impl {
     std::array<Stripe, kStripeCount> stripes;
     mutable std::mutex budget_mutex;
     Budget budget;
-    std::atomic<size_t> eviction_cursor{0};
+    bool evicting = false; // Protected by budget_mutex.
+    std::mutex eviction_mutex;
+    size_t eviction_cursor = 0; // Protected by eviction_mutex.
     std::atomic<ConsumerGeneration> consumer_generation{0};
     std::atomic<bool> stopped{false};
     std::atomic<bool> failed{false};

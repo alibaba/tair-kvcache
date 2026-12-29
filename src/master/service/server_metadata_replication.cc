@@ -196,15 +196,26 @@ bool Server::InitMetadataReplication() {
     leadership_metrics_ = std::make_shared<LeadershipMetrics>(*metrics_registry_, config_.MetaReplicationGroupId());
     MetadataReplicaStore::Options store_options;
     store_options.storage_uri = config_.MetaReplicationStorageUri();
-    store_options.recovery_inbox.max_bytes = static_cast<size_t>(config_.MetaRecoveryInboxBytes());
+    store_options.recovery_inbox =
+        MetadataRecoveryInbox::Options::ForByteBudget(static_cast<size_t>(config_.MetaRecoveryInboxBytes()));
+    if (config_.MetaRecoverySpillBytes()) {
+        auto &inbox = store_options.recovery_inbox;
+        inbox.spill_directory = config_.MetaRecoveryWorkDirectory();
+        inbox.spill_bytes = config_.MetaRecoverySpillBytes();
+        inbox.min_free_bytes = config_.MetaRecoveryMinFreeBytes();
+        inbox.max_records += inbox.spill_bytes / 1024;
+    }
     store_options.recovery_inbox.max_batch_records = config_.MetaReplicationMaxBatchRecords();
     store_options.recovery_inbox.max_batch_bytes = config_.MetaReplicationMaxBatchBytes();
     store_options.recovery_scan_batch_size = config_.MetaRecoveryScanBatchSize();
+    store_options.recovery_scan_workers = config_.MetaRecoveryScanWorkers();
+    store_options.recovery_replay_workers = config_.MetaRecoveryReplayWorkers();
     store_options.recovery_cancelled = [this] { return stop_.load(); };
     metadata_replica_store_ = std::make_shared<MetadataReplicaStore>(std::move(store_options));
     cache_manager_->SetReplicaStore(metadata_replica_store_,
                                     StandardUri::FromUri(config_.GetRegistryStorageUri()).GetProtocol() == "nacos");
     MetadataReplicationBuffer::Options buffer_options;
+    buffer_options.max_records = config_.MetaReplicationBufferRecords();
     buffer_options.max_bytes = static_cast<size_t>(config_.MetaReplicationBufferBytes());
     buffer_options.max_batch_bytes = config_.MetaReplicationMaxBatchBytes();
     std::atomic_store(&metadata_replication_buffer_, std::make_shared<MetadataReplicationBuffer>(buffer_options));
@@ -240,10 +251,10 @@ bool Server::InitMetadataReplication() {
     callbacks.open_instance = [store = metadata_replica_store_](const auto &origin, const auto &admitted) {
         return store->OpenInstance(origin, admitted);
     };
-    callbacks.apply_batch = [store = metadata_replica_store_](
-                                const auto &instance_id, uint32_t lane, uint64_t first, const auto &mutations) {
-        return store->ApplyBatch(instance_id, lane, first, mutations);
-    };
+    callbacks.apply_batch =
+        [store = metadata_replica_store_](const auto &instance_id, uint32_t lane, uint64_t first, auto mutations) {
+            return store->ApplyBatch(instance_id, lane, first, std::move(mutations));
+        };
     callbacks.get_progress = [store = metadata_replica_store_](const auto &instance_id) {
         return store->GetProgress(instance_id);
     };
@@ -379,6 +390,7 @@ bool Server::StartMetadataReplication() {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     MetadataReplicationBuffer::Options buffer_options;
+    buffer_options.max_records = config_.MetaReplicationBufferRecords();
     buffer_options.max_bytes = static_cast<size_t>(config_.MetaReplicationBufferBytes());
     buffer_options.max_batch_bytes = config_.MetaReplicationMaxBatchBytes();
     if (config_.MetaReplicationMulti()) {

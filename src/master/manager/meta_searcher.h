@@ -575,7 +575,8 @@ private:
     ErrorCode ReadLocationValues(RequestContext *context,
                                  const KeyVector &keys,
                                  CompactLocationsPerKey &locations,
-                                 std::vector<ErrorCode> &errors) const;
+                                 std::vector<ErrorCode> &errors,
+                                 bool prefix_only = false) const;
     ErrorCode PrefixMatchWithGroupsByHost(RequestContext *request_context,
                                           const KeyVector &keys,
                                           bool use_eagle_pop,

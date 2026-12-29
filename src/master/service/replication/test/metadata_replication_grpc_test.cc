@@ -13,6 +13,7 @@
 #include <rocksdb/perf_context.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 #include "src/master/common/unittest.h"
 #include "src/master/config/meta_storage_backend_config.h"
@@ -134,18 +135,24 @@ public:
         return grpc::Status::OK;
     }
 
-    grpc::Status ApplyBatch(grpc::ServerContext *,
+    grpc::Status ApplyBatch(grpc::ServerContext *context,
                             const wire::ApplyBatchRequest *request,
                             wire::ApplyBatchResponse *response) override {
         if (!available.load()) {
             ++unavailable_calls;
             return grpc::Status(grpc::StatusCode::UNAVAILABLE, "test peer is disconnected");
         }
+        const auto lane = request->lane_id();
+        ++lane_calls[lane];
         ++applies;
         if (block_) {
-            gate_.wait();
+            while (gate_.wait_for(5ms) != std::future_status::ready) {
+                if (context->IsCancelled()) {
+                    ++cancelled;
+                    return grpc::Status::CANCELLED;
+                }
+            }
         }
-        const auto lane = request->lane_id();
         const auto last = request->first_sequence() + request->mutations_size() - 1;
         memory[lane].store(last);
         response->mutable_status()->set_code(wire::OK);
@@ -170,7 +177,9 @@ public:
     }
 
     std::array<std::atomic<uint64_t>, 2> memory{};
+    std::array<std::atomic<unsigned>, 2> lane_calls{};
     std::atomic<unsigned> applies{0};
+    std::atomic<unsigned> cancelled{0};
     std::atomic<unsigned> invalidations{0};
     std::atomic<bool> available{true};
     std::atomic<unsigned> unavailable_calls{0};
@@ -232,12 +241,12 @@ protected:
             }
             return store_->OpenInstance(origin, admitted);
         };
-        callbacks.apply_batch = [this](const auto &instance, auto lane, auto sequence, const auto &mutations) {
+        callbacks.apply_batch = [this](const auto &instance, auto lane, auto sequence, auto mutations) {
             ++apply_calls_;
             if (before_apply_) {
                 before_apply_();
             }
-            return store_->ApplyBatch(instance, lane, sequence, mutations);
+            return store_->ApplyBatch(instance, lane, sequence, std::move(mutations));
         };
         callbacks.get_progress = [this](const auto &instance) { return store_->GetProgress(instance); };
         callbacks.get_backup_status = [this](const auto &instance) { return store_->GetBackupStatus(instance); };
@@ -315,6 +324,38 @@ protected:
         options.retry_interval_ms = 20;
         sender_ = std::make_unique<MetadataReplicationController>(options, MetadataReplicationController::Callbacks{});
         ASSERT_TRUE(sender_->StartSource({origin_.source_id, origin_.leader_epoch}, {{origin_, buffer_}}));
+    }
+
+    void StartFanoutSender(int first_port, int second_port, size_t workers) {
+        MetadataReplicationBuffer::Options window;
+        window.consumer_slots = 2;
+        buffer_ = std::make_shared<MetadataReplicationBuffer>(window);
+        ASSERT_EQ(EC_OK, buffer_->RegisterInstance(origin_.instance_id, origin_));
+        MetadataReplicationController::Options options;
+        options.group_id = origin_.group_id;
+        options.baseline_id = origin_.baseline_id;
+        options.source_peers = {{5, "127.0.0.1:" + std::to_string(first_port)},
+                                {1, "127.0.0.1:" + std::to_string(second_port)}};
+        options.local_slot = 0;
+        options.topology_id = "test-topology";
+        options.worker_count = workers;
+        options.max_batch_records = 1;
+        options.rpc_timeout_ms = 30000;
+        options.recovery_work_directory = root_ + "/recovery";
+        sender_ = std::make_unique<MetadataReplicationController>(options, MetadataReplicationController::Callbacks{});
+        ASSERT_TRUE(sender_->StartSource({origin_.source_id, origin_.leader_epoch}, {{origin_, buffer_}}));
+        ASSERT_TRUE(WaitUntil([&] {
+            const auto streams = sender_->GetSnapshot();
+            return streams.size() == 2 && streams[0].confirmed && streams[1].confirmed;
+        }));
+    }
+
+    KeyType OtherLaneKey(KeyType key) const {
+        KeyType other = key + 1;
+        while (HashKey(other) % origin_.lane_count == HashKey(key) % origin_.lane_count) {
+            ++other;
+        }
+        return other;
     }
 
     bool Streaming() {
@@ -486,6 +527,82 @@ TEST_F(MetadataReplicationGRpcTest, TwoMemberTopologyReplicatesToTheOnlyStandbyB
         return memory.size() == origin_.lane_count && memory[HashKey(7) % origin_.lane_count] == 1 &&
                buffer_->Stats().buffered_records == 0;
     }));
+}
+
+TEST_F(MetadataReplicationGRpcTest, SpareWorkerSendsIndependentLanesWithoutStarvingAnotherPeer) {
+    FanoutPeer slow(true), fast(false);
+    int slow_port = 0, fast_port = 0;
+    const auto slow_server = slow.Listen(slow_port);
+    const auto fast_server = fast.Listen(fast_port);
+    PromiseRelease release{slow.release};
+    ASSERT_NE(nullptr, slow_server);
+    ASSERT_NE(nullptr, fast_server);
+    ASSERT_NO_FATAL_FAILURE(StartFanoutSender(slow_port, fast_port, 3));
+
+    const KeyType key = 7;
+    const auto lane = HashKey(key) % origin_.lane_count;
+    const auto publish = [&](KeyType k) {
+        buffer_->OnMutations(origin_.instance_id, {{MetadataMutationKind::kPut, k, {{"BP#value", "value"}}}});
+    };
+    publish(key);
+    ASSERT_TRUE(WaitUntil([&] { return slow.applies.load() == 1; }));
+    publish(OtherLaneKey(key));
+    ASSERT_TRUE(WaitUntil([&] { return slow.applies.load() == 2; }));
+    // The two blocked RPCs must not overlap either lane or consume the fast peer's worker.
+    publish(key);
+    publish(key);
+    ASSERT_TRUE(WaitUntil([&] { return fast.memory[lane] == 3 && fast.memory[1 - lane] == 1; }));
+    EXPECT_EQ(1, slow.lane_calls[0].load());
+    EXPECT_EQ(1, slow.lane_calls[1].load());
+    EXPECT_EQ(4, buffer_->Stats().buffered_records);
+    slow.release.set_value();
+    ASSERT_TRUE(WaitUntil([&] { return buffer_->Stats().buffered_records == 0; }));
+    EXPECT_EQ(3, slow.memory[lane].load());
+    EXPECT_EQ(1, slow.memory[1 - lane].load());
+    EXPECT_EQ(4, slow.applies.load());
+    EXPECT_EQ(0, slow.invalidations.load());
+    sender_->Stop();
+}
+
+TEST_F(MetadataReplicationGRpcTest, RecoveryCancelsEveryParallelCallOnlyForTheSelectedPeer) {
+    FanoutPeer target(true), healthy(true);
+    int target_port = 0, healthy_port = 0;
+    const auto target_server = target.Listen(target_port);
+    const auto healthy_server = healthy.Listen(healthy_port);
+    PromiseRelease release_target{target.release}, release_healthy{healthy.release};
+    ASSERT_NE(nullptr, target_server);
+    ASSERT_NE(nullptr, healthy_server);
+    ASSERT_NO_FATAL_FAILURE(StartFanoutSender(target_port, healthy_port, 4));
+    MetadataReplicationController::RecoveryCallbacks callbacks;
+    callbacks.validate_primary = [](const auto &) { return true; };
+    sender_->SetRecoveryCallbacks(std::move(callbacks));
+    buffer_->OnMutations(origin_.instance_id,
+                         {{MetadataMutationKind::kPut, 7, {{"BP#value", "a"}}},
+                          {MetadataMutationKind::kPut, OtherLaneKey(7), {{"BP#value", "b"}}}});
+    ASSERT_TRUE(WaitUntil([&] { return target.applies == 2 && healthy.applies == 2; }));
+
+    wire::PrepareRecoveryRequest request;
+    request.set_group_id(origin_.group_id);
+    request.set_baseline_id(origin_.baseline_id);
+    request.set_receiver_endpoint("127.0.0.1:" + std::to_string(target_port));
+    request.set_receiver_process_id("new-process");
+    request.set_request_id("recover-target");
+    request.mutable_target()->set_topology_id("test-topology");
+    request.mutable_target()->set_slot(5);
+    wire::PrepareRecoveryResponse response;
+    MetadataReplicationServiceGRpc service(*sender_);
+    ASSERT_TRUE(service.PrepareRecoveryV2(nullptr, &request, &response).ok());
+    ASSERT_EQ(wire::OK, response.status().code());
+    ASSERT_TRUE(WaitUntil([&] { return target.cancelled == 2; }));
+    healthy.release.set_value();
+    ASSERT_TRUE(WaitUntil([&] {
+        const auto streams = sender_->GetSnapshot();
+        return streams[0].state == MetadataReplicationState::kRecovering &&
+               streams[1].memory == std::vector<uint64_t>{1, 1};
+    }));
+    EXPECT_EQ(0, healthy.cancelled.load());
+    EXPECT_EQ(2, healthy.applies.load());
+    sender_->Stop();
 }
 
 TEST_F(MetadataReplicationGRpcTest, ThreeSourceTargetsContinueWhenOnePeerFallsBehindTheWindow) {
@@ -783,10 +900,7 @@ TEST_F(MetadataReplicationGRpcTest, DelayedApplyFailureCannotRetireReconnectedSe
     PrepareBuffer();
     StartSender(30000);
     ASSERT_TRUE(WaitUntil([this] { return Streaming(); }));
-    KeyType other = 8;
-    while (HashKey(other) % origin_.lane_count == HashKey(7) % origin_.lane_count) {
-        ++other;
-    }
+    const auto other = OtherLaneKey(7);
     buffer_->OnMutations(origin_.instance_id,
                          {{MetadataMutationKind::kPut, 7, {{"BP#value", "a"}}},
                           {MetadataMutationKind::kPut, other, {{"BP#value", "b"}}}});

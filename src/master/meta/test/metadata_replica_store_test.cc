@@ -1,4 +1,5 @@
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -64,6 +65,56 @@ protected:
             ++key;
         }
         return key;
+    }
+    static KeyType ReplayKey(uint32_t lane) {
+        KeyType key = 1;
+        while (HashKey(key) % 2 != lane) {
+            ++key;
+        }
+        return key;
+    }
+    static bool WaitMemory(MetadataReplicaStore &store, const std::vector<uint64_t> &expected) {
+        for (size_t i = 0; i < 5000; ++i) {
+            if (store.GetProgress("instance").first == expected) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    }
+    static void BlockWriter(MetadataReplicaStore &store, std::promise<void> &release) {
+        store.SetBeforeWriteHookForTesting("instance", 0, [gate = release.get_future().share()] {
+            gate.wait();
+            return EC_OK;
+        });
+    }
+    void LoadReplayBaseline(MetadataReplicaStore &store, uint64_t first_lane_start = 0) {
+        origin.registration_fingerprint = "registered";
+        origin.lane_count = 2;
+        {
+            auto config = Config();
+            config->SetMemoryPrimary(true);
+            MetaRocksBackend rocks;
+            ASSERT_EQ(EC_OK, rocks.Init("instance", config));
+            ASSERT_EQ(EC_OK, rocks.Open());
+            ASSERT_EQ(EC_OK, rocks.InitializeReplication(origin.history_id));
+            ASSERT_EQ(EC_OK, rocks.SubmitRecoveryOrigin(origin));
+            ASSERT_TRUE(rocks.SyncAll());
+        }
+        ASSERT_EQ(EC_OK, store.BeginRecovery(origin, {first_lane_start, 0}, "token"));
+        ASSERT_EQ(EC_OK, store.LoadRecoveryBaseline("instance", "token"));
+    }
+    static void ExpectFailedReplay(MetadataReplicaStore &store) {
+        const auto state = store.GetRecoveryProgress("instance", "token");
+        EXPECT_TRUE(state.failed);
+        EXPECT_FALSE(state.complete);
+        EXPECT_FALSE(state.baseline_loaded);
+        EXPECT_EQ((std::vector<uint64_t>{0, 0}), state.memory);
+        EXPECT_EQ(EC_MISMATCH, store.CompleteRecovery("instance", "token", {0, 0}));
+        EXPECT_EQ(EC_MISMATCH, store.ReceiveRecoveryBatch("instance", "token", 0, 3, {Upsert(ReplayKey(0), "late")}));
+        MetadataStoreRuntime denied;
+        EXPECT_EQ(EC_MISMATCH, store.TakeHotRuntime("instance", denied));
+        EXPECT_FALSE(denied.local);
     }
     std::string root;
     MetadataReplicationOrigin origin;
@@ -177,6 +228,224 @@ TEST_F(MetadataReplicaStoreTest, ColdRetirementClearsDiskKeysOriginAndLanePositi
     ASSERT_EQ(EC_OK, reopened.GetReplicationProgress(0, history, sequence));
     EXPECT_EQ("next", history);
     EXPECT_EQ(0u, sequence);
+}
+
+TEST_F(MetadataReplicaStoreTest, ParallelBaselineDiscardsCancelledImageAndMergesCountsBeforeReplay) {
+    origin.registration_fingerprint = "registered";
+    origin.lane_count = 3;
+    auto options = Options();
+    options.storage_uri = "rocksdb://" + root + "?capacity=16&num_shard_bits=3&num_item_mutex_shard_bits=2";
+    options.recovery_scan_workers = 4;
+    options.recovery_scan_batch_size = 13;
+    size_t checks = 0;
+    options.recovery_cancelled = [&] { return ++checks == 3; };
+    KeyVector keys;
+    CacheLocationMapVector locations;
+    PropertyMapVector properties;
+    uint64_t bytes = 0;
+    for (KeyType key = 1; key <= 41; ++key) {
+        auto location = std::make_shared<CacheLocation>();
+        location->set_id("loc");
+        location->set_type(DataStorageType::DATA_STORAGE_TYPE_DUMMY);
+        location->set_status(CLS_SERVING);
+        location->set_spec_size(1);
+        location->push_location_spec(LocationSpec("spec", "dummy://file?size=" + std::to_string(key)));
+        keys.push_back(key);
+        locations.push_back({{"loc", location}});
+        properties.push_back({{"BP#value", std::to_string(key)}});
+        bytes += key;
+    }
+    {
+        auto config = Config();
+        config->SetStorageUri(options.storage_uri + "&async_queue_count=3&rocksdb_async=true");
+        config->SetMemoryPrimary(true);
+        MetaRocksBackend rocks;
+        ASSERT_EQ(EC_OK, rocks.Init("instance", config));
+        ASSERT_EQ(EC_OK, rocks.Open());
+        ASSERT_EQ(EC_OK, rocks.InitializeReplication(origin.history_id));
+        ASSERT_EQ(EC_OK, rocks.SubmitRecoveryOrigin(origin));
+        ASSERT_EQ(std::vector<ErrorCode>(keys.size(), EC_OK), rocks.Put(nullptr, keys, locations, properties));
+        ASSERT_TRUE(rocks.SyncAll());
+    }
+    MetadataReplicaStore store(options);
+    const std::vector<uint64_t> start{3, 7, 12};
+    ASSERT_EQ(EC_OK, store.BeginRecovery(origin, start, "token"));
+    const auto lane = HashKey(1) % start.size();
+    auto target = start;
+    ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch(
+                         "instance", "token", lane, ++target[lane], {{MetadataMutationKind::kDelete, 1}}));
+    EXPECT_EQ(EC_MISMATCH, store.LoadRecoveryBaseline("instance", "token"));
+    const auto cancelled = store.GetRecoveryProgress("instance", "token");
+    EXPECT_FALSE(cancelled.baseline_loaded);
+    EXPECT_EQ(std::vector<uint64_t>(3, 0), cancelled.memory);
+    EXPECT_EQ(target, cancelled.received);
+    MetadataStoreRuntime runtime;
+    EXPECT_EQ(EC_MISMATCH, store.TakeHotRuntime("instance", runtime));
+    ASSERT_EQ(EC_OK, store.LoadRecoveryBaseline("instance", "token"));
+    ASSERT_EQ(EC_OK, store.CompleteRecovery("instance", "token", target));
+    ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", runtime));
+    EXPECT_EQ(MetadataBackupQuality::kGap, runtime.backup_status.quality);
+    EXPECT_EQ(target, runtime.memory_progress);
+    EXPECT_EQ(keys.size() - 1, runtime.key_count);
+    EXPECT_EQ(keys.size() - 1, runtime.location_count);
+    EXPECT_EQ(bytes - 1, runtime.storage_usage_by_type[ToIndex(DataStorageType::DATA_STORAGE_TYPE_DUMMY)]);
+    CacheLocationMapVector recovered;
+    PropertyMapVector values;
+    auto expected = std::vector<ErrorCode>(keys.size(), EC_OK);
+    expected.front() = EC_NOENT;
+    ASSERT_EQ(expected, runtime.local->Get(nullptr, keys, recovered, values));
+    for (size_t i = 1; i < keys.size(); ++i) {
+        EXPECT_EQ(std::to_string(keys[i]), values.at(i).at("BP#value"));
+        EXPECT_EQ(1u, recovered.at(i).count("loc"));
+    }
+}
+
+TEST_F(MetadataReplicaStoreTest, RejectsOutOfRangeRecoveryWorkerCounts) {
+    origin.registration_fingerprint = "registered";
+    for (auto workers : {size_t{0}, MetaRocksBackend::kMaxRecoveryScanWorkers + 1}) {
+        auto options = Options();
+        options.recovery_scan_workers = workers;
+        MetadataReplicaStore store(options);
+        EXPECT_EQ(EC_BADARGS, store.BeginRecovery(origin, {0}, "token"));
+        options = Options();
+        options.recovery_replay_workers = workers;
+        MetadataReplicaStore replay(options);
+        EXPECT_EQ(EC_BADARGS, replay.BeginRecovery(origin, {0}, "token"));
+    }
+}
+
+TEST_F(MetadataReplicaStoreTest, ParallelReplayOverlapsLanesAndPreservesOrderCountersAndConcurrentReceives) {
+    auto options = Options();
+    options.recovery_replay_workers = 2;
+    MetadataReplicaStore store(options);
+    ASSERT_NO_FATAL_FAILURE(LoadReplayBaseline(store));
+    const auto first = ReplayKey(0), second = ReplayKey(1);
+    const auto update = [](KeyType key, uint64_t bytes) {
+        auto value = std::make_shared<CacheLocation>();
+        value->set_id("loc");
+        value->set_status(CLS_SERVING);
+        value->set_type(DataStorageType::DATA_STORAGE_TYPE_DUMMY);
+        value->set_spec_size(1);
+        value->push_location_spec(LocationSpec("spec", "dummy://file?size=" + std::to_string(bytes)));
+        return MetadataMutation(MetadataMutationKind::kUpsert, key,
+                                RedisLocationCodec().SerializeToFieldMap({{"loc", value}}, {}));
+    };
+    ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "token", 0, 1, {update(first, 10)}));
+    ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "token", 1, 1, {update(second, 20)}));
+    ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "token", 0, 1, {update(first, 99), update(first, 12)}));
+    ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "token", 1, 2, {{MetadataMutationKind::kDelete, second}}));
+    ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "token", 1, 3, {update(second, 30)}));
+    std::promise<void> entered[2], release;
+    auto zero = entered[0].get_future(), one = entered[1].get_future();
+    auto released = release.get_future().share();
+    std::atomic<size_t> calls[2]{{0}, {0}};
+    store.SetBeforeReplayBatchHookForTesting("instance", [&](uint32_t lane) {
+        if (calls[lane].fetch_add(1) == 0) {
+            entered[lane].set_value();
+            released.wait();
+        }
+    });
+    auto result = std::async(std::launch::async, [&] { return store.CompleteRecovery("instance", "token", {2, 3}); });
+    const auto zero_ready = zero.wait_for(std::chrono::seconds(5));
+    const auto one_ready = one.wait_for(std::chrono::seconds(5));
+    const auto during = store.GetRecoveryProgress("instance", "token");
+    MetadataStoreRuntime runtime;
+    const auto early = store.TakeHotRuntime("instance", runtime);
+    const auto received = store.ReceiveRecoveryBatch("instance", "token", 0, 3, {Upsert(first, "late")});
+    release.set_value();
+    ASSERT_EQ(EC_OK, result.get());
+    EXPECT_EQ(std::future_status::ready, zero_ready);
+    EXPECT_EQ(std::future_status::ready, one_ready);
+    EXPECT_FALSE(during.complete);
+    EXPECT_EQ((std::vector<uint64_t>{0, 0}), during.memory);
+    EXPECT_EQ((std::vector<uint64_t>{2, 3}), during.received);
+    EXPECT_EQ(EC_MISMATCH, early);
+    EXPECT_EQ(EC_OK, received);
+    EXPECT_EQ(3u, calls[0].load());
+    EXPECT_EQ(3u, calls[1].load());
+    ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", runtime));
+    EXPECT_EQ((std::vector<uint64_t>{3, 3}), runtime.memory_progress);
+    EXPECT_EQ(MetadataBackupQuality::kGap, runtime.backup_status.quality);
+    EXPECT_EQ(2u, runtime.key_count);
+    EXPECT_EQ(2u, runtime.location_count);
+    EXPECT_EQ(42u, runtime.storage_usage_by_type[ToIndex(DataStorageType::DATA_STORAGE_TYPE_DUMMY)]);
+    CacheLocationMapVector locations;
+    PropertyMapVector properties;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), runtime.local->Get(nullptr, {first, second}, locations, properties));
+    EXPECT_EQ("late", properties.at(0).at("BP#value"));
+}
+
+TEST_F(MetadataReplicaStoreTest, ParallelReplayDiscardsPartiallyAppliedImageOnMalformedBatch) {
+    auto options = Options();
+    options.recovery_replay_workers = 4;
+    MetadataReplicaStore store(options);
+    ASSERT_NO_FATAL_FAILURE(LoadReplayBaseline(store));
+    const auto first = ReplayKey(0), second = ReplayKey(1);
+    ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "token", 0, 1, {Upsert(first, "first")}));
+    ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "token", 1, 1, {Upsert(second, "other")}));
+    const MetadataMutation invalid{MetadataMutationKind::kUpsert, first, {{"L#broken", "bad-location"}}};
+    ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "token", 0, 2, {invalid}));
+    EXPECT_EQ(EC_BADARGS, store.CompleteRecovery("instance", "token", {2, 1}));
+    ExpectFailedReplay(store);
+}
+
+TEST_F(MetadataReplicaStoreTest, ParallelReplayDrainsThrowingWorkerAndRejectsHandoff) {
+    auto options = Options();
+    options.recovery_replay_workers = 2;
+    MetadataReplicaStore store(options);
+    ASSERT_NO_FATAL_FAILURE(LoadReplayBaseline(store));
+    for (uint32_t lane = 0; lane < 2; ++lane) {
+        ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "token", lane, 1, {Upsert(ReplayKey(lane), "value")}));
+    }
+    store.SetBeforeReplayBatchHookForTesting("instance", [](uint32_t lane) {
+        if (lane == 1) {
+            throw EC_ERROR;
+        }
+    });
+    EXPECT_EQ(EC_ERROR, store.CompleteRecovery("instance", "token", {1, 1}));
+    ExpectFailedReplay(store);
+}
+
+TEST_F(MetadataReplicaStoreTest, ParallelReplayCancelsWhileAGroupIsInFlight) {
+    auto options = Options();
+    options.recovery_replay_workers = 2;
+    MetadataReplicaStore store(options);
+    ASSERT_NO_FATAL_FAILURE(LoadReplayBaseline(store));
+    for (uint32_t lane = 0; lane < 2; ++lane) {
+        ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "token", lane, 1, {Upsert(ReplayKey(lane), "value")}));
+    }
+    store.SetBeforeReplayBatchHookForTesting("instance", [&](uint32_t) { store.CancelRecovery("instance", "token"); });
+    EXPECT_EQ(EC_MISMATCH, store.CompleteRecovery("instance", "token", {1, 1}));
+    ExpectFailedReplay(store);
+}
+
+TEST_F(MetadataReplicaStoreTest, ParallelReplayYieldsAtRecordBudgetThenResumesTheRemainingGroup) {
+    auto options = Options();
+    options.recovery_replay_workers = 2;
+    MetadataReplicaStore store(options);
+    ASSERT_NO_FATAL_FAILURE(LoadReplayBaseline(store));
+    constexpr size_t batch_size = 4096;
+    for (size_t i = 0; i < 8; ++i) {
+        for (uint32_t lane = 0; lane < 2; ++lane) {
+            const MetadataMutation erase{MetadataMutationKind::kDelete, ReplayKey(lane)};
+            ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "token", lane, i * batch_size + 1,
+                                                       std::vector<MetadataMutation>(batch_size, erase)));
+        }
+    }
+    ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "token", 0, 32769, {Upsert(ReplayKey(0), "tail")}));
+    const std::vector<uint64_t> target{32769, 32768};
+    EXPECT_EQ(EC_TIMEOUT, store.CompleteRecovery("instance", "token", target));
+    const auto pending = store.GetRecoveryProgress("instance", "token");
+    EXPECT_FALSE(pending.complete);
+    EXPECT_FALSE(pending.failed);
+    EXPECT_EQ((std::vector<uint64_t>{32768, 32768}), pending.memory);
+    EXPECT_EQ(target, pending.received);
+    MetadataStoreRuntime runtime;
+    EXPECT_EQ(EC_MISMATCH, store.TakeHotRuntime("instance", runtime));
+    ASSERT_EQ(EC_OK, store.CompleteRecovery("instance", "token", target));
+    ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", runtime));
+    EXPECT_EQ(target, runtime.memory_progress);
+    EXPECT_EQ(1u, runtime.key_count);
 }
 
 TEST_F(MetadataReplicaStoreTest, AppliesHotMemoryAndDurablyPersistsSourcePosition) {
@@ -529,6 +798,171 @@ TEST_F(MetadataReplicaStoreTest, DeduplicatesOverlappingMemoryPrefixWhileDiskIsB
     release.set_value();
 }
 
+TEST_F(MetadataReplicaStoreTest, ReplicaStorageUriBoundsQueueWaitForBothAdmissionPaths) {
+    origin.registration_fingerprint = "registered";
+    for (const auto *value : {"", "-1", "100ms", "5001", "4294967296"}) {
+        auto options = Options();
+        options.storage_uri += std::string("&replica_queue_wait_ms=") + value;
+        MetadataReplicaStore store(options);
+        EXPECT_EQ(EC_BADARGS, store.OpenInstance(origin));
+        EXPECT_EQ(EC_BADARGS, store.BeginRecovery(origin, {0}, "token"));
+    }
+    auto options = Options();
+    options.storage_uri += "&replica_queue_wait_ms=0";
+    MetadataReplicaStore store(options);
+    EXPECT_EQ(EC_OK, store.OpenInstance(origin));
+}
+
+TEST_F(MetadataReplicaStoreTest, SyncRecoveryRequiresCompletedWritesThroughTheReplayCut) {
+    auto options = Options();
+    options.storage_uri += "&replica_sync_recovery=true&rocksdb_wal_zstd=true&rocksdb_write_buffer_mib=32";
+    MetadataReplicaStore store(options);
+    ASSERT_NO_FATAL_FAILURE(LoadReplayBaseline(store, 50));
+    std::promise<void> release;
+    BlockWriter(store, release);
+    ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "token", 0, 51, {Upsert(ReplayKey(0), "x")}));
+    auto replay = std::async(std::launch::async, [&] { return store.CompleteRecovery("instance", "token", {51, 0}); });
+    const bool applied = WaitMemory(store, {51, 0});
+    const auto pending = replay.wait_for(std::chrono::milliseconds(40));
+    const bool premature = store.GetRecoveryProgress("instance", "token").complete;
+    release.set_value();
+    EXPECT_EQ(EC_OK, replay.get());
+    EXPECT_TRUE(applied);
+    EXPECT_FALSE(premature);
+    EXPECT_EQ(std::future_status::timeout, pending);
+    EXPECT_TRUE(store.GetRecoveryProgress("instance", "token").complete);
+    EXPECT_EQ(0u, store.GetProgress("instance").second.at(0));
+    EXPECT_EQ(0u, store.GetBackupStatus("instance").dropped_batches);
+}
+
+TEST_F(MetadataReplicaStoreTest, SyncRecoveryRejectsDiskGapAndInvalidSettings) {
+    auto invalid = Options();
+    invalid.storage_uri += "&replica_sync_recovery=maybe";
+    MetadataReplicaStore bad(invalid);
+    EXPECT_EQ(EC_BADARGS, bad.OpenInstance(origin));
+    auto options = Options();
+    options.storage_uri += "&replica_sync_recovery=true&async_max_size=1";
+    MetadataReplicaStore store(options);
+    ASSERT_NO_FATAL_FAILURE(LoadReplayBaseline(store));
+    const auto key = ReplayKey(0);
+    ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "token", 0, 1, {Upsert(key, "a"), Upsert(key, "b")}));
+    EXPECT_NE(EC_OK, store.CompleteRecovery("instance", "token", {2, 0}));
+    EXPECT_TRUE(store.GetRecoveryProgress("instance", "token").failed);
+    EXPECT_FALSE(store.GetRecoveryProgress("instance", "token").complete);
+    MetadataStoreRuntime runtime;
+    EXPECT_NE(EC_OK, store.TakeHotRuntime("instance", runtime));
+}
+
+TEST_F(MetadataReplicaStoreTest, TemporaryPressureRetriesOnlyTheUnappliedSuffixOnDisk) {
+    auto options = Options();
+    options.storage_uri += "&async_max_size=1&replica_queue_wait_ms=5000";
+    origin.lane_count = 2;
+    MetadataReplicaStore store(options);
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    std::promise<void> release;
+    BlockWriter(store, release);
+    const auto key = ReplayKey(0), other = ReplayKey(1);
+    ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 1, {Upsert(key, "first")}));
+    auto applying = std::async(std::launch::async, [&] {
+        return store.ApplyBatch("instance", 0, 1, {Upsert(key, "duplicate"), Upsert(key, "second")});
+    });
+    const bool applied = WaitMemory(store, {2, 0});
+    const auto pending = applying.wait_for(std::chrono::milliseconds(0));
+    const auto independent = store.ApplyBatch("instance", 1, 1, {Upsert(other, "independent")});
+    release.set_value();
+    ASSERT_EQ(EC_OK, applying.get());
+    EXPECT_TRUE(applied);
+    EXPECT_EQ(std::future_status::timeout, pending);
+    EXPECT_EQ(EC_OK, independent);
+    EXPECT_TRUE(WaitDurable(store, {2, 1}));
+    EXPECT_EQ(0u, store.GetBackupStatus("instance").dropped_batches);
+    MetadataStoreRuntime runtime;
+    ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", runtime));
+    ASSERT_NE(nullptr, runtime.rocks);
+    EXPECT_EQ(2u, runtime.key_count);
+    PropertyMapVector properties;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), runtime.rocks->GetProperties(nullptr, {key}, {"BP#value"}, properties));
+    EXPECT_EQ("second", properties.at(0).at("BP#value"));
+}
+
+TEST_F(MetadataReplicaStoreTest, ParallelReplayDrainsTemporaryPressureWithoutInventingDurableBaseline) {
+    auto options = Options();
+    options.storage_uri += "&async_max_size=1&replica_queue_wait_ms=5000";
+    options.recovery_replay_workers = 2;
+    MetadataReplicaStore store(options);
+    ASSERT_NO_FATAL_FAILURE(LoadReplayBaseline(store, 100));
+    std::promise<void> release;
+    BlockWriter(store, release);
+    const auto key = ReplayKey(0);
+    ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "token", 0, 101, {Upsert(key, "first")}));
+    ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "token", 1, 1, {Upsert(ReplayKey(1), "other")}));
+    ASSERT_EQ(EC_OK, store.ReceiveRecoveryBatch("instance", "token", 0, 102, {Upsert(key, "second")}));
+    auto replay = std::async(std::launch::async, [&] { return store.CompleteRecovery("instance", "token", {102, 1}); });
+    const bool applied = WaitMemory(store, {102, 1});
+    const auto pending = replay.wait_for(std::chrono::milliseconds(0));
+    release.set_value();
+    ASSERT_EQ(EC_OK, replay.get());
+    EXPECT_TRUE(applied);
+    EXPECT_EQ(std::future_status::timeout, pending);
+    MetadataStoreRuntime runtime;
+    ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", runtime));
+    ASSERT_NE(nullptr, runtime.rocks);
+    ASSERT_TRUE(runtime.rocks->SyncAll());
+    EXPECT_EQ(0u, runtime.backup_status.dropped_batches);
+    EXPECT_EQ(MetadataBackupQuality::kGap, runtime.backup_status.quality);
+    std::string history;
+    uint64_t durable = 1;
+    ASSERT_EQ(EC_OK, runtime.rocks->GetReplicationProgress(0, history, durable));
+    EXPECT_EQ(0u, durable);
+    PropertyMapVector properties;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), runtime.rocks->GetProperties(nullptr, {key}, {"BP#value"}, properties));
+    EXPECT_EQ("second", properties.at(0).at("BP#value"));
+}
+
+TEST_F(MetadataReplicaStoreTest, PromotionInterruptsFullQueueWaitWithoutWaitingForDisk) {
+    auto options = Options();
+    options.storage_uri += "&async_max_size=1&replica_queue_wait_ms=5000";
+    MetadataReplicaStore store(options);
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    std::promise<void> release;
+    BlockWriter(store, release);
+    ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 1, {Upsert(1, "first")}));
+    auto applying = std::async(std::launch::async, [&] {
+        return store.ApplyBatch("instance", 0, 2, {Upsert(2, "second")});
+    });
+    const bool applied = WaitMemory(store, {2});
+    MetadataStoreRuntime runtime;
+    auto transfer = std::async(std::launch::async, [&] { return store.TakeHotRuntime("instance", runtime); });
+    const auto interrupted = transfer.wait_for(std::chrono::seconds(2));
+    release.set_value();
+    EXPECT_EQ(EC_OK, applying.get());
+    ASSERT_EQ(EC_OK, transfer.get());
+    EXPECT_TRUE(applied);
+    EXPECT_EQ(std::future_status::ready, interrupted);
+    EXPECT_EQ((std::vector<uint64_t>{2}), runtime.memory_progress);
+    EXPECT_EQ(1u, runtime.backup_status.dropped_batches);
+    EXPECT_EQ(MetadataBackupQuality::kGap, runtime.backup_status.quality);
+}
+
+TEST_F(MetadataReplicaStoreTest, ExpiredWaitAndOversizedBatchLeaveMemoryAvailableAndGapVisible) {
+    auto options = Options();
+    options.storage_uri += "&async_max_size=1&replica_queue_wait_ms=1";
+    MetadataReplicaStore store(options);
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    std::promise<void> release;
+    BlockWriter(store, release);
+    ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 1, {Upsert(1, "first")}));
+    EXPECT_EQ(EC_OK, store.ApplyBatch("instance", 0, 2, {Upsert(2, "timed-out")}));
+    EXPECT_EQ(EC_OK, store.ApplyBatch("instance", 0, 3, {Upsert(3, "still-full")}));
+    release.set_value();
+    ASSERT_TRUE(WaitDurable(store, {1}));
+    ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 4, {Upsert(4, "a"), Upsert(5, "b")}));
+    EXPECT_EQ(3u, store.GetBackupStatus("instance").dropped_batches);
+    EXPECT_EQ(MetadataBackupQuality::kGap, store.GetBackupStatus("instance").quality);
+    EXPECT_EQ((std::vector<uint64_t>{5}), store.GetProgress("instance").first);
+    EXPECT_EQ((std::vector<uint64_t>{1}), store.GetProgress("instance").second);
+}
+
 TEST_F(MetadataReplicaStoreTest, QueueLossDoesNotRaiseContinuousDurableProgress) {
     auto options = Options();
     options.storage_uri += "&async_max_size=1";
@@ -626,6 +1060,54 @@ TEST_F(MetadataReplicaStoreTest, HotCountersFollowReplacementsMergesAndIdempoten
     EXPECT_EQ(1, runtime.key_count);
     EXPECT_EQ(1, runtime.location_count);
     EXPECT_EQ(30, runtime.storage_usage_by_type[ToIndex(DataStorageType::DATA_STORAGE_TYPE_DUMMY)]);
+}
+
+TEST_F(MetadataReplicaStoreTest, HotCountersTrackOnlyAffectedLocationsAcrossOverlappingBatches) {
+    MetadataReplicaStore store(Options());
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    constexpr auto dummy = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    constexpr auto nfs = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    const auto update = [](KeyType key, const std::string &id, DataStorageType type, size_t bytes) {
+        auto location = std::make_shared<CacheLocation>();
+        location->set_id(id);
+        location->set_type(type);
+        location->set_status(CLS_SERVING);
+        location->set_spec_size(1);
+        const auto scheme = type == DataStorageType::DATA_STORAGE_TYPE_NFS ? "nfs" : "dummy";
+        location->push_location_spec(
+            LocationSpec("spec", std::string(scheme) + "://file?size=" + std::to_string(bytes)));
+        return MetadataMutation(
+            MetadataMutationKind::kUpsert, key, RedisLocationCodec().SerializeToFieldMap({{id, location}}, {}));
+    };
+    ASSERT_EQ(EC_OK,
+              store.ApplyBatch(
+                  "instance", 0, 1, {update(1, "a", dummy, 10), update(1, "b", dummy, 20), update(1, "c", dummy, 30)}));
+    ASSERT_EQ(EC_OK,
+              store.ApplyBatch("instance",
+                               0,
+                               3,
+                               {update(1, "ignored", dummy, 100),
+                                update(1, "a", nfs, 11),
+                                Upsert(1, "property"),
+                                {MetadataMutationKind::kDeleteLocations, 1, {}, {"L#b", "L#b", "L#missing"}},
+                                update(2, "only", dummy, 40),
+                                {MetadataMutationKind::kDeleteLocations, 2, {}, {"L#only", "L#only"}},
+                                {MetadataMutationKind::kDeleteLocations, 3, {}, {"L#missing"}}}));
+    MetadataStoreRuntime runtime;
+    ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", runtime));
+    EXPECT_EQ(2u, runtime.key_count);
+    EXPECT_EQ(2u, runtime.location_count);
+    EXPECT_EQ(30u, runtime.storage_usage_by_type[ToIndex(dummy)]);
+    EXPECT_EQ(11u, runtime.storage_usage_by_type[ToIndex(nfs)]);
+    EXPECT_EQ(std::vector<uint64_t>{9}, runtime.memory_progress);
+    CacheLocationMapVector locations;
+    PropertyMapVector properties;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), runtime.local->Get(nullptr, {1, 2}, locations, properties));
+    EXPECT_EQ("property", properties[0].at("BP#value"));
+    ASSERT_EQ(2u, locations[0].size());
+    EXPECT_EQ(nfs, locations[0].at("a")->type());
+    EXPECT_EQ(dummy, locations[0].at("c")->type());
+    EXPECT_TRUE(locations[1].empty());
 }
 
 TEST_F(MetadataReplicaStoreTest, HotTransferPreservesSharedSpecsChecksumsAndUsage) {

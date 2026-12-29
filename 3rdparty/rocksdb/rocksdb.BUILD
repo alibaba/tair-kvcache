@@ -15,6 +15,8 @@ cc_library(
         "-pthread",
         "-Wno-error",
     ],
+    local_defines = ["ZSTD"],
+    deps = ["@zstd_lib//:zstd"],
     defines = [
         "OS_LINUX",
         "ROCKSDB_LIB_IO_POSIX",

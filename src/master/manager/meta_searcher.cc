@@ -779,13 +779,14 @@ bool IsVisibleOnStandby(const CacheLocation &location, std::string &scratch) {
     if (location.status() != CLS_SERVING) {
         return true; // GetCacheMeta exposes the actual state, including in-flight writes.
     }
-    if (location.id().empty() || !location.HasSpecs() ||
-        location.type() == DataStorageType::DATA_STORAGE_TYPE_UNKNOWN ||
+    const size_t count = location.SpecCount();
+    if (location.id().empty() || count == 0 || location.type() == DataStorageType::DATA_STORAGE_TYPE_UNKNOWN ||
         ToIndex(location.type()) >= ToIndex(DataStorageType::COUNT)) {
         return false;
     }
-    for (size_t i = 0; i < location.SpecCount(); ++i) {
-        if (location.SpecUriView(i, scratch).empty()) {
+    for (size_t i = 0; i < count; ++i) {
+        size_t size = 0;
+        if (location.TryGetSpecUriSize(i, size) ? size == 0 : location.SpecUriView(i, scratch).empty()) {
             return false;
         }
     }
@@ -2268,16 +2269,22 @@ MetaSearcher::~MetaSearcher() = default;
 ErrorCode MetaSearcher::ReadLocationValues(RequestContext *context,
                                            const KeyVector &keys,
                                            CompactLocationsPerKey &locations,
-                                           std::vector<ErrorCode> &errors) const {
+                                           std::vector<ErrorCode> &errors,
+                                           bool prefix_only) const {
     if (!replica_) {
         errors = meta_indexer_->GetLocationValues(context, keys, locations).error_codes;
         return EC_OK;
+    }
+    std::string scratch;
+    if (prefix_only) {
+        return replica_->ReadLocations(replica_instance_, keys, locations, errors, [&](const CacheLocation &location) {
+            return location.status() == CLS_SERVING && IsVisibleOnStandby(location, scratch);
+        });
     }
     const auto ec = replica_->ReadLocations(replica_instance_, keys, locations, errors);
     if (ec != EC_OK) {
         return ec;
     }
-    std::string scratch;
     for (auto &location : locations.values) {
         if (location && !IsVisibleOnStandby(*location, scratch)) {
             location.reset();
@@ -2326,7 +2333,7 @@ ErrorCode MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_cont
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, MetaSearcherIndexerGet);
     CompactLocationsPerKey locations;
     std::vector<ErrorCode> errors;
-    const auto read_ec = ReadLocationValues(request_context, keys, locations, errors);
+    const auto read_ec = ReadLocationValues(request_context, keys, locations, errors, /*prefix_only=*/true);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerGet);
     if (read_ec != EC_OK) {
         return read_ec;

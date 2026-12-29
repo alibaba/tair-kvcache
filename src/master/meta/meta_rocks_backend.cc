@@ -8,6 +8,7 @@
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <fcntl.h>
@@ -16,10 +17,12 @@
 #include <limits>
 #include <mutex>
 #include <openssl/sha.h>
+#include <optional>
 #include <random>
 #include <rocksdb/db.h>
 #include <rocksdb/env.h>
 #include <rocksdb/options.h>
+#include <rocksdb/table.h>
 #include <rocksdb/perf_context.h>
 #include <rocksdb/utilities/checkpoint.h>
 #include <rocksdb/write_batch.h>
@@ -39,9 +42,46 @@
 #include "src/master/config/meta_storage_backend_config.h"
 #include "src/master/meta/common.h"
 #include "src/master/meta/meta_rocks_codec.h"
+#include "src/master/meta/query_executor.h"
 #include "src/master/meta/utils.h"
 
 namespace kv_cache_manager {
+// Keep an open reference to the validated directory so a different inode at the
+// same path cannot inherit ownership. Copies of a checkpoint share one claim.
+struct MetadataDownloadLease {
+    MetadataDownloadLease(const MetadataCheckpoint &checkpoint, uint64_t reserve)
+        : directory(checkpoint.directory), files(checkpoint.files), min_free_bytes(reserve),
+          fd(::open(directory.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)) {}
+    ~MetadataDownloadLease() {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+    MetadataDownloadLease(const MetadataDownloadLease &) = delete;
+    MetadataDownloadLease &operator=(const MetadataDownloadLease &) = delete;
+
+    bool Owns(const std::string &path) const {
+        struct stat held {}, current {};
+        return fd >= 0 && ::fstat(fd, &held) == 0 && ::lstat(path.c_str(), &current) == 0 &&
+               S_ISDIR(current.st_mode) && current.st_dev == held.st_dev && current.st_ino == held.st_ino &&
+               current.st_uid == geteuid() && !(current.st_mode & (S_IRWXG | S_IRWXO));
+    }
+    bool Claim(const MetadataCheckpoint &checkpoint) {
+        return directory == checkpoint.directory && Owns(directory) &&
+               std::equal(files.begin(), files.end(), checkpoint.files.begin(), checkpoint.files.end(),
+                          [](const auto &a, const auto &b) {
+                              return a.name == b.name && a.size == b.size && a.sha256 == b.sha256;
+                          }) &&
+               !claimed.exchange(true);
+    }
+
+    const std::string directory;
+    const std::vector<MetadataCheckpointFile> files;
+    const uint64_t min_free_bytes;
+    const int fd;
+    std::atomic<bool> claimed{false};
+};
+
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr char kFormatKey[] = "F";
@@ -62,10 +102,33 @@ constexpr uint64_t kMaxBackgroundJobs = 64;
 constexpr uint64_t kMaxSubcompactions = 8;
 constexpr uint64_t kDefaultQueueKeys = 102400;
 constexpr uint64_t kDefaultSyncTimeoutMs = 30000;
-constexpr uint64_t kMaxBatchJobs = 64;
+constexpr uint64_t kDefaultMaxBatchJobs = 64;
+constexpr uint64_t kMaxBatchJobs = 1024;
 constexpr uint64_t kDefaultMaxBatchKeys = 204800;
 constexpr uint64_t kMaxBatchBytes = 16u << 20;
 constexpr auto kDropWarningInterval = std::chrono::seconds(30);
+
+uint64_t AvailableCPUs() {
+    uint64_t cpus = std::thread::hardware_concurrency();
+#if defined(__linux__)
+    cpu_set_t mask;
+    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+        cpus = CPU_COUNT(&mask);
+    }
+    // A container can see the entire host CPU mask but have a smaller CPU budget.
+    int64_t quota = 0, period = 0;
+    if (std::ifstream limit("/sys/fs/cgroup/cpu.max"); limit.is_open()) {
+        limit >> quota >> period;
+    } else {
+        std::ifstream("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") >> quota;
+        std::ifstream("/sys/fs/cgroup/cpu/cpu.cfs_period_us") >> period;
+    }
+    if (quota > 0 && period > 0) {
+        cpus = std::min<uint64_t>(cpus, quota / period);
+    }
+#endif
+    return std::max<uint64_t>(1, cpus);
+}
 
 ErrorCode StatusCode(const rocksdb::Status &status) {
     if (status.ok()) {
@@ -194,10 +257,24 @@ private:
     int fd_;
 };
 
-ErrorCode CheckpointDigest(const std::filesystem::path &path, uint64_t &size, std::string &digest) {
+ErrorCode CheckpointDigest(const std::filesystem::path &path,
+                           uint64_t &size,
+                           std::string &digest,
+                           std::optional<uint64_t> expected_size = std::nullopt,
+                           const std::filesystem::path *staging = nullptr) {
     CheckpointDescriptor file(path);
     if (!file.Size(size)) {
         return EC_IO_ERROR;
+    }
+    if (expected_size && size != *expected_size) {
+        return EC_CORRUPTION;
+    }
+    std::ofstream output;
+    if (staging) {
+        output.open(*staging / path.filename(), std::ios::binary | std::ios::trunc);
+        if (!output) {
+            return EC_IO_ERROR;
+        }
     }
     SHA256_CTX context;
     if (!SHA256_Init(&context)) {
@@ -220,6 +297,15 @@ ErrorCode CheckpointDigest(const std::filesystem::path &path, uint64_t &size, st
         if (read > size || !SHA256_Update(&context, buffer.data(), static_cast<size_t>(count))) {
             return EC_CORRUPTION;
         }
+        if (staging && !output.write(reinterpret_cast<const char *>(buffer.data()), count)) {
+            return EC_IO_ERROR;
+        }
+    }
+    if (staging) {
+        output.close();
+        if (!output) {
+            return EC_IO_ERROR;
+        }
     }
     unsigned char bytes[SHA256_DIGEST_LENGTH];
     if (read != size || !SHA256_Final(bytes, &context)) {
@@ -227,6 +313,71 @@ ErrorCode CheckpointDigest(const std::filesystem::path &path, uint64_t &size, st
     }
     digest = Hex(std::string_view(reinterpret_cast<const char *>(bytes), sizeof(bytes)));
     return EC_OK;
+}
+
+// Hash different immutable files concurrently, never segments of the same SHA-256
+// stream. Leave at least half the CPU budget for foreground traffic and cap
+// each pass at eight files (8 x 64 KiB of read buffers, at most 16 open FDs).
+template <typename Process>
+ErrorCode ProcessCheckpointFiles(size_t count, const Process &process) {
+    const size_t workers = std::min<size_t>(count, std::clamp<uint64_t>(AvailableCPUs() / 2, 1, 8));
+    if (count == 0) {
+        return EC_CORRUPTION;
+    }
+    QueryExecutor executor(workers, 1, 1, workers);
+    std::atomic<ErrorCode> error{EC_OK};
+    const bool ran = executor.ParallelFor(count, [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end && error.load(std::memory_order_relaxed) == EC_OK; ++i) {
+            const auto ec = process(i);
+            if (ec != EC_OK) {
+                auto expected = EC_OK;
+                error.compare_exchange_strong(expected, ec);
+                return;
+            }
+        }
+    });
+    return ran ? error.load() : EC_IO_ERROR;
+}
+
+ErrorCode ValidateAndStageCheckpoint(const std::string &directory,
+                                     const std::vector<MetadataCheckpointFile> &files,
+                                     const std::filesystem::path *staging,
+                                     bool require_private_files = false) {
+    if (files.empty() || files.size() > kMaxCheckpointFiles || !std::filesystem::path(directory).is_absolute() ||
+        directory.find('\0') != std::string::npos || std::filesystem::is_symlink(directory)) {
+        return EC_BADARGS;
+    }
+    std::set<std::string> names;
+    for (const auto &file : files) {
+        if (!CheckpointName(file.name) || !names.insert(file.name).second || file.sha256.size() != 64 ||
+            file.sha256.find_first_not_of("0123456789abcdef") != std::string::npos) {
+            return EC_BADARGS;
+        }
+    }
+    for (const auto &entry : std::filesystem::directory_iterator(directory)) {
+        if (!names.count(entry.path().filename().string())) {
+            return EC_CORRUPTION;
+        }
+        if (require_private_files) {
+            struct stat info {};
+            if (::lstat(entry.path().c_str(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_nlink != 1 ||
+                info.st_uid != geteuid()) {
+                return EC_CORRUPTION;
+            }
+        }
+    }
+    if (!names.count("CURRENT")) {
+        return EC_CORRUPTION;
+    }
+    // Finish validating names before creating any output. No two workers
+    // can write the same file. ParallelFor waits for all in-flight copies.
+    return ProcessCheckpointFiles(files.size(), [&](size_t index) {
+        const auto &file = files[index];
+        uint64_t size = 0;
+        std::string digest;
+        const auto ec = CheckpointDigest(std::filesystem::path(directory) / file.name, size, digest, file.size, staging);
+        return ec == EC_OK && digest != file.sha256 ? EC_CORRUPTION : ec;
+    });
 }
 
 bool ValidRecoveryOrigin(const MetadataReplicationOrigin &origin, const std::string &instance, size_t lanes) {
@@ -315,6 +466,10 @@ struct MetaRocksBackend::Impl {
         uint64_t max_batch_keys = kDefaultMaxBatchKeys;
         uint64_t max_background_jobs = kDefaultBackgroundJobs;
         uint64_t max_subcompactions = kDefaultSubcompactions;
+        uint64_t max_batch_jobs = kDefaultMaxBatchJobs;
+        bool compress_sst = false;
+        bool compress_wal = false;
+        uint64_t write_buffer_mib = 0;
         bool asynchronous = true;
         bool memory_primary = false;
         const pid_t pid = getpid();
@@ -522,7 +677,7 @@ struct MetaRocksBackend::Impl {
                     }
                     uint64_t keys = 0, bytes = 0;
                     for (const auto &job : queue) {
-                        if (batch_jobs.size() == kMaxBatchJobs ||
+                        if (batch_jobs.size() == runtime->max_batch_jobs ||
                             (!batch_jobs.empty() && (job->rebase || batch_jobs.front()->rebase))) {
                             break;
                         }
@@ -629,7 +784,22 @@ struct MetaRocksBackend::Impl {
         });
         rocksdb::Options options;
         options.create_if_missing = true;
-        options.compression = rocksdb::kNoCompression;
+        if (state->compress_wal) {
+            options.wal_compression = rocksdb::kZSTD;
+        }
+        if (state->write_buffer_mib) {
+            options.write_buffer_size = state->write_buffer_mib << 20;
+            options.max_write_buffer_number = 4;
+        }
+        options.compression = state->compress_sst ? rocksdb::kZSTD : rocksdb::kNoCompression;
+        if (state->compress_sst) {
+            options.compression_opts.level = 1;
+            options.table_factory.reset(rocksdb::NewBlockBasedTableFactory([] {
+                rocksdb::BlockBasedTableOptions table;
+                table.block_size = 16u << 10;
+                return table;
+            }()));
+        }
         options.merge_operator = rocks_meta_detail::CreateFieldMergeOperator();
         options.max_successive_merges = 16;
         options.max_background_jobs = static_cast<int>(state->max_background_jobs);
@@ -641,6 +811,9 @@ struct MetaRocksBackend::Impl {
             return StatusCode(status);
         }
         const auto db_options = database->GetDBOptions();
+        if (state->compress_wal && db_options.wal_compression != rocksdb::kZSTD) {
+            return EC_ERROR;
+        }
         state->max_background_jobs = db_options.max_background_jobs;
         state->max_subcompactions = db_options.max_subcompactions;
         sequences.assign(lanes.size(), 0);
@@ -976,6 +1149,8 @@ ErrorCode MetaRocksBackend::Init(const std::string &instance,
             !PositiveParameter(uri, "async_max_size", kDefaultQueueKeys, queue_keys) ||
             !PositiveParameter(uri, "async_sync_timeout_ms", kDefaultSyncTimeoutMs, runtime.timeout_ms) ||
             !PositiveParameter(uri, "async_max_batch", kDefaultMaxBatchKeys, runtime.max_batch_keys) ||
+            !PositiveParameter(uri, "async_max_batch_jobs", kDefaultMaxBatchJobs, runtime.max_batch_jobs) ||
+            runtime.max_batch_jobs > kMaxBatchJobs ||
             queue_count > kMaxQueueCount || runtime.timeout_ms > 3600000 || queue_keys > (uint64_t{1} << 32) ||
             runtime.max_batch_keys > (uint64_t{1} << 32)) {
             return EC_BADARGS;
@@ -985,6 +1160,10 @@ ErrorCode MetaRocksBackend::Init(const std::string &instance,
             runtime.max_background_jobs < 2 || runtime.max_background_jobs > kMaxBackgroundJobs ||
             !PositiveParameter(uri, "rocksdb_max_subcompactions", kDefaultSubcompactions, runtime.max_subcompactions) ||
             runtime.max_subcompactions > kMaxSubcompactions ||
+            !BooleanParameter(uri, "rocksdb_zstd", false, runtime.compress_sst) ||
+            !BooleanParameter(uri, "rocksdb_wal_zstd", false, runtime.compress_wal) ||
+            !PositiveParameter(uri, "rocksdb_write_buffer_mib", 0, runtime.write_buffer_mib) ||
+            runtime.write_buffer_mib > 512 ||
             !BooleanParameter(uri, "rocksdb_async", true, runtime.asynchronous)) {
             return EC_BADARGS;
         }
@@ -1036,7 +1215,9 @@ ErrorCode MetaRocksBackend::Open() noexcept {
                     std::lock_guard<std::mutex> lock(lane->mutex);
                     lane->accepted = sequences[i];
                     lane->durable = sequences[i];
-                    lane->batch_jobs.reserve(kMaxBatchJobs);
+                    // Allocate once before the noexcept writer loop. Larger groups
+                    // only coalesce work already queued, never wait for more jobs.
+                    lane->batch_jobs.reserve(runtime.max_batch_jobs);
                 }
                 lane->writer = std::thread([lane] { lane->Run(); });
             }
@@ -2026,6 +2207,52 @@ ErrorCode MetaRocksBackend::SubmitReplicationBatch(const std::string &history_id
     }
 }
 
+ErrorCode MetaRocksBackend::WaitForReplicationCapacity(uint32_t lane_id,
+                                                       size_t keys,
+                                                       uint32_t timeout_ms,
+                                                       const std::atomic<bool> &admission_closed) noexcept {
+    try {
+        auto &runtime = *impl_->state;
+        if (runtime.pid != getpid() || !keys || !timeout_ms || timeout_ms > kMaxReplicaQueueWaitMs) {
+            return EC_BADARGS;
+        }
+        // Init fixes the lane array before Open publishes opened. Close keeps
+        // the lanes alive and must be able to notify us while joining writers.
+        if (const auto ec = runtime.Health(); ec != EC_OK) {
+            return ec;
+        }
+        if (lane_id >= impl_->lanes.size()) {
+            return EC_BADARGS;
+        }
+        const auto lane = impl_->lanes[lane_id];
+        if (keys > lane->queue_keys) {
+            return EC_OUT_OF_LIMIT;
+        }
+        const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+        std::unique_lock lock(lane->mutex);
+        for (;;) {
+            if (admission_closed.load()) {
+                return EC_MISMATCH;
+            }
+            if (const auto ec = runtime.Health(); ec != EC_OK) {
+                return ec;
+            }
+            if (lane->queued_keys <= lane->queue_keys - keys) {
+                return EC_OK;
+            }
+            const auto now = Clock::now();
+            if (now >= deadline) {
+                return EC_TIMEOUT;
+            }
+            // Writers notify on drain or failure. Role changes only close the store's
+            // admission flag, so also check it without waiting for disk progress.
+            lane->changed.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(10)));
+        }
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
 ErrorCode MetaRocksBackend::SealReplication(const std::string &history_id) noexcept {
     try {
         auto &runtime = *impl_->state;
@@ -2128,11 +2355,14 @@ ErrorCode MetaRocksBackend::CreateCheckpoint(const std::string &directory, Metad
             if (!CheckpointName(file.name) || result.files.size() >= kMaxCheckpointFiles) {
                 return EC_OUT_OF_LIMIT;
             }
-            const auto error = CheckpointDigest(entry.path(), file.size, file.sha256);
-            if (error != EC_OK) {
-                return error;
-            }
             result.files.push_back(std::move(file));
+        }
+        const auto error = ProcessCheckpointFiles(result.files.size(), [&](size_t index) {
+            auto &file = result.files[index];
+            return CheckpointDigest(destination / file.name, file.size, file.sha256);
+        });
+        if (error != EC_OK) {
+            return error;
         }
         std::sort(result.files.begin(), result.files.end(), [](const auto &left, const auto &right) {
             return left.name < right.name;
@@ -2191,32 +2421,28 @@ ErrorCode MetaRocksBackend::ReadCheckpointFile(const MetadataCheckpoint &checkpo
 
 ErrorCode MetaRocksBackend::ValidateCheckpoint(const MetadataCheckpoint &checkpoint) noexcept {
     try {
-        if (checkpoint.files.empty() || checkpoint.files.size() > kMaxCheckpointFiles ||
-            !std::filesystem::path(checkpoint.directory).is_absolute() ||
-            checkpoint.directory.find('\0') != std::string::npos || std::filesystem::is_symlink(checkpoint.directory)) {
+        return ValidateAndStageCheckpoint(checkpoint.directory, checkpoint.files, nullptr);
+    } catch (...) {
+        return EC_IO_ERROR;
+    }
+}
+
+ErrorCode MetaRocksBackend::ValidateDownloadedCheckpoint(MetadataCheckpoint &checkpoint,
+                                                        uint64_t min_free_bytes) noexcept {
+    try {
+        if (checkpoint.download_lease || checkpoint.files.empty() || checkpoint.files.size() > kMaxCheckpointFiles ||
+            checkpoint.directory.find('\0') != std::string::npos) {
             return EC_BADARGS;
         }
-        std::set<std::string> names;
-        for (const auto &file : checkpoint.files) {
-            if (!CheckpointName(file.name) || !names.insert(file.name).second || file.sha256.size() != 64 ||
-                file.sha256.find_first_not_of("0123456789abcdef") != std::string::npos) {
-                return EC_BADARGS;
-            }
-            uint64_t size = 0;
-            std::string digest;
-            const auto error = CheckpointDigest(std::filesystem::path(checkpoint.directory) / file.name, size, digest);
-            if (error != EC_OK || size != file.size || digest != file.sha256) {
-                return error == EC_OK ? EC_CORRUPTION : error;
-            }
+        auto lease = std::make_shared<MetadataDownloadLease>(checkpoint, min_free_bytes);
+        if (!lease->Owns(checkpoint.directory)) {
+            return EC_BADARGS;
         }
-        for (const auto &entry : std::filesystem::directory_iterator(checkpoint.directory)) {
-            if (!names.count(entry.path().filename().string())) {
-                return EC_CORRUPTION;
-            }
+        const auto ec = ValidateAndStageCheckpoint(checkpoint.directory, checkpoint.files, nullptr, true);
+        if (ec != EC_OK || !lease->Owns(checkpoint.directory)) {
+            return ec == EC_OK ? EC_MISMATCH : ec;
         }
-        if (!names.count("CURRENT")) {
-            return EC_CORRUPTION;
-        }
+        checkpoint.download_lease = std::move(lease);
         return EC_OK;
     } catch (...) {
         return EC_IO_ERROR;
@@ -2231,9 +2457,6 @@ ErrorCode MetaRocksBackend::RestoreCheckpoint(const MetadataCheckpoint &checkpoi
         if (!impl_->initialized || runtime.pid != getpid() || runtime.opened.load() || runtime.database ||
             std::filesystem::is_symlink(impl_->path)) {
             return EC_BADARGS;
-        }
-        if (const auto error = ValidateCheckpoint(checkpoint); error != EC_OK) {
-            return error;
         }
         struct DatasetLock {
             rocksdb::FileLock *value = nullptr;
@@ -2265,33 +2488,49 @@ ErrorCode MetaRocksBackend::RestoreCheckpoint(const MetadataCheckpoint &checkpoi
                 std::filesystem::remove_all(path, ignored);
             }
         } cleanup{staging};
-        for (const auto &file : checkpoint.files) {
-            const auto copied = std::filesystem::path(staging) / file.name;
-            std::ofstream target(copied, std::ios::binary | std::ios::trunc);
-            if (!target) {
+        // Only a private bootstrap download may be consumed. A regular RocksDB
+        // checkpoint can share files with a running writer and must remain intact.
+        const auto &lease = checkpoint.download_lease;
+        bool moved = false;
+        if (lease) {
+            if (!clear_source_identity || !lease->Claim(checkpoint) ||
+                (dataset_lock.value && lease->Owns(impl_->path))) {
+                return EC_MISMATCH;
+            }
+            // Rename onto our freshly created empty directory. EXDEV also
+            // handles separate bind mounts whose st_dev happens to be equal.
+            if (::rename(checkpoint.directory.c_str(), staging.c_str()) == 0) {
+                moved = true;
+                if (!lease->Owns(staging)) {
+                    return EC_MISMATCH;
+                }
+            } else if (errno != EXDEV) {
                 return EC_IO_ERROR;
             }
-            uint64_t offset = 0;
-            while (offset < file.size) {
-                std::string data;
-                const auto error = ReadCheckpointFile(checkpoint, file.name, offset, kMaxCheckpointReadBytes, data);
-                if (error != EC_OK || data.empty()) {
-                    return error == EC_OK ? EC_CORRUPTION : error;
-                }
-                target.write(data.data(), data.size());
-                if (!target) {
-                    return EC_IO_ERROR;
-                }
-                offset += data.size();
+            const auto available = std::filesystem::space(staging).available;
+            if (available == std::numeric_limits<uintmax_t>::max() || available < lease->min_free_bytes) {
+                return EC_NOSPC;
             }
-            target.close();
-            if (!target) {
-                return EC_IO_ERROR;
+            if (!moved) {
+                auto remaining = available - lease->min_free_bytes;
+                for (const auto &file : checkpoint.files) {
+                    if (file.size > remaining) {
+                        return EC_NOSPC;
+                    }
+                    remaining -= file.size;
+                }
             }
         }
-        auto installed = checkpoint;
-        installed.directory = staging;
-        if (const auto error = ValidateCheckpoint(installed); error != EC_OK) {
+        // Cross-volume and caller-owned images still hash the bytes they copy.
+        // Independently reread the installed candidate before opening RocksDB.
+        const std::filesystem::path staging_path(staging);
+        if (!moved) {
+            if (const auto error = ValidateAndStageCheckpoint(checkpoint.directory, checkpoint.files, &staging_path);
+                error != EC_OK) {
+                return error;
+            }
+        }
+        if (const auto error = ValidateAndStageCheckpoint(staging, checkpoint.files, nullptr, moved); error != EC_OK) {
             return error;
         }
         rocksdb::Options options;
@@ -2542,7 +2781,23 @@ ErrorCode MetaRocksBackend::RebaseReplication(const MetadataReplicationOrigin &o
 
 ErrorCode MetaRocksBackend::ScanRecoveryRecords(size_t batch_size, const RecoveryBatch &callback) noexcept {
     try {
-        if (batch_size == 0 || batch_size > 65536 || !callback) {
+        if (!callback) {
+            return EC_BADARGS;
+        }
+        return ScanRecoveryRecords(batch_size, {}, [&](size_t, const auto &keys, const auto &locations, const auto &properties) {
+            return callback(keys, locations, properties);
+        });
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
+ErrorCode MetaRocksBackend::ScanRecoveryRecords(size_t batch_size,
+                                               const RecoveryScanOptions &scan,
+                                               const PartitionedRecoveryBatch &callback) noexcept {
+    try {
+        if (batch_size == 0 || batch_size > 65536 || !callback || scan.workers == 0 ||
+            scan.workers > kMaxRecoveryScanWorkers || (scan.workers > 1 && !scan.partition)) {
             return EC_BADARGS;
         }
         auto &runtime = *impl_->state;
@@ -2565,48 +2820,200 @@ ErrorCode MetaRocksBackend::ScanRecoveryRecords(size_t batch_size, const Recover
         options.snapshot = snapshot.value;
         options.fill_cache = false;
         std::unique_ptr<rocksdb::Iterator> iterator(runtime.database->NewIterator(options));
-        KeyVector keys;
-        CacheLocationMapVector locations;
-        PropertyMapVector properties;
-        keys.reserve(batch_size);
-        locations.reserve(batch_size);
-        properties.reserve(batch_size);
-        auto emit = [&] {
-            const auto error = callback(keys, locations, properties);
-            keys.clear();
-            locations.clear();
-            properties.clear();
-            return error;
+        struct Decoded {
+            explicit Decoded(size_t count) {
+                keys.reserve(count);
+                locations.reserve(count);
+                properties.reserve(count);
+            }
+            KeyVector keys;
+            CacheLocationMapVector locations;
+            PropertyMapVector properties;
         };
-        for (iterator->Seek("K"); iterator->Valid() && iterator->key().starts_with("K"); iterator->Next()) {
-            KeyType key = 0;
+        auto decode = [&](Decoded &batch, KeyType key, std::string_view value) {
             FieldMap fields;
-            if (!DecodeKey(iterator->key().ToStringView(), key) ||
-                !rocks_meta_detail::DecodeFields(iterator->value().ToStringView(), &fields)) {
+            if (!rocks_meta_detail::DecodeFields(value, &fields)) {
                 return EC_CORRUPTION;
             }
             if (fields.empty()) {
-                continue;
+                return EC_OK;
             }
-            CacheLocationMap values;
-            PropertyMap attributes;
-            const auto error = impl_->codec.DeserializeFieldMap(fields, values, &attributes);
-            if (error != EC_OK) {
-                return error;
+            batch.keys.push_back(key);
+            batch.locations.emplace_back();
+            batch.properties.emplace_back();
+            return impl_->codec.DeserializeFieldMap(fields, batch.locations.back(), &batch.properties.back());
+        };
+        auto emit = [&](size_t id, const Decoded &batch) {
+            return batch.keys.empty() ? EC_OK : callback(id, batch.keys, batch.locations, batch.properties);
+        };
+        // Keep the serial path zero-copy. A single value larger than the staging
+        // budget also uses this path, with no other partitions outstanding.
+        Decoded direct(scan.workers == 1 ? batch_size : 1);
+        size_t direct_records = 0;
+        auto emit_direct = [&](size_t id) {
+            if (scan.cancelled && scan.cancelled()) {
+                return EC_MISMATCH;
             }
-            keys.push_back(key);
-            locations.push_back(std::move(values));
-            properties.push_back(std::move(attributes));
-            if (keys.size() == batch_size) {
-                if (const auto result = emit(); result != EC_OK) {
-                    return result;
+            const auto result = emit(id, direct);
+            direct_records = 0;
+            direct.keys.clear();
+            direct.locations.clear();
+            direct.properties.clear();
+            return result;
+        };
+
+        iterator->Seek("K");
+        if (scan.workers == 1) {
+            for (; iterator->Valid() && iterator->key().starts_with("K"); iterator->Next()) {
+                KeyType key = 0;
+                if (!DecodeKey(iterator->key().ToStringView(), key)) {
+                    return EC_CORRUPTION;
+                }
+                if (const auto ec = decode(direct, key, iterator->value().ToStringView()); ec != EC_OK) {
+                    return ec;
+                }
+                // Empty FieldMaps still count toward the cancellation interval.
+                if (++direct_records == batch_size) {
+                    if (const auto ec = emit_direct(0); ec != EC_OK) {
+                        return ec;
+                    }
                 }
             }
+            if (!iterator->status().ok()) {
+                return StatusCode(iterator->status());
+            }
+            return direct_records == 0 ? EC_OK : emit_direct(0);
         }
-        if (!iterator->status().ok()) {
-            return StatusCode(iterator->status());
+
+        // One iterator and two bounded arenas. While N partitions decode and
+        // install the current wave, a single task reads the next wave. Only one
+        // wave can reach callbacks at a time. Total staged payload <= 2 x 8 MiB.
+        constexpr size_t kWaveBytes = 8u << 20;
+        struct Record {
+            KeyType key;
+            size_t offset;
+            size_t size;
+        };
+        struct Wave {
+            std::vector<Record> records;
+            std::string arena;
+            bool oversized = false;
+            bool last = false;
+        } current, next;
+        const auto read_wave = [&](Wave &wave) -> ErrorCode {
+            wave.records.clear();
+            wave.arena.clear();
+            wave.oversized = false;
+            wave.last = false;
+            while (iterator->Valid() && iterator->key().starts_with("K") && wave.records.size() < batch_size) {
+                const auto value = iterator->value().ToStringView();
+                if (!wave.records.empty() && value.size() > kWaveBytes - wave.arena.size()) {
+                    break;
+                }
+                KeyType key = 0;
+                if (!DecodeKey(iterator->key().ToStringView(), key)) {
+                    return EC_CORRUPTION;
+                }
+                wave.records.push_back({key, wave.arena.size(), value.size()});
+                if (value.size() > kWaveBytes) {
+                    // Leave the iterator on this record. After the barrier the
+                    // caller decodes its borrowed slice before advancing.
+                    wave.oversized = true;
+                    return EC_OK;
+                }
+                wave.arena.append(value.data(), value.size());
+                iterator->Next();
+            }
+            wave.last = !iterator->Valid() || !iterator->key().starts_with("K");
+            return iterator->status().ok() ? EC_OK : StatusCode(iterator->status());
+        };
+        if (const auto ec = read_wave(current); ec != EC_OK) {
+            return ec;
         }
-        return keys.empty() ? EC_OK : emit();
+        std::vector<std::vector<Record>> partitions(scan.workers);
+        const size_t tasks = scan.workers + 1;
+        QueryExecutor executor(tasks, /*parallel_threshold=*/2, /*chunk_size=*/1, tasks);
+        while (!current.records.empty()) {
+            if (current.oversized) {
+                const auto key = current.records.front().key;
+                const size_t id = scan.partition(key);
+                if (id >= scan.workers) {
+                    return EC_BADARGS;
+                }
+                if (const auto ec = decode(direct, key, iterator->value().ToStringView()); ec != EC_OK) {
+                    return ec;
+                }
+                if (const auto ec = emit_direct(id); ec != EC_OK) {
+                    return ec;
+                }
+                iterator->Next();
+                if (const auto ec = read_wave(current); ec != EC_OK) {
+                    return ec;
+                }
+                continue;
+            }
+            if (scan.cancelled && scan.cancelled()) {
+                return EC_MISMATCH;
+            }
+            for (auto &partition : partitions) {
+                partition.clear();
+            }
+            for (const auto &record : current.records) {
+                const auto id = scan.partition(record.key);
+                if (id >= scan.workers) {
+                    return EC_BADARGS;
+                }
+                partitions[id].push_back(record);
+            }
+            std::atomic<ErrorCode> failure{EC_OK};
+            ErrorCode next_error = EC_OK;
+            const auto process = [&](size_t task) -> ErrorCode {
+                if (task == 0) {
+                    if (!current.last) {
+                        next_error = read_wave(next);
+                    }
+                    return EC_OK;
+                }
+                const auto id = task - 1;
+                const auto &records = partitions[id];
+                Decoded batch(records.size());
+                for (const auto &record : records) {
+                    if (failure.load(std::memory_order_relaxed) != EC_OK) {
+                        return EC_OK;
+                    }
+                    const std::string_view value(current.arena.data() + record.offset, record.size);
+                    if (const auto ec = decode(batch, record.key, value); ec != EC_OK) {
+                        return ec;
+                    }
+                }
+                return failure.load(std::memory_order_relaxed) == EC_OK ? emit(id, batch) : EC_OK;
+            };
+            const bool done = executor.ParallelFor(tasks, [&](size_t begin, size_t end) {
+                for (size_t task = begin; task < end && failure.load(std::memory_order_relaxed) == EC_OK; ++task) {
+                    ErrorCode result = EC_ERROR;
+                    try {
+                        result = process(task);
+                    } catch (...) {
+                        result = EC_ERROR;
+                    }
+                    if (result != EC_OK) {
+                        auto expected = EC_OK;
+                        failure.compare_exchange_strong(expected, result);
+                        return;
+                    }
+                }
+            });
+            // ParallelFor drains the reader and all active callbacks even on
+            // failure. A prefetched batch is never dispatched after an error.
+            if (!done || failure.load() != EC_OK) {
+                return done ? failure.load() : EC_ERROR;
+            }
+            if (current.last || next_error != EC_OK) {
+                return next_error;
+            }
+            std::swap(current, next);
+        }
+        return EC_OK;
     } catch (...) {
         return EC_ERROR;
     }

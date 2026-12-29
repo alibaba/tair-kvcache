@@ -19,10 +19,12 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include "src/master/common/logger.h"
 #include "src/master/common/string_util.h"
 #include "src/master/meta/meta_rocks_backend.h"
+#include "src/master/meta/query_executor.h"
 #include "src/master/meta/utils.h"
 #include "src/master/protocol/protobuf/metadata_replication.grpc.pb.h"
 #include "src/master/service/replication/metadata_replication_codec.h"
@@ -161,19 +163,24 @@ bool ValidEndpoint(const std::string &endpoint) {
            endpoint.find_first_of("/\\\r\n\t ") == std::string::npos && endpoint.find('\0') == std::string::npos;
 }
 
-bool HasSnapshotSpace(const Controller::Options &options, uint64_t bytes, const std::string &download = {}) {
+bool HasSnapshotSpace(const Controller::Options &options,
+                      uint64_t bytes,
+                      const std::string &download = {},
+                      bool downloaded = false) {
     MetadataVolume work;
     const uint64_t reserve = options.recovery_min_free_bytes;
-    if (!download.empty() && (!work.Read(download) || work.available < reserve || work.available - reserve < bytes))
+    if (!download.empty() &&
+        (!work.Read(download) || work.available < reserve || (!downloaded && work.available - reserve < bytes)))
         return false;
     if (options.recovery_target_directory.empty())
         return true;
     MetadataVolume target;
     if (!target.Read(options.recovery_target_directory) || target.available < reserve)
         return false;
-    // Restore copies the image into a new directory before replacing the previous database.
+    // A private download can be moved on the same filesystem. Restore checks
+    // the actual target again before making a copy on EXDEV (e.g. bind mounts).
     const bool shared = !download.empty() && work.device == target.device;
-    return (target.available - reserve) / (shared ? 2 : 1) >= bytes;
+    return (shared && downloaded) || target.available - reserve >= bytes;
 }
 
 bool CanResume(const MetadataReplicationWindowStats &stats, const std::vector<uint64_t> &memory) {
@@ -482,6 +489,9 @@ struct MetadataBootstrap::Impl {
                                  [&](auto &context) { return work->stub->PullRecovery(&context, request, &response); }))
                             continue;
                         if (response.status().code() != wire::OK) {
+                            KVCM_LOG_WARN("recovery pull rejected lane[%u] code[%d] received[%llu]",
+                                          lane, static_cast<int>(response.status().code()),
+                                          static_cast<unsigned long long>(received[lane]));
                             FailPull(work);
                             return;
                         }
@@ -494,6 +504,7 @@ struct MetadataBootstrap::Impl {
                             return;
                         }
                         std::vector<MetadataMutation> mutations;
+                        mutations.reserve(response.mutations_size());
                         for (const auto &value : response.mutations()) {
                             MetadataMutation mutation;
                             if (!DecodeMutation(value, mutation) || HashKey(mutation.key) % origin.lane_count != lane) {
@@ -502,8 +513,11 @@ struct MetadataBootstrap::Impl {
                             }
                             mutations.push_back(std::move(mutation));
                         }
-                        if (callbacks.receive(
-                                origin.instance_id, work->token, lane, response.first_sequence(), mutations) != EC_OK) {
+                        if (callbacks.receive(origin.instance_id,
+                                              work->token,
+                                              lane,
+                                              response.first_sequence(),
+                                              std::move(mutations)) != EC_OK) {
                             FailPull(work, Failure::kInbox);
                             return;
                         }
@@ -526,7 +540,8 @@ struct MetadataBootstrap::Impl {
         if (manifest.files_size() == 0 || manifest.files_size() > 100000 ||
             manifest.ByteSizeLong() > kRecoveryMessageBytes)
             return Failure::kInvalidCheckpoint;
-        std::filesystem::create_directories(checkpoint.directory);
+        if (::mkdir(checkpoint.directory.c_str(), 0700) != 0)
+            return errno == ENOSPC ? Failure::kDiskSpace : Failure::kCheckpoint;
         uint64_t total = 0;
         std::unordered_set<std::string> names;
         for (const auto &file : manifest.files()) {
@@ -544,13 +559,21 @@ struct MetadataBootstrap::Impl {
         }
         if (!HasSnapshotSpace(options, total, checkpoint.directory))
             return Failure::kDiskSpace;
-        for (const auto &file : manifest.files()) {
+        // Up to four independent sequential files (4 x 4 MiB payloads), never
+        // concurrent writes to a file. Charge the configured bandwidth once
+        // across all workers, including the calling thread.
+        const auto workers = std::min<size_t>(4, checkpoint.files.size());
+        QueryExecutor executor(workers, 2, 1, workers);
+        std::atomic<Failure> failure{Failure::kNone};
+        std::mutex rate_mutex;
+        auto next_allowed = Clock::now();
+        const auto download_file = [&](const auto &file) {
             std::ofstream output(std::filesystem::path(checkpoint.directory) / file.name(), std::ios::binary);
             if (!output)
                 return Failure::kCheckpoint;
             uint64_t offset = 0;
             while (offset < file.size()) {
-                if (!Live(work) || !callbacks.validate_recovery_source(origin))
+                if (failure.load() != Failure::kNone || !Live(work) || !callbacks.validate_recovery_source(origin))
                     return Failure::kSource;
                 wire::RecoveryFileRequest request;
                 request.set_recovery_token(work->token);
@@ -576,9 +599,13 @@ struct MetadataBootstrap::Impl {
                 if (options.recovery_bytes_per_second != 0) {
                     const auto expected = std::chrono::nanoseconds(response.data().size() * 1000000000ULL /
                                                                    options.recovery_bytes_per_second);
-                    const auto delay = expected - (Clock::now() - begin);
-                    const auto until = Clock::now() + std::max(Clock::duration::zero(), delay);
-                    while (Live(work) && Clock::now() < until) {
+                    Clock::time_point until;
+                    {
+                        std::lock_guard lock(rate_mutex);
+                        next_allowed = std::max(next_allowed, begin) + std::chrono::duration_cast<Clock::duration>(expected);
+                        until = next_allowed;
+                    }
+                    while (failure.load() == Failure::kNone && Live(work) && Clock::now() < until) {
                         const auto remaining = until - Clock::now();
                         if (remaining > Clock::duration::zero())
                             std::this_thread::sleep_for(
@@ -589,10 +616,30 @@ struct MetadataBootstrap::Impl {
             output.close();
             if (!output)
                 return Failure::kCheckpoint;
-        }
-        if (MetaRocksBackend::ValidateCheckpoint(checkpoint) != EC_OK)
+            return Failure::kNone;
+        };
+        const bool done = executor.ParallelFor(checkpoint.files.size(), [&](size_t begin, size_t end) {
+            for (size_t i = begin; i < end && failure.load() == Failure::kNone; ++i) {
+                Failure result;
+                try {
+                    result = download_file(manifest.files(static_cast<int>(i)));
+                } catch (...) {
+                    result = Failure::kCheckpoint;
+                }
+                if (result != Failure::kNone) {
+                    auto expected = Failure::kNone;
+                    failure.compare_exchange_strong(expected, result);
+                    return;
+                }
+            }
+        });
+        if (!done || failure.load() != Failure::kNone)
+            return done ? failure.load() : Failure::kCheckpoint;
+        if (!Live(work) || !callbacks.validate_recovery_source(origin))
+            return Failure::kSource;
+        if (MetaRocksBackend::ValidateDownloadedCheckpoint(checkpoint, options.recovery_min_free_bytes) != EC_OK)
             return Failure::kInvalidCheckpoint;
-        return HasSnapshotSpace(options, total) ? Failure::kNone : Failure::kDiskSpace;
+        return HasSnapshotSpace(options, total, checkpoint.directory, true) ? Failure::kNone : Failure::kDiskSpace;
     }
 
     void RunCompletionHook(bool claimed) {

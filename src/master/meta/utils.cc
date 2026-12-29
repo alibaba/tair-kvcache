@@ -35,7 +35,7 @@ ErrorCode RedisLocationCodec::DeserializeFieldMap(const FieldMap &field_map,
     for (const auto &[field_name, field_value] : field_map) {
         if (field_name.rfind(PROPERTY_LOCATION_PREFIX, 0) != 0) {
             if (out_properties) {
-                (*out_properties)[field_name] = field_value;
+                out_properties->insert_or_assign(field_name, field_value);
             }
             continue;
         }

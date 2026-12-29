@@ -11,6 +11,7 @@
 #include <optional>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 #include "src/master/common/unittest.h"
 #include "src/master/config/meta_storage_backend_config.h"
@@ -151,8 +152,8 @@ protected:
             ++store_open_calls_;
             return store_->OpenInstance(origin, admitted);
         };
-        receiver_callbacks.apply_batch = [this](const auto &id, auto lane, auto first, const auto &mutations) {
-            return store_->ApplyBatch(id, lane, first, mutations);
+        receiver_callbacks.apply_batch = [this](const auto &id, auto lane, auto first, auto mutations) {
+            return store_->ApplyBatch(id, lane, first, std::move(mutations));
         };
         receiver_callbacks.get_progress = [this](const auto &id) { return store_->GetProgress(id); };
         receiver_callbacks.get_backup_status = [this](const auto &id) { return store_->GetBackupStatus(id); };
@@ -191,14 +192,16 @@ protected:
         callbacks.begin = [this](const auto &origin, const auto &start, const auto &token) {
             return store_->BeginRecovery(origin, start, token);
         };
-        callbacks.receive = [this](const auto &id, const auto &token, auto lane, auto first, const auto &mutations) {
-            return store_->ReceiveRecoveryBatch(id, token, lane, first, mutations);
+        callbacks.receive = [this](const auto &id, const auto &token, auto lane, auto first, auto mutations) {
+            return store_->ReceiveRecoveryBatch(id, token, lane, first, std::move(mutations));
         };
         callbacks.received = [this](const auto &id, const auto &token) {
             return store_->GetReceivedProgress(id, token);
         };
         callbacks.load_baseline =
             [this](const auto &id, const auto &token, const auto *checkpoint, const auto *copy_id) {
+                if (checkpoint && inspect_download_)
+                    inspect_download_(*checkpoint);
                 if (checkpoint && before_load_)
                     before_load_();
                 return store_->LoadRecoveryBaseline(id, token, checkpoint, copy_id);
@@ -265,6 +268,7 @@ protected:
     std::string source_endpoint_, receiver_endpoint_;
     std::function<void()> before_export_;
     std::function<void()> before_load_;
+    std::function<void(const MetadataCheckpoint &)> inspect_download_;
     std::atomic<unsigned> cancel_calls_{0};
     std::function<void()> before_open_;
     std::mutex hooks_mutex_;
@@ -474,6 +478,27 @@ TEST_F(MetadataBootstrapTest, LocalFailuresRemainVisibleAcrossRetriesAndRemoteSu
     EXPECT_EQ(done.total_bytes, done.downloaded_bytes);
 }
 
+TEST_F(MetadataBootstrapTest, PrivateDownloadIsRecheckedBeforeReplicaInstallation) {
+    auto inspected = std::make_shared<std::atomic<bool>>(false);
+    inspect_download_ = [inspected](const MetadataCheckpoint &checkpoint) {
+        EXPECT_TRUE(checkpoint.download_lease);
+        const auto file = std::filesystem::path(checkpoint.directory) / "CURRENT";
+        const auto size = std::filesystem::file_size(file);
+        std::ofstream output(file, std::ios::binary);
+        output << std::string(size, 'x');
+        output.close();
+        inspected->store(output.good());
+    };
+    ASSERT_TRUE(receiver_->StartRecovery(source_endpoint_, receiver_endpoint_));
+    ASSERT_TRUE(Wait([&] { return !receiver_->RecoveryRunning(); }));
+    EXPECT_TRUE(inspected->load());
+    const auto result = receiver_->GetRecoverySnapshot();
+    EXPECT_EQ(Controller::RecoveryState::kFailed, result.state);
+    EXPECT_EQ(MetadataRecoveryFailure::kLoad, result.last_failure);
+    EXPECT_FALSE(receiver_->HasHealthyReceiverStreams());
+    EXPECT_TRUE(Value().empty());
+}
+
 TEST_F(MetadataBootstrapTest, InsufficientSpaceRejectsSnapshotBeforeDownloadOrInstall) {
     auto options = Options();
     options.recovery_min_free_bytes = std::numeric_limits<uint64_t>::max();
@@ -561,8 +586,8 @@ TEST_F(MetadataBootstrapTest, MultiPeerRecoveryDoesNotPauseHealthyPeerAndResumes
     healthy_callbacks.open_instance = [healthy_store](const auto &origin, const auto &admitted) {
         return healthy_store->OpenInstance(origin, admitted);
     };
-    healthy_callbacks.apply_batch = [healthy_store](const auto &id, auto lane, auto first, const auto &mutations) {
-        return healthy_store->ApplyBatch(id, lane, first, mutations);
+    healthy_callbacks.apply_batch = [healthy_store](const auto &id, auto lane, auto first, auto mutations) {
+        return healthy_store->ApplyBatch(id, lane, first, std::move(mutations));
     };
     healthy_callbacks.get_progress = [healthy_store](const auto &id) { return healthy_store->GetProgress(id); };
     auto healthy_options = Options();

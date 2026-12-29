@@ -786,15 +786,12 @@ ErrorCode MetaStorageBackendManager::PrepareReplicationBaseline(const std::strin
     }
 }
 
-std::optional<std::vector<ErrorCode>>
-MetaStorageBackendManager::SubmitMutation(MetadataMutationKind kind,
-                                          const KeyVector &keys,
-                                          const CacheLocationMapVector *locations,
-                                          const PropertyMapVector *properties,
-                                          const LocationIdsPerKey *location_ids,
-                                          const std::vector<ErrorCode> &results,
-                                          bool local_primary,
-                                          const std::vector<size_t> &force_indices) noexcept {
+std::optional<std::vector<ErrorCode>> MetaStorageBackendManager::SubmitMutation(MetadataMutationKind kind,
+                                                                                const KeyVector &keys,
+                                                                                BatchMetaData *batch,
+                                                                                const LocationIdsPerKey *location_ids,
+                                                                                const std::vector<ErrorCode> &results,
+                                                                                bool local_primary) noexcept {
     if ((!hot_best_effort_backup_ && (!local_primary || !memory_primary_ || !replication_rocks_)) ||
         GetRecoverState() != RecoverState::kRunning || !mutation_observer_enabled_.load(std::memory_order_acquire)) {
         return std::nullopt;
@@ -803,16 +800,15 @@ MetaStorageBackendManager::SubmitMutation(MetadataMutationKind kind,
     if (!observer) {
         return std::nullopt;
     }
+    const auto *locations = batch ? &batch->batch_locations : nullptr;
+    const auto *properties = batch ? &batch->batch_properties : nullptr;
     if (const auto pipeline = std::atomic_load(&encoding_pipeline_)) {
-        static const std::vector<size_t> optional_backup;
-        return pipeline->Submit(kind,
-                                keys,
-                                locations,
-                                properties,
-                                location_ids,
-                                results,
-                                hot_best_effort_backup_ ? optional_backup : force_indices,
-                                std::move(observer));
+        if (kind == MetadataMutationKind::kUpsert && batch) {
+            static const std::vector<size_t> optional_backup;
+            const auto &forced = hot_best_effort_backup_ ? optional_backup : batch->batch_secondary_admission_indices;
+            return pipeline->SubmitUpsert(*batch, results, forced, std::move(observer));
+        }
+        return pipeline->Submit(kind, keys, locations, properties, location_ids, results, {}, std::move(observer));
     }
     try {
         const bool fields = kind == MetadataMutationKind::kPut || kind == MetadataMutationKind::kUpsert;
@@ -918,8 +914,8 @@ std::vector<ErrorCode> MetaStorageBackendManager::Put(RequestContext *request_co
         KVCM_METRICS_COLLECTOR_SET_METRICS(
             mc, meta_indexer, cache_backend_put_time_us, TimestampUtil::GetCurrentTimeUs() - cache_begin);
     }
-    const auto queued = SubmitMutation(
-        MetadataMutationKind::kPut, keys, &locations, &properties, nullptr, primary_results, route.local_primary);
+    auto queued =
+        SubmitMutation(MetadataMutationKind::kPut, keys, &batch, nullptr, primary_results, route.local_primary);
     if (primary_results.size() != keys.size()) {
         KVCM_LOG_ERROR("primary Put results[%lu] mismatch keys[%lu]", primary_results.size(), keys.size());
         return std::vector<ErrorCode>(keys.size(), EC_ERROR);
@@ -928,8 +924,9 @@ std::vector<ErrorCode> MetaStorageBackendManager::Put(RequestContext *request_co
         return primary_results;
     }
     const int64_t secondary_begin = route.local_primary ? 0 : TimestampUtil::GetCurrentTimeUs();
-    auto secondary_results =
-        queued ? *queued : route.secondary->Put(request_context, keys, locations, properties, primary_results);
+    auto secondary_results = queued
+                                 ? std::move(*queued)
+                                 : route.secondary->Put(request_context, keys, locations, properties, primary_results);
     if (!route.local_primary && request_context) {
         auto *mc = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
         KVCM_METRICS_COLLECTOR_SET_METRICS(
@@ -976,14 +973,8 @@ std::vector<ErrorCode> MetaStorageBackendManager::FinishUpsert(RequestContext *r
     const auto &keys = batch.batch_keys;
     auto &locations = batch.batch_locations;
     auto &properties = batch.batch_properties;
-    const auto queued = SubmitMutation(MetadataMutationKind::kUpsert,
-                                       keys,
-                                       &locations,
-                                       &properties,
-                                       nullptr,
-                                       primary_results,
-                                       route.local_primary,
-                                       batch.batch_secondary_admission_indices);
+    auto queued =
+        SubmitMutation(MetadataMutationKind::kUpsert, keys, &batch, nullptr, primary_results, route.local_primary);
     if (primary_results.size() != keys.size()) {
         KVCM_LOG_ERROR("primary Upsert results[%lu] mismatch keys[%lu]", primary_results.size(), keys.size());
         return std::vector<ErrorCode>(keys.size(), EC_ERROR);
@@ -993,7 +984,8 @@ std::vector<ErrorCode> MetaStorageBackendManager::FinishUpsert(RequestContext *r
     }
     const int64_t secondary_begin = route.local_primary ? 0 : TimestampUtil::GetCurrentTimeUs();
     auto secondary_results =
-        queued ? *queued : route.secondary->Upsert(request_context, keys, locations, properties, primary_results);
+        queued ? std::move(*queued)
+               : route.secondary->Upsert(request_context, keys, locations, properties, primary_results);
     if (!route.local_primary && request_context) {
         auto *mc = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
         KVCM_METRICS_COLLECTOR_SET_METRICS(
@@ -1136,8 +1128,8 @@ std::vector<ErrorCode> MetaStorageBackendManager::Delete(RequestContext *request
         KVCM_METRICS_COLLECTOR_SET_METRICS(
             mc, meta_indexer, cache_backend_delete_time_us, TimestampUtil::GetCurrentTimeUs() - cache_begin);
     }
-    const auto queued = SubmitMutation(
-        MetadataMutationKind::kDelete, keys, nullptr, nullptr, nullptr, primary_results, route.local_primary);
+    auto queued =
+        SubmitMutation(MetadataMutationKind::kDelete, keys, nullptr, nullptr, primary_results, route.local_primary);
     if (primary_results.size() != keys.size()) {
         KVCM_LOG_ERROR("primary Delete results[%lu] mismatch keys[%lu]", primary_results.size(), keys.size());
         return std::vector<ErrorCode>(keys.size(), EC_ERROR);
@@ -1147,7 +1139,8 @@ std::vector<ErrorCode> MetaStorageBackendManager::Delete(RequestContext *request
         return primary_results;
     }
     const int64_t secondary_begin = route.local_primary ? 0 : TimestampUtil::GetCurrentTimeUs();
-    auto secondary_results = queued ? *queued : route.secondary->Delete(request_context, keys, primary_results);
+    auto secondary_results =
+        queued ? std::move(*queued) : route.secondary->Delete(request_context, keys, primary_results);
     if (!route.local_primary && request_context) {
         auto *mc = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
         KVCM_METRICS_COLLECTOR_SET_METRICS(
@@ -1193,13 +1186,8 @@ std::vector<ErrorCode> MetaStorageBackendManager::Delete(RequestContext *request
         KVCM_METRICS_COLLECTOR_SET_METRICS(
             mc, meta_indexer, cache_backend_delete_time_us, TimestampUtil::GetCurrentTimeUs() - cache_begin);
     }
-    const auto queued = SubmitMutation(MetadataMutationKind::kDeleteLocations,
-                                       keys,
-                                       nullptr,
-                                       nullptr,
-                                       &location_ids,
-                                       primary_results,
-                                       route.local_primary);
+    auto queued = SubmitMutation(
+        MetadataMutationKind::kDeleteLocations, keys, nullptr, &location_ids, primary_results, route.local_primary);
     if (primary_results.size() != keys.size()) {
         KVCM_LOG_ERROR("primary DeleteLocations results[%lu] mismatch keys[%lu]", primary_results.size(), keys.size());
         return std::vector<ErrorCode>(keys.size(), EC_ERROR);
@@ -1208,7 +1196,8 @@ std::vector<ErrorCode> MetaStorageBackendManager::Delete(RequestContext *request
     if (route.secondary) {
         const int64_t secondary_begin = route.local_primary ? 0 : TimestampUtil::GetCurrentTimeUs();
         secondary_results =
-            queued ? *queued : route.secondary->DeleteLocations(request_context, keys, location_ids, primary_results);
+            queued ? std::move(*queued)
+                   : route.secondary->DeleteLocations(request_context, keys, location_ids, primary_results);
         if (!route.local_primary && request_context) {
             auto *mc = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
             KVCM_METRICS_COLLECTOR_SET_METRICS(
@@ -1315,7 +1304,7 @@ std::pair<ErrorCode, bool> MetaStorageBackendManager::RetireLocationTombstone(Re
         const auto removed = remove_field(route.primary);
         if (removed == EC_OK) {
             const auto queued = SubmitMutation(
-                MetadataMutationKind::kDeleteLocations, keys, nullptr, nullptr, &ids, {removed}, route.local_primary);
+                MetadataMutationKind::kDeleteLocations, keys, nullptr, &ids, {removed}, route.local_primary);
             if (!queued && route.secondary) {
                 route.secondary->DeleteLocationsForMaintenance(request_context, keys, ids, {removed});
             }
@@ -1447,13 +1436,12 @@ std::vector<ErrorCode> MetaStorageBackendManager::DeleteLocationsForMaintenance(
 
         std::vector<ErrorCode> primary_results =
             route.primary.DeleteLocationsForMaintenance(request_context, target_keys, target_location_ids);
-        const auto queued = SubmitMutation(MetadataMutationKind::kDeleteLocations,
-                                           target_keys,
-                                           nullptr,
-                                           nullptr,
-                                           &target_location_ids,
-                                           primary_results,
-                                           route.local_primary);
+        auto queued = SubmitMutation(MetadataMutationKind::kDeleteLocations,
+                                     target_keys,
+                                     nullptr,
+                                     &target_location_ids,
+                                     primary_results,
+                                     route.local_primary);
         if (primary_results.size() != target_only_indexes.size()) {
             KVCM_LOG_ERROR("primary maintenance target delete results[%lu] mismatch keys[%lu]",
                            primary_results.size(),
@@ -1462,7 +1450,7 @@ std::vector<ErrorCode> MetaStorageBackendManager::DeleteLocationsForMaintenance(
         }
         std::vector<ErrorCode> target_results = primary_results;
         if (route.secondary) {
-            auto secondary_results = queued ? *queued
+            auto secondary_results = queued ? std::move(*queued)
                                             : route.secondary->DeleteLocationsForMaintenance(
                                                   request_context, target_keys, target_location_ids, primary_results);
             if (!route.local_primary) {
@@ -1501,8 +1489,8 @@ std::vector<ErrorCode> MetaStorageBackendManager::DeleteLocationsForMaintenance(
         }
 
         std::vector<ErrorCode> primary_results = route.primary.Delete(request_context, whole_keys);
-        const auto queued = SubmitMutation(
-            MetadataMutationKind::kDelete, whole_keys, nullptr, nullptr, nullptr, primary_results, route.local_primary);
+        auto queued = SubmitMutation(
+            MetadataMutationKind::kDelete, whole_keys, nullptr, nullptr, primary_results, route.local_primary);
         if (primary_results.size() != whole_key_indexes.size()) {
             KVCM_LOG_ERROR("primary maintenance whole-key delete results[%lu] mismatch keys[%lu]",
                            primary_results.size(),
@@ -1526,7 +1514,7 @@ std::vector<ErrorCode> MetaStorageBackendManager::DeleteLocationsForMaintenance(
                 }
             }
             auto secondary_results =
-                queued ? *queued : route.secondary->Delete(request_context, whole_keys, secondary_gate);
+                queued ? std::move(*queued) : route.secondary->Delete(request_context, whole_keys, secondary_gate);
             if (!route.local_primary) {
                 whole_results = std::move(secondary_results);
             }

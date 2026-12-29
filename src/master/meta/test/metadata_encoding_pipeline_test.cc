@@ -166,6 +166,85 @@ TEST_F(MetadataEncodingPipelineTest, SubmitReturnsBeforeEncodingAndOwnsTheReques
     EXPECT_EQ(0, pipeline_->GetMemUsage());
 }
 
+TEST_F(MetadataEncodingPipelineTest, UpsertTransfersOnlyEligibleMapsAndPreservesBatchIndices) {
+    Open();
+    BatchMetaData batch;
+    batch.batch_keys = {11, 12};
+    batch.batch_indexs = {7, 8};
+    batch.batch_secondary_admission_indices = {0};
+    batch.batch_locations.resize(2);
+    batch.batch_properties = {{{"BP#note", std::string(128, 'x')}}, {{"BP#note", "ignored"}}};
+    const auto *value = &batch.batch_properties[0].at("BP#note");
+    const std::vector<ErrorCode> previous{EC_OK, EC_NOSPC};
+    ASSERT_EQ(previous, pipeline_->SubmitUpsert(batch, previous, batch.batch_secondary_admission_indices, observer_));
+    EXPECT_EQ((KeyVector{11, 12}), batch.batch_keys);
+    EXPECT_EQ((std::vector<int32_t>{7, 8}), batch.batch_indexs);
+    EXPECT_EQ(std::vector<size_t>{0}, batch.batch_secondary_admission_indices);
+    EXPECT_EQ("ignored", batch.batch_properties[1].at("BP#note"));
+    ASSERT_TRUE(pipeline_->SyncAll());
+    const auto records = observer_->Records();
+    ASSERT_EQ(1u, records.size());
+    EXPECT_EQ(value, &records[0]->mutation.Fields().at("BP#note"));
+    EXPECT_EQ(std::string(128, 'x'), ReadProperties(11).at("BP#note"));
+}
+
+TEST_F(MetadataEncodingPipelineTest, IndependentWorkersProgressWhileAnotherLaneIsBlocked) {
+    MetadataEncodingPipeline::Options options;
+    options.lane_count = 4;
+    options.worker_count = 2;
+    Open(options);
+    const KeyType blocked = 11;
+    KeyType other = blocked + 1;
+    while (HashKey(other) % 2 == HashKey(blocked) % 2) {
+        ++other;
+    }
+    auto gate = std::make_shared<Gate>();
+    ReleaseOnExit release{gate};
+    pipeline_->SetBeforeEncodeHookForTesting([gate] { gate->Wait(); });
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, Upsert(blocked, CacheLocationMapVector(1), {{{"BP#value", "first"}}}));
+    ASSERT_TRUE(gate->Entered());
+    pipeline_->SetBeforeEncodeHookForTesting({});
+    const CacheLocationMapVector locations(2);
+    const PropertyMapVector properties{{{"BP#value", "second"}}, {{"BP#value", "independent"}}};
+    const std::vector<ErrorCode> previous(2, EC_OK);
+    ASSERT_EQ(previous,
+              pipeline_->Submit(MetadataMutationKind::kUpsert,
+                                {blocked, other},
+                                &locations,
+                                &properties,
+                                nullptr,
+                                previous,
+                                {},
+                                observer_));
+    ASSERT_TRUE(pipeline_->Sync({other}));
+    EXPECT_FALSE(pipeline_->IsReplicationDrained());
+    EXPECT_EQ("independent", ReadProperties(other).at("BP#value"));
+    ASSERT_EQ(1u, observer_->Records().size());
+    gate->Release();
+    ASSERT_TRUE(pipeline_->SyncAll());
+    EXPECT_TRUE(pipeline_->IsReplicationDrained());
+    EXPECT_EQ("second", ReadProperties(blocked).at("BP#value"));
+    const auto records = observer_->Records();
+    ASSERT_EQ(3u, records.size());
+    EXPECT_EQ("first", records[1]->mutation.Fields().at("BP#value"));
+    EXPECT_EQ("second", records[2]->mutation.Fields().at("BP#value"));
+}
+
+TEST_F(MetadataEncodingPipelineTest, RejectsInvalidFirstBatchWithoutChangingObserverIdentity) {
+    MetadataEncodingPipeline::Options options;
+    options.worker_count = options.lane_count = 4;
+    Open(options);
+    EXPECT_EQ(std::vector<ErrorCode>{EC_BADARGS}, Upsert(1, CacheLocationMapVector(1), PropertyMapVector(1), {1}));
+    auto other = std::make_shared<RecordingObserver>();
+    EXPECT_EQ(std::vector<ErrorCode>{EC_MISMATCH},
+              pipeline_->Submit(MetadataMutationKind::kDelete, {1}, nullptr, nullptr, nullptr, {EC_OK}, {}, other));
+    EXPECT_FALSE(pipeline_->IsReplicationDrained());
+    EXPECT_EQ(EC_OK, pipeline_->Close());
+    EXPECT_TRUE(observer_->failed.load());
+    EXPECT_FALSE(other->failed.load());
+    EXPECT_EQ(0u, pipeline_->GetMemUsage());
+}
+
 TEST_F(MetadataEncodingPipelineTest, EncodesLocationOnceOnAWorkerAndSharesItsFieldsWithRocks) {
     Open();
     const auto caller = std::hash<std::thread::id>{}(std::this_thread::get_id());
@@ -408,6 +487,8 @@ TEST_F(MetadataEncodingPipelineTest, CloseDrainsAcceptedSnapshotsBeforeReturning
 
 TEST_F(MetadataEncodingPipelineTest, ConcurrentSubmitAndCloseReturnAllReservedCapacity) {
     MetadataEncodingPipeline::Options options;
+    options.lane_count = 16;
+    options.worker_count = 8;
     options.max_records = 256;
     options.max_bytes = 1u << 20;
     Open(options);

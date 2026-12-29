@@ -125,8 +125,7 @@ public:
         // Optional per-batch authorization; reads cached local role state only.
         std::function<bool(const MetadataReplicationOrigin &)> validate_stream;
         std::function<ErrorCode(const MetadataReplicationOrigin &, const std::function<bool()> &)> open_instance;
-        std::function<ErrorCode(const std::string &, uint32_t, uint64_t, const std::vector<MetadataMutation> &)>
-            apply_batch;
+        std::function<ErrorCode(const std::string &, uint32_t, uint64_t, std::vector<MetadataMutation>)> apply_batch;
         std::function<Progress(const std::string &)> get_progress;
         std::function<MetadataBackupStatus(const std::string &)> get_backup_status;
         std::function<void(const MetadataReplicationOrigin &)> source_accepted;
@@ -144,7 +143,7 @@ public:
         std::function<ErrorCode(const MetadataReplicationOrigin &, const std::vector<uint64_t> &, const std::string &)>
             begin;
         std::function<ErrorCode(
-            const std::string &, const std::string &, uint32_t, uint64_t, const std::vector<MetadataMutation> &)>
+            const std::string &, const std::string &, uint32_t, uint64_t, std::vector<MetadataMutation>)>
             receive;
         std::function<std::vector<uint64_t>(const std::string &, const std::string &)> received;
         std::function<ErrorCode(

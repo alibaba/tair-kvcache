@@ -74,7 +74,8 @@ public:
     void RecordRecoveryOrigin(const MetadataReplicationOrigin &origin) noexcept;
 
     // ----- Write APIs -----
-    // Put / Upsert merge CacheLocations into batch.batch_properties in place.
+    // Replicated Upsert may consume the submitted location and property maps.
+    // Keys, indices and Put maps remain available for MetaIndexer accounting.
     std::vector<ErrorCode> Put(RequestContext *request_context, BatchMetaData &batch) noexcept;
     std::vector<ErrorCode> Upsert(RequestContext *request_context, BatchMetaData &batch) noexcept;
     ErrorCode CompareAndUpsertLocations(RequestContext *request_context,
@@ -338,12 +339,10 @@ private:
                                   const std::vector<ErrorCode> &delete_results) noexcept;
     std::optional<std::vector<ErrorCode>> SubmitMutation(MetadataMutationKind kind,
                                                          const KeyVector &keys,
-                                                         const CacheLocationMapVector *locations,
-                                                         const PropertyMapVector *properties,
+                                                         BatchMetaData *batch,
                                                          const LocationIdsPerKey *location_ids,
                                                          const std::vector<ErrorCode> &results,
-                                                         bool local_primary,
-                                                         const std::vector<size_t> &force_indices = {}) noexcept;
+                                                         bool local_primary) noexcept;
     void RecordRecoveredReporters(const CacheLocationMapVector &locations, const std::vector<ErrorCode> &results);
     // Per instance, one entry per reporter, independent of key count. No live ADD grants recovery.
     mutable std::mutex recovered_reporters_mutex_;

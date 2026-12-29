@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -154,6 +155,13 @@ public:
                                      uint64_t first_sequence,
                                      std::shared_ptr<const std::vector<MetadataMutation>> mutations,
                                      ReplicationCompletion completion) noexcept;
+    // Only for retrying a rejected replica batch. This neither reserves capacity nor waits
+    // for a particular write to become durable. The caller must recheck admission by submitting.
+    static constexpr uint32_t kMaxReplicaQueueWaitMs = 5000;
+    ErrorCode WaitForReplicationCapacity(uint32_t lane_id,
+                                         size_t keys,
+                                         uint32_t timeout_ms,
+                                         const std::atomic<bool> &admission_closed) noexcept;
     // Stop old-role admission without draining or stopping the shared writer.
     ErrorCode SealReplication(const std::string &history_id) noexcept;
     // Configuration is fixed by Init; this check never waits for disk health.
@@ -171,6 +179,9 @@ public:
                                         size_t max_bytes,
                                         std::string &out) noexcept;
     static ErrorCode ValidateCheckpoint(const MetadataCheckpoint &checkpoint) noexcept;
+    // Only for a newly downloaded, private (0700) directory. A successful call
+    // transfers ownership to the next replica restore, which may consume it.
+    static ErrorCode ValidateDownloadedCheckpoint(MetadataCheckpoint &checkpoint, uint64_t min_free_bytes) noexcept;
     // Installs a validated complete image; this backend must be initialized and closed.
     // A replica must not inherit the source's promotion identity before RebaseReplication.
     ErrorCode RestoreCheckpoint(const MetadataCheckpoint &checkpoint, bool clear_source_identity = false) noexcept;
@@ -188,6 +199,21 @@ public:
     using RecoveryBatch =
         std::function<ErrorCode(const KeyVector &, const CacheLocationMapVector &, const PropertyMapVector &)>;
     ErrorCode ScanRecoveryRecords(size_t batch_size, const RecoveryBatch &callback) noexcept;
+    static constexpr size_t kMaxRecoveryScanWorkers = 8;
+    struct RecoveryScanOptions {
+        size_t workers = 1;
+        // Both hooks run on the calling thread. A partition must be in [0, workers).
+        // Parallel scans can also have one outstanding, callback-free reader.
+        std::function<size_t(KeyType)> partition;
+        std::function<bool()> cancelled;
+    };
+    // One snapshot and one iterator. Different partitions may run concurrently,
+    // but each sees its records in scan order. All callbacks finish before return.
+    using PartitionedRecoveryBatch =
+        std::function<ErrorCode(size_t, const KeyVector &, const CacheLocationMapVector &, const PropertyMapVector &)>;
+    ErrorCode ScanRecoveryRecords(size_t batch_size,
+                                  const RecoveryScanOptions &scan,
+                                  const PartitionedRecoveryBatch &callback) noexcept;
 
     // Runs on the writing thread immediately before DB::Write.
     void SetBeforeWriteHookForTesting(std::function<ErrorCode()> hook);

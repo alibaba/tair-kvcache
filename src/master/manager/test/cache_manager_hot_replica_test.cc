@@ -227,8 +227,9 @@ TEST_F(CacheManagerHotReplicaTest, StandbyMatchesOnlyCompleteServingAddresses) {
                                 put(2, CLS_WRITING, nfs, valid),
                                 put(3, CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, valid),
                                 put(4, CLS_SERVING, nfs, {}),
-                                put(5, CLS_SERVING, nfs, {{"tp0", ""}})}));
-    for (KeyType key : {2, 3, 4, 5}) {
+                                put(5, CLS_SERVING, nfs, {{"tp0", ""}}),
+                                put(6, CLS_SERVING, nfs, {{"tp0", "nfs://test/block"}, {"tp1", ""}})}));
+    for (KeyType key : {2, 3, 4, 5, 6}) {
         SCOPED_TRACE(key);
         auto [prefix_ec, prefix] =
             manager->GetCacheLocationLen(&context, id, Query::QT_PREFIX_MATCH, {1, key, 1}, {}, 0, &store);
@@ -238,6 +239,20 @@ TEST_F(CacheManagerHotReplicaTest, StandbyMatchesOnlyCompleteServingAddresses) {
             manager->GetCacheLocationLen(&context, id, Query::QT_REVERSE_ROLL_SW_MATCH, {1, key, 1}, {}, 2, &store);
         ASSERT_EQ(EC_OK, window_ec);
         EXPECT_EQ(0, window);
+    }
+    auto [masked_ec, masked] = manager->GetCacheLocation(&context,
+                                                         id,
+                                                         Query::QT_PREFIX_MATCH,
+                                                         {1, 2, 1, 6, 1},
+                                                         {},
+                                                         BlockMaskVector{false, true, false, false, false},
+                                                         0,
+                                                         {},
+                                                         &store);
+    ASSERT_EQ(EC_OK, masked_ec);
+    ASSERT_EQ(2u, masked.cache_locations_view().size());
+    for (const auto &location : masked.cache_locations_view()) {
+        EXPECT_EQ("nfs://test/block", location.SpecUriString(0));
     }
     auto [ec, meta] = manager->GetCacheMeta(&context, id, {2, 3, 4, 5}, {}, BlockMaskOffset{0}, 0, &store);
     ASSERT_EQ(EC_OK, ec);
