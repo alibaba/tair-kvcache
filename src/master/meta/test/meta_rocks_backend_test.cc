@@ -145,6 +145,22 @@ TEST_F(MetaRocksBackendTest, CloseRetainsDataAndKeepsInstancesIndependent) {
     EXPECT_EQ("other", properties[0].at("BP#value"));
 }
 
+TEST_F(MetaRocksBackendTest, RetirementPreservesUnreplicatedDataAndDoesNotCreateMissingDatabases) {
+    const auto config = Config(root);
+    ASSERT_EQ(EC_OK, MetaRocksBackend::ClearRetiredInstance("instance", config));
+    EXPECT_FALSE(std::filesystem::exists(root));
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", config));
+    ASSERT_EQ(EC_OK, backend.Open());
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Put(nullptr, {7}, {{}}, {{{"BP#value", "kept"}}}));
+    ASSERT_EQ(EC_OK, backend.Close());
+    EXPECT_EQ(EC_MISMATCH, MetaRocksBackend::ClearRetiredInstance("instance", config));
+    ASSERT_EQ(EC_OK, backend.Open());
+    PropertyMapVector properties;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.GetProperties(nullptr, {7}, {"BP#value"}, properties));
+    EXPECT_EQ("kept", properties[0].at("BP#value"));
+}
+
 TEST_F(MetaRocksBackendTest, StorageStatsSampleOpenDatabaseWithoutDrainingWrites) {
     MetaRocksBackend backend;
     MetaRocksBackend::StorageStats stats;
@@ -1302,6 +1318,25 @@ MetadataReplicationOrigin RecoveryOrigin(const std::string &history = "history")
     origin.hash_version = 1;
     origin.registration_fingerprint = "registration";
     return origin;
+}
+
+TEST_F(MetaRocksBackendTest, RetirePrimaryWithOnlyARecoveryOriginAndAllowIdempotentCleanup) {
+    auto config = Config(root);
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", config));
+    ASSERT_EQ(EC_OK, backend.Open());
+    ASSERT_EQ(EC_OK, backend.SubmitRecoveryOrigin(RecoveryOrigin()));
+    ASSERT_EQ(EC_OK, backend.Put(nullptr, {7}, {{}}, {{{"BP#value", "old"}}})[0]);
+    ASSERT_EQ(EC_OK, backend.PutMetaData({{"count", "1"}}));
+    ASSERT_EQ(EC_OK, backend.Close());
+    ASSERT_EQ(EC_OK, MetaRocksBackend::ClearRetiredInstance("instance", config));
+    ASSERT_EQ(EC_OK, MetaRocksBackend::ClearRetiredInstance("instance", config));
+    ASSERT_EQ(EC_OK, backend.Open());
+    MetadataReplicationOrigin origin;
+    EXPECT_EQ(EC_NOENT, backend.ReadRecoveryOrigin(origin));
+    FieldMap metadata;
+    EXPECT_EQ(EC_NOENT, backend.GetMetaData(metadata));
+    EXPECT_EQ(EC_OK, backend.InitializeReplication("fresh"));
 }
 
 TEST_F(MetaRocksBackendTest, CheckpointDoesNotWaitForQueuedBackupAndRestoresItsFixedImage) {

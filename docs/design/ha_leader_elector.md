@@ -11,7 +11,7 @@ KVCacheManager 支持多节点高可用（HA）部署模式。多个 KVCM 实例
 - **自动选主**：无需人工干预，节点启动后自动参与选举。
 - **故障转移**：Leader 故障或主动降级后，Follower 在租约过期窗口内自动接管。
 - **Leader 发现**：客户端可向任意节点查询当前 Leader 地址，然后直连 Leader 进行数据面操作。
-- **后端可扩展**：选主协调层支持多种后端（内存、文件、Redis），适配不同部署场景。
+- **后端可扩展**：选主协调层支持多种后端（内存、文件、Redis、[Nacos](nacos.md)），适配不同部署场景。
 
 ## 2. 整体架构
 
@@ -136,7 +136,7 @@ Optimizer 的配置与订阅接口同时检查 `LEADER` 和 `IsStableState()`。
 
 #### 3.2.6 元数据复制模式的租约和 Ready
 
-复制模式仍使用同列同一个 Redis lock key，但主权与业务就绪分开：取得 epoch lease 先进入 PROMOTING，完成热接管并条件激活 Ready 后才开放请求。`SetCampaignEligibility` 在发起抢锁和接纳返回结果时复核 Server 的纯本地资格；predicate 不做 I/O、不重入选主器，也不否定已经持有租约的续租。
+复制模式在 Redis 或 [Nacos](nacos.md#元数据主备复制) 上按复制组竞争同一租约，但主权与业务就绪分开：取得 epoch lease 先进入 PROMOTING，完成热接管并条件激活 Ready 后才开放请求。`SetCampaignEligibility` 在发起抢锁和接纳返回结果时复核 Server 的纯本地资格；predicate 不做 I/O、不重入选主器，也不否定已经持有租约的续租。
 
 `EnableBootTimeLeaseClock` 使复制租约以 `CLOCK_BOOTTIME` 计算本地保守期限，计入系统暂停并避开墙钟调整。迟到的 Acquire/续租不能延长已经失效的主权；同进程丢失 Acquire 回复时，按原 epoch 续租后重新建立本地期限。`GetLeaseExpirationTime` 仍向 Admin 返回墙钟投影供展示，安全检查使用统一的 `GetLeaseClockTimeUs`。
 

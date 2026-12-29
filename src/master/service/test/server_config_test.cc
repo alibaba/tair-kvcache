@@ -50,7 +50,7 @@ TEST_F(ServerConfigTest, MetadataRestartLeaseFileUsesAnAbsolutePath) {
     EXPECT_TRUE(config.MetaRestartLeaseFile().empty());
 }
 
-TEST_F(ServerConfigTest, MetadataReplicationRequiresExplicitBootstrapAndRedis) {
+TEST_F(ServerConfigTest, MetadataReplicationRequiresExplicitBootstrapAndCoordination) {
     auto settings = ReplicationSettings();
     ServerConfig config;
     ASSERT_TRUE(config.Parse("", settings));
@@ -91,6 +91,44 @@ TEST_F(ServerConfigTest, StaticReplicationTopologyAcceptsOneToFiveStandbys) {
     members += ",node6:6380";
     settings["kvcm.meta_replication.worker_count"] = "6";
     EXPECT_FALSE(config.Parse("", settings));
+}
+
+TEST_F(ServerConfigTest, NacosMetadataReplicationSupportsPeerAndStaticMembers) {
+    auto settings = ReplicationSettings();
+    settings["kvcm.coordination.uri"] = "nacos://localhost:8848?group=election&cluster_name=test";
+    settings["kvcm.registry_storage.uri"] = "nacos://localhost:8848?group=registry&cluster_name=test";
+    ServerConfig config;
+    auto valid = [&](const auto &options) { return config.Parse("", options) && config.Check(); };
+    ASSERT_TRUE(valid(settings));
+    EXPECT_FALSE(config.MetaReplicationMulti());
+    auto invalid = settings;
+    invalid["kvcm.registry_storage.uri"] = "redis://127.0.0.1:6379";
+    EXPECT_FALSE(valid(invalid));
+    invalid = settings;
+    invalid["kvcm.leader_elector.lease_ms"] = "29999";
+    EXPECT_FALSE(valid(invalid));
+    invalid = settings;
+    invalid.erase("kvcm.meta_replication.baseline_id");
+    EXPECT_FALSE(valid(invalid));
+    invalid = settings;
+    invalid["kvcm.meta_replication.replica_storage_uri"] = "local://";
+    EXPECT_FALSE(valid(invalid));
+
+    settings.erase("kvcm.meta_replication.peer_endpoint");
+    settings["kvcm.meta_replication.members"] = "node0:6380,node1:6381";
+    settings["kvcm.meta_replication.local_slot"] = "1";
+    settings["kvcm.meta_replication.worker_count"] = "1";
+    settings["kvcm.service.advertised_host"] = "node1";
+    settings["kvcm.service.rpc_port"] = "6381";
+    ASSERT_TRUE(valid(settings));
+    EXPECT_TRUE(config.MetaReplicationMulti());
+    EXPECT_EQ(2u, config.MetaReplicationMembers().size());
+    for (unsigned slot = 2; slot <= 5; ++slot) {
+        SCOPED_TRACE(slot);
+        settings["kvcm.meta_replication.members"] += ",node" + std::to_string(slot) + ":6380";
+        settings["kvcm.meta_replication.worker_count"] = std::to_string(slot);
+        EXPECT_TRUE(valid(settings));
+    }
 }
 
 TEST_F(ServerConfigTest, MetadataReplicationValidatesStaticMultiStandbyTopology) {

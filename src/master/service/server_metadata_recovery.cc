@@ -142,7 +142,8 @@ bool Server::RefreshRecoveryRegistry() {
     RegistryManager::InstanceCatalog persisted;
     RegistryManager::GroupCatalog groups;
     std::map<std::string, StorageConfig> storages;
-    if (registry_manager_->ReadPersistentInstanceCatalog(persisted, groups, &storages) != EC_OK) {
+    std::vector<std::string> retired;
+    if (registry_manager_->ReadPersistentInstanceCatalog(persisted, groups, &storages, &retired) != EC_OK) {
         return false;
     }
     RequestContext context("metadata-recovery-catalog");
@@ -152,6 +153,12 @@ bool Server::RefreshRecoveryRegistry() {
         return false;
     }
     bool changed = local_groups.size() != groups.size() || local_storages.size() != storages.size();
+    // A standby that started during deletion tracks the instance outside the serving catalog.
+    // Reload it once the registry confirms that the deletion has completed.
+    for (const auto &id : retired) {
+        changed = changed || registry_manager_->GetRemovingInstanceInfo(id) != nullptr;
+    }
+    bool has_retired_copy = false;
     size_t instance_count = 0;
     for (const auto &group : local_groups) {
         const auto found = groups.find(group->name());
@@ -160,8 +167,12 @@ bool Server::RefreshRecoveryRegistry() {
         if (ec != EC_OK) {
             return false;
         }
-        instance_count += instances.size();
         for (const auto &instance : instances) {
+            if (std::find(retired.begin(), retired.end(), instance->instance_id()) != retired.end()) {
+                has_retired_copy = true;
+                continue;
+            }
+            ++instance_count;
             const auto entry = persisted.find(instance->instance_id());
             changed = changed || entry == persisted.end() || entry->second->ToJsonString() != instance->ToJsonString();
         }
@@ -171,7 +182,16 @@ bool Server::RefreshRecoveryRegistry() {
         const auto found = storages.find(storage.global_unique_name());
         changed = changed || found == storages.end() || found->second.ToJsonString() != storage.ToJsonString();
     }
-    if (changed) {
+    if (!changed && has_retired_copy) {
+        // Keep the only eligible hot copy intact until promotion can fence the registry.
+        // An invalidated stream must still go through normal recovery.
+        std::vector<MetadataReplicationOrigin> hot;
+        if (metadata_replica_store_->GetHotOrigins(hot) == EC_OK &&
+            (metadata_local_recovered_.load() || metadata_replication_->HasHealthyReceiverStreams(hot))) {
+            return false;
+        }
+    }
+    if (changed || has_retired_copy) {
         if (!PauseMetadataCampaignForRecovery()) {
             return false;
         }
@@ -189,6 +209,49 @@ void Server::RefreshMetadataRecovery() {
     if (metadata_role_refresh_pending_.exchange(false) && !stop_.load() && metadata_role_thread_) {
         metadata_role_thread_->RunOnce();
     }
+}
+
+bool Server::RebindMetadataReplica(const std::vector<MetadataReplicationOrigin> &copies,
+                                   const CoordinationBackend::ReplicaReady &ready) {
+    const auto separator = ready.payload.find('\n');
+    if (separator == std::string::npos || separator == 0 ||
+        ready.payload.substr(separator + 1) != config_.MetaReplicationBaselineId() ||
+        ready.epoch <= copies.front().leader_epoch || ready.owner == leader_elector_->GetSelfNodeID() ||
+        !PauseMetadataCampaignForRecovery()) {
+        return false;
+    }
+    auto replacement = copies;
+    const auto history = ready.payload.substr(0, separator);
+    for (auto &origin : replacement) {
+        origin.source_id = ready.owner;
+        origin.leader_epoch = ready.epoch;
+        origin.history_id = history;
+        origin.instance_generation = history + ":" + origin.instance_id;
+        if (!ValidateRecoverySource(origin)) {
+            return false;
+        }
+    }
+    const auto slot = *config_.MetaReplicationLocalSlot();
+    const auto &source = ready.fallback->origins[slot];
+    const auto &member = ready.fallback->members[slot];
+    metadata_read_generation_.store(0);
+    return metadata_replication_->RebindReceiver(replacement, [&] {
+        if (!metadata_replication_->HasHealthyReceiverStreams(copies) ||
+            !ValidateReplicationStream(replacement.front())) {
+            return false;
+        }
+        if (copies.front().leader_epoch == source.epoch) {
+            uint64_t applied = 0;
+            if (!GetAppliedCount(copies, applied)) {
+                return false;
+            }
+            // The new primary can fail before admitting this slot into its own roster.
+            // Preserve the frozen source position and revision for that election.
+            std::atomic_store(&inherited_replica_,
+                              std::make_shared<const InheritedReplica>(InheritedReplica{source, member, applied}));
+        }
+        return metadata_replica_store_->RebindHotReplica(replacement) == EC_OK;
+    });
 }
 
 void Server::TryRecoverMetadata() {
@@ -310,6 +373,14 @@ void Server::TryRecoverMetadata() {
             return;
         }
         if (ready == EC_OK) {
+            if (healthy && coordination_backend_->SupportsDegradedTakeover() && MatchesReplicaFallback(hot, roster)) {
+                // Never reset this copy just because the new primary is slow to open or register the stream.
+                if (!MatchesActivation(hot.front(), owner, epoch, payload) && RebindMetadataReplica(hot, roster)) {
+                    KVCM_LOG_INFO("rebound degraded metadata replica to epoch=%llu",
+                                  static_cast<unsigned long long>(epoch));
+                }
+                return;
+            }
             if (owner == leader_elector_->GetSelfNodeID() || !PauseMetadataCampaignForRecovery()) {
                 return;
             }

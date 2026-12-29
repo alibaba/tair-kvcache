@@ -24,6 +24,9 @@ public:
                    const std::shared_ptr<MetaStorageBackendConfig> &config) noexcept override;
     ErrorCode Open() noexcept override;
     ErrorCode Close() noexcept override;
+    // For a retired local copy only. The caller must fence reuse of this instance ID.
+    static ErrorCode ClearRetiredInstance(const std::string &instance_id,
+                                          const std::shared_ptr<MetaStorageBackendConfig> &config) noexcept;
 
     std::vector<ErrorCode> Put(RequestContext *request_context,
                                const KeyVector &keys,
@@ -177,6 +180,8 @@ public:
                                          MetadataReplicationOrigin &out) noexcept;
     ErrorCode ReadRecoveryOrigin(MetadataReplicationOrigin &out) noexcept;
     ErrorCode SubmitRecoveryOrigin(const MetadataReplicationOrigin &origin) noexcept;
+    // Switch admission immediately and serialize the change behind pending replica writes.
+    ErrorCode SubmitReplicationRebase(const MetadataReplicationOrigin &origin) noexcept;
     // A new recovery session establishes a different starting point, not a durable prefix.
     ErrorCode RebaseReplication(const MetadataReplicationOrigin &origin,
                                 const std::vector<uint64_t> &memory_start) noexcept;

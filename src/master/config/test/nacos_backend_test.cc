@@ -11,6 +11,7 @@
 #include "src/master/common/nacos_config_client.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/unittest.h"
+#include "src/master/config/account.h"
 #include "src/master/config/coordination_backend.h"
 #include "src/master/config/coordination_backend_factory.h"
 #include "src/master/config/coordination_nacos_backend.h"
@@ -204,6 +205,94 @@ static StorageConfig FileConfig(const std::string &path) {
     return {DataStorageType::DATA_STORAGE_TYPE_NFS, "files", spec};
 }
 
+TEST_F(NacosBackendTest, StandbyObservesWithoutClaimingThenFencesTheFormerRegistryWriter) {
+    RegistryManager primary(uri, std::make_shared<MetricsRegistry>());
+    RegistryManager standby(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(primary.Init());
+    ASSERT_TRUE(standby.Init());
+    const auto initial = posts.load();
+    ASSERT_EQ(EC_OK, standby.LoadStandbyRegistry());
+    EXPECT_EQ(initial, posts.load());
+
+    RequestContext context("standby");
+    ASSERT_EQ(EC_OK, primary.DoRecover());
+    ASSERT_EQ(EC_OK, primary.AddStorage(&context, FileConfig("primary")));
+    const auto before = posts.load();
+    ASSERT_EQ(EC_OK, standby.LoadStandbyRegistry());
+    RegistryManager::InstanceCatalog instances;
+    RegistryManager::GroupCatalog groups;
+    std::map<std::string, StorageConfig> storages;
+    ASSERT_EQ(EC_OK, standby.ReadPersistentInstanceCatalog(instances, groups, &storages));
+    ASSERT_EQ(1u, storages.count("files"));
+    ASSERT_TRUE(WaitForStorageOpens(*standby.data_storage_manager(), {"files"}));
+    auto storage = standby.data_storage_manager()->GetDataStorageBackend("files");
+    ASSERT_TRUE(storage);
+    EXPECT_EQ(EC_MISMATCH, standby.AddAccount(&context, "standby", "", AccountRole::ROLE_USER));
+    EXPECT_EQ(EC_MISMATCH, standby.ActivateReplica({}));
+    auto lease = std::make_shared<Lease>([this] { return now.load(); });
+    EXPECT_EQ(EC_MISMATCH, standby.ActivateReplica(LeaseTerm(lease)));
+    EXPECT_EQ(before, posts.load());
+
+    ASSERT_EQ(EC_OK, primary.AddAccount(&context, "original", "", AccountRole::ROLE_USER));
+    lease->Grant(2, now + 1000);
+    ASSERT_EQ(EC_OK, standby.ActivateReplica(LeaseTerm(lease)));
+    EXPECT_EQ(storage, standby.data_storage_manager()->GetDataStorageBackend("files"));
+    auto accounts = standby.ListAccount(&context);
+    ASSERT_EQ(EC_OK, accounts.first);
+    ASSERT_EQ(1u, accounts.second.size());
+    EXPECT_EQ("original", accounts.second.front()->user_name());
+    EXPECT_EQ(EC_MISMATCH, primary.AddAccount(&context, "old", "", AccountRole::ROLE_USER));
+    ASSERT_EQ(EC_OK, standby.AddAccount(&context, "new", "", AccountRole::ROLE_USER));
+    lease->Revoke();
+    EXPECT_EQ(EC_MISMATCH, standby.DeleteAccount(&context, "new"));
+    const auto after = posts.load();
+    EXPECT_EQ(EC_OK, standby.ReadPersistentInstanceCatalog(instances, groups, &storages));
+    EXPECT_EQ(after, posts.load());
+}
+
+TEST_F(NacosBackendTest, HotPromotionCannotInitializeMissingRegistry) {
+    auto primary = MakeRegistry();
+    RegistryManager standby(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(standby.Init());
+    ASSERT_EQ(EC_OK, primary->LoadAll({}, snapshot));
+    ASSERT_EQ(EC_OK, standby.LoadStandbyRegistry());
+    const auto before = posts.load();
+    {
+        std::lock_guard guard(mutex);
+        ASSERT_EQ(1u, rows.erase("kvcm-2-ha-registry-layout"));
+    }
+    auto lease = std::make_shared<Lease>([this] { return now.load(); });
+    lease->Grant(2, now + 1000);
+    EXPECT_EQ(EC_MISMATCH, standby.ActivateReplica(LeaseTerm(lease)));
+    EXPECT_EQ(before, posts.load());
+}
+
+TEST_F(NacosBackendTest, StandbyNeverRepairsPartialLayoutOrRetiredEntries) {
+    auto primary = MakeRegistry();
+    RegistryManager standby(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(standby.Init());
+    ASSERT_EQ(EC_OK, primary->LoadAll({}, snapshot));
+    ASSERT_EQ(EC_OK, primary->RegisterInstance("instance", "old", "retiring"));
+    ASSERT_EQ(EC_OK, primary->UpsertField("instance", "old", "old:retired"));
+    const auto before = posts.load();
+    EXPECT_EQ(EC_MISMATCH, standby.LoadStandbyRegistry());
+    EXPECT_FALSE(standby.IsRecoverComplete());
+    Fields records;
+    ASSERT_EQ(EC_OK, primary->Load("instance", records));
+    EXPECT_EQ("old:retired", records.at("old"));
+    {
+        std::lock_guard guard(mutex);
+        ASSERT_EQ(1u, rows.erase("kvcm-2-ha-registry-v1-0"));
+    }
+    EXPECT_NE(EC_OK, standby.LoadStandbyRegistry());
+    {
+        std::lock_guard guard(mutex);
+        ASSERT_EQ(1u, rows.erase("kvcm-2-ha-registry-layout"));
+    }
+    EXPECT_NE(EC_OK, standby.LoadStandbyRegistry());
+    EXPECT_EQ(before, posts.load());
+}
+
 TEST_F(NacosBackendTest, DeleteAlreadyAbsentFieldFencesDelayedCreation) {
     auto registry = MakeRegistry();
     ASSERT_EQ(EC_OK, registry->LoadAll({}, snapshot));
@@ -337,6 +426,95 @@ static InstanceGroup Group(int version, const std::string &data = "same") {
     group.set_cache_config(cache);
     group.set_max_instance_count(100);
     return group;
+}
+
+TEST_F(NacosBackendTest, ReplicaBootstrapRequiresExplicitSeedAndCurrentTerm) {
+    RegistryManager registry(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(registry.Init());
+    ASSERT_EQ(EC_OK, registry.LoadStandbyRegistry());
+    StartupConfig seed;
+    seed.set_storage_config(FileConfig("seed"));
+    seed.set_instance_group(Group(1));
+    auto lease = std::make_shared<Lease>([this] { return now.load(); });
+    lease->Grant(1, now + 1000);
+    const LeaseTerm old(lease);
+    lease->Grant(2, now + 1000);
+    const auto initial = posts.load();
+    EXPECT_EQ(EC_MISMATCH, registry.ActivateReplica({}, &seed));
+    EXPECT_EQ(EC_MISMATCH, registry.ActivateReplica(old, &seed));
+    EXPECT_EQ(EC_MISMATCH, registry.ActivateReplica(LeaseTerm(lease)));
+    EXPECT_EQ(initial, posts.load());
+    ASSERT_EQ(EC_OK, registry.ActivateReplica(LeaseTerm(lease), &seed));
+    EXPECT_TRUE(registry.GetInstanceGroupConfig("group"));
+    ASSERT_EQ(EC_OK, MakeRegistry()->ReadSnapshot(snapshot));
+    EXPECT_EQ(RegistryStorageBackend::Startup::Complete, snapshot.startup.state);
+    EXPECT_EQ(1u, snapshot.groups.count("group"));
+    EXPECT_EQ(EC_MISMATCH, registry.ActivateReplica(LeaseTerm(lease), &seed));
+}
+
+TEST_F(NacosBackendTest, ReplicaRetirementWaitsForFencedPromotionAndNeverDeletesAReplacement) {
+    RegistryManager primary(uri, std::make_shared<MetricsRegistry>());
+    RegistryManager standby(uri, std::make_shared<MetricsRegistry>());
+    RegistryManager cold(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(primary.Init());
+    ASSERT_TRUE(standby.Init());
+    ASSERT_TRUE(cold.Init());
+    ASSERT_EQ(EC_OK, primary.DoRecover());
+    RequestContext context("retirement");
+    ASSERT_EQ(EC_OK, primary.CreateInstanceGroup(&context, Group(1)));
+    for (const auto *id : {"old", "live"}) {
+        ASSERT_EQ(EC_OK, primary.RegisterInstance(&context, "group", id, 16, {}, {}, {}, 0));
+    }
+    ASSERT_EQ(EC_OK, standby.LoadStandbyRegistry());
+    const auto live = standby.GetInstanceInfo(&context, "live");
+    ASSERT_TRUE(live);
+    RegistryManager::InstanceCatalog instances;
+    RegistryManager::GroupCatalog groups;
+    std::vector<std::string> retired;
+    ASSERT_EQ(EC_OK, primary.BeginRemoveInstance(&context, "old"));
+    EXPECT_EQ(EC_MISMATCH, standby.ReadPersistentInstanceCatalog(instances, groups, nullptr, &retired));
+    fail_at = 2; // Physical cleanup is complete, but the final index deletion failed.
+    ASSERT_NE(EC_OK, primary.CompleteRemoveInstance("old"));
+    const auto before = posts.load();
+    ASSERT_EQ(EC_OK, standby.ReadPersistentInstanceCatalog(instances, groups, nullptr, &retired));
+    EXPECT_EQ((std::vector<std::string>{"old"}), retired);
+    ASSERT_EQ(1u, instances.size());
+    EXPECT_EQ(1u, instances.count("live"));
+    ASSERT_EQ(EC_OK, cold.LoadStandbyRegistry());
+    EXPECT_FALSE(cold.GetInstanceInfo(&context, "old"));
+    EXPECT_TRUE(cold.GetInstanceInfo(&context, "live"));
+    EXPECT_EQ(EC_MISMATCH, standby.FinishReplicaRetirements({}, retired));
+    EXPECT_TRUE(standby.GetInstanceInfo(&context, "old"));
+    EXPECT_EQ(before, posts.load());
+
+    auto lease = std::make_shared<Lease>([this] { return now.load(); });
+    lease->Grant(2, now + 1000);
+    const LeaseTerm term(lease);
+    ASSERT_EQ(EC_OK, standby.ActivateReplica(term, nullptr, &retired));
+    EXPECT_TRUE(standby.GetInstanceInfo(&context, "old"));
+    standby.DiscardRetired(retired);
+    EXPECT_FALSE(standby.GetInstanceInfo(&context, "old"));
+    EXPECT_EQ(live, standby.GetInstanceInfo(&context, "live"));
+    ASSERT_EQ(EC_OK, MakeRegistry()->ReadSnapshot(snapshot));
+    ASSERT_EQ((std::vector<std::string>{"old"}), snapshot.retired);
+    ASSERT_EQ(snapshot.retired, retired);
+    fail_at = 1;
+    EXPECT_NE(EC_OK, standby.FinishReplicaRetirements(term, retired));
+    lease->Revoke();
+    EXPECT_EQ(EC_MISMATCH, standby.FinishReplicaRetirements(term, retired));
+    ASSERT_EQ(EC_OK, MakeRegistry()->ReadSnapshot(snapshot));
+    EXPECT_EQ(retired, snapshot.retired);
+
+    lease->Grant(3, now + 1000);
+    const LeaseTerm next(lease);
+    ASSERT_EQ(EC_OK, cold.ActivateReplica(next, nullptr, &retired));
+    ASSERT_EQ(EC_OK, cold.FinishReplicaRetirements(next, retired));
+    EXPECT_EQ(EC_OK, cold.FinishReplicaRetirements(next, retired));
+    ASSERT_EQ(EC_OK, cold.RegisterInstance(&context, "group", "old", 16, {}, {}, {}, 0));
+    EXPECT_EQ(EC_MISMATCH, cold.FinishReplicaRetirements(next, retired));
+    ASSERT_EQ(EC_OK, MakeRegistry()->ReadSnapshot(snapshot));
+    EXPECT_TRUE(snapshot.retired.empty());
+    EXPECT_EQ(2u, snapshot.instances.size());
 }
 
 TEST_F(NacosBackendTest, RegistryKeysSurviveEmbeddedNullAndColdStart) {
@@ -501,6 +679,43 @@ TEST_F(NacosBackendTest, RejectedSeedCanBeCorrectedBeforeColdStart) {
     ASSERT_TRUE(next.Init());
     EXPECT_EQ(EC_OK, next.DoRecover({}, path));
     EXPECT_TRUE(next.GetInstanceGroupConfig("group"));
+}
+
+TEST_F(NacosBackendTest, ReplicaSeedChecksPendingEscapingBeforeWriting) {
+    RegistryManager registry(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(registry.Init());
+    StartupConfig seed;
+    // The two records fit in their own buckets, but their escaped JSON shares the pending bucket.
+    const std::string quoted(13 * 1024, '"');
+    seed.set_storage_config(FileConfig(quoted));
+    seed.set_instance_group(Group(1, quoted));
+    ASSERT_LT(seed.ToJsonString().size(), NacosConfigClient::kMaxContentBytes);
+    const int before = posts;
+    EXPECT_FALSE(registry.ValidateReplicaSeed(seed));
+    EXPECT_EQ(before, posts);
+}
+
+TEST_F(NacosBackendTest, ReplicaSeedSizesInstanceIndexAndDetailWithExistingRecords) {
+    RegistryManager registry(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(registry.Init());
+    StartupConfig seed;
+    seed.set_storage_config(FileConfig("original"));
+    seed.set_instance_group(Group(1, std::string(70 * 1024, 'x')));
+    auto check = [&](char suffix) {
+        InstanceInfo instance("quota", "group", std::string(8 * 1024, 'x') + suffix, 16, {}, {});
+        auto json = seed.ToJsonString();
+        json.pop_back();
+        json += R"(,"bootstrap_instance":)" + instance.ToJsonString() + "}";
+        StartupConfig startup;
+        EXPECT_TRUE(startup.FromJsonString(json));
+        return registry.ValidateReplicaSeed(startup);
+    };
+    // Same lengths and pending size. Only the final instance bucket differs.
+    const int before = posts;
+    EXPECT_TRUE(check('f'));  // v1 bucket 9 is empty.
+    EXPECT_TRUE(check('b'));  // Bucket 5 has replaced the pending seed with a completion marker.
+    EXPECT_FALSE(check('o')); // Bucket 14 already contains the group.
+    EXPECT_EQ(before, posts);
 }
 
 TEST_F(NacosBackendTest, SeedChecksFinalSerializedGroupAtExactLimit) {
@@ -1131,5 +1346,200 @@ TEST_F(NacosBackendTest, RecoveryFencesPreviousWriterAndRejectsPartialState) {
     }
     EXPECT_NE(EC_OK, a->LoadAll({}, snapshot));
 }
+
+TEST_F(NacosBackendTest, OnlyRenewalExtendsObservationAndHistorySurvivesRelease) {
+    auto a = MakeBackend();
+    auto b = MakeBackend();
+    uint64_t term = 0;
+    ASSERT_EQ(EC_OK, a->UpdateEpochLease("column", "A", Action::Acquire, 10000, term));
+    ASSERT_EQ(EC_OK, a->ClaimEpochBootstrap("column", "A", term, "base"));
+    EXPECT_EQ(EC_MISMATCH, a->ClaimEpochBootstrap("column", "A", term, "another"));
+    ASSERT_EQ(EC_OK, b->ValidateEpochLease("column", "A", term));
+    std::string owner, payload, standby;
+    uint64_t observed = 0;
+    int64_t ttl = 0;
+    ASSERT_EQ(EC_NOENT, b->GetEpochReady("column", owner, observed, payload));
+    now += 2000;
+    lose_response = true;
+    ASSERT_EQ(EC_OK, a->PublishEpochReady("column", "A", term, "a\nbase"));
+    ASSERT_EQ(EC_OK, a->SelectEpochStandby("column", "A", term, "copy-B"));
+    ASSERT_EQ(EC_OK, b->GetEpochReady("column", owner, observed, payload, &ttl, &standby));
+    EXPECT_EQ(9000, ttl);
+    EXPECT_EQ("copy-B", standby);
+    ASSERT_EQ(EC_OK, a->UpdateEpochLease("column", "A", Action::Renew, 10000, term));
+    ASSERT_EQ(EC_OK, b->GetEpochReady("column", owner, observed, payload, &ttl, &standby));
+    EXPECT_EQ(11000, ttl);
+    EXPECT_EQ("copy-B", standby);
+    EXPECT_EQ(EC_MISMATCH, a->PublishEpochReady("column", "A", term, "changed"));
+    ASSERT_EQ(EC_OK, a->Unlock("column", "A"));
+    EXPECT_EQ(EC_NOENT, b->GetEpochReady("column", owner, observed, payload));
+    ASSERT_EQ(EC_OK, b->GetLastEpochReady("column", owner, observed, payload, &standby));
+    EXPECT_EQ("A", owner);
+    EXPECT_EQ(term, observed);
+    EXPECT_EQ("a\nbase", payload);
+    EXPECT_EQ("copy-B", standby);
+    ASSERT_EQ(EC_OK, b->UpdateEpochLease("column", "B", Action::Acquire, 10000, term));
+    EXPECT_EQ(EC_MISMATCH, b->ClaimEpochBootstrap("column", "B", term, "base"));
+    ASSERT_EQ(EC_OK, b->PublishEpochReady("column", "B", term, "b\nbase"));
+    ASSERT_EQ(EC_OK, b->GetEpochReady("column", owner, observed, payload, &ttl, &standby));
+    EXPECT_TRUE(standby.empty());
+}
+
+TEST_F(NacosBackendTest, RestartedObserverWaitsAFullWindowAndRejectsRegressions) {
+    auto a = MakeBackend();
+    uint64_t epoch = 0;
+    ASSERT_EQ(EC_OK, a->UpdateEpochLease("key", "A", Action::Acquire, 10000, epoch));
+    now += 9999;
+    auto restarted = MakeBackend();
+    uint64_t next = 0;
+    EXPECT_EQ(EC_EXIST, restarted->UpdateEpochLease("key", "B", Action::Acquire, 10000, next));
+    now += 10999;
+    EXPECT_EQ(EC_EXIST, restarted->UpdateEpochLease("key", "B", Action::Acquire, 10000, next));
+    ++now;
+    ASSERT_EQ(EC_OK, restarted->UpdateEpochLease("key", "B", Action::Acquire, 10000, next));
+    EXPECT_GT(next, epoch);
+    {
+        std::lock_guard guard(mutex);
+        rows.at("kvcm-2-ha-lease-key")["content"] =
+            R"({"owner":"A","endpoint":"","epoch":1,"sequence":1,"ttl_ms":10000})";
+    }
+    EXPECT_EQ(EC_IO_ERROR, restarted->ValidateEpochLease("key", "A", epoch));
+    {
+        std::lock_guard guard(mutex);
+        rows.erase("kvcm-2-ha-lease-key");
+    }
+    EXPECT_EQ(EC_IO_ERROR, restarted->UpdateEpochLease("key", "B", Action::Acquire, 10000, next));
+}
+
+TEST_F(NacosBackendTest, LateReadyWithoutCompetitorDoesNotRenewExpiredAuthority) {
+    auto a = MakeBackend();
+    auto b = MakeBackend();
+    uint64_t epoch = 0;
+    ASSERT_EQ(EC_OK, a->UpdateEpochLease("key", "A", Action::Acquire, 1000, epoch));
+    ASSERT_EQ(EC_OK, b->ValidateEpochLease("key", "A", epoch));
+    response_delay = 1101;
+    EXPECT_EQ(EC_NOENT, a->PublishEpochReady("key", "A", epoch, "history"));
+    response_delay = 0;
+    EXPECT_FALSE(a->BindLease("key")->IsValid());
+    std::string owner, payload;
+    uint64_t seen = 0;
+    EXPECT_EQ(EC_NOENT, b->GetEpochReady("key", owner, seen, payload));
+    EXPECT_EQ(EC_OK, b->UpdateEpochLease("key", "B", Action::Acquire, 1000, seen));
+    EXPECT_GT(seen, epoch);
+}
+
+TEST_F(NacosBackendTest, LateReadyCannotOverwriteNewTerm) {
+    auto a = MakeBackend();
+    auto b = MakeBackend();
+    uint64_t first = 0, second = 0;
+    ASSERT_EQ(EC_OK, a->UpdateEpochLease("key", "A", Action::Acquire, 1000, first));
+    ASSERT_EQ(EC_OK, b->ValidateEpochLease("key", "A", first));
+    hold_request = true;
+    auto late = std::async(std::launch::async, [&] { return a->PublishEpochReady("key", "A", first, "old"); });
+    ASSERT_EQ(std::future_status::ready, pending.get_future().wait_for(std::chrono::seconds(2)));
+    now += 1101;
+    ASSERT_EQ(EC_OK, b->UpdateEpochLease("key", "B", Action::Acquire, 1000, second));
+    ASSERT_EQ(EC_OK, b->PublishEpochReady("key", "B", second, "new"));
+    ReleaseDelayedWrite();
+    EXPECT_NE(EC_OK, late.get());
+    std::string owner, payload;
+    uint64_t epoch = 0;
+    ASSERT_EQ(EC_OK, a->GetEpochReady("key", owner, epoch, payload));
+    EXPECT_EQ("B", owner);
+    EXPECT_EQ(second, epoch);
+    EXPECT_EQ("new", payload);
+    EXPECT_EQ(EC_MISMATCH, a->ValidateEpochLease("key", "A", first));
+}
+
+TEST_F(NacosBackendTest, CandidateScoresAreAdvisoryAndFallbackSurvivesSuccessiveTerms) {
+    using Backend = CoordinationBackend;
+    auto a = MakeBackend();
+    auto b = MakeBackend();
+    auto c = MakeBackend();
+    auto d = MakeBackend();
+    const Backend::ReplicaMember member_b{"B", "copy-b", "rev-b"};
+    const Backend::ReplicaMember member_c{"C", "copy-c", "rev-c"};
+    const Backend::ReplicaMember member_d{"D", "copy-d", "rev-d"};
+    uint64_t term = 0;
+    ASSERT_EQ(EC_OK, a->UpdateEpochLease("key", "A", Action::Acquire, 10000, term));
+    ASSERT_EQ(EC_OK, a->ClaimEpochBootstrap("key", "A", term, "base"));
+    ASSERT_EQ(EC_OK, a->PublishReplicaReady("key", "A", term, "a\nbase", "base", "group", {}));
+    ASSERT_EQ(EC_OK, a->UpdateReplicaMember("key", "A", term, "group", 1, "", member_b));
+    ASSERT_EQ(EC_OK, a->UpdateReplicaMember("key", "A", term, "group", 2, "", member_c));
+    ASSERT_EQ(EC_OK, a->UpdateReplicaMember("key", "A", term, "group", 3, "", member_d));
+    ASSERT_EQ(EC_OK, a->Unlock("key", "A"));
+    bool preferred = true;
+    ASSERT_EQ(EC_OK, d->PreferReplicaCandidate("key", term, 3, member_d, 97, 200, preferred));
+    EXPECT_FALSE(preferred);
+    ASSERT_EQ(EC_OK, c->PreferReplicaCandidate("key", term, 2, member_c, 99, 200, preferred));
+    EXPECT_FALSE(preferred);
+    ASSERT_EQ(EC_OK, b->PreferReplicaCandidate("key", term, 1, member_b, 100, 200, preferred));
+    EXPECT_TRUE(preferred);
+    ASSERT_EQ(EC_OK, c->PreferReplicaCandidate("key", term, 2, member_c, 99, 200, preferred));
+    EXPECT_FALSE(preferred);
+    now += 601;
+    ASSERT_EQ(EC_OK, c->PreferReplicaCandidate("key", term, 2, member_c, 99, 200, preferred));
+    EXPECT_TRUE(preferred);
+    ASSERT_EQ(EC_OK, b->UpdateEpochLease("key", "B", Action::Acquire, 10000, term));
+    ASSERT_EQ(
+        EC_OK,
+        b->PublishReplicaReady("key", "B", term, "b\nbase", "base", "group", {1, 1, "copy-b", "rev-b", "", "", "100"}));
+    Backend::ReplicaReady observed;
+    ASSERT_EQ(EC_OK, c->GetReplicaReady("key", true, observed));
+    ASSERT_TRUE(observed.fallback);
+    EXPECT_EQ("copy-c", observed.fallback->members[2].copy_id);
+    EXPECT_EQ("a", observed.fallback->origins[2].history);
+    ASSERT_EQ(EC_OK, b->Unlock("key", "B"));
+    // Both remaining candidates still hold A's copies. Rank their current progress, not B's barrier.
+    ASSERT_EQ(EC_OK, d->PreferReplicaCandidate("key", term, 3, member_d, 97, 200, preferred));
+    EXPECT_FALSE(preferred);
+    EXPECT_EQ(EC_MISMATCH, c->PreferReplicaCandidate("key", term, 2, {"C", "copy-c", "stale"}, 100, 200, preferred));
+    ASSERT_EQ(EC_OK, c->PreferReplicaCandidate("key", term, 2, member_c, 99, 200, preferred));
+    EXPECT_TRUE(preferred);
+    ASSERT_EQ(EC_OK, d->PreferReplicaCandidate("key", term, 3, member_d, 97, 200, preferred));
+    EXPECT_FALSE(preferred);
+    ASSERT_EQ(EC_OK, c->UpdateEpochLease("key", "C", Action::Acquire, 10000, term));
+    ASSERT_EQ(EC_OK,
+              c->PublishReplicaReady(
+                  "key", "C", term, "c\nbase", "base", "group", {2, 2, "copy-c", "rev-c", "", "", "99", true}));
+    ASSERT_EQ(EC_OK, a->GetReplicaReady("key", true, observed));
+    EXPECT_EQ("C", observed.owner);
+    ASSERT_TRUE(observed.fallback);
+    EXPECT_EQ("copy-d", observed.fallback->members[3].copy_id);
+    EXPECT_EQ("a", observed.fallback->origins[3].history);
+    EXPECT_EQ(3u, observed.epoch);
+    EXPECT_GT(observed.remaining_ttl_ms, 0);
+    EXPECT_NE(EC_OK, a->UpdateReplicaMember("key", "A", 1, "group", 1, "rev-b", {"", "", "r2"}));
+}
+
+TEST_F(NacosBackendTest, ExpiredHandoffIsClearedOnlyDuringVacancy) {
+    auto a = MakeBackend();
+    auto observer = MakeBackend();
+    const CoordinationBackend::ReplicaMember b{"B", "copy-b", "rev-b"};
+    uint64_t term = 0;
+    ASSERT_EQ(EC_OK, a->UpdateEpochLease("key", "A", Action::Acquire, 10000, term));
+    ASSERT_EQ(EC_OK, a->ClaimEpochBootstrap("key", "A", term, "base"));
+    ASSERT_EQ(EC_OK, a->PublishReplicaReady("key", "A", term, "a\nbase", "base", "group", {}));
+    ASSERT_EQ(EC_OK, a->UpdateReplicaMember("key", "A", term, "group", 1, "", b));
+    const std::string too_large(98 * 1024, 'x');
+    EXPECT_EQ(EC_BADARGS, a->PinReplicaHandoff("key", "A", term, "group", 0, {1, "big", too_large, 500}, b));
+    ASSERT_EQ(EC_OK, a->PinReplicaHandoff("key", "A", term, "group", 0, {1, "pin", "pos", 500}, b));
+    CoordinationBackend::ReplicaReady ready;
+    ASSERT_EQ(EC_OK, observer->GetReplicaReady("key", true, ready));
+    ASSERT_TRUE(ready.handoff);
+    now += 1000;
+    ASSERT_EQ(EC_OK, observer->GetReplicaReady("key", true, ready));
+    ASSERT_TRUE(ready.handoff);
+    ASSERT_EQ(EC_OK, a->Unlock("key", "A"));
+    ASSERT_EQ(EC_OK, observer->GetReplicaReady("key", false, ready));
+    EXPECT_EQ(0, ready.remaining_ttl_ms);
+    ASSERT_TRUE(ready.handoff);
+    now += 501;
+    ASSERT_EQ(EC_OK, observer->GetReplicaReady("key", false, ready));
+    EXPECT_FALSE(ready.handoff);
+    EXPECT_EQ(2u, ready.handoff_version);
+    EXPECT_EQ(EC_NOENT, observer->GetReplicaReady("key", true, ready));
+}
+
 } // namespace
 } // namespace kv_cache_manager

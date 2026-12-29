@@ -232,6 +232,8 @@ public:
     // Revocation is nonblocking; freezing waits only admitted memory callbacks.
     void RevokeReceiver() noexcept;
     void FreezeReceiver();
+    // Fence old callbacks before rebinding a confirmed hot copy with fresh sessions.
+    bool RebindReceiver(const std::vector<MetadataReplicationOrigin> &origins, const std::function<bool()> &rebind);
     // A local token for fencing in-flight lookups across replica replacement or failure.
     uint64_t ReceiverReadGeneration() const noexcept;
     bool HasRecentReceiverContact() const;
@@ -252,6 +254,9 @@ public:
 
 private:
     friend class MetadataReplicationServiceGRpc;
+    bool InstallReceiver(const std::vector<MetadataReplicationOrigin> &origins,
+                         uint64_t generation,
+                         const std::function<bool()> &rebind);
     void PrepareRecovery(const proto::replication::PrepareRecoveryRequest &,
                          proto::replication::PrepareRecoveryResponse &);
     void GetRecoveryManifest(const proto::replication::RecoveryManifestRequest &,

@@ -57,6 +57,7 @@ cc_library(
         ":metadata_replication",
         ":metadata_store_runtime",
         ":utils",
+        "//src/master/common:logger",
         "//src/master/common:standard_uri",
         "//src/master/config",
     ],

@@ -47,13 +47,20 @@ public:
     bool HasRedisRegistry() const;
     // Standby observation must not complete a pending seed or a retired deletion.
     ErrorCode LoadStandbyRegistry();
-    ErrorCode ActivateReplica(LeaseTerm lease, const StartupConfig *seed = nullptr);
+    bool ValidateReplicaSeed(const StartupConfig &seed) const;
+    bool ValidateStartupGroupBudget(const InstanceGroup &group, std::string &error) const;
+    ErrorCode ActivateReplica(LeaseTerm lease,
+                              const StartupConfig *seed = nullptr,
+                              std::vector<std::string> *retired = nullptr);
+    void DiscardRetired(const std::vector<std::string> &retired);
+    ErrorCode FinishReplicaRetirements(LeaseTerm lease, const std::vector<std::string> &retired);
     using InstanceCatalog = std::map<std::string, std::shared_ptr<const InstanceInfo>>;
     using GroupCatalog = std::map<std::string, std::shared_ptr<const InstanceGroup>>;
     // Read current persisted configuration without changing loaded objects or running storage lifecycle.
     ErrorCode ReadPersistentInstanceCatalog(InstanceCatalog &instances,
                                             GroupCatalog &groups,
-                                            std::map<std::string, StorageConfig> *storages = nullptr) const;
+                                            std::map<std::string, StorageConfig> *storages = nullptr,
+                                            std::vector<std::string> *retired = nullptr) const;
     ErrorCode DoCleanup();
 
 public:
@@ -89,7 +96,8 @@ public:
                                const std::vector<LocationSpecInfo> &location_spec_infos,
                                const ModelDeployment &model_deployment,
                                const std::vector<LocationSpecGroup> &location_spec_groups,
-                               int32_t default_query_type);
+                               int32_t default_query_type,
+                               const std::shared_ptr<const InstanceGroup> &prepared_group = nullptr);
 
     ErrorCode
     RemoveInstance(RequestContext *request_context, const std::string &instance_group, const std::string &instance_id);
@@ -137,7 +145,7 @@ public:
 
 private:
     using Startup = RegistryStorageBackend::Startup;
-    ErrorCode ReadReplicaSnapshot(LeaseTerm lease, RegistryStorageBackend::Snapshot &snapshot) const;
+    ErrorCode ReadReplicaSnapshot(RegistryStorageBackend::Snapshot &snapshot) const;
     ErrorCode Bootstrap(const RegistryStorageBackend::Snapshot &snapshot, const std::string &file);
     ErrorCode InstallSeed(const StartupConfig &config, bool resume);
     ErrorCode CommitStorage(RequestContext *ctx, const StorageConfig &config, const StartupConfig *seed = nullptr);

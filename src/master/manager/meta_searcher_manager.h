@@ -24,6 +24,8 @@ public:
                                                         CheckLocDataExistFunc check_loc_data_exist,
                                                         SubmitDelReqFunc submit_del_req,
                                                         ErrorCode *failure = nullptr);
+    // Serialize new registrations and index creation for the same instance only.
+    std::shared_ptr<std::mutex> GetInstanceMutex(const std::string &instance_id);
     // Caller serializes creation with registration or removal of this instance.
     ErrorCode CreateRegisteredIndexer(RequestContext *request_context, const std::string &instance_id, bool removing);
     std::shared_ptr<MetaSearcher> GetMetaSearcher(const std::string &instance_id) const;
@@ -40,7 +42,6 @@ protected:
 
 private:
     std::shared_ptr<MetaSearcher> GetMetaSearcherUnsafe(const std::string &instance_id) const;
-    std::shared_ptr<std::mutex> GetInstanceMutex(const std::string &instance_id);
 
     // 需要清理 - 释放所有meta searcher
     std::unordered_map<std::string, std::shared_ptr<MetaSearcher>> meta_searcher_map_;

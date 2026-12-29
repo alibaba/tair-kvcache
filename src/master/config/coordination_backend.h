@@ -24,6 +24,8 @@ class CoordinationBackend {
 public:
     virtual ~CoordinationBackend() = default;
 
+    virtual bool SupportsDegradedTakeover() const { return false; }
+
     // Bind once, before campaigning. Traditional locks rely on the elector alone.
     virtual std::shared_ptr<Lease> BindLease(const std::string &) { return {}; }
 
@@ -170,12 +172,13 @@ public:
         std::string owner;
         std::string copy_id;
         std::string revision;
+        bool degraded = false;
     };
     struct ReplicaHandoff {
         uint32_t slot = 0;
         std::string id;
         std::string barrier;
-        // Grace period for the target, starting when Redis first observes a vacant lease.
+        // Grace period for the target, starting when the coordinator observes a vacant lease.
         uint32_t timeout_ms = 2000;
     };
     struct ReplicaFallback {
@@ -184,6 +187,13 @@ public:
         std::string history;
         std::string barrier;
         std::array<ReplicaMember, kReplicaSlotCount> members;
+        // A surviving copy can span more than one promotion before it reconnects.
+        struct Origin {
+            std::string owner;
+            uint64_t epoch = 0;
+            std::string history;
+        };
+        std::array<Origin, kReplicaSlotCount> origins{};
     };
     struct ReplicaReady {
         std::string owner;
