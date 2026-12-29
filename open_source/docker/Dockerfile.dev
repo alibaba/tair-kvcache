@@ -12,6 +12,8 @@ ARG BAZELISK_VERSION
 ARG BUILDIFIER_VERSION
 ARG BAZELISK_BASE_URL
 ARG TARGETARCH
+ARG GCC_VERSION=12.3.0
+ARG BINUTILS_VERSION=2.38
 
 USER root
 
@@ -24,10 +26,28 @@ USER root
 RUN sed -i.bak 's|http://mirrors\.cloud\.aliyuncs\.com|http://mirrors.aliyun.com|g' /etc/yum.repos.d/*.repo && \
     yum install -y --setopt=timeout=3 libicu pigz libibverbs-devel librdmacm-devel numactl-devel  \
     cpio patchelf libaio-devel jemalloc valkey \
-    vim gcc gcc-c++ libasan git openssh wget curl jq procps-ng iproute tar clang-tools-extra gdb file \
+    gcc-toolset-12-gcc-${GCC_VERSION} gcc-toolset-12-gcc-c++-${GCC_VERSION} \
+    gcc-toolset-12-libasan-devel-${GCC_VERSION} gcc-toolset-12-libubsan-devel-${GCC_VERSION} \
+    gcc-toolset-12-libatomic-devel-${GCC_VERSION} \
+    gcc-toolset-12-binutils-${BINUTILS_VERSION} gcc-toolset-12-binutils-gold-${BINUTILS_VERSION} \
+    vim git openssh wget curl jq procps-ng iproute tar clang-tools-extra gdb file \
     python3.11 python3.11-pip python3.11-devel && \
     yum clean all && \
     rm -rf /var/cache/yum
+
+# Bazel discovers sibling tools from the compiler path, even with a restricted action PATH.
+ARG TOOLSET_BIN=/opt/rh/gcc-toolset-12/root/usr/bin
+ENV PATH=${TOOLSET_BIN}:${PATH} CC=${TOOLSET_BIN}/gcc CXX=${TOOLSET_BIN}/g++
+RUN set -eu; \
+    test "$("$CC" -dumpfullversion)" = "$GCC_VERSION"; \
+    test "$("$CXX" -dumpfullversion)" = "$GCC_VERSION"; \
+    for tool in as ld.gold; do \
+        "$("$CC" -print-prog-name="$tool")" --version | head -n 1 | grep -F " $BINUTILS_VERSION-"; \
+    done; \
+    printf 'int main() { return 0; }\n' | "$CXX" -x c++ -fuse-ld=gold -Wl,--fatal-warnings \
+        -fsanitize=address,undefined -o /tmp/check-toolchain -; \
+    /tmp/check-toolchain; \
+    rm /tmp/check-toolchain
 
 COPY requirements-dev.txt /tmp/requirements-dev.txt
 RUN python3.11 -m pip config set global.index-url https://mirrors.aliyun.com/pypi/simple/ && \
