@@ -79,6 +79,7 @@ cc_test(
 pybind_extension(
     name = "kvcm_owner_lifetime_test",
     srcs = ["owner_lifetime_test.cc", "python_client_owner.h"],
+    visibility = ["//kv_cache_manager/client/test:__pkg__"],
 )
 
 py_library(
