@@ -535,6 +535,296 @@ TEST_F(MetaIndexerTest, CachedAsyncRedisRefreshAndDeleteAdmissionUseHotView) {
     EXPECT_EQ(0, queued->target_read_calls);
 }
 
+namespace {
+class AdmissionPersistentBackend : public DeferredRecoveryRmwBackend {
+public:
+    bool Sync(const KeyTypeVec &keys) noexcept override { return DeferredRecoveryRmwBackend::Sync(keys) && sync_ok; }
+
+    std::vector<std::vector<ErrorCode>> GetLocationsForMaintenance(RequestContext *context,
+                                                                   const KeyTypeVec &keys,
+                                                                   const LocationIdsPerKey &ids,
+                                                                   LocationsPerKey &locations) noexcept override {
+        auto results = DeferredRecoveryRmwBackend::GetLocationsForMaintenance(context, keys, ids, locations);
+        if (after_read) {
+            after_read();
+        }
+        if (malformed_read) {
+            locations.clear();
+        } else if (read_error != EC_OK) {
+            for (auto &row : results) {
+                std::fill(row.begin(), row.end(), read_error);
+            }
+        }
+        return results;
+    }
+
+    bool sync_ok = true;
+    bool malformed_read = false;
+    ErrorCode read_error = EC_OK;
+    std::function<void()> after_read;
+};
+
+class AdmissionHotBackend : public MetaLocalBackend {
+public:
+    std::vector<ErrorCode> Upsert(RequestContext *context,
+                                  const KeyTypeVec &keys,
+                                  const CacheLocationMapVector &locations,
+                                  const PropertyMapVector &properties,
+                                  const std::vector<ErrorCode> &previous_errors) noexcept override {
+        return reject_upsert ? std::vector<ErrorCode>(keys.size(), EC_ERROR)
+                             : MetaLocalBackend::Upsert(context, keys, locations, properties, previous_errors);
+    }
+
+    bool reject_upsert = false;
+};
+} // namespace
+
+class CachedDeleteAdmissionTest : public MetaIndexerTest {
+public:
+    void SetUp() override {
+        MetaIndexerTest::SetUp();
+        ASSERT_EQ(EC_OK, InitIndexer(R"({
+            "max_key_count":100, "mutex_shard_num":8, "batch_key_size":100,
+            "meta_storage_backend_config":{"storage_type":"local"}
+        })"));
+        auto persistent = std::make_unique<AdmissionPersistentBackend>();
+        auto hot = std::make_unique<AdmissionHotBackend>();
+        persistent_ = persistent.get();
+        hot_ = hot.get();
+        const auto config = std::make_shared<MetaStorageBackendConfig>(META_LOCAL_BACKEND_TYPE_STR);
+        ASSERT_EQ(EC_OK, persistent->Init("persistent", config));
+        ASSERT_EQ(EC_OK, persistent->Open());
+        ASSERT_EQ(EC_OK, hot->Init("hot", config));
+        ASSERT_EQ(EC_OK, hot->Open());
+        auto &manager = *meta_indexer_->backend_manager_;
+        ASSERT_EQ(EC_OK, manager.persistent_backend_->Close());
+        manager.persistent_backend_ = std::move(persistent);
+        manager.cache_backend_ = std::move(hot);
+        manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+        auto value = std::make_shared<CacheLocation>(*MakeLocation("live", "old-uri"));
+        value->set_status(CLS_SERVING);
+        original_ = std::move(value);
+        keys_ = {42, 43};
+        while (meta_indexer_->GetMutexShardIndex(keys_[0]) == meta_indexer_->GetMutexShardIndex(keys_[1])) {
+            ++keys_[1];
+        }
+        CacheLocationMapVector locations{{{"live", original_}}, {{"live", original_}}};
+        PropertyMapVector properties(2);
+        ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), keys_, locations, properties).ec);
+    }
+
+    // Probe from another thread: try_lock on a mutex owned by this thread
+    // would be undefined. No sleeps or wall-clock performance thresholds.
+    bool ShardsAreUnlocked() {
+        bool unlocked = true;
+        std::thread probe([&] {
+            for (const auto key : keys_) {
+                auto &mutex = *meta_indexer_->mutex_shards_[meta_indexer_->GetMutexShardIndex(key)];
+                if (mutex.try_lock()) {
+                    mutex.unlock();
+                } else {
+                    unlocked = false;
+                }
+            }
+        });
+        probe.join();
+        return unlocked;
+    }
+
+    LocationResult Admit(const KeyVector &keys) {
+        return meta_indexer_->ReadModifyWriteLocation(
+            request_context_.get(),
+            keys,
+            LocationIdsPerKey(keys.size(), {"live"}),
+            [this](const std::vector<ErrorCode> &codes,
+                   const LocationIdVector &,
+                   size_t,
+                   CacheLocationVector &locations,
+                   PropertyMap &) -> LocationModifierResult {
+                ++modifier_calls_;
+                if (codes[0] != EC_OK) {
+                    return {MA_FAIL, codes};
+                }
+                auto deleting = std::make_shared<CacheLocation>(*locations[0]);
+                deleting->set_status(CLS_DELETING);
+                locations[0] = std::move(deleting);
+                return {MA_OK, {EC_OK}};
+            },
+            true,
+            false,
+            LocationDeleteCheck::kAdmission);
+    }
+
+    CacheLocationConstPtr HotValue(KeyType key) {
+        CacheLocationMapVector values;
+        EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, hot_->GetLocations(nullptr, {key}, values));
+        return values[0].at("live");
+    }
+
+    AdmissionPersistentBackend *persistent_ = nullptr;
+    AdmissionHotBackend *hot_ = nullptr;
+    CacheLocationConstPtr original_;
+    KeyVector keys_;
+    int modifier_calls_ = 0;
+};
+
+TEST_F(CachedDeleteAdmissionTest, WaitAndPrimaryReadReleaseAllIndexShards) {
+    persistent_->on_sync = [this] { EXPECT_TRUE(ShardsAreUnlocked()); };
+    persistent_->after_read = [this] { EXPECT_TRUE(ShardsAreUnlocked()); };
+    const auto result = Admit(keys_);
+    EXPECT_EQ(EC_OK, result.ec);
+    EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK}, {EC_OK}}), result.per_location_error_codes);
+    EXPECT_EQ(1, persistent_->sync_calls);
+    EXPECT_EQ(1, persistent_->maintenance_read_calls);
+    EXPECT_EQ(2, modifier_calls_);
+    EXPECT_EQ(CLS_DELETING, HotValue(keys_[0])->status());
+    // Admission is still enqueue acceptance, not a durability claim. The
+    // executor must retain its trailing Sync before releasing physical data.
+    EXPECT_EQ(1u, persistent_->pending.size());
+    CacheLocationMapVector stored;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), persistent_->GetLocations(nullptr, keys_, stored));
+    EXPECT_EQ(CLS_SERVING, stored[0].at("live")->status());
+    persistent_->on_sync = [this] { persistent_->Drain(); };
+    ASSERT_TRUE(meta_indexer_->Sync(keys_));
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), persistent_->GetLocations(nullptr, keys_, stored));
+    EXPECT_EQ(CLS_DELETING, stored[0].at("live")->status());
+}
+
+TEST_F(CachedDeleteAdmissionTest, PendingSwapMustStillMatchHotViewAfterDrain) {
+    const auto replacement = MakeLocation("live", "replacement-uri");
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, persistent_->Upsert(nullptr, {keys_[0]}, {{{"live", replacement}}}, {{}}));
+    persistent_->on_sync = [this] { persistent_->Drain(); };
+    const auto result = Admit({keys_[0]});
+    EXPECT_EQ(EC_ERROR, result.ec);
+    EXPECT_EQ(std::vector<ErrorCode>{EC_MISMATCH}, result.per_location_error_codes[0]);
+    EXPECT_EQ(CLS_SERVING, HotValue(keys_[0])->status());
+    EXPECT_TRUE(persistent_->pending.empty());
+}
+
+TEST_F(CachedDeleteAdmissionTest, WriteDuringSyncInvalidatesOnlyItsShardEvenWhenValueIsUnchanged) {
+    persistent_->on_sync = [this] {
+        const bool unlocked = ShardsAreUnlocked();
+        EXPECT_TRUE(unlocked);
+        if (unlocked) {
+            CacheLocationMapVector locations{{{"live", original_}}};
+            PropertyMapVector properties(1);
+            EXPECT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {keys_[0]}, locations, properties).ec);
+        }
+    };
+    const auto result = Admit(keys_);
+    EXPECT_EQ(EC_PARTIAL_OK, result.ec);
+    EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_MISMATCH}, {EC_OK}}), result.per_location_error_codes);
+    EXPECT_EQ(1, modifier_calls_);
+    EXPECT_EQ(CLS_SERVING, HotValue(keys_[0])->status());
+    EXPECT_EQ(CLS_DELETING, HotValue(keys_[1])->status());
+}
+
+TEST_F(CachedDeleteAdmissionTest, SameShardWriteToAnotherKeyRequiresFreshAdmission) {
+    KeyType other = keys_[1] + 1;
+    while (meta_indexer_->GetMutexShardIndex(other) != meta_indexer_->GetMutexShardIndex(keys_[0])) {
+        ++other;
+    }
+    persistent_->on_sync = [this, other] {
+        ASSERT_TRUE(ShardsAreUnlocked());
+        CacheLocationMapVector locations{{{"live", original_}}};
+        PropertyMapVector properties(1);
+        ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {other}, locations, properties).ec);
+    };
+    const auto result = Admit({keys_[0]});
+    EXPECT_EQ(EC_ERROR, result.ec);
+    EXPECT_EQ(std::vector<ErrorCode>{EC_MISMATCH}, result.per_location_error_codes[0]);
+    EXPECT_EQ(0, modifier_calls_);
+    EXPECT_EQ(CLS_SERVING, HotValue(keys_[0])->status());
+    persistent_->on_sync = [this] { persistent_->Drain(); };
+    EXPECT_EQ(EC_OK, Admit({keys_[0]}).ec);
+    EXPECT_EQ(1, modifier_calls_);
+    EXPECT_EQ(CLS_DELETING, HotValue(keys_[0])->status());
+    EXPECT_EQ(CLS_SERVING, HotValue(other)->status());
+}
+
+TEST_F(CachedDeleteAdmissionTest, AcceptedWriteWithFailedHotUpdateInvalidatesPrimarySnapshot) {
+    persistent_->after_read = [this] {
+        const bool unlocked = ShardsAreUnlocked();
+        EXPECT_TRUE(unlocked);
+        if (!unlocked) {
+            return;
+        }
+        hot_->reject_upsert = true;
+        const auto result = meta_indexer_->ReadModifyWriteLocation(
+            request_context_.get(),
+            {keys_[0]},
+            {{"live"}},
+            [](const std::vector<ErrorCode> &codes,
+               const LocationIdVector &,
+               size_t,
+               CacheLocationVector &locations,
+               PropertyMap &) -> LocationModifierResult {
+                auto changed = std::make_shared<CacheLocation>(*locations[0]);
+                changed->set_cache_key_meta("accepted-only-in-persistent-queue");
+                locations[0] = std::move(changed);
+                return {MA_OK, codes};
+            },
+            true,
+            false);
+        EXPECT_EQ(EC_ERROR, result.ec);
+        hot_->reject_upsert = false;
+    };
+    const auto result = Admit({keys_[0]});
+    EXPECT_EQ(EC_ERROR, result.ec);
+    EXPECT_EQ(std::vector<ErrorCode>{EC_MISMATCH}, result.per_location_error_codes[0]);
+    EXPECT_EQ(0, modifier_calls_);
+    EXPECT_EQ(1u, persistent_->pending.size());
+    EXPECT_TRUE(HotValue(keys_[0])->Equals(*original_));
+}
+
+TEST_F(CachedDeleteAdmissionTest, SyncTimeoutDoesNotReadOrModifyLocations) {
+    persistent_->sync_ok = false;
+    const auto result = Admit(keys_);
+    EXPECT_EQ(EC_ERROR, result.ec);
+    EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_TIMEOUT}, {EC_TIMEOUT}}), result.per_location_error_codes);
+    EXPECT_EQ(0, persistent_->maintenance_read_calls);
+    EXPECT_EQ(0, modifier_calls_);
+    EXPECT_TRUE(persistent_->pending.empty());
+}
+
+TEST_F(CachedDeleteAdmissionTest, InvalidPrimaryReadCannotAdmitDelete) {
+    for (const bool malformed : {false, true}) {
+        persistent_->malformed_read = malformed;
+        persistent_->read_error = EC_ERROR;
+        const auto result = Admit(keys_);
+        EXPECT_EQ(EC_ERROR, result.ec);
+        EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{malformed ? EC_MISMATCH : EC_ERROR},
+                                                       {malformed ? EC_MISMATCH : EC_ERROR}}),
+                  result.per_location_error_codes);
+        EXPECT_TRUE(persistent_->pending.empty());
+        EXPECT_EQ(CLS_SERVING, HotValue(keys_[0])->status());
+    }
+}
+
+TEST_F(CachedDeleteAdmissionTest, RecoveryRetainsSerializedAdmission) {
+    meta_indexer_->backend_manager_->recover_state_.store(MetaStorageBackendManager::RecoverState::kRecover);
+    persistent_->on_sync = [this] { EXPECT_FALSE(ShardsAreUnlocked()); };
+    persistent_->after_read = [this] { EXPECT_FALSE(ShardsAreUnlocked()); };
+    EXPECT_EQ(EC_OK, Admit(keys_).ec);
+}
+
+TEST_F(CachedDeleteAdmissionTest, PersistentOnlyRetainsSerializedAdmission) {
+    meta_indexer_->backend_manager_->cache_backend_.reset();
+    persistent_->on_sync = [this] { EXPECT_FALSE(ShardsAreUnlocked()); };
+    EXPECT_EQ(EC_OK, Admit(keys_).ec);
+    EXPECT_EQ(1, persistent_->sync_calls);
+    EXPECT_EQ(0, persistent_->maintenance_read_calls);
+    EXPECT_EQ(1, persistent_->target_read_calls);
+}
+
+TEST_F(CachedDeleteAdmissionTest, MemoryPrimaryDoesNotAddPersistentPreReadWaits) {
+    meta_indexer_->backend_manager_->memory_primary_ = true;
+    EXPECT_EQ(EC_OK, Admit(keys_).ec);
+    EXPECT_EQ(0, persistent_->sync_calls);
+    EXPECT_EQ(0, persistent_->maintenance_read_calls);
+    EXPECT_EQ(CLS_DELETING, HotValue(keys_[0])->status());
+}
+
 TEST_F(MetaIndexerTest, TestProcessErrorCodesRejectsAbnormalResultCount) {
     const KeyVector keys = {11, 22, 33};
 

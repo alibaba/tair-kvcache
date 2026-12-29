@@ -393,6 +393,10 @@ private:
     std::string initial_config_json_;
     std::vector<double> initial_histogram_boundaries_;
     std::vector<std::unique_ptr<std::mutex>> mutex_shards_;
+    // Protected by the corresponding shard mutex, not a global atomic. Fence
+    // optimistic delete admission against every intervening mutation attempt,
+    // including a persistent enqueue whose hot-view update subsequently fails.
+    std::vector<uint64_t> mutex_shard_versions_;
     // Replication sources track whole mutations, including all batches and capture.
     // Independent keys use separate counters to reduce cache-line contention.
     static constexpr uint32_t kMutationPaused = uint32_t{1} << 31;

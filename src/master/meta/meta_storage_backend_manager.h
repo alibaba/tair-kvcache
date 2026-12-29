@@ -39,8 +39,10 @@ struct MetadataCheckpoint;
 //     source and backup.
 //   * Single-backend: persistent only (cache is null, no Recover).
 //
-// Callers must partition requests via MetaIndexer::MakeBatches and hold
-// shard locks before invoking the manager.
+// MetaIndexer partitions mutations via MakeBatches and holds the shard
+// locks through each update. Running cached delete admission may Sync and
+// read persistent targets outside those locks. It must revalidate the shard
+// generations and hot targets under lock before using that snapshot.
 class MetaStorageBackendManager {
 public:
     enum class RecoverState {
