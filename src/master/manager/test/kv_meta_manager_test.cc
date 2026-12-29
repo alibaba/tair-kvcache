@@ -7,6 +7,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -48,7 +49,11 @@ namespace {
 
 class FailingSyncBackend : public MetaLocalBackend {
 public:
-    bool Sync(const KeyTypeVec &) noexcept override { return false; }
+    bool Sync(const KeyTypeVec &) noexcept override {
+        ++attempts;
+        return false;
+    }
+    std::atomic<int> attempts{0};
 };
 
 class PolicyChangeOnSyncBackend : public MetaLocalBackend {
@@ -374,6 +379,25 @@ public:
         return probe ? probe(uris) : std::vector<bool>(uris.size(), true);
     }
     std::function<std::vector<bool>(const std::vector<std::string_view> &)> probe;
+    bool SupportsExpiredWriteReclaim(const DataStorageUri &) const override { return allow_expired_reclaim; }
+    DataStorageDeleteResult Delete(const std::vector<DataStorageUri> &uris,
+                                   const std::string &trace_id,
+                                   const DataStorageDeleteOptions &options) override {
+        if (!allow_expired_reclaim) {
+            return DataStorageBackend::Delete(uris, trace_id, options);
+        }
+        DataStorageDeleteResult result;
+        result.items.resize(uris.size());
+        std::lock_guard<std::mutex> lock(reclaim_mutex);
+        if (reclaimed.empty() && !uris.empty()) {
+            result.items.back() = {DataStorageDeleteOutcome::kBusy, EC_ERROR, nullptr};
+        }
+        reclaimed.push_back(uris);
+        return result;
+    }
+    bool allow_expired_reclaim = false;
+    std::mutex reclaim_mutex;
+    std::vector<std::vector<DataStorageUri>> reclaimed;
     std::vector<ErrorCode> Lock(const std::vector<DataStorageUri> &uris) override {
         return std::vector<ErrorCode>(uris.size(), EC_OK);
     }
@@ -1976,6 +2000,85 @@ TEST_F(KvMetaManagerTest, ExpiredSessionRetriesCleanupWithoutReleasingAllocation
     EXPECT_EQ(0u, Indexer(kDefaultInstance)->GetStorageUsage());
     // The SDK timeout is advisory; the old writer may still hold its address.
     EXPECT_EQ(0u, pace_backend_->delete_count());
+}
+
+TEST_F(KvMetaManagerTest, ExpiredWritesRetryOnlyBusyAllocationsAfterSameKeyRefill) {
+    pace_backend_->allow_expired_reclaim = true;
+    const auto start = Start(kDefaultInstance, {"one", "two"}, {31, 31}, 1);
+    ASSERT_EQ(2u, start.locations.size());
+    const auto wait_for_calls = [&](size_t count) {
+        return WaitUntil(
+            [&]() {
+                std::lock_guard<std::mutex> lock(pace_backend_->reclaim_mutex);
+                return pace_backend_->reclaimed.size() >= count;
+            },
+            std::chrono::seconds(5));
+    };
+    ASSERT_TRUE(wait_for_calls(1));
+    Commit(kDefaultInstance, "two", 31);
+    EXPECT_EQ(EC_NOENT, manager_->FinishWrite(&context_, kDefaultInstance, start.write_session_id, {true, true}));
+    ASSERT_TRUE(wait_for_calls(2));
+    const auto [ec, hit] = manager_->Get(&context_, kDefaultInstance, {"one", "two"});
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(2u, hit.size());
+    EXPECT_FALSE(hit[0].found);
+    ASSERT_TRUE(hit[1].found);
+    EXPECT_NE(start.locations[1].specs.front().second, hit[1].location.specs.front().second);
+    EXPECT_EQ(31u, Indexer(kDefaultInstance)->GetStorageUsage());
+    EXPECT_EQ(0u, pace_backend_->delete_count());
+    std::lock_guard<std::mutex> lock(pace_backend_->reclaim_mutex);
+    const auto &calls = pace_backend_->reclaimed;
+    ASSERT_EQ(2u, calls.size());
+    ASSERT_EQ(2u, calls[0].size());
+    ASSERT_EQ(1u, calls[1].size());
+    EXPECT_EQ(start.locations[0].specs.front().second, calls[0][0].ToUriString());
+    EXPECT_EQ(start.locations[1].specs.front().second, calls[0][1].ToUriString());
+    EXPECT_EQ(calls[0][1].ToUriString(), calls[1][0].ToUriString());
+}
+
+TEST_F(KvMetaManagerTest, ExpiryNeverDispatchesToAReplacementBackendWithTheSameName) {
+    pace_backend_->allow_expired_reclaim = true;
+    auto start = Start(kDefaultInstance, {"expires"}, {29}, 1);
+    ASSERT_FALSE(start.write_session_id.empty());
+    auto replacement = std::make_shared<TestPaceBackend>(metrics_registry_);
+    ASSERT_EQ(EC_OK, replacement->Open(pace_backend_->GetStorageConfig(), context_.trace_id()));
+    replacement->allow_expired_reclaim = true;
+    auto storage = registry_manager_->data_storage_manager();
+    {
+        std::unique_lock<std::shared_mutex> lock(storage->rw_lock_);
+        storage->storage_map_[kStorageName] = replacement;
+    }
+    ASSERT_TRUE(WaitUntil(
+        [&]() {
+            auto [ec, result] = manager_->StartWrite(&context_, kDefaultInstance, {"expires"}, {29}, 30);
+            if (ec != EC_OK) {
+                return false;
+            }
+            return manager_->FinishWrite(&context_, kDefaultInstance, result.write_session_id, {true}) == EC_OK;
+        },
+        std::chrono::seconds(5)));
+    manager_->CancelMaintenance();
+    EXPECT_TRUE(replacement->reclaimed.empty());
+    EXPECT_TRUE(pace_backend_->reclaimed.empty());
+    EXPECT_EQ(0u, replacement->delete_count());
+    EXPECT_EQ(0u, pace_backend_->delete_count());
+}
+
+TEST_F(KvMetaManagerTest, ExpiredWriteWithoutConfirmedMetadataRemovalIsNeverFreed) {
+    auto backend = std::make_unique<FailingSyncBackend>();
+    ASSERT_EQ(EC_OK, backend->Init("expiry-sync", std::make_shared<MetaStorageBackendConfig>()));
+    ASSERT_EQ(EC_OK, backend->Open());
+    auto *sync = backend.get();
+    Indexer(kDefaultInstance)->backend_manager_->persistent_backend_ = std::move(backend);
+    pace_backend_->allow_expired_reclaim = true;
+    auto start = Start(kDefaultInstance, {"expires"}, {29}, 1);
+    ASSERT_FALSE(start.write_session_id.empty());
+    const auto attempts = sync->attempts.load();
+    ASSERT_TRUE(WaitUntil([&]() { return sync->attempts.load() > attempts; }, std::chrono::seconds(5)));
+    manager_->CancelMaintenance();
+    EXPECT_EQ(0u, pace_backend_->delete_count());
+    std::lock_guard<std::mutex> lock(pace_backend_->reclaim_mutex);
+    EXPECT_TRUE(pace_backend_->reclaimed.empty());
 }
 
 TEST_F(KvMetaManagerTest, CancelThenResumeRestartsExpiryAndReclamationWithoutCleanup) {

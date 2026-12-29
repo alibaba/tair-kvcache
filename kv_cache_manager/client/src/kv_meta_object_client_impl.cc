@@ -349,7 +349,7 @@ ClientErrorCode KvMetaObjectClientImpl::SaveObjectsImpl(const std::string &trace
         save_ec = result.first;
         actual_uris = std::move(result.second);
     } catch (...) {
-        KVCM_LOG_WARN("KVMeta object data-plane save threw; retaining allocations until metadata-only expiry");
+        KVCM_LOG_WARN("KVMeta object data-plane save threw; leaving cleanup to session expiry");
         return ER_SDKWRITE_ERROR;
     }
     if (save_ec != ER_OK) {
@@ -376,7 +376,8 @@ ClientErrorCode KvMetaObjectClientImpl::SaveObjectsImpl(const std::string &trace
         }
         // These are pre-I/O rejections from the transfer client. Other errors
         // do not prove quiescence: FinishWrite(false) would free addresses an
-        // outstanding write can still reach. Session expiry only hides them.
+        // outstanding write can still reach. Expiry can only reclaim them
+        // on a backend that fences late writes.
         if (save_ec == ER_INVALID_PARAMS || save_ec == ER_INVALID_LOCAL_BUFFERS ||
             save_ec == ER_INVALID_SDKWRAPPER_CONFIG || save_ec == ER_SERVICE_UNSUPPORTED) {
             data_transfer_may_be_inflight = false;
