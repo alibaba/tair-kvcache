@@ -27,7 +27,7 @@ RUN sed -i.bak 's|http://mirrors\.cloud\.aliyuncs\.com|http://mirrors.aliyun.com
     yum install -y --setopt=timeout=3 libicu pigz libibverbs-devel librdmacm-devel numactl-devel  \
     cpio patchelf libaio-devel jemalloc valkey \
     gcc-toolset-12-gcc-${GCC_VERSION} gcc-toolset-12-gcc-c++-${GCC_VERSION} \
-    gcc-toolset-12-libasan-devel-${GCC_VERSION} gcc-toolset-12-libubsan-devel-${GCC_VERSION} \
+    libasan8-${GCC_VERSION} gcc-toolset-12-libasan-devel-${GCC_VERSION} gcc-toolset-12-libubsan-devel-${GCC_VERSION} \
     gcc-toolset-12-libatomic-devel-${GCC_VERSION} \
     gcc-toolset-12-binutils-${BINUTILS_VERSION} gcc-toolset-12-binutils-gold-${BINUTILS_VERSION} \
     vim git openssh wget curl jq procps-ng iproute tar clang-tools-extra gdb file \
