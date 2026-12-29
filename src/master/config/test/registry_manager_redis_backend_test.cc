@@ -99,7 +99,7 @@ TEST_F(RegistryManagerRedisBackendTest, BootstrapSurvivesRemovalAndMissingFile) 
     {
         RegistryManager manager(uri, metrics_registry_);
         ASSERT_TRUE(manager.Init());
-        ASSERT_EQ(EC_OK, manager.DoRecover({}, ""));
+        ASSERT_EQ(EC_OK, manager.DoRecover({}, "package/etc/default_startup_config.json"));
         ASSERT_TRUE(manager.GetInstanceGroupConfig("default"));
         ASSERT_EQ(EC_OK, manager.RemoveInstanceGroup(request_context_.get(), "default"));
         ASSERT_EQ(EC_OK, manager.RemoveStorage(request_context_.get(), "nfs_01"));
@@ -143,7 +143,7 @@ TEST_F(RegistryManagerRedisBackendTest, RejectsIncompleteRegistryAndRetriesStart
     ASSERT_EQ(EC_OK, manager.storage_->DeleteField("storage", "broken"));
     EXPECT_NE(EC_OK, manager.DoRecover({}, "/missing/startup.json"));
     EXPECT_FALSE(manager.IsRecoverComplete());
-    ASSERT_EQ(EC_OK, manager.DoRecover({}, ""));
+    ASSERT_EQ(EC_OK, manager.DoRecover({}, "package/etc/default_startup_config.json"));
     EXPECT_TRUE(manager.IsRecoverComplete());
     EXPECT_TRUE(manager.GetInstanceGroupConfig("default"));
     ASSERT_EQ(EC_OK, manager.DoCleanup());

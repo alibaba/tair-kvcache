@@ -102,7 +102,6 @@ TEST_F(MetaCacheSizingTest, AutoAndManual) {
 
 TEST_F(MetaCacheSizingTest, RejectsInvalidLimitsAndNumbers) {
     const StandardUri uri("local://?capacity=auto&num_shard_bits=auto");
-    EXPECT_FALSE(ResolveMetaCacheSizing(uri, []() -> std::optional<uint64_t> { return std::nullopt; }));
     EXPECT_FALSE(ResolveMetaCacheSizing(uri, []() -> std::optional<uint64_t> { return kMiB; }));
     for (const auto *arg : {"capacity=", "num_shard_bits=", "capacity=0", "capacity=-1",
                             "capacity=18446744073709551615", "capacity=autoX", "num_shard_bits=20",
@@ -241,32 +240,39 @@ TEST_F(MetaCacheSizingTest, AutoCapacityUsesSmallerLimitBeforeApplyingRatio) {
     }
     const auto unlimited = []() -> std::optional<uint64_t> { return std::nullopt; };
     ScopedEnv bare_metal("KUBERNETES_SERVICE_HOST", nullptr);
-    const auto host_only = ResolveMetaCacheSizing(uri, unlimited, 20 * kGiB);
+    const auto host_only = ResolveMetaCacheSizing(uri, unlimited, 124 * kGiB);
     ASSERT_TRUE(host_only);
-    EXPECT_EQ(15 * kGiB, host_only->EffectiveCapacityBytes());
+    EXPECT_EQ(93 * kGiB, host_only->EffectiveCapacityBytes());
     EXPECT_FALSE(ResolveMetaCacheSizing(uri, []() -> std::optional<uint64_t> { return 0; }, 20 * kGiB));
     EXPECT_FALSE(ResolveMetaCacheSizing(uri, probe, kMiB));
 }
 
-TEST_F(MetaCacheSizingTest, KubernetesRequiresVisibleLimitOnlyForAutomaticCapacity) {
+TEST_F(MetaCacheSizingTest, KubernetesWithoutCgroupIgnoresHostMemory) {
+    constexpr uint64_t kGiB = 1024 * kMiB;
     ScopedEnv kubernetes("KUBERNETES_SERVICE_HOST", "kubernetes.default.svc");
     const auto missing = []() -> std::optional<uint64_t> { return std::nullopt; };
-    const auto limit = []() -> std::optional<uint64_t> { return 400 * kMiB; };
+    const auto limit = []() -> std::optional<uint64_t> { return 124 * kGiB; };
     for (const auto *query : {"capacity=auto", "num_shard_bits=3"}) {
         const StandardUri uri(std::string("local://?") + query);
-        EXPECT_FALSE(ResolveMetaCacheSizing(uri, missing, 1000 * kMiB));
-        const auto sized = ResolveMetaCacheSizing(uri, limit, 1000 * kMiB);
+        for (const uint64_t host : {uint64_t{0}, 124 * kGiB, 1024 * kGiB}) {
+            const auto fallback = ResolveMetaCacheSizing(uri, missing, host);
+            ASSERT_TRUE(fallback);
+            EXPECT_TRUE(fallback->capacity_auto);
+            EXPECT_EQ(64 * kGiB, fallback->EffectiveCapacityBytes());
+            EXPECT_EQ(fallback->num_shard_bits_auto ? 15 : 3, fallback->shard_bits);
+        }
+        const auto sized = ResolveMetaCacheSizing(uri, limit, 1024 * kGiB);
         ASSERT_TRUE(sized);
-        EXPECT_EQ(300u, sized->capacity_mib);
+        EXPECT_EQ(93 * kGiB, sized->EffectiveCapacityBytes());
     }
-    const auto fixed =
-        ResolveMetaCacheSizing(StandardUri("local://?capacity=800&num_shard_bits=auto"), missing, 1000 * kMiB);
+    const auto fixed = ResolveMetaCacheSizing(StandardUri("local://?capacity=49152"), missing, 1000 * kMiB);
     ASSERT_TRUE(fixed);
-    EXPECT_EQ(8, fixed->shard_bits);
-    EXPECT_FALSE(ResolveMetaCacheSizing(StandardUri("local://?capacity=801"), missing, 1000 * kMiB));
+    EXPECT_EQ(48 * kGiB, fixed->EffectiveCapacityBytes());
+    EXPECT_EQ(14, fixed->shard_bits);
 }
 
 TEST_F(MetaCacheSizingTest, StandaloneIndexesRejectRatherThanClampOverBudget) {
+    ScopedEnv bare_metal("KUBERNETES_SERVICE_HOST", nullptr);
     const auto limit = []() -> std::optional<uint64_t> { return 1000 * kMiB; };
     const auto missing = []() -> std::optional<uint64_t> { return std::nullopt; };
     for (const auto *query : {"capacity=800", "index_capacity_ratio=0.8"}) {
@@ -275,7 +281,6 @@ TEST_F(MetaCacheSizingTest, StandaloneIndexesRejectRatherThanClampOverBudget) {
         ASSERT_TRUE(sized);
         EXPECT_EQ(800 * kMiB, sized->EffectiveCapacityBytes());
         EXPECT_EQ(8, sized->shard_bits);
-        EXPECT_FALSE(ResolveMetaCacheSizing(uri, missing));
     }
     for (const auto *query : {"capacity=801", "index_capacity_ratio=0.801", "capacity=auto&index_capacity_ratio=1"}) {
         const StandardUri uri(std::string("local://?") + query);

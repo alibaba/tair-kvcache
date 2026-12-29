@@ -357,7 +357,7 @@ cc_test(
         "admin_service_impl_test.cc",
     ],
     copts = ["-fno-access-control"],
-    data = [],
+    data = ["//package/etc:default_server_confs"],
     deps = [
         "//src/master/common:unittest",
         "//src/master/manager:cache_manager",
@@ -448,6 +448,7 @@ cc_test(
         "kv_meta_service_impl_test.cc",
     ],
     copts = ["-fno-access-control"],
+    data = ["//package/etc:default_server_confs"],
     deps = [
         "//src/master/common:unittest",
         "//src/master/config",
