@@ -549,6 +549,103 @@ TEST_F(MetadataEncodingPipelineTest, ConcurrentSubmitAndCloseReturnAllReservedCa
     EXPECT_EQ(std::vector<ErrorCode>{EC_ERROR}, Upsert(12, CacheLocationMapVector(1), {{{"BP#value", "after-close"}}}));
 }
 
+TEST_F(MetadataEncodingPipelineTest, QueueOverflowCreatesAnOrderedGapAndLeavesTheStreamRecoverable) {
+    MetadataEncodingPipeline::Options options;
+    options.max_records = 1;
+    options.lane_count = 2;
+    Open(options);
+    MetadataReplicationBuffer::Options limits;
+    limits.consumer_slots = 2;
+    auto window = std::make_shared<MetadataReplicationBuffer>(limits);
+    MetadataReplicationOrigin origin{"group", "primary", "history", "instance", "generation", "baseline", 1, 2};
+    ASSERT_EQ(EC_OK, window->RegisterInstance("instance", origin));
+    const auto stale = window->RegisterConsumer("instance", 0, 0, 0);
+    const auto intact = window->RegisterConsumer("instance", 1, 0, 0);
+    ASSERT_NE(0u, stale);
+    ASSERT_NE(0u, intact);
+    KeyType key = 0;
+    while (HashKey(key) % 2 != 0) {
+        ++key;
+    }
+    auto gate = std::make_shared<Gate>();
+    ReleaseOnExit release{gate};
+    pipeline_->SetBeforeEncodeHookForTesting([gate] { gate->Wait(); });
+    auto submit = [&](const std::string &value) {
+        CacheLocationMapVector locations(1);
+        PropertyMapVector properties{{{"BP#value", value}}};
+        return pipeline_->Submit(
+            MetadataMutationKind::kUpsert, {key}, &locations, &properties, nullptr, {EC_OK}, {}, window);
+    };
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, submit("first"));
+    ASSERT_TRUE(gate->Entered());
+    EXPECT_EQ(std::vector<ErrorCode>{EC_TIMEOUT}, submit("dropped"));
+    const auto bytes = pipeline_->GetMemUsage();
+    EXPECT_EQ(std::vector<ErrorCode>{EC_TIMEOUT}, submit("also-dropped"));
+    EXPECT_EQ(bytes, pipeline_->GetMemUsage());
+    EXPECT_FALSE(pipeline_->IsReplicationDrained());
+    EXPECT_EQ(0u, window->Stats("instance").lanes[0].published_sequence);
+    gate->Release();
+    ASSERT_TRUE(pipeline_->Drain());
+    const auto stats = window->Stats("instance");
+    EXPECT_TRUE(stats.active);
+    EXPECT_FALSE(stats.capture_failed);
+    EXPECT_EQ(2u, stats.lanes[0].published_sequence);
+    EXPECT_EQ(3u, stats.lanes[0].first_available_sequence);
+    EXPECT_EQ(2, pipeline_->GetAsyncWriteStats().dropped_key_count);
+    EXPECT_EQ(MetadataReplicationReadStatus::kNeedsBootstrap,
+              window->ReadForConsumer("instance", 0, 0, stale, 1, 4096).status);
+    EXPECT_EQ(MetadataReplicationReadStatus::kWait, window->ReadForConsumer("instance", 1, 0, intact, 1, 4096).status);
+    EXPECT_EQ(0u, window->RegisterConsumer("instance", 0, 0, 1));
+    const auto replacement = window->RegisterConsumer("instance", 0, 0, 2);
+    ASSERT_NE(0u, replacement);
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, submit("after"));
+    ASSERT_TRUE(pipeline_->SyncAll());
+    EXPECT_TRUE(pipeline_->IsReplicationDrained());
+    const auto batch = window->ReadForConsumer("instance", 0, 0, replacement, 1, 4096);
+    ASSERT_EQ(1u, batch.records.size());
+    EXPECT_EQ(3u, batch.records.front()->sequence);
+    EXPECT_EQ("after", batch.records.front()->mutation.Fields().at("BP#value"));
+    EXPECT_EQ("after", ReadProperties(key).at("BP#value"));
+}
+
+TEST_F(MetadataEncodingPipelineTest, OversizedBatchMarksAllAndOnlyAffectedLanesEvenAfterEarlyBudgetExit) {
+    MetadataEncodingPipeline::Options options;
+    options.max_bytes = 4096;
+    options.worker_count = 2;
+    options.lane_count = 3;
+    Open(options);
+    auto window = std::make_shared<MetadataReplicationBuffer>();
+    MetadataReplicationOrigin origin{"group", "primary", "history", "instance", "generation", "baseline", 1, 3};
+    ASSERT_EQ(EC_OK, window->RegisterInstance("instance", origin));
+    KeyVector keys(3);
+    for (size_t lane = 0; lane < keys.size(); ++lane) {
+        while (HashKey(keys[lane]) % keys.size() != lane) {
+            ++keys[lane];
+        }
+    }
+    CacheLocationMapVector locations(3);
+    PropertyMapVector values(3);
+    values.front().emplace("BP#large", std::string(8192, 'x'));
+    EXPECT_EQ((std::vector<ErrorCode>{EC_TIMEOUT, EC_TIMEOUT, EC_ERROR}),
+              pipeline_->Submit(MetadataMutationKind::kUpsert,
+                                keys,
+                                &locations,
+                                &values,
+                                nullptr,
+                                {EC_OK, EC_OK, EC_ERROR},
+                                {},
+                                window));
+    ASSERT_TRUE(pipeline_->Drain());
+    EXPECT_TRUE(pipeline_->IsReplicationDrained());
+    EXPECT_FALSE(window->Stats("instance").capture_failed);
+    for (const uint32_t lane : {0u, 1u}) {
+        EXPECT_EQ(MetadataReplicationReadStatus::kNeedsBootstrap,
+                  window->ReadAfter("instance", lane, 0, 1, 4096).status);
+        EXPECT_EQ(MetadataReplicationReadStatus::kWait, window->ReadAfter("instance", lane, 1, 1, 4096).status);
+    }
+    EXPECT_EQ(MetadataReplicationReadStatus::kWait, window->ReadAfter("instance", 2, 0, 1, 4096).status);
+}
+
 TEST_F(MetadataEncodingPipelineTest, InFlightSnapshotsConsumeCapacityAndForcedAdmissionIsBounded) {
     MetadataEncodingPipeline::Options options;
     options.max_records = 1;

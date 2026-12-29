@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -36,6 +37,7 @@ size_t FieldsBytes(const FieldMap &fields) {
 
 struct MetadataEncodingPipeline::Impl {
     static constexpr uint32_t kMaxWorkers = 8;
+    using GapLanes = std::bitset<2048>;
     struct Entry {
         KeyType key = 0;
         size_t index = 0;
@@ -47,6 +49,7 @@ struct MetadataEncodingPipeline::Impl {
     struct Job {
         MetadataMutationKind kind = MetadataMutationKind::kPut;
         std::vector<Entry> entries;
+        std::unique_ptr<GapLanes> gap;
         std::shared_ptr<MetadataMutationObserver> observer;
         bool replicate = true;
         size_t bytes = sizeof(Job) + 128;
@@ -152,6 +155,29 @@ struct MetadataEncodingPipeline::Impl {
             }
         }
         return bytes;
+    }
+
+    // Coalesce a burst of rejections at the queue tail. The marker has a
+    // ticket so Drain and handoff cannot overtake it. A full queue can exceed
+    // the byte limit by at most one marker per worker (eight workers maximum).
+    void MarkGapLocked(uint32_t lane) {
+        auto &worker = workers[lane % workers.size()];
+        if (worker.queue.empty() || !worker.queue.back()->gap) {
+            if (worker.accepted == std::numeric_limits<uint64_t>::max()) {
+                CaptureFailedLocked();
+                return;
+            }
+            auto marker = std::make_unique<Job>();
+            marker->observer = observer;
+            marker->gap = std::make_unique<GapLanes>();
+            marker->bytes += sizeof(GapLanes);
+            marker->ticket = worker.accepted + 1;
+            worker.queue.push_back(std::move(marker));
+            ++worker.accepted;
+            queued_bytes += worker.queue.back()->bytes;
+            worker.ready.notify_one();
+        }
+        worker.queue.back()->gap->set(lane);
     }
 
     void CaptureFailedLocked() {
@@ -286,10 +312,18 @@ struct MetadataEncodingPipeline::Impl {
                 continue;
             }
             try {
-                if (hook) {
-                    hook();
+                if (job->gap) {
+                    for (uint32_t lane = worker_index; lane < options.lane_count; lane += workers.size()) {
+                        if (job->gap->test(lane)) {
+                            job->observer->OnCaptureGap(instance_id, lane);
+                        }
+                    }
+                } else {
+                    if (hook) {
+                        hook();
+                    }
+                    EncodeAndSubmit(*job);
                 }
-                EncodeAndSubmit(*job);
             } catch (...) {
                 Fail(EC_ERROR, job->replicate);
             }
@@ -564,12 +598,12 @@ std::vector<ErrorCode> MetadataEncodingPipeline::SubmitImpl(MetadataMutationKind
                 return results;
             }
             if (eligible_count > impl_->options.max_records - impl_->queued_records ||
-                bytes > impl_->options.max_bytes - impl_->queued_bytes) {
-                if (replicate) {
-                    impl_->CaptureFailedLocked();
-                }
+                impl_->queued_bytes >= impl_->options.max_bytes || bytes > impl_->options.max_bytes - impl_->queued_bytes) {
                 for (size_t i = 0; i < keys.size(); ++i) {
                     if (eligible(i)) {
+                        if (replicate) {
+                            impl_->MarkGapLocked(HashKey(keys[i]) % impl_->options.lane_count);
+                        }
                         results[i] = EC_TIMEOUT;
                         ++impl_->dropped_records;
                     }
@@ -681,7 +715,7 @@ bool MetadataEncodingPipeline::Drain() noexcept {
 bool MetadataEncodingPipeline::IsReplicationDrained() const noexcept {
     std::lock_guard lock(impl_->mutex);
     return impl_->started && !impl_->closing && impl_->failure == EC_OK && !impl_->capture_failed &&
-           impl_->queued_records == 0 && impl_->pending_submissions == 0;
+           impl_->queued_bytes == 0 && impl_->pending_submissions == 0;
 }
 
 bool MetadataEncodingPipeline::SyncAll() noexcept {

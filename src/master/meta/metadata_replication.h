@@ -59,6 +59,15 @@ struct MetadataReplicationOrigin {
     }
 };
 
+struct MetadataRecoveryProgress {
+    std::vector<uint64_t> received;
+    std::vector<uint64_t> memory;
+    bool baseline_loaded = false;
+    bool complete = false;
+    bool failed = false;
+    uint64_t scanned_keys = 0;
+};
+
 struct MetadataReplicationRecord {
     explicit MetadataReplicationRecord(MetadataMutation value) : mutation(std::move(value)) {}
 
@@ -74,6 +83,11 @@ class MetadataMutationObserver {
 public:
     virtual ~MetadataMutationObserver() = default;
     virtual void OnPreparedMutations(const std::string &instance_id, PreparedMetadataMutations mutations) noexcept = 0;
+    // A missed range requires a new baseline on the affected lane. Observers
+    // without resumable streams conservatively reject the history.
+    virtual void OnCaptureGap(const std::string &instance_id, uint32_t lane_id) noexcept {
+        OnCaptureFailure(instance_id);
+    }
     virtual void OnCaptureFailure(const std::string &instance_id) noexcept = 0;
 };
 
@@ -175,6 +189,7 @@ public:
 
     void OnMutations(const std::string &instance_id, std::vector<MetadataMutation> mutations) noexcept;
     void OnPreparedMutations(const std::string &instance_id, PreparedMetadataMutations mutations) noexcept override;
+    void OnCaptureGap(const std::string &instance_id, uint32_t lane_id) noexcept override;
     void OnCaptureFailure(const std::string &instance_id) noexcept override;
 
 private:

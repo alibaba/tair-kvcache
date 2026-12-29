@@ -543,6 +543,60 @@ KeyType KeyForLane(uint32_t lane, uint32_t lane_count) {
     return key;
 }
 
+TEST(MetadataReplicationTest, ShortSlowPrefixIsCheaperThanLongHealthyInFlightBatch) {
+    for (const uint32_t lagging : {1u, 64u}) {
+        MetadataReplicationBuffer::Options options;
+        options.consumer_slots = 2;
+        options.max_records = 3;
+        MetadataReplicationBuffer window(options);
+        ASSERT_EQ(EC_OK, window.RegisterInstance("instance", Origin("instance", 128)));
+        const auto fast = window.RegisterConsumer("instance", lagging, 0, 0);
+        const auto slow = window.RegisterConsumer("instance", lagging, 1, 0);
+        const auto in_flight = window.RegisterConsumer("instance", 0, 0, 0);
+        ASSERT_NE(0u, window.RegisterConsumer("instance", 0, 1, 0));
+        const auto key = KeyForLane(lagging, 128);
+        const auto other = KeyForLane(0, 128);
+        window.OnMutations("instance", {Mutation(other), Mutation(other), Mutation(key)});
+        ASSERT_EQ(2u, window.ReadForConsumer("instance", 0, 0, in_flight, 2, 4096).records.size());
+        ASSERT_EQ(1u, window.ReadForConsumer("instance", lagging, 0, fast, 1, 4096).records.size());
+        ASSERT_TRUE(window.AcknowledgeConsumer("instance", lagging, 0, fast, 1));
+
+        window.OnMutations("instance", {Mutation(key)});
+        EXPECT_TRUE(window.AcknowledgeConsumer("instance", 0, 0, in_flight, 2));
+        EXPECT_EQ(MetadataReplicationReadStatus::kNeedsBootstrap,
+                  window.ReadForConsumer("instance", lagging, 1, slow, 1, 4096).status);
+        const auto next = window.ReadForConsumer("instance", lagging, 0, fast, 1, 4096);
+        ASSERT_EQ(1u, next.records.size());
+        EXPECT_EQ(2u, next.records.front()->sequence);
+        EXPECT_FALSE(window.Stats().capture_failed);
+        EXPECT_LE(window.Stats().buffered_records, options.max_records);
+    }
+}
+
+TEST(MetadataReplicationTest, ReclaimMultipleSlowPrefixesBeforeRevokingInFlightConsumers) {
+    MetadataReplicationBuffer::Options options;
+    options.consumer_slots = 3;
+    options.max_records = 4;
+    MetadataReplicationBuffer window(options);
+    ASSERT_EQ(EC_OK, window.RegisterInstance("instance", Origin("instance", 4)));
+    const auto healthy = window.RegisterConsumer("instance", 0, 0, 0);
+    const auto first = KeyForLane(0, 4);
+    window.OnMutations("instance", {Mutation(first), Mutation(first)});
+    ASSERT_EQ(2u, window.ReadForConsumer("instance", 0, 0, healthy, 2, 4096).records.size());
+    for (const uint32_t lane : {1u, 2u}) {
+        const auto fast = window.RegisterConsumer("instance", lane, 0, 0);
+        ASSERT_NE(0u, window.RegisterConsumer("instance", lane, 1, 0));
+        window.OnMutations("instance", {Mutation(KeyForLane(lane, 4))});
+        ASSERT_EQ(1u, window.ReadForConsumer("instance", lane, 0, fast, 1, 4096).records.size());
+        ASSERT_TRUE(window.AcknowledgeConsumer("instance", lane, 0, fast, 1));
+    }
+    window.OnMutations("instance", {Mutation(first), Mutation(first)});
+    EXPECT_TRUE(window.AcknowledgeConsumer("instance", 0, 0, healthy, 2));
+    EXPECT_EQ(2u, window.ReadForConsumer("instance", 0, 0, healthy, 2, 4096).records.size());
+    EXPECT_FALSE(window.Stats().capture_failed);
+    EXPECT_LE(window.Stats().buffered_records, options.max_records);
+}
+
 TEST(MetadataReplicationTest, SparseActiveStripesRetainComparablePrefixesUnderSteadyTraffic) {
     constexpr uint32_t lanes = 16;
     constexpr size_t depth = 32;

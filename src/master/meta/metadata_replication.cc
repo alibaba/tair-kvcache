@@ -268,74 +268,115 @@ struct MetadataReplicationBuffer::Impl {
         return TrimPrefix(stripe, lane, minimum, retired);
     }
 
-    // Compare only the heads while under pressure. A nearly empty lane can
-    // have unacknowledged RPCs even when another lane has a long stalled prefix.
-    size_t BackloggedStripe(size_t first) const {
-        size_t best = first, largest = 0;
-        for (size_t offset = 0; offset < kStripeCount; ++offset) {
-            const size_t index = (first + offset) % kStripeCount;
-            const auto &stripe = stripes[index];
-            std::lock_guard lock(stripe.mutex);
-            if (stripe.entries.empty()) {
+    struct Victim {
+        uint32_t in_flight = 0;
+        uint32_t affected = 0;
+        size_t depth = 0;
+
+        bool operator<(const Victim &other) const {
+            return std::tie(in_flight, affected, other.depth) < std::tie(other.in_flight, other.affected, depth);
+        }
+    };
+
+    // Several lanes can share a stripe. Inspect a bounded prefix so a busy
+    // stripe cannot turn a single reservation into a scan of the whole window.
+    static std::pair<Entries::iterator, Victim> SelectVictim(Stripe &stripe) {
+        constexpr size_t kProbeLimit = 16;
+        auto best = stripe.entries.end();
+        Victim cost;
+        size_t probes = 0;
+        for (auto it = stripe.entries.begin(); it != stripe.entries.end() && probes < kProbeLimit; ++it, ++probes) {
+            const auto &lane = it->stream->lanes[it->lane_id];
+            if (lane.entries.front() != it) {
                 continue;
             }
-            const auto &head = stripe.entries.front();
-            const auto &lane = head.stream->lanes[head.lane_id];
-            if (lane.entries.size() > largest) {
-                largest = lane.entries.size();
-                best = index;
+            Victim candidate{0, 0, lane.entries.size()};
+            for (const auto &consumer : lane.consumers) {
+                if (consumer.generation && consumer.sequence < it->record->sequence) {
+                    ++candidate.affected;
+                    candidate.in_flight += consumer.offered >= it->record->sequence;
+                }
+            }
+            if (best == stripe.entries.end() || candidate < cost) {
+                best = it;
+                cost = candidate;
             }
         }
-        return best;
+        return {best, cost};
     }
 
     void EvictFor(size_t records, size_t bytes, Entries &retired) {
-        size_t first = eviction_cursor;
-        if (options.consumer_slots > 1) {
-            first = BackloggedStripe(first);
-        }
+        std::array<size_t, kStripeCount> order;
+        std::array<Victim, kStripeCount> costs{};
+        size_t count = 0;
         for (size_t offset = 0; offset < kStripeCount; ++offset) {
-            auto &stripe = stripes[(first + offset) % kStripeCount];
-            std::lock_guard lock(stripe.mutex);
-            if (stripe.entries.empty()) {
-                continue;
+            const auto index = (eviction_cursor + offset) % kStripeCount;
+            if (options.consumer_slots > 1) {
+                auto &stripe = stripes[index];
+                std::lock_guard lock(stripe.mutex);
+                if (stripe.entries.empty()) {
+                    continue;
+                }
+                costs[index] = SelectVictim(stripe).second;
             }
-            // ACKs can free space while we wait. Count their releases before revoking consumers.
-            const auto snapshot = BudgetSnapshot();
-            const size_t free_records = options.max_records - snapshot.records;
-            const size_t free_bytes = options.max_bytes - snapshot.bytes;
-            const size_t needed_records = records > free_records ? records - free_records : 0;
-            const size_t needed_bytes = bytes > free_bytes ? bytes - free_bytes : 0;
-            size_t stripe_records = 0, stripe_bytes = 0;
-            while (!stripe.entries.empty() && (stripe_records < needed_records || stripe_bytes < needed_bytes)) {
-                const auto entry = stripe.entries.begin();
-                auto &lane = entry->stream->lanes[entry->lane_id];
-                bool invalidated = false;
-                for (auto &consumer : lane.consumers) {
-                    if (consumer.generation && consumer.sequence < entry->record->sequence) {
-                        consumer = {};
-                        invalidated = true;
+            order[count++] = index;
+        }
+        if (options.consumer_slots > 1) {
+            std::sort(order.begin(), order.begin() + count, [&](size_t a, size_t b) {
+                return costs[a] < costs[b];
+            });
+        }
+        // ACKs and reads may have changed the selected prefix. Recheck under
+        // the stripe lock, deferring more expensive victims to the final pass.
+        const size_t passes = options.consumer_slots > 1 ? 2 : 1;
+        for (size_t pass = 0; pass < passes; ++pass) {
+            for (size_t i = 0; i < count; ++i) {
+                const auto index = order[i];
+                auto &stripe = stripes[index];
+                std::lock_guard lock(stripe.mutex);
+                if (stripe.entries.empty()) {
+                    continue;
+                }
+                const auto snapshot = BudgetSnapshot();
+                const size_t free_records = options.max_records - snapshot.records;
+                const size_t free_bytes = options.max_bytes - snapshot.bytes;
+                const size_t needed_records = records > free_records ? records - free_records : 0;
+                const size_t needed_bytes = bytes > free_bytes ? bytes - free_bytes : 0;
+                Budget removed;
+                while (!stripe.entries.empty() && (removed.records < needed_records || removed.bytes < needed_bytes)) {
+                    auto entry = stripe.entries.begin();
+                    if (options.consumer_slots > 1) {
+                        const auto [candidate, cost] = SelectVictim(stripe);
+                        if (!pass && (cost.in_flight > costs[index].in_flight ||
+                                      (cost.in_flight == costs[index].in_flight && cost.affected > costs[index].affected))) {
+                            break;
+                        }
+                        entry = candidate;
+                    }
+                    auto &lane = entry->stream->lanes[entry->lane_id];
+                    bool invalidated = false;
+                    for (auto &consumer : lane.consumers) {
+                        if (consumer.generation && consumer.sequence < entry->record->sequence) {
+                            consumer = {};
+                            invalidated = true;
+                        }
+                    }
+                    ++removed.records;
+                    removed.bytes += entry->bytes;
+                    Retire(stripe, entry, retired);
+                    if (invalidated) {
+                        const auto acknowledged = TrimConsumers(stripe, lane, retired);
+                        removed.records += acknowledged.records;
+                        removed.bytes += acknowledged.bytes;
                     }
                 }
-                Budget removed{1, entry->bytes};
-                Retire(stripe, entry, retired);
-                if (invalidated) {
-                    const auto acknowledged = TrimConsumers(stripe, lane, retired);
-                    removed.records += acknowledged.records;
-                    removed.bytes += acknowledged.bytes;
+                if (removed.records) {
+                    Release(removed.records, removed.bytes);
+                    eviction_cursor = (index + 1) % kStripeCount;
                 }
-                stripe_records += removed.records;
-                stripe_bytes += removed.bytes;
-            }
-            if (stripe_records) {
-                Release(stripe_records, stripe_bytes);
-                // Resume after the actual victim, not after the starting
-                // position. Otherwise every empty stripe before a live one
-                // would repeatedly evict that same lane's newest history.
-                eviction_cursor = (first + offset + 1) % kStripeCount;
-            }
-            if (stripe_records >= needed_records && stripe_bytes >= needed_bytes) {
-                return;
+                if (removed.records >= needed_records && removed.bytes >= needed_bytes) {
+                    return;
+                }
             }
         }
     }
@@ -421,20 +462,20 @@ struct MetadataReplicationBuffer::Impl {
 
     // Keep the published sequence usable as a new checkpoint boundary. A reader
     // still on the old baseline must see a gap, never a silently skipped update.
-    bool PublishGap(const std::shared_ptr<Stream> &stream, MetadataReplicationRecord &record) {
-        auto &stripe = stripes[StripeIndex(*stream, record.lane_id)];
+    uint64_t PublishGap(const std::shared_ptr<Stream> &stream, uint32_t lane_id) {
+        auto &stripe = stripes[StripeIndex(*stream, lane_id)];
         Entries retired;
         std::unique_lock lock(stripe.mutex);
         if (!Active(*stream)) {
-            return false;
+            return 0;
         }
-        auto &lane = stream->lanes[record.lane_id];
+        auto &lane = stream->lanes[lane_id];
         if (lane.published == std::numeric_limits<uint64_t>::max() - 1) {
             lock.unlock();
             Fail(stream);
-            return false;
+            return 0;
         }
-        record.sequence = ++lane.published;
+        ++lane.published;
         if (!lane.consumers.empty()) {
             std::fill(lane.consumers.begin(), lane.consumers.end(), Consumer{});
             lane.acknowledged = 0;
@@ -446,7 +487,7 @@ struct MetadataReplicationBuffer::Impl {
         if (!retired.empty()) {
             Release(retired.size(), bytes);
         }
-        return true;
+        return lane.published;
     }
 
     bool Publish(const std::shared_ptr<Stream> &stream,
@@ -901,7 +942,9 @@ void MetadataReplicationBuffer::OnPreparedMutations(const std::string &instance_
             size_t begin = 0;
             while (begin < records.size()) {
                 if (records[begin].gap) {
-                    if (!impl_->PublishGap(stream, *records[begin].record)) {
+                    auto &record = *records[begin].record;
+                    record.sequence = impl_->PublishGap(stream, record.lane_id);
+                    if (!record.sequence) {
                         return false;
                     }
                     ++begin;
@@ -953,6 +996,19 @@ void MetadataReplicationBuffer::OnPreparedMutations(const std::string &instance_
         } else {
             OnCaptureFailure(instance_id);
         }
+    }
+}
+
+void MetadataReplicationBuffer::OnCaptureGap(const std::string &instance_id, uint32_t lane_id) noexcept {
+    const auto stream = impl_->Find(instance_id);
+    if (!stream || lane_id >= stream->lanes.size()) {
+        OnCaptureFailure(instance_id);
+        return;
+    }
+    if (impl_->PublishGap(stream, lane_id)) {
+        KVCM_INTERVAL_LOG_WARN(30, "metadata encoding gap, instance=%s lane=%u, checkpoint required",
+                               instance_id.c_str(), lane_id);
+        impl_->Notify(stream, lane_id);
     }
 }
 
