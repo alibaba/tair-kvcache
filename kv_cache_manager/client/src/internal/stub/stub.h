@@ -18,6 +18,11 @@ public:
 
     virtual ClientErrorCode AddConnection(const std::string &address, uint32_t connection_timeout) = 0;
 
+    virtual void ExpandConnections(const std::string &address,
+                                   uint32_t connection_timeout,
+                                   uint32_t match_connection_num,
+                                   uint32_t extra_default_connection_num) = 0;
+
     virtual void RemoveAllConnections() = 0;
 
     virtual std::pair<ClientErrorCode, std::string>

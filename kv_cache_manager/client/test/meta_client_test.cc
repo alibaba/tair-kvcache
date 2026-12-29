@@ -60,6 +60,8 @@ public:
 
     MOCK_METHOD(ClientErrorCode, AddConnection, (const std::string &address, uint32_t connection_timeout), (override));
 
+    MOCK_METHOD(void, ExpandConnections, (const std::string &, uint32_t, uint32_t, uint32_t), (override));
+
     MOCK_METHOD(void, RemoveAllConnections, (), (override));
 
     MOCK_METHOD((std::pair<ClientErrorCode, std::string>),
@@ -181,8 +183,29 @@ TEST_F(MetaClientTest, TestCreateSimple) {
                                  QueryType::QT_PREFIX_MATCH_WITH_MAMBA))
         .Times(1)
         .WillOnce(::testing::Return(std::make_pair(ER_OK, std::string("{fake_storage_config}"))));
+    EXPECT_CALL(*mock_stub, ExpandConnections(::testing::_, ::testing::_, ::testing::_, ::testing::_)).Times(0);
     auto ec = client->Init(client_config_, init_params_);
     ASSERT_EQ(ec, ER_OK);
+}
+
+TEST_F(MetaClientTest, TestConfiguredConnectionNums) {
+    auto check = [&](const std::string &config, uint32_t match, uint32_t extra) {
+        SCOPED_TRACE(config);
+        auto json = client_config_;
+        json.insert(json.find('{') + 1, R"("meta_channel_config":)" + config + ",");
+        auto stub = new MockStub();
+        MetaClientImpl client;
+        client.stub_.reset(stub);
+        EXPECT_CALL(*stub, AddConnection("127.0.0.1:8080", 1000)).WillOnce(::testing::Return(ER_OK));
+        EXPECT_CALL(*stub, RegisterInstance(_, _, _, _, _, _, _, _))
+            .WillOnce(::testing::Return(std::make_pair(ER_OK, std::string("{}"))));
+        EXPECT_CALL(*stub, ExpandConnections("127.0.0.1:8080", 1000, match, extra)).Times(match || extra ? 1 : 0);
+        EXPECT_EQ(ER_OK, client.Init(json, init_params_));
+    };
+    check(R"({"match_connection_num":1,"default_connection_num":1})", 1, 0);
+    check(R"({"match_connection_num":2,"default_connection_num":4})", 2, 3);
+    check(R"({"match_connection_num":0,"default_connection_num":3})", 0, 2);
+    check(R"({"match_connection_num":0,"default_connection_num":0})", 0, 0);
 }
 
 TEST_F(MetaClientTest, TestStartWriteStorageReplicaRequirement) {
@@ -268,15 +291,15 @@ TEST_F(MetaClientTest, TestStartWriteMetadataAndStorageReplicaRequirement) {
 }
 
 TEST_F(MetaClientTest, TestCreateWithLeaderMode) {
+    client_config_.insert(client_config_.find('{') + 1, R"("meta_channel_config":{"match_connection_num":1},)");
     auto mock_stub = new MockStub();
     auto client = std::make_unique<MetaClientImpl>();
     client->stub_.reset(mock_stub);
     // 127.0.0.1:9191是主，127.0.0.1:8080是从，双方都能正常连接上
+    EXPECT_CALL(*mock_stub, ExpandConnections("127.0.0.1:8080", ::testing::_, ::testing::_, ::testing::_)).Times(0);
+    ::testing::InSequence sequence;
     EXPECT_CALL(*mock_stub, AddConnection("127.0.0.1:8080", ::testing::_)).Times(1).WillOnce(::testing::Return(ER_OK));
-    EXPECT_CALL(*mock_stub, AddConnection("127.0.0.1:9191", ::testing::_)).Times(1).WillOnce(::testing::Return(ER_OK));
-    EXPECT_CALL(*mock_stub, RemoveAllConnections()).Times(1).WillOnce(::testing::Return());
     // 当向从节点RegisterInstance时，会返回非主错误
-    ::testing::Sequence call_register_seq;
     EXPECT_CALL(*mock_stub,
                 RegisterInstance(::testing::_,
                                  ::testing::_,
@@ -286,8 +309,9 @@ TEST_F(MetaClientTest, TestCreateWithLeaderMode) {
                                  ::testing::_,
                                  ::testing::_,
                                  ::testing::_))
-        .InSequence(call_register_seq)
         .WillOnce(::testing::Return(std::make_pair(ER_SERVICE_NOT_LEADER, std::string("{}"))));
+    EXPECT_CALL(*mock_stub, RemoveAllConnections()).Times(1);
+    EXPECT_CALL(*mock_stub, AddConnection("127.0.0.1:9191", ::testing::_)).Times(1).WillOnce(::testing::Return(ER_OK));
     EXPECT_CALL(*mock_stub,
                 RegisterInstance(::testing::_,
                                  ::testing::_,
@@ -297,8 +321,8 @@ TEST_F(MetaClientTest, TestCreateWithLeaderMode) {
                                  ::testing::_,
                                  ::testing::_,
                                  ::testing::_))
-        .InSequence(call_register_seq)
         .WillOnce(::testing::Return(std::make_pair(ER_OK, std::string("{fake_storage_config}"))));
+    EXPECT_CALL(*mock_stub, ExpandConnections("127.0.0.1:9191", ::testing::_, 1, 0)).Times(1);
     auto ec = client->Init(client_config_, init_params_);
     ASSERT_EQ(ec, ER_OK);
 }

@@ -60,7 +60,9 @@ ClientErrorCode MetaClientImpl::Init(const std::string &client_config, const Ini
         }
         const auto &channel_config = client_config_->meta_channel_config();
         if (!stub_) {
-            stub_ = std::make_unique<GrpcStub>(channel_config.retry_time(), channel_config.call_timeout());
+            stub_ = std::make_unique<GrpcStub>(channel_config.retry_time(),
+                                               channel_config.effective_match_call_timeout(),
+                                               channel_config.effective_default_call_timeout());
         }
     }
     // 主从模式
@@ -254,7 +256,8 @@ ClientErrorCode MetaClientImpl::Connect(const std::string &address) {
         KVCM_LOG_ERROR("client not init");
         return ER_INVALID_CLIENT_CONFIG;
     }
-    auto ec = stub_->AddConnection(address, client_config->meta_channel_config().connection_timeout());
+    const auto &channel_config = client_config->meta_channel_config();
+    auto ec = stub_->AddConnection(address, channel_config.connection_timeout());
     if (ec != ER_OK) {
         KVCM_LOG_ERROR("meta client connect to %s failed", address.c_str());
         return ec;
@@ -270,6 +273,11 @@ ClientErrorCode MetaClientImpl::Connect(const std::string &address) {
                                                             client_config->default_query_type());
     if (reg_ec == ER_OK) {
         storage_config_ = storage_config;
+        const uint32_t match_num = channel_config.effective_match_connection_num();
+        const uint32_t extra_default_num = channel_config.effective_default_connection_num() - 1;
+        if (match_num > 0 || extra_default_num > 0) {
+            stub_->ExpandConnections(address, channel_config.connection_timeout(), match_num, extra_default_num);
+        }
     }
     if (reg_ec == ER_SERVICE_NOT_LEADER) {
         KVCM_LOG_INFO("address %s is not leader, remove all connections", address.c_str());

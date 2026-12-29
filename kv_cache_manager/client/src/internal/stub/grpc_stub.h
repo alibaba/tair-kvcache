@@ -1,6 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <deque>
+#include <grpcpp/channel.h>
+#include <grpcpp/support/channel_arguments.h>
+#include <memory>
 #include <shared_mutex>
 
 #include "kv_cache_manager/client/src/internal/stub/stub.h"
@@ -12,7 +16,12 @@ class GrpcStub : public Stub {
 public:
     GrpcStub() = default;
     GrpcStub(uint32_t retry_time, uint32_t call_timeout);
+    GrpcStub(uint32_t retry_time, uint32_t match_call_timeout, uint32_t default_call_timeout);
     ClientErrorCode AddConnection(const std::string &address, uint32_t connection_timeout) override;
+    void ExpandConnections(const std::string &address,
+                           uint32_t connection_timeout,
+                           uint32_t match_connection_num,
+                           uint32_t extra_default_connection_num) override;
 
     void RemoveAllConnections() override;
 
@@ -104,13 +113,28 @@ public:
                                                            const std::string &instance_id) override;
 
 private:
+    static constexpr uint32_t kDefaultCallTimeoutMs = 100;
+    struct StubEntry {
+        std::shared_ptr<grpc::Channel> channel;
+        std::shared_ptr<proto::meta::MetaService::Stub> stub;
+    };
+    struct StubPool {
+        std::deque<StubEntry> entries;
+        mutable std::atomic<size_t> next_index{0};
+    };
+
+    grpc::ChannelArguments BuildChannelArguments(bool use_local_subchannel_pool) const;
+    std::shared_ptr<proto::meta::MetaService::Stub> FindReadyInPoolLocked(const StubPool &pool,
+                                                                          size_t &start_out) const;
     std::shared_ptr<proto::meta::MetaService::Stub> GetStub() const;
+    std::shared_ptr<proto::meta::MetaService::Stub> GetMatchStub() const;
+
     uint32_t retry_time_ = 3;
-    uint32_t call_timeout_ = 100;
+    uint32_t match_call_timeout_ = kDefaultCallTimeoutMs;
+    uint32_t default_call_timeout_ = kDefaultCallTimeoutMs;
     mutable std::shared_mutex stubs_mutex_;
-    // TODO : add stub proxy to manage stub
-    std::deque<std::shared_ptr<proto::meta::MetaService::Stub>> stubs_;
-    mutable size_t next_stub_ = 0;
+    StubPool default_pool_;
+    StubPool match_pool_;
 };
 
 } // namespace kv_cache_manager
