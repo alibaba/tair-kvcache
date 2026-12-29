@@ -6,13 +6,17 @@
 
 ### 构建与发布（GitHub Actions）
 
-正式镜像由 [build-dev-image.yml](../../.github/workflows/build-dev-image.yml) 构建和发布。
-在 GitHub Actions 中选择 **Create and publish a KVCM Docker image**，点击 **Run workflow**，
-选择包含 Dockerfile 改动的分支，并将 `flavor` 设为 `dev`。
+将 `Dockerfile.dev` 的改动合入 `main` 后，在 GitHub Actions 中打开
+[Create and publish a KVCM Docker image](../../.github/workflows/build-dev-image.yml)，
+点击 **Run workflow**，选择 `main` 分支和 `flavor=dev`。
 
 工作流分别构建 `linux/amd64` 和 `linux/arm64`，合并 manifest 后发布到
-`ghcr.io/alibaba/tair-kvcache-kvcm-dev`，标签包含构建时间与 commit；从默认分支运行时还会更新 `latest`。
-`flavor=integration` 用于构建服务端二进制包和集成镜像，本次开发依赖更新应选择 `dev`。
+`ghcr.io/alibaba/tair-kvcache-kvcm-dev`，标签包含构建时间与提交号。从默认分支运行时还会更新 `latest`。
+`flavor=integration` 用于构建服务端二进制包和集成镜像。
+
+发布成功后，单独提一个 PR，用 `merge` 任务发布的版本标签更新
+[test-opensrc.yml](../../.github/workflows/test-opensrc.yml) 的两处镜像引用和
+`build-dev-image.yml` 的 `BUILD_IMAGE`。在 x86 和 ARM 上验证普通测试和 ASAN 测试后再合入。
 
 ### 本地试构建（可选）
 
@@ -24,7 +28,9 @@ docker build -f Dockerfile.dev -t kv_cache_manager_dev:latest .
 
 ### 开发依赖清单
 
-以 `24230b154`（2026-02-13，上一版开发镜像）为基线，补齐后续开发流程使用的系统依赖和 Python 工具：
+开发镜像使用 GCC Toolset 12（GCC/G++ 12.3.0、binutils 2.38），保留 Bazel 6.4.0 和 Python 3.11。
+`CC` 和 `CXX` 指向 Toolset 的绝对路径，让 Bazel 选择配套的汇编器和链接器。
+镜像构建时会用 gold 链接并运行启用 ASAN 和 UBSAN 的程序。
 
 | 依赖 | Alibaba Cloud Linux 3 包名 | 用途与引入依据 |
 | --- | --- | --- |
@@ -52,8 +58,14 @@ jemalloc 由服务启动脚本按进程启用。直接运行 Bazel 二进制进�
 ### 镜像验证
 
 ```bash
-docker run --rm kv_cache_manager_dev:latest bash -lc '
+# 从仓库读取 .bazelversion 和 .bazeliskrc，复用镜像预装的 Bazel。
+docker run --rm -v "$(git rev-parse --show-toplevel):/workspace:ro" -w /workspace \
+  kv_cache_manager_dev:latest bash -lc '
   set -e
+  gcc -dumpfullversion
+  g++ -dumpfullversion
+  "$("$CC" -print-prog-name=as)" --version
+  "$("$CC" -print-prog-name=ld.gold)" --version
   test -r /usr/lib64/libjemalloc.so.2
   LD_PRELOAD=/usr/lib64/libjemalloc.so.2 python3.11 -c "import ctypes; assert ctypes.CDLL(None).mallctl"
   valkey-server --version
@@ -69,11 +81,9 @@ docker run --rm kv_cache_manager_dev:latest bash -lc '
   ty --version
   pre-commit --version
   buildifier --version
-  USE_BAZEL_VERSION=6.4.0 bazelisk version
+  bazelisk --version
 '
 ```
-
-CI 测试容器及 `build-dev-image.yml` 的 `BUILD_IMAGE` 固定使用从主分支发布的 `2026_09_15_04_41_9b2e152`（支持 `linux/amd64` 和 `linux/arm64`）。后续发布新镜像时需同步更新这些引用，已有固定标签不会自动获得新依赖。
 
 ### 基于已有推理引擎开发镜像构建通用开发镜像（Manager+Connector）
 

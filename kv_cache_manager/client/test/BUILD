@@ -1,13 +1,11 @@
-load("@rules_python//python:py_test.bzl", "py_test")
+load("//bazel:pybind_test.bzl", "pybind_test")
 
 package(default_visibility = ["//visibility:private"])
 
-py_test(
+pybind_test(
     name = "PythonClientOwnerTest",
-    srcs = ["asan_runner.py", "python_client_owner_test.py"],
-    args = ["$(location lsan_suppressions.txt)", "$(location python_client_owner_test.py)"],
-    data = ["lsan_suppressions.txt"],
-    main = "asan_runner.py",
+    src = "python_client_owner_test.py",
+    extension = "//kv_cache_manager/client/pybind:kvcm_owner_lifetime_test.so",
     deps = ["//kv_cache_manager/client/pybind:owner_lifetime_test_lib"],
 )
 
@@ -85,45 +83,21 @@ cc_test(
     ],
 )
 
-py_binary(
-    name = "asan_runner",
-    srcs = ["asan_runner.py"],
-    visibility = ["//visibility:private"],
-)
-
-py_test(
+pybind_test(
     name = "transfer_client_py_test",
     size = "small",
-    srcs = [
-        "asan_runner.py",
-        "transfer_client_py_test.py",
-    ],
-    args = [
-        "$(location lsan_suppressions.txt)",  # → argv[1]
-        "$(location transfer_client_py_test.py)",  # → argv[2]
-        # 后续可加 --test_arg="--verbose" 等，会传给真实测试
-    ],
-    data = ["lsan_suppressions.txt"],
-    # 主入口改为 runner
-    main = "asan_runner.py",
+    src = "transfer_client_py_test.py",
+    extension = "//kv_cache_manager/client/pybind:kvcm_py_client.so",
     deps = [
         "//kv_cache_manager/client/pybind:kvcm_py_client_lib",
     ],
 )
 
-py_test(
+pybind_test(
     name = "KvMetaObjectPythonClientTest",
     size = "small",
-    srcs = [
-        "asan_runner.py",
-        "kv_meta_object_client_py_test.py",
-    ],
-    args = [
-        "$(location lsan_suppressions.txt)",
-        "$(location kv_meta_object_client_py_test.py)",
-    ],
-    data = ["lsan_suppressions.txt"],
-    main = "asan_runner.py",
+    src = "kv_meta_object_client_py_test.py",
+    extension = "//kv_cache_manager/client/pybind:kvcm_py_client.so",
     deps = [
         "//kv_cache_manager/client:kv_meta_object_py_client",
     ],
