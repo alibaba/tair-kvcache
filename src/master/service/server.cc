@@ -42,6 +42,7 @@
 #include "src/master/service/command_line.h"
 #include "src/master/service/debug_service_impl.h"
 #include "src/master/service/grpc_service/admin_service_grpc.h"
+#include "src/master/service/grpc_service/async_grpc_dispatcher.h"
 #include "src/master/service/grpc_service/debug_service_grpc.h"
 #include "src/master/service/grpc_service/grpc_server_options.h"
 #include "src/master/service/grpc_service/kv_meta_service_grpc.h"
@@ -57,6 +58,15 @@
 #include "src/master/service/util/report_event_body_budget.h"
 
 namespace kv_cache_manager {
+namespace {
+
+class ExtensionHttpRoutes final : public CoroHttpService {
+public:
+    void Init() override {}
+    void RegisterHandler() override {}
+};
+
+} // namespace
 
 Server::~Server() {
     Stop();
@@ -66,6 +76,16 @@ Server::~Server() {
     if (leader_elector_) {
         leader_elector_->Stop();
     }
+}
+
+void Server::AddServiceExtension(std::unique_ptr<ServiceExtension> extension) {
+    if (extension) {
+        service_extensions_.push_back(std::move(extension));
+    }
+}
+
+uint16_t Server::GetHttpListeningPort() const {
+    return meta_http_service_ ? meta_http_service_->ListeningPort() : 0;
 }
 
 bool Server::Init(const ServerConfig &config) {
@@ -207,6 +227,16 @@ bool Server::Init(const ServerConfig &config) {
 
     if (config_.MetaReplicationEnabled() && !InitMetadataReplication()) {
         return false;
+    }
+
+    const ServiceExtensionContext extension_context{
+        config_, metrics_registry_, metrics_reporter_, metrics_lifecycle_};
+    for (size_t i = 0; i < service_extensions_.size(); ++i) {
+        if (!service_extensions_[i]->Init(extension_context)) {
+            KVCM_LOG_ERROR("service extension init failed");
+            return false;
+        }
+        initialized_extension_count_ = i + 1;
     }
 
     startup_phase_ = StartupPhase::kInitialized;
@@ -373,6 +403,7 @@ bool Server::SetBoundGrpcPorts(int rpc_port, int admin_port) {
     if (!admin_port) {
         admin_port = config_.GetServiceAdminRpcPort();
     }
+    rpc_listening_port_ = rpc_port;
     config_.SetServicePorts(rpc_port, config_.GetServiceHttpPort(), admin_port, config_.GetServiceAdminHttpPort());
     return true;
 }
@@ -437,7 +468,19 @@ bool Server::Start() {
         KVCM_LOG_ERROR("init metrics reporter failed");
         return false;
     }
-    meta_service_->StartAccepting();
+    for (size_t i = 0; i < initialized_extension_count_; ++i) {
+        if (!service_extensions_[i]->Start()) {
+            KVCM_LOG_ERROR("service extension start failed");
+            return false;
+        }
+        started_extension_count_ = i + 1;
+    }
+    extensions_ready_->store(true, std::memory_order_release);
+    if (grpc_dispatcher_) {
+        grpc_dispatcher_->StartAccepting();
+    } else {
+        meta_service_->StartAccepting();
+    }
 
     // Install invalidation for every registered transport before promotion.
     std::weak_ptr<MetaServiceGRpc> grpc_weak = meta_service_;
@@ -559,8 +602,27 @@ bool Server::RegisterGrpcServices(grpc::ServerBuilder &builder, grpc::ServerBuil
         admin.RegisterService(debug_service_.get());
     }
     const uint32_t grpc_cq_thread_num = config_.ResolveServiceGrpcCqThreadNum(std::thread::hardware_concurrency());
-    if (!meta_service_->RegisterAsyncServices(builder, grpc_cq_thread_num, kv_meta_service_.get())) {
-        KVCM_LOG_ERROR("Failed to register asynchronous Meta RPC services");
+    grpc_dispatcher_ = std::make_shared<AsyncGrpcDispatcher>(request_executor_, metrics_registry_);
+    if (!grpc_dispatcher_->Prepare(builder, grpc_cq_thread_num)) {
+        KVCM_LOG_ERROR("Failed to prepare asynchronous gRPC completion queues");
+        return false;
+    }
+    if (!meta_service_->RegisterMethods(builder, *grpc_dispatcher_)) {
+        KVCM_LOG_ERROR("Failed to register asynchronous Meta RPC service");
+        return false;
+    }
+    if (kv_meta_service_ && !kv_meta_service_->RegisterMethods(builder, *grpc_dispatcher_)) {
+        KVCM_LOG_ERROR("Failed to register asynchronous KVMeta RPC service");
+        return false;
+    }
+    for (size_t i = 0; i < initialized_extension_count_; ++i) {
+        if (!service_extensions_[i]->RegisterGrpcServices(builder, *grpc_dispatcher_, request_executor_)) {
+            KVCM_LOG_ERROR("Failed to register service extension gRPC services");
+            return false;
+        }
+    }
+    if (!grpc_dispatcher_->StartPollers()) {
+        KVCM_LOG_ERROR("Failed to start asynchronous gRPC CQ pollers");
         return false;
     }
     KVCM_LOG_INFO("Registered gRPC services, grpc_cq_thread_num=%u (configured=%u)",
@@ -627,6 +689,36 @@ bool Server::StartHttpListeners() {
 
     if (config_.IsEnableDebugService()) {
         debug_http_service_->RegisterHandler();
+    }
+
+    if (initialized_extension_count_ > 0) {
+        auto gate_wrapper = [ready = extensions_ready_](
+                                CoroHttpService::HandlerType inner) -> CoroHttpService::HandlerType {
+            return [ready = std::move(ready), inner = std::move(inner)](
+                       coro_http::coro_http_request &req,
+                       coro_http::coro_http_response &res) -> async_simple::coro::Lazy<void> {
+                if (!ready->load(std::memory_order_acquire)) {
+                    res.add_header("Content-Type", "application/json");
+                    res.set_status_and_content(coro_http::status_type::service_unavailable,
+                                               R"({"error":"service extension not ready"})");
+                    co_return;
+                }
+                co_await inner(req, res);
+            };
+        };
+        for (size_t i = 0; i < initialized_extension_count_; ++i) {
+            ExtensionHttpRoutes ext_meta_routes;
+            ExtensionHttpRoutes ext_admin_routes;
+            if (!service_extensions_[i]->RegisterHttpHandlers(ext_meta_routes, ext_admin_routes, request_executor_)) {
+                KVCM_LOG_ERROR("service extension register HTTP handlers failed");
+                return false;
+            }
+            if (!meta_http_service_->MergeFrom(ext_meta_routes, gate_wrapper) ||
+                !admin_http_service_->MergeFrom(ext_admin_routes, gate_wrapper)) {
+                KVCM_LOG_ERROR("service extension HTTP route merge failed");
+                return false;
+            }
+        }
     }
 
     // StartListening starts the I/O pool asynchronously. Publish the listeners
@@ -979,6 +1071,7 @@ void Server::BeginShutdown() {
     if (stop_.exchange(true)) {
         return;
     }
+    extensions_ready_->store(false, std::memory_order_release);
     if (metadata_replication_) {
         meta_impl_->DisableLeaderOnlyRequests();
         admin_impl_->DisableLeaderOnlyRequests();
@@ -1018,7 +1111,18 @@ void Server::BeginShutdown() {
     if (report_event_body_budget_thread_) {
         report_event_body_budget_thread_->Stop();
     }
-    if (meta_service_) {
+    for (size_t i = started_extension_count_; i > 0; --i) {
+        try {
+            service_extensions_[i - 1]->StopAccepting();
+        } catch (const std::exception &error) {
+            KVCM_LOG_ERROR("service extension StopAccepting failed: %s", error.what());
+        } catch (...) {
+            KVCM_LOG_ERROR("service extension StopAccepting failed");
+        }
+    }
+    if (grpc_dispatcher_) {
+        grpc_dispatcher_->StopAccepting();
+    } else if (meta_service_) {
         meta_service_->StopAccepting();
     }
     if (optimizer_event_service_) {
@@ -1051,7 +1155,10 @@ void Server::Stop() {
     if (metadata_replica_store_) {
         metadata_replica_store_->Stop();
     }
-    if (meta_service_) {
+    if (grpc_dispatcher_) {
+        grpc_dispatcher_->WaitForCalls();
+        grpc_dispatcher_->ShutdownCompletionQueueAndJoin();
+    } else if (meta_service_) {
         meta_service_->WaitForCalls();
         meta_service_->ShutdownCompletionQueueAndJoin();
     }
@@ -1072,6 +1179,15 @@ void Server::Stop() {
     }
     if (request_executor_) {
         request_executor_->Join();
+    }
+    for (size_t i = initialized_extension_count_; i > 0; --i) {
+        try {
+            service_extensions_[i - 1]->Stop();
+        } catch (const std::exception &error) {
+            KVCM_LOG_ERROR("service extension Stop failed: %s", error.what());
+        } catch (...) {
+            KVCM_LOG_ERROR("service extension Stop failed");
+        }
     }
     if (metrics_report_thread_) {
         metrics_report_thread_->Stop();

@@ -8,6 +8,7 @@
 
 namespace kv_cache_manager {
 
+class AsyncGrpcDispatcher;
 class KvMetaServiceImpl;
 class MetricsRegistry;
 class RequestContext;
@@ -25,6 +26,7 @@ public:
                       std::shared_ptr<KvMetaServiceImpl> service_impl);
 
     void Init();
+    bool RegisterMethods(grpc::ServerBuilder &builder, AsyncGrpcDispatcher &dispatcher);
 
     void RegisterInstance(RequestContext *context,
                           const proto::kv_meta::RegisterInstanceRequest *request,

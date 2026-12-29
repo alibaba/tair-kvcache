@@ -13,6 +13,7 @@
 #include "src/master/config/coordination_backend.h"
 #include "src/master/service/restart_lease_file.h"
 #include "src/master/service/server_config.h"
+#include "src/master/service/service_extension.h"
 #include "src/master/service/service_request_executor.h"
 #include "src/master/service/worker.h"
 
@@ -22,6 +23,7 @@ class ServerBuilder;
 }
 
 namespace kv_cache_manager {
+class AsyncGrpcDispatcher;
 class DebugServiceImpl;
 class KvMetaServiceImpl;
 class AdminServiceImpl;
@@ -81,6 +83,10 @@ public:
     bool StartHttpServer();
     // Withdraw leadership before the host shuts down its listeners, then call Stop() to drain.
     void BeginShutdown();
+
+    void AddServiceExtension(std::unique_ptr<ServiceExtension> extension);
+    int GetRpcListeningPort() const { return rpc_listening_port_; }
+    uint16_t GetHttpListeningPort() const;
 
     // Shared metrics registry (valid after Init); for post-hoc injection into
     // process-scoped host services.
@@ -195,6 +201,12 @@ private:
     std::string advertised_host_;
     ServerConfig config_;
     std::shared_ptr<ServiceRequestExecutor> request_executor_;
+    // Declared before rpc_server_ and HTTP services so transport objects are
+    // destroyed before extension-owned gRPC/HTTP adapters.
+    std::vector<std::unique_ptr<ServiceExtension>> service_extensions_;
+    size_t initialized_extension_count_ = 0;
+    size_t started_extension_count_ = 0;
+    std::shared_ptr<std::atomic<bool>> extensions_ready_ = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<ReportEventBodyBudget> report_event_body_budget_;
     std::shared_ptr<LoopThread> report_event_body_budget_thread_;
     std::shared_ptr<MetaServiceImpl> meta_impl_;
@@ -207,7 +219,9 @@ private:
     std::shared_ptr<OptimizerEventServiceGRpc> optimizer_event_service_;
 
     std::shared_ptr<KvMetaServiceGRpc> kv_meta_service_;
+    std::shared_ptr<AsyncGrpcDispatcher> grpc_dispatcher_;
     std::shared_ptr<grpc::Server> rpc_server_;
+    int rpc_listening_port_ = 0;
     std::shared_ptr<grpc::Server> admin_rpc_server_;
     std::shared_ptr<MetaServiceHttp> meta_http_service_;
     std::shared_ptr<AdminServiceHttp> admin_http_service_;

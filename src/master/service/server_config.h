@@ -27,6 +27,7 @@ public:
     bool Check();
     DeleteLimits GetDeleteLimits() const;
     void AddWorkerSetting(const std::string &key) { worker_settings_.emplace(key, ""); }
+    bool HasWorkerSetting(const std::string &key) const { return worker_settings_.count(key) != 0; }
     const std::string &WorkerSetting(const std::string &key) const { return worker_settings_.at(key); }
     bool MetaReplicationEnabled() const { return meta_replication_enabled_; }
     const std::string &MetaReplicationPeerEndpoint() const { return meta_replication_peer_endpoint_; }

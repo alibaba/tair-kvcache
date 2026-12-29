@@ -44,7 +44,7 @@ KVCache Manager 采用中心化元数据管理 + 去中心化数据搬运：KVCM
 
 需要共用外部 gRPC Server 时，宿主在 `Init()` 后调用 `RegisterGrpcServices()`，监听成功后调用 `Start()`。若端口与配置不同（如绑定 `:0`），在 `Start()` 前用 `SetBoundGrpcPorts()` 传入实际端口。此模式下 HTTP 可选，须在 `Init()` 成功后、`Start()` 前调用一次 `StartHttpServer()` 才会启用。退出时，宿主先调用 `BeginShutdown()`，再关闭外部 gRPC Server，最后调用 `Stop()` 和 `Wait()`。
 
-进程装配由 `CommandLine` 管理：先启动可选 `ProcessExtension`，再初始化 Server；Server 初始化成功后、Start 前经 `OnServerReady` 把 Server 的 MetricsRegistry 借给扩展（扩展自有指标与 Server 同 registry 导出），退出或启动失败时先停止、等待 Server，经 `OnServerShutdown` 让扩展释放 registry 引用后再销毁 Server，再关闭扩展，最后释放日志设施；`OnServerShutdown` 抛异常被宿主 containment 记录日志，不跳过其余 teardown。扩展接口和默认空实现均由本仓提供，使用方通过公开的 Bazel label flag 选择自己的工厂实现；公共构建不反向引用使用方仓库。此生命周期独立于分片选主与 Storage 实例，接口和失败处理约束见 [进程扩展](../develop/process_extensions.md)。
+进程装配由 `CommandLine` 管理：先调用 `ProcessExtension::RegisterConfigSettings` 注册自定义配置键并启动可选 `ProcessExtension`，再经 `CreateServiceExtensions` 为 `Server` 注入可选 `ServiceExtension`（共享主 gRPC/HTTP 监听器、`AsyncGrpcDispatcher` 与 `ServiceRequestExecutor`）；Server 初始化成功后、Start 前经 `OnServerReady` 把 Server 的 MetricsRegistry 借给扩展（扩展自有指标与 Server 同 registry 导出），退出或启动失败时先停止、等待 Server（含按逆序停服各 `ServiceExtension`），经 `OnServerShutdown` 让扩展释放 registry 引用后再销毁 Server，再关闭扩展，最后释放日志设施；`OnServerShutdown` 抛异常被宿主 containment 记录日志，不跳过其余 teardown。扩展接口和默认空实现均由本仓提供，使用方通过公开的 Bazel label flag 选择自己的工厂实现；公共构建不反向引用使用方仓库。此生命周期独立于分片选主与 Storage 实例，接口和失败处理约束见 [进程扩展](../develop/process_extensions.md)。
 
 以下服务端、通用支撑与客户端模块均位于 `kv_cache_manager/` 下；仿真、优化与工具链见本节末尾。
 
@@ -53,7 +53,7 @@ KVCache Manager 采用中心化元数据管理 + 去中心化数据搬运：KVCM
 | 模块 | 目录 | 职责 |
 |---|---|---|
 | **入口** | `main.cpp` | 构造 `CommandLine` 并运行，唯一依赖 `service`。 |
-| **service** | `service/` | 接入层。`Server` 在启动时创建并串联几乎所有组件（整个服务的装配入口）；`ServiceRequestExecutor` 以共享有界 FIFO 将 Meta HTTP/gRPC Request 分发至工作线程；`*ServiceImpl`（meta/admin/debug）实现与传输无关的业务入口，`grpc_service/`、`http_service/` 是对应传输适配层，`util/` 负责 proto↔领域对象转换、Leader 请求门禁、调用守卫与访问日志。复制模式由 Server 编排热接管/Ready，Meta/Admin 在请求准入和结束时检查本地 epoch。KVMeta 默认关闭，启用后共享主 gRPC 监听器、CompletionQueue 和有界工作池，暂不支持与复制同时启用。`OptimizerEventStreamService` 复用 Meta gRPC server 暴露订阅流，不新增端口。 |
+| **service** | `service/` | 接入层。`Server` 在启动时创建并串联几乎所有组件（整个服务的装配入口），并承载可选 `ServiceExtension`；`ServiceRequestExecutor` 以共享有界 FIFO 将 Meta HTTP/gRPC Request 分发至工作线程；`*ServiceImpl`（meta/admin/debug）实现与传输无关的业务入口，`grpc_service/`（含协议无关 `AsyncGrpcDispatcher`）、`http_service/`（含支持多方法与路由冲突检测合并的 `CoroHttpService`）是对应传输适配层，`util/` 负责 proto↔领域对象转换、Leader 请求门禁、调用守卫与访问日志。复制模式由 Server 编排热接管/Ready，Meta/Admin 在请求准入和结束时检查本地 epoch。KVMeta 与 `ServiceExtension` 均共享主 gRPC 监听器、`AsyncGrpcDispatcher`、主 HTTP 监听器与有界工作池（KVMeta 暂不支持与复制同时启用）。`OptimizerEventStreamService` 复用 Meta gRPC server 暴露订阅流，不新增端口。 |
 | **manager** | `manager/` | 编排层与业务核心。`CacheManager` 是中心门面，对外提供注册实例、查询/写入/删除 Cache、`ReportEvent`/`GetHostCacheState`、容量回收、后台 GC 与分层迁移等能力，并协调 `MetaSearcherManager`、`WriteLocationManager`、`DataStorageSelector`、`CacheReclaimer`、`ReclaimerTaskSupervisor`、`CacheGarbageCollector`、`MigrationManager`、`ReplicationTrigger`、`SchedulePlanExecutor` 等子组件，同时把生成的 `SelectLocationPolicy` 传给 `MetaSearcher`；复制模式共享本地主代次守卫，隔离旧会话与后台提交。`KvMetaManager` 提供隔离的变长对象接口，复用 Registry、MetaIndexer 和存储后端。 |
 | **meta** | `meta/` | 元数据平面。`MetaIndexerManager` 按 `instance_id` 隔离管理 `MetaIndexer` 并共享 `QueryExecutor`；`MetaIndexer` 提供索引读写与分片锁；`MetaStorageBackendManager` 组合 Local、Redis、RocksDB 等后端。可选复制从成功的 Local 修改捕获字段变更，`MetadataReplicationBuffer` 提供有界窗口；`MetadataReplicaStore` 维护不执行业务副作用的备机 Local 和尽力 RocksDB 备份，按实际变更维护计数，内存成功不等盘。`MetadataStoreRuntime` 支持内部热存储转交，接入不授予主权。`CacheLocation` 是被广泛共享的核心类型。 |
 | **replication** | `src/master/service/replication/` | 可选的列内主备传输。通过独立内部 gRPC 会话批量复制确定变更，负责身份核验、lane 顺序、P/M/D、独立磁盘质量、短断线重试与失同步状态；按 M 退窗，磁盘备份错误不使健康内存流失效。由 Server 装配，依赖 meta 和 protocol，不重新执行 CacheManager 业务。接管时冻结旧接收并转交热存储，来源批次检查保守 PTTL 授权缓存。在锁外恢复本机备份或远端 Checkpoint，恢复期间按独立 Q 缓存增量，再衔接 M；旧 Session 和旧恢复回调不能重新开放接收。详见[元数据异步复制](metadata_replication.md)。 |
@@ -156,6 +156,7 @@ flowchart TD
     main --> command["CommandLine（进程生命周期）"]
     command --> process_extension["ProcessExtension（可选进程扩展）"]
     process_extension -. "OnServerReady 借入 / OnServerShutdown 释放" .-> metrics
+    process_extension -. "CreateServiceExtensions" .-> service
 
     subgraph access["接入层"]
         service["service<br/>Server / ServiceRequestExecutor / *ServiceImpl<br/>grpc · http · util · 请求门禁"]
