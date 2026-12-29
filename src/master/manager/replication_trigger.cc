@@ -30,10 +30,9 @@ namespace {
 // 排空快照刷新周期。1s 粒度对分钟量级的宽限窗口足够，且每次刷新只是遍历已注册
 // storage 并读后端的内存缓存态，不产生 I/O。
 constexpr int64_t kSnapshotLoopIntervalUs = 1000 * 1000;
-// worker 空转时的最长等待；Stop 会 notify_all 立即唤醒，因此这个值只影响空闲开销。
-constexpr auto kWorkerIdleWait = std::chrono::milliseconds(200);
-// 并发槽位满时的轮询退避：在途副本完成腾出槽位前不取任务，避免「取出即被拒丢弃」清空缓冲。
-constexpr auto kWorkerBusyBackoff = std::chrono::milliseconds(10);
+constexpr auto kInitialConflictBackoff = std::chrono::milliseconds(100);
+constexpr auto kMaxConflictBackoff = std::chrono::milliseconds(1000);
+constexpr uint32_t kMaxConflictRetries = 5;
 
 constexpr bool kDefaultEnabled = false;
 // 高吞吐默认：大节点排空窗口内复制热块需较高并发；须与 kvcm.schedule_plan_migration_worker_budget
@@ -146,9 +145,11 @@ ReplicationTrigger::ReplicationTrigger(std::shared_ptr<MigrationManager> migrati
     , metrics_registry_(std::move(metrics_registry))
     , enabled_(ReadBoolEnv("kvcm.replication.enabled", "kvcm_replication_enabled", kDefaultEnabled))
     , max_concurrency_(ReadBoundedInt32(
-          "kvcm.replication.max_concurrency", "kvcm_replication_max_concurrency", kDefaultMaxConcurrency, 1, 64))
+          "kvcm.replication.max_concurrency", "kvcm_replication_max_concurrency", kDefaultMaxConcurrency, 1, 256))
     , batch_size_(
           ReadBoundedInt32("kvcm.replication.batch_size", "kvcm_replication_batch_size", kDefaultBatchSize, 1, 1024))
+    , prepare_workers_(
+          ReadBoundedInt32("kvcm.replication.prepare_workers", "kvcm_replication_prepare_workers", 1, 1, 16))
     , min_remaining_ms_(ReadPositiveInt64(
           "kvcm.replication.min_remaining_ms", "kvcm_replication_min_remaining_ms", kDefaultMinRemainingMs))
     , fallback_grace_ms_(ReadPositiveInt64(
@@ -196,7 +197,13 @@ void ReplicationTrigger::Start() {
     RefreshDrainingSnapshot();
     snapshot_loop_ = LoopThread::CreateLoopThread(
         [this]() { RefreshDrainingSnapshot(); }, kSnapshotLoopIntervalUs, "kvcm_replication_snapshot", false);
-    worker_thread_ = std::thread([this]() { WorkerLoop(); });
+    // Preparation can wait for allocation RPCs. All workers share the existing
+    // MigrationManager admission, so parallel preparation does not enlarge the
+    // active-location limit or reserve capacity outside that admission.
+    worker_threads_.reserve(prepare_workers_);
+    for (int32_t i = 0; i < prepare_workers_; ++i) {
+        worker_threads_.emplace_back([this]() { WorkerLoop(); });
+    }
     KVCM_LOG_INFO("ReplicationTrigger started: draining_storage_count=%zu max_concurrency=%d batch_size=%d",
                   GetSnapshot()->first_seen_ms.size(),
                   max_concurrency_,
@@ -210,21 +217,26 @@ void ReplicationTrigger::Start() {
 }
 
 void ReplicationTrigger::Stop() {
-    bool expected = true;
-    if (!running_.compare_exchange_strong(expected, false)) {
-        return; // not running
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (!running_.exchange(false, std::memory_order_acq_rel)) {
+            return;
+        }
     }
+    queue_cv_.notify_all();
     if (migration_manager_ != nullptr) {
+        migration_manager_->WakeReplicaCapacityWaiters();
         migration_manager_->SetReplicaMarkReleaseCallback(nullptr);
     }
     if (snapshot_loop_ != nullptr) {
         snapshot_loop_->Stop();
         snapshot_loop_.reset();
     }
-    queue_cv_.notify_all();
-    if (worker_thread_.joinable()) {
-        worker_thread_.join();
+    for (auto &worker : worker_threads_) {
+        if (worker.joinable())
+            worker.join();
     }
+    worker_threads_.clear();
     ResetDrainingState();
     retired_admissions_.clear();
     KVCM_LOG_INFO("ReplicationTrigger stopped");
@@ -303,12 +315,14 @@ void ReplicationTrigger::ResetDrainingState() {
     auto next = std::make_shared<DrainingSnapshot>(std::make_shared<AdmissionGeneration>());
     std::shared_ptr<const DrainingSnapshot> retired;
     std::deque<ReplicationTask> retired_queue;
+    decltype(delayed_retries_) retired_retries;
     {
         std::lock_guard<std::mutex> queue_lock(queue_mutex_);
         std::unique_lock<std::shared_mutex> snapshot_lock(snapshot_mutex_);
         next->admission->id = generation_.load(std::memory_order_relaxed) + 1;
         retired = std::exchange(snapshot_, std::move(next));
         queue_.swap(retired_queue);
+        delayed_retries_.swap(retired_retries);
         generation_.store(snapshot_->admission->id, std::memory_order_release);
         has_draining_.store(false, std::memory_order_relaxed);
         if (metrics_enabled_) {
@@ -334,33 +348,50 @@ void ReplicationTrigger::FinishTask(AdmissionGeneration &admission, const Replic
     }
 }
 
-bool ReplicationTrigger::RetryTask(const AdmissionGeneration &admission, ReplicationTask task, const char *reason) {
-    const bool first_retry = task.retry_count++ == 0;
-    if (task.generation != admission.id || admission.pending.count(TaskKey(task)) == 0) {
+bool ReplicationTrigger::RetryTask(const AdmissionGeneration &admission, const ReplicationTask &task) {
+    if (task.retry_count >= kMaxConflictRetries || task.generation != admission.id ||
+        admission.pending.count(TaskKey(task)) == 0) {
         return false;
     }
+    const auto delay = std::min(kInitialConflictBackoff * (1 << task.retry_count), kMaxConflictBackoff);
+    auto retry = task;
+    ++retry.retry_count;
+    bool earlier;
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         if (!running_.load(std::memory_order_relaxed) ||
             task.generation != generation_.load(std::memory_order_relaxed)) {
             return false;
         }
-        // The original admission owns a pending slot even if new reads arrived
-        // while SubmitReplicaBatch was executing. Never drop an admitted retry.
-        queue_.push_back(task);
+        const auto due = std::chrono::steady_clock::now() + delay;
+        earlier = delayed_retries_.empty() || due < delayed_retries_.begin()->first;
+        delayed_retries_.emplace(due, std::move(retry));
         if (metrics_enabled_) {
-            m_queue_depth_ = static_cast<double>(queue_.size());
+            m_queue_depth_ = static_cast<double>(queue_.size() + delayed_retries_.size());
         }
     }
-    if (first_retry) {
+    if (earlier) {
+        queue_cv_.notify_all();
+    }
+    if (task.retry_count == 0) {
         LogReplicationAudit(
             "replica_deferred", task.instance_id, task.block_key, task.trace_id, [&](ReplicationAuditWriter &writer) {
                 AuditString(writer, "src_location_id", task.src_location_id);
-                AuditString(writer, "reason", reason);
+                AuditString(writer, "reason", "block_busy");
                 AuditSpecs(writer, "source_specs", task.src_specs);
             });
     }
     return true;
+}
+
+void ReplicationTrigger::PromoteReadyRetriesLocked(std::chrono::steady_clock::time_point now) {
+    size_t moved = 0;
+    while (moved < static_cast<size_t>(batch_size_) && !delayed_retries_.empty() &&
+           delayed_retries_.begin()->first <= now) {
+        auto retry = delayed_retries_.extract(delayed_retries_.begin());
+        queue_.push_back(std::move(retry.mapped()));
+        ++moved;
+    }
 }
 
 void ReplicationTrigger::EraseDedup(const std::string &instance_id,
@@ -636,12 +667,12 @@ void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
             }
         }
         if (metrics_enabled_) {
-            m_queue_depth_ = static_cast<double>(queue_.size());
+            m_queue_depth_ = static_cast<double>(queue_.size() + delayed_retries_.size());
         }
     }
-    // 解锁后再 notify，避免被唤醒线程立刻撞在还没释放的锁上。worker 取完一批会继续检查队列，
-    // 且空闲等待有上限，因此整批一次 notify 足够。
-    if (accepted > 0) {
+    if (accepted > 1 && prepare_workers_ > 1) {
+        queue_cv_.notify_all();
+    } else if (accepted > 0) {
         queue_cv_.notify_one();
     }
     // 指标本地累加后一次写入：避免逐候选写共享 atomic。
@@ -733,57 +764,55 @@ void ReplicationTrigger::OnCacheLocationBatchServed(const std::string &instance_
 }
 
 void ReplicationTrigger::WorkerLoop() {
-    while (running_.load(std::memory_order_acquire)) {
+    if (migration_manager_ == nullptr) {
+        return;
+    }
+    for (;;) {
+        size_t want;
         {
             std::unique_lock<std::mutex> lock(queue_mutex_);
-            queue_cv_.wait_for(
-                lock, kWorkerIdleWait, [this] { return !queue_.empty() || !running_.load(std::memory_order_relaxed); });
-            if (!running_.load(std::memory_order_acquire)) {
-                break; // 停机：不再提交新批次
-            }
-            if (queue_.empty()) {
-                continue;
+            for (;;) {
+                if (!running_.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                PromoteReadyRetriesLocked(std::chrono::steady_clock::now());
+                if (!queue_.empty()) {
+                    want = std::min(static_cast<size_t>(batch_size_), queue_.size());
+                    break;
+                }
+                if (delayed_retries_.empty()) {
+                    queue_cv_.wait(lock);
+                } else {
+                    const auto deadline = delayed_retries_.begin()->first;
+                    queue_cv_.wait_until(lock, deadline);
+                }
             }
         }
-        // 按可用并发槽位取任务（锁外查询，避免与 MigrationManager 的锁交织）。槽位满时不取：
-        // 否则取出的任务会被 EC_OUT_OF_LIMIT 逐个丢弃，缓冲队列形同虚设、热块直接丢失。
-        const std::size_t active = migration_manager_ != nullptr ? migration_manager_->ActiveReplicaCount() : 0;
-        const std::size_t slots = static_cast<std::size_t>(max_concurrency_) > active
-                                      ? static_cast<std::size_t>(max_concurrency_) - active
-                                      : 0;
-        if (slots == 0) {
-            std::this_thread::sleep_for(kWorkerBusyBackoff);
-            continue;
+        auto slots = migration_manager_->AcquireReplicaSlots(max_concurrency_, want, running_);
+        if (slots.size() == 0) {
+            return;
         }
         std::vector<ReplicationTask> batch;
         {
-            std::unique_lock<std::mutex> lock(queue_mutex_);
-            if (!running_.load(std::memory_order_acquire)) {
-                break;
+            std::lock_guard<std::mutex> lock(queue_mutex_);
+            if (!running_.load(std::memory_order_relaxed)) {
+                return;
             }
-            const std::size_t take =
-                std::min<std::size_t>({static_cast<std::size_t>(batch_size_), slots, queue_.size()});
-            if (take == 0) {
-                continue;
-            }
+            const auto take = std::min(slots.size(), queue_.size());
             batch.reserve(take);
-            for (std::size_t i = 0; i < take; ++i) {
+            for (size_t i = 0; i < take; ++i) {
                 batch.push_back(std::move(queue_.front()));
                 queue_.pop_front();
             }
             if (metrics_enabled_) {
-                m_queue_depth_ = static_cast<double>(queue_.size());
+                m_queue_depth_ = static_cast<double>(queue_.size() + delayed_retries_.size());
             }
         }
-        if (SubmitBatch(std::move(batch))) {
-            std::unique_lock<std::mutex> lock(queue_mutex_);
-            queue_cv_.wait_for(
-                lock, std::chrono::milliseconds(100), [this] { return !running_.load(std::memory_order_acquire); });
-        }
+        SubmitBatch(std::move(batch), &slots);
     }
 }
 
-bool ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
+bool ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch, ReplicaSlots *slots) {
     const auto snapshot = GetSnapshot();
     auto &admission = *snapshot->admission;
     if (batch.empty() || migration_manager_ == nullptr) {
@@ -864,7 +893,8 @@ bool ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
     const auto results = migration_manager_->SubmitReplicaBatch(
         trace_id,
         std::move(requests),
-        MigrationManager::CopyConcurrencyLimit("", static_cast<std::size_t>(max_concurrency_)));
+        MigrationManager::CopyConcurrencyLimit("", static_cast<std::size_t>(max_concurrency_)),
+        slots);
     bool retry_pending = false;
     for (std::size_t i = 0; i < submitted_tasks.size(); ++i) {
         const ErrorCode ec = i < results.size() ? results[i] : EC_ERROR;
@@ -874,12 +904,8 @@ bool ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch) {
             FinishTask(admission, task, true);
             continue;
         }
-        if (ec == EC_EXIST || ec == EC_OUT_OF_LIMIT) {
-            // MigrationManager serializes by block. An active copy may belong
-            // to ANOTHER source; busy/full never proves this source was copied.
-            retry_pending =
-                RetryTask(admission, std::move(task), ec == EC_EXIST ? "block_busy" : "concurrency_limit") ||
-                retry_pending;
+        if (ec == EC_EXIST && RetryTask(admission, task)) {
+            retry_pending = true;
             continue;
         }
         LogReplicationAudit("replica_submit_rejected",

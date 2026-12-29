@@ -173,6 +173,10 @@ struct CacheLocationCopyRequest {
     std::vector<DataStorageUri> src_uris; // 源端各 spec 的 uri
     std::vector<DataStorageUri> dst_uris; // 目标端各 spec 预分配的 uri（与 src_uris 一一对应）
     std::chrono::microseconds delay{std::chrono::seconds(0)};
+    uint64_t total_bytes{0}; // prepared migration size; zero uses the single-task path
+    // Called once after this member's future becomes ready, including on failure or promise drop.
+    // May run before Submit returns. The callback must not wait for submission to finish.
+    std::function<void()> on_ready{};
 };
 
 struct AsyncCopyExecuteSubmitResult {
@@ -256,6 +260,13 @@ public:
                              const CacheLocationDelRequest &request,
                              std::function<void()> cleanup);
     std::future<PlanExecuteResult> Submit(const CacheLocationCopyRequest &task);
+    static constexpr size_t kMaxCopyBatchUris = 64;
+    static constexpr uint64_t kDefaultCopyBatchMaxBytes = 4ULL * 1024 * 1024 * 1024;
+    // Coalesce already prepared locations before acquiring executor workers.
+    // Each future still belongs to exactly one original location.
+    std::vector<std::future<PlanExecuteResult>> SubmitCopyBatch(const std::vector<CacheLocationCopyRequest> &tasks,
+                                                                size_t max_uris = kMaxCopyBatchUris,
+                                                                uint64_t max_bytes = kDefaultCopyBatchMaxBytes);
     AsyncCopyExecuteSubmitResult SubmitAsyncCopy(const CacheLocationCopyRequest &task,
                                                  const std::string &operation_id,
                                                  const AsyncCopyOptions &options);
@@ -404,8 +415,7 @@ private:
                               const std::shared_ptr<MetaIndexer> &indexer,
                               std::function<void(PlanExecuteResult)> complete);
     PlanExecuteResult DoEventReportMetadataDelTask(const EventReportMetadataDelRequest &task);
-    void DoCopyTask(const std::shared_ptr<std::promise<PlanExecuteResult>> &promise,
-                    const CacheLocationCopyRequest &task);
+    PlanExecuteResult DoCopyTask(const CacheLocationCopyRequest &task);
 
     KVCM_GAUGE_METRICS_FOR_SCHEDULE_PLAN_EXECUTOR(waiting_task_count)
     KVCM_GAUGE_METRICS_FOR_SCHEDULE_PLAN_EXECUTOR(executing_task_count)
