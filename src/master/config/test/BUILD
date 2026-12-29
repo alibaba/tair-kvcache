@@ -7,6 +7,7 @@ cc_test(
     linkopts = ["-Wl,--wrap=clock_gettime"],
     local_defines = ["CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH=524288"],
     copts = ["-fno-access-control"],
+    data = ["//package/etc:default_server_confs"],
     deps = [
         "//src/master/common:nacos_config_client",
         "//src/master/common:unittest",
@@ -88,7 +89,7 @@ cc_test(
         "registry_manager_redis_backend_test.cc",
     ],
     copts = ["-fno-access-control"],
-    data = [],
+    data = ["//package/etc:default_server_confs"],
     tags = [
         "manual",
         "redis",
@@ -107,7 +108,7 @@ cc_test(
         "registry_manager_local_backend_test.cc",
     ],
     copts = ["-fno-access-control"],
-    data = [],
+    data = ["//package/etc:default_server_confs"],
     deps = [
         "//src/master/common:unittest",
         "//src/master/common/cache",

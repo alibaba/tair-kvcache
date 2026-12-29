@@ -70,7 +70,7 @@ public:
         auto instance_info =
             std::make_shared<InstanceInfo>("test_quota_group", "default", kInstance, 64, spec_infos, md);
         ASSERT_TRUE(registry_manager_->Init());
-        ASSERT_EQ(EC_OK, registry_manager_->DoRecover({}, ""));
+        ASSERT_EQ(EC_OK, registry_manager_->DoRecover({}, "package/etc/default_startup_config.json"));
         registry_manager_->instance_group_configs_["test_group"] = instance_group;
         registry_manager_->instance_infos_[kInstance] = instance_info;
 
@@ -231,11 +231,11 @@ TEST_F(AdminServiceImplTest, GroupCacheSizingReportsPolicyOnlyForLocalIndexes) {
     ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(&cleanup, "default", kInstance));
     const auto defaults = get_group();
     ASSERT_TRUE(defaults.has_cache_sizing());
-    EXPECT_TRUE(defaults.cache_sizing().capacity_auto());
+    EXPECT_FALSE(defaults.cache_sizing().capacity_auto());
     EXPECT_TRUE(defaults.cache_sizing().num_shard_bits_auto());
-    EXPECT_FALSE(defaults.cache_sizing().has_capacity_mib());
+    EXPECT_EQ(64u, defaults.cache_sizing().capacity_mib());
     EXPECT_FALSE(defaults.cache_sizing().has_num_shard_bits());
-    EXPECT_DOUBLE_EQ(0.75, defaults.cache_sizing().index_capacity_ratio());
+    EXPECT_FALSE(defaults.cache_sizing().has_index_capacity_ratio());
     EXPECT_DOUBLE_EQ(0.90, defaults.cache_sizing().max_total_index_capacity_ratio());
 
     UpdateIndexPolicy("local", "local://?capacity=24&num_shard_bits=0");

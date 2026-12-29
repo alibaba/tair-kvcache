@@ -17,12 +17,12 @@ class Cache;
 class ShardedCacheBase;
 class StandardUri;
 
-// Fallbacks only for malformed numeric fields in legacy registry entries.
+// Defaults for legacy fields and automatic capacity without a usable memory limit.
 inline constexpr size_t META_LOCAL_BACKEND_DEFAULT_CAPACITY = 64ULL * 1024;
 inline constexpr int32_t META_LOCAL_BACKEND_DEFAULT_NUM_SHARD_BITS = 15;
 
 // kvcm.max_total_index_capacity_ratio caps the sum of fixed and automatic group capacities
-// as a fraction of the Master's effective memory limit. Each group counts once, even when empty.
+// as a fraction of the Master's effective memory limit. Each local index group counts once, even when empty.
 inline constexpr double kDefaultMaxTotalIndexCapacityRatio = 0.80;
 inline constexpr uint64_t kCacheMiB = 1024 * 1024;
 
@@ -128,12 +128,10 @@ std::optional<MetaCacheSizing> ParseSizingPolicy(const StandardUri &uri, std::st
 // Only for existing registry entries. StandardUri has already kept the last value of each key.
 std::optional<MetaCacheSizing> ParseStoredSizingPolicy(const StandardUri &uri, std::string &error);
 uint64_t ReadHostMemoryBytes();
-// Use the tighter available bound. A finite cgroup limit of zero is binding.
-std::optional<uint64_t> CacheMemoryLimitBytes(const MetaCacheSizing &policy,
-                                              std::optional<uint64_t> cgroup_bytes,
-                                              uint64_t total_memory_bytes,
-                                              std::string &error);
-std::optional<MetaCacheSizing> CalculateSizing(MetaCacheSizing sizing, uint64_t memory_bytes, std::string &error);
+// Zero is a binding limit. An unknown limit leaves fixed capacities intact and uses the default for auto.
+std::optional<uint64_t> CacheMemoryLimitBytes(std::optional<uint64_t> cgroup_bytes, uint64_t total_memory_bytes);
+std::optional<MetaCacheSizing>
+CalculateSizing(MetaCacheSizing sizing, std::optional<uint64_t> memory_bytes, std::string &error);
 
 using MemoryLimitProbe = std::optional<uint64_t> (*)();
 // Standalone backends have no registry reservation. Check their single index against the default budget.

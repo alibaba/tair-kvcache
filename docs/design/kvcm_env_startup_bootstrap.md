@@ -15,7 +15,7 @@ KVCM 启动时，若目标 Instance Group 不存在，可从环境变量创建 S
 
 三个 Storage 变量可以单独设置，也可以组合。它们的 `unique_name` 必须各不相同。没有配置任何 Storage 时，Bootstrap 跳过资源初始化，不会创建、更新或删除已有资源。
 
-首次初始化空注册表且未指定 `kvcm.startup_config` 文件时，若 Master 同时收到非空的 `KVCM_INSTANCE_GROUP` 和至少一个非空的 Storage 变量，会跳过内置 `default` 组和 `nfs_01` 存储，避免空组提前占用索引预算。跳过后仍会标记注册表初始化完成。只配置 Group 时，首次初始化仍会加载内置资源。显式启动文件也只在首次初始化时生效。重启时，Master 从注册表恢复已持久化的配置。
+首次初始化空注册表时，Master 优先使用显式指定的 `kvcm.startup_config` 文件。未指定文件时，若 Master 收到非空的 `KVCM_INSTANCE_GROUP` 和至少一个非空的 Storage 环境变量，则跳过内置资源，由 Bootstrap 创建业务资源。否则 Master 创建 `nfs_01` 存储和 `default` 组，组内本地索引容量固定为 64 MiB。重启时从注册表恢复，配置与旧版内置模板完全一致的 `default` 组也按 64 MiB 计入预算，保留原记录。
 
 升级或调低内存上限前，请检查已有组的索引额度，必要时先缩小或删除不再使用的空组。若恢复时各组所需的索引容量总和超出 Master 预算，整批恢复失败，所有实例均不会发布。此时无法在线调整组配置，需先恢复足够的内存预算并重新启动 Master。
 

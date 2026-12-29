@@ -337,35 +337,33 @@ uint64_t ReadHostMemoryBytes() {
     return bytes;
 }
 
-std::optional<uint64_t> CacheMemoryLimitBytes(const MetaCacheSizing &policy,
-                                              std::optional<uint64_t> cgroup_bytes,
-                                              uint64_t total_memory_bytes,
-                                              std::string &error) {
+std::optional<uint64_t> CacheMemoryLimitBytes(std::optional<uint64_t> cgroup_bytes, uint64_t total_memory_bytes) {
     if (cgroup_bytes) {
         return total_memory_bytes ? std::min(*cgroup_bytes, total_memory_bytes) : *cgroup_bytes;
     }
-    // A container's cgroup mount can hide the pod limit. MemTotal may describe the entire node.
+    // Without a visible cgroup limit, MemTotal may describe the entire Kubernetes node.
     const auto *kubernetes_host = std::getenv("KUBERNETES_SERVICE_HOST");
-    if (policy.capacity_auto && kubernetes_host && *kubernetes_host) {
-        error = "capacity=auto in Kubernetes requires a finite cgroup memory limit. "
-                "Set a container memory limit or specify capacity in MiB.";
-        return std::nullopt;
-    }
-    if (!total_memory_bytes) {
-        error = "cannot determine local index budget from cgroup or MemTotal";
+    if (!total_memory_bytes || (kubernetes_host && *kubernetes_host)) {
         return std::nullopt;
     }
     return total_memory_bytes;
 }
 
-std::optional<MetaCacheSizing> CalculateSizing(MetaCacheSizing sizing, uint64_t memory_bytes, std::string &error) {
+std::optional<MetaCacheSizing>
+CalculateSizing(MetaCacheSizing sizing, std::optional<uint64_t> memory_bytes, std::string &error) {
     if (sizing.capacity_auto) {
-        const uint64_t budget = CapacityBytes(memory_bytes, sizing.index_capacity_ratio) / kCacheMiB;
+        const uint64_t budget = memory_bytes ? CapacityBytes(*memory_bytes, sizing.index_capacity_ratio) / kCacheMiB
+                                             : META_LOCAL_BACKEND_DEFAULT_CAPACITY;
         if (budget == 0 || budget > std::numeric_limits<size_t>::max() / kCacheMiB) {
             error = "effective memory limit and index_capacity_ratio yield an invalid local cache capacity";
             return std::nullopt;
         }
         sizing.capacity_mib = static_cast<size_t>(budget);
+    }
+    if (!memory_bytes) {
+        KVCM_LOG_WARN("No usable memory limit, using %s index capacity=%zu MiB and skipping total budget check",
+                      sizing.capacity_auto ? "default" : "fixed",
+                      sizing.capacity_mib);
     }
     if (sizing.num_shard_bits_auto) {
         sizing.shard_bits = 0;
@@ -387,17 +385,13 @@ std::optional<MetaCacheSizing> ResolveMetaCacheSizing(const StandardUri &uri,
         return std::nullopt;
     }
     const auto limit = probe ? probe() : DetectCgroupMemoryLimit();
-    const auto memory = CacheMemoryLimitBytes(*policy, limit, total_memory_bytes, error);
-    if (!memory) {
-        KVCM_LOG_ERROR("%s", error.c_str());
-        return std::nullopt;
-    }
-    const auto sizing = CalculateSizing(*policy, *memory, error);
+    const auto memory = CacheMemoryLimitBytes(limit, total_memory_bytes);
+    const auto sizing = CalculateSizing(*policy, memory, error);
     if (!sizing) {
         KVCM_LOG_ERROR("%s", error.c_str());
         return std::nullopt;
     }
-    const auto allowed = CapacityBytes(*memory, kDefaultMaxTotalIndexCapacityRatio);
+    const auto allowed = memory ? CapacityBytes(*memory, kDefaultMaxTotalIndexCapacityRatio) : UINT64_MAX;
     if (sizing->EffectiveCapacityBytes() > allowed) {
         KVCM_LOG_ERROR("standalone LRU capacity budget exceeded: requested=%zu MiB, allowed=%lu MiB",
                        sizing->capacity_mib,

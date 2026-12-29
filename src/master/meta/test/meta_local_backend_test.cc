@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "src/master/common/cache/lru_cache.h"
+#include "src/master/common/env_util.h"
 #include "src/master/common/standard_uri.h"
 #include "src/master/common/unittest.h"
 #include "src/master/config/meta_cache_sizing.h"
@@ -431,6 +432,7 @@ TEST_F(MetaLocalBackendTest, TestParseStorageUriEmpty) {
 }
 
 TEST_F(MetaLocalBackendTest, RejectCapacityOverflowAndOverBudget) {
+    ScopedEnv bare_metal("KUBERNETES_SERVICE_HOST", nullptr);
     auto config = std::make_shared<MetaStorageBackendConfig>();
     const auto host_bytes = ReadHostMemoryBytes();
     ASSERT_GT(host_bytes, 0u);

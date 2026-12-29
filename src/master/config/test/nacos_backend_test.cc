@@ -781,20 +781,21 @@ TEST_F(NacosBackendTest, InvalidBootstrapLeavesNoSeed) {
 }
 
 TEST_F(NacosBackendTest, ResumeBootstrapAtEachWriteWithoutReapplyingSeed) {
+    const std::string seed = "package/etc/default_startup_config.json";
     for (int step = 1; step <= 4; ++step) {
         SCOPED_TRACE(step);
         auto manager =
             std::make_shared<RegistryManager>(uri + std::to_string(step), std::make_shared<MetricsRegistry>());
         ASSERT_TRUE(manager->Init());
         fail_at = 17 + step; // pending seed, storage, group, completion marker
-        ASSERT_NE(EC_OK, manager->DoRecover({}, ""));
+        ASSERT_NE(EC_OK, manager->DoRecover({}, seed));
         EXPECT_FALSE(manager->data_storage_manager()->GetDataStorageBackend("nfs_01"));
         EXPECT_FALSE(manager->IsRecoverComplete());
         Fields state;
         EXPECT_EQ(step == 1 ? EC_NOENT : EC_OK, manager->storage_->Load("", state));
         ASSERT_EQ(EC_OK, manager->DoCleanup());
         const auto before = revision.load();
-        ASSERT_EQ(EC_OK, manager->DoRecover({}, step == 1 ? "" : "absent-on-standby.json"));
+        ASSERT_EQ(EC_OK, manager->DoRecover({}, step == 1 ? seed : "absent-on-standby.json"));
         EXPECT_EQ(16 + 5 - step, revision.load() - before);
         ASSERT_TRUE(manager->GetInstanceGroupConfig("default"));
         ASSERT_EQ(EC_OK, manager->storage_->DeleteField("instance_group", "default"));
@@ -805,6 +806,7 @@ TEST_F(NacosBackendTest, ResumeBootstrapAtEachWriteWithoutReapplyingSeed) {
 }
 
 TEST_F(NacosBackendTest, BootstrapAfterLostCommitAndReadback) {
+    const std::string seed = "package/etc/default_startup_config.json";
     for (int step = 1; step <= 4; ++step) {
         SCOPED_TRACE(step);
         const auto name = uri + std::to_string(step);
@@ -813,7 +815,7 @@ TEST_F(NacosBackendTest, BootstrapAfterLostCommitAndReadback) {
             ASSERT_TRUE(leader.Init());
             lose_at = 17 + step;
             lose_readback = true;
-            EXPECT_EQ(EC_IO_ERROR, leader.DoRecover({}, ""));
+            EXPECT_EQ(EC_IO_ERROR, leader.DoRecover({}, seed));
             EXPECT_FALSE(leader.IsRecoverComplete());
             ASSERT_TRUE(unavailable);
         }

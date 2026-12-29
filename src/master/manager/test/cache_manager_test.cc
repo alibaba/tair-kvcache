@@ -800,7 +800,7 @@ public:
         std::shared_ptr<InstanceInfo> instance_info = std::make_shared<InstanceInfo>(
             "test_quota_group", "default", "test_instance", 64, createLocationSpecInfos(), createModelDeployment());
         EXPECT_TRUE(registry_manager_->Init());
-        EXPECT_EQ(EC_OK, registry_manager_->DoRecover({}, ""));
+        EXPECT_EQ(EC_OK, registry_manager_->DoRecover({}, "package/etc/default_startup_config.json"));
         registry_manager_->instance_group_configs_["test_group"] = instance_group;
         registry_manager_->instance_infos_["test_instance"] = instance_info;
         std::unique_ptr<CacheManager> cache_manager =

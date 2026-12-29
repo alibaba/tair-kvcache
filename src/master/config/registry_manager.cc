@@ -231,8 +231,28 @@ bool IsCapacityOnlyUpdate(const InstanceGroup &current, const InstanceGroup &upd
     return expected.ToJsonString() == updated.ToJsonString();
 }
 
-std::optional<MetaCacheSizing> GroupPolicy(const MetaIndexerConfig &config, std::string &error, bool stored) {
-    const auto &raw = config.GetMetaStorageBackendConfig()->GetStorageUri();
+std::optional<MetaCacheSizing> GroupPolicy(const InstanceGroup &group, std::string &error, bool stored) {
+    const auto index = LocalIndexConfig(group);
+    if (!index) {
+        return std::nullopt;
+    }
+    auto raw = index->GetMetaStorageBackendConfig()->GetStorageUri();
+    if (raw.empty() && group.name() == "default") {
+        // Older built-in seeds omitted capacity. Match the entire old group and keep its
+        // persisted JSON intact for pending seed comparisons and replica checks.
+        StartupConfig seed;
+        const auto seed_index = seed.Load("") ? LocalIndexConfig(seed.instance_group()) : nullptr;
+        if (!seed_index) {
+            error = "invalid built-in startup config";
+            return std::nullopt;
+        }
+        const auto backend = seed_index->GetMetaStorageBackendConfig();
+        const auto uri = backend->GetStorageUri();
+        backend->SetStorageUri("");
+        if (group.ToJsonString() == seed.instance_group().ToJsonString()) {
+            raw = uri;
+        }
+    }
     StandardUri uri;
     if (!raw.empty() && (!uri.Parse(raw) || !uri.Valid())) {
         error = "invalid local index storage URI";
@@ -260,9 +280,8 @@ void BindGroupBudget(InstanceGroup &group, const std::optional<MetaCacheSizing> 
 
 std::optional<MetaCacheSizing> RegistryManager::GetGroupCacheSizing(const InstanceGroup &group) const {
     // Report policy from this exact group version, even after its shared budget was resized.
-    const auto config = LocalIndexConfig(group);
     std::string error;
-    return config ? GroupPolicy(*config, error, /*stored=*/true) : std::nullopt;
+    return GroupPolicy(group, error, /*stored=*/true);
 }
 
 std::optional<MetaCacheSizing> RegistryManager::GetInstanceCacheSizing(const InstanceInfo &instance) const {
@@ -312,7 +331,7 @@ bool RegistryManager::ValidateCacheSizingUnsafe(const InstanceGroup &group,
     const bool stored = restored_bytes.has_value() ||
                         (old_backend && old_backend->GetStorageType() == backend->GetStorageType() &&
                          old_backend->GetStorageUri() == backend->GetStorageUri());
-    auto policy = GroupPolicy(*config, error, stored);
+    auto policy = GroupPolicy(group, error, stored);
     if (!policy && !stored && current && RemovalBlocksGroupChangeUnsafe(*current) &&
         IsCapacityOnlyUpdate(*current, group)) {
         // Cleanup may have to retain a legacy shard option. Strictly validate all editable fields.
@@ -320,7 +339,7 @@ bool RegistryManager::ValidateCacheSizingUnsafe(const InstanceGroup &group,
         WithoutCapacityParams(backend->GetStorageUri(), &query);
         error.clear();
         if (ValidateCapacityQuery(query, error) && ParseSizingPolicy(StandardUri("local://" + query), error)) {
-            policy = GroupPolicy(*config, error, /*stored=*/true);
+            policy = GroupPolicy(group, error, /*stored=*/true);
         }
     }
     if (!policy) {
@@ -328,15 +347,12 @@ bool RegistryManager::ValidateCacheSizingUnsafe(const InstanceGroup &group,
     }
     const auto limit = memory_limit_probe_ ? memory_limit_probe_() : DetectCgroupMemoryLimit();
     const auto host_bytes = system_memory_probe_ ? system_memory_probe_() : ReadHostMemoryBytes();
-    const auto memory = CacheMemoryLimitBytes(*policy, limit, host_bytes, error);
-    if (!memory) {
-        return false;
-    }
-    sizing = CalculateSizing(*policy, *memory, error);
+    const auto memory = CacheMemoryLimitBytes(limit, host_bytes);
+    sizing = CalculateSizing(*policy, memory, error);
     if (!sizing) {
         return false;
     }
-    const auto allowed = CapacityBytes(*memory, max_total_index_capacity_ratio_);
+    const auto allowed = memory ? CapacityBytes(*memory, max_total_index_capacity_ratio_) : UINT64_MAX;
     // Restore validates a private snapshot, never the live map from a previous term.
     uint64_t existing = restored_bytes.value_or(0);
     if (!restored_bytes) {
