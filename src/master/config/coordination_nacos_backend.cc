@@ -337,12 +337,11 @@ ErrorCode CoordinationNacosBackend::ClaimEpochBootstrap(const std::string &key,
         return EC_BADARGS;
     }
     return Mutate(key, owner, epoch, [&](LeaseRecord &row) {
-        if (row.bootstrap_epoch) {
-            return row.bootstrap_owner == owner && row.bootstrap_epoch == epoch && row.baseline == baseline
-                       ? EC_OK
-                       : EC_MISMATCH;
+        if (row.bootstrap_epoch == epoch && row.bootstrap_owner == owner && row.baseline == baseline) {
+            return EC_OK;
         }
-        if (row.ready.epoch) {
+        // The lease CAS fences the first publisher. Once any Ready was published, never reseed this group.
+        if (row.ready.epoch || (row.bootstrap_epoch && (row.baseline != baseline || row.bootstrap_epoch >= epoch))) {
             return EC_MISMATCH;
         }
         row.baseline = baseline;

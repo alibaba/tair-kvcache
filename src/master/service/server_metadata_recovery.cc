@@ -46,7 +46,7 @@ bool Server::ValidateRecoverySource(const MetadataReplicationOrigin &origin) {
     const auto cache = group ? group->cache_config() : nullptr;
     const auto indexer_config = cache ? cache->meta_indexer_config() : nullptr;
     if (!instance || !indexer_config || origin.registration_fingerprint.empty() ||
-        origin.registration_fingerprint != MetaIndexerManager::RegistrationFingerprint(*instance, *indexer_config)) {
+        !MetaIndexerManager::MatchesRegistration(*instance, *indexer_config, origin.registration_fingerprint)) {
         return false;
     }
     if (ValidateReplicationStream(origin)) {
@@ -163,7 +163,15 @@ bool Server::RefreshRecoveryRegistry() {
     size_t instance_count = 0;
     for (const auto &group : local_groups) {
         const auto found = groups.find(group->name());
-        changed = changed || found == groups.end() || found->second->ToJsonString() != group->ToJsonString();
+        if (found == groups.end()) {
+            changed = true;
+        } else if (found->second->ToJsonString() != group->ToJsonString()) {
+            const auto result = registry_manager_->RefreshReplicaGroupCapacity(*found->second);
+            if (result == EC_BADARGS) {
+                return false; // Rebuilding cannot fix a local memory limit.
+            }
+            changed |= result != EC_OK;
+        }
         const auto [ec, instances] = registry_manager_->ListInstanceInfo(&context, group->name());
         if (ec != EC_OK) {
             return false;

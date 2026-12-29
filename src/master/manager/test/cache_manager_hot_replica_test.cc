@@ -371,6 +371,25 @@ TEST_F(CacheManagerHotReplicaTest, ConfigurationFailureLeavesReplicaOwnershipUnt
     EXPECT_EQ(0, manager->meta_indexer_manager()->GetIndexerSize());
 }
 
+TEST_F(CacheManagerHotReplicaTest, PendingDeletionIsHeldForRetryOutsideTheServingIndex) {
+    auto store = std::make_shared<MetadataReplicaStore>(MetadataReplicaStore::Options{Uri(), 8});
+    manager->SetReplicaStore(store, true);
+    auto old = origin;
+    old.instance_id = "old";
+    auto extra = std::make_shared<InstanceInfo>(*instance);
+    extra->set_instance_id(old.instance_id);
+    old.registration_fingerprint = MetaIndexerManager::RegistrationFingerprint(*extra, *config);
+    extra->set_state(InstanceInfo::State::kDeleting);
+    registry->removing_instance_infos_[old.instance_id] = {extra};
+    ASSERT_EQ(EC_OK, store->OpenInstance(origin));
+    ASSERT_EQ(EC_OK, store->OpenInstance(old));
+    ASSERT_EQ(EC_OK, manager->AdoptHotReplica(*store, {origin}));
+    EXPECT_TRUE(manager->meta_indexer_manager()->GetMetaIndexer(origin.instance_id));
+    EXPECT_FALSE(manager->meta_indexer_manager()->GetMetaIndexer(old.instance_id));
+    EXPECT_TRUE(registry->GetRemovingInstanceInfo(old.instance_id));
+    EXPECT_TRUE(manager->deleting_replicas_.count(old.instance_id));
+}
+
 TEST_F(CacheManagerHotReplicaTest, RetirementRequiresMatchingDurableProofBeforeTransferringAnyRuntime) {
     MetadataReplicaStore store({Uri(), 8});
     auto old = origin;

@@ -1223,6 +1223,13 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
     }
 
     auto meta_indexer = meta_indexer_manager_->ExtractMetaIndexer(instance_id);
+    bool from_replica = false;
+    if (!meta_indexer) {
+        if (auto isolated = deleting_replicas_.extract(instance_id)) {
+            from_replica = true;
+            meta_indexer = std::move(isolated.mapped());
+        }
+    }
     if (!meta_indexer) {
         ec = meta_searcher_manager_->CreateRegisteredIndexer(request_context, instance_id, /*removing=*/true);
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "remove instance failed: create meta indexer");
@@ -1350,7 +1357,10 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
         if (ec == EC_SERVICE_NOT_LEADER) {
             failure_reason = "leadership changed";
         }
-        if (!meta_indexer_manager_->RestoreMetaIndexer(instance_id, meta_indexer)) {
+        if (from_replica) {
+            lifecycle_guard.lock();
+            deleting_replicas_.emplace(instance_id, std::move(meta_indexer));
+        } else if (!meta_indexer_manager_->RestoreMetaIndexer(instance_id, meta_indexer)) {
             RETURN_IF_EC_NOT_OK_WITH_LOG(
                 ERROR, EC_ERROR, "remove instance failed: restore meta indexer, instance[%s]", instance_id.c_str());
         }
@@ -6567,7 +6577,7 @@ ErrorCode CacheManager::ValidateHotReplica(const std::vector<MetadataReplication
     if (!registry_manager_ || !registry_manager_->IsRecoverComplete()) {
         return EC_TIMEOUT;
     }
-    if (origins.empty() || !registry_manager_->ListRemovingInstanceInfos().empty()) {
+    if (origins.empty() || (!nacos_replica_registry_ && !registry_manager_->ListRemovingInstanceInfos().empty())) {
         return EC_MISMATCH;
     }
     RequestContext context("validate-hot-replica");
@@ -6610,7 +6620,9 @@ ErrorCode CacheManager::ValidateHotReplica(const std::vector<MetadataReplication
         }
         for (const auto &group : groups) {
             const auto found = persisted_groups.find(group->name());
-            if (found == persisted_groups.end() || found->second->ToJsonString() != group->ToJsonString()) {
+            if (found == persisted_groups.end() ||
+                (found->second->ToJsonString() != group->ToJsonString() &&
+                 registry_manager_->RefreshReplicaGroupCapacity(*found->second) != EC_OK)) {
                 return EC_MISMATCH;
             }
         }
@@ -6658,7 +6670,7 @@ ErrorCode CacheManager::ValidateHotReplica(const std::vector<MetadataReplication
         const auto uri = StandardUri::FromUri(storage->GetStorageUri());
         if (!uri.Valid() || uri.GetParam("persistent_type") != META_ROCKS_BACKEND_TYPE_STR ||
             (!uri.GetParam("cache_type").empty() && uri.GetParam("cache_type") != META_LOCAL_BACKEND_TYPE_STR) ||
-            origin.registration_fingerprint != MetaIndexerManager::RegistrationFingerprint(*instance, *config)) {
+            !MetaIndexerManager::MatchesRegistration(*instance, *config, origin.registration_fingerprint)) {
             return EC_MISMATCH;
         }
     }
@@ -6682,6 +6694,26 @@ ErrorCode CacheManager::AdoptHotReplica(MetadataReplicaStore &store,
     }
     std::vector<MetadataReplicationOrigin> current;
     ec = store.GetHotOrigins(current);
+    std::vector<MetadataReplicationOrigin> deleting;
+    if (nacos_replica_registry_) {
+        for (auto it = current.begin(); it != current.end();) {
+            const auto pending = registry_manager_->GetRemovingInstanceInfo(it->instance_id);
+            if (!pending) {
+                ++it;
+                continue;
+            }
+            const auto group = registry_manager_->GetInstanceGroupConfig(pending->instance_group_name());
+            const auto config = group && group->cache_config() ? group->cache_config()->meta_indexer_config() : nullptr;
+            auto original = *pending;
+            original.set_state(InstanceInfo::State::kServing);
+            original.set_idle_removal_id({});
+            if (!config || !MetaIndexerManager::MatchesRegistration(original, *config, it->registration_fingerprint)) {
+                return EC_MISMATCH;
+            }
+            deleting.push_back(*it);
+            it = current.erase(it);
+        }
+    }
     if (!retired.empty()) {
         current.erase(std::remove_if(current.begin(), current.end(), [&](const auto &origin) {
                           return std::find(retired.begin(), retired.end(), origin.instance_id) != retired.end();
@@ -6737,6 +6769,26 @@ ErrorCode CacheManager::AdoptHotReplica(MetadataReplicaStore &store,
         if (ec != EC_OK) {
             return ec;
         }
+    }
+    // Keep the removal evidence without publishing a searcher or including it in the next replication stream.
+    for (const auto &copy : deleting) {
+        const auto pending = registry_manager_->GetRemovingInstanceInfo(copy.instance_id);
+        const auto group = pending ? registry_manager_->GetInstanceGroupConfig(pending->instance_group_name()) : nullptr;
+        if (!group || !group->cache_config()) {
+            return EC_MISMATCH;
+        }
+        pending_hot_runtimes_.push_back(std::make_unique<MetadataStoreRuntime>());
+        auto &runtime = *pending_hot_runtimes_.back();
+        auto index = std::make_shared<MetaIndexer>(pending);
+        ec = store.TakeHotRuntime(copy.instance_id, runtime);
+        if (ec == EC_OK) {
+            ec = index->InitFromHotRuntime(group->cache_config()->meta_indexer_config(), runtime);
+        }
+        if (ec != EC_OK) {
+            return ec;
+        }
+        deleting_replicas_.emplace(copy.instance_id, std::move(index));
+        pending_hot_runtimes_.pop_back();
     }
     // A failed catalog read before transfer must leave the entire frozen copy eligible for retry.
     if (!retired.empty()) {
@@ -7008,6 +7060,7 @@ ErrorCode CacheManager::DoCleanup() {
         meta_indexer_manager_->DoCleanup();
     }
     pending_hot_runtimes_.clear();
+    deleting_replicas_.clear();
     if (metrics_recorder_) {
         metrics_recorder_->DoCleanup();
     }

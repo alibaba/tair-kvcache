@@ -113,7 +113,7 @@ private:
     bool GetAppliedCount(const std::vector<MetadataReplicationOrigin> &origins, uint64_t &applied) const;
     bool PreferMetadataCandidate() const;
     void CheckStalledPrimary(uint64_t epoch, const CoordinationBackend::ReplicaReady &roster);
-    bool CheckMetadataBootstrap(StartupConfig &startup) const;
+    bool CheckMetadataBootstrap(StartupConfig &startup, bool &resume);
     bool ValidateReplicationStream(const MetadataReplicationOrigin &origin) const;
     bool ValidateMetadataHandoff(const MetadataReplicationOrigin &origin);
     bool IsHotActivationHistoryCompatible(const MetadataReplicationOrigin &origin,

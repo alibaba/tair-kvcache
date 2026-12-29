@@ -32,7 +32,14 @@ std::string Fingerprint(const InstanceInfo &instance, const std::string &config)
 } // namespace
 
 std::string MetaIndexerManager::RegistrationFingerprint(const InstanceInfo &instance, const MetaIndexerConfig &config) {
-    return Fingerprint(instance, config.ToJsonString());
+    return Fingerprint(instance, config.ReplicationConfigJson());
+}
+
+bool MetaIndexerManager::MatchesRegistration(const InstanceInfo &instance,
+                                             const MetaIndexerConfig &config,
+                                             const std::string &fingerprint) {
+    // Old disks include the capacity in their identity. Accept them only on an exact match.
+    return RegistrationFingerprint(instance, config) == fingerprint || Fingerprint(instance, config.ToJsonString()) == fingerprint;
 }
 
 void MetaIndexerManager::SetRevisitHistogramConfig(std::shared_ptr<MetricsRegistry> registry,
@@ -102,7 +109,7 @@ ErrorCode MetaIndexerManager::CreateMetaIndexer(const std::string &instance_id,
     }
     auto indexer = std::make_shared<MetaIndexer>(std::move(instance_info));
     const std::vector<double> &resolved = boundaries.empty() ? revisit_boundaries_ : boundaries;
-    indexer->initial_config_json_ = config->ToJsonString();
+    indexer->initial_config_json_ = config->ReplicationConfigJson();
     indexer->initial_histogram_boundaries_ = resolved;
     indexer->SetQueryExecutor(query_executor_);
     const ErrorCode ec = InitMetaIndexer(indexer, instance_id, config);
@@ -145,7 +152,7 @@ ErrorCode MetaIndexerManager::AdoptHotMetaIndexer(const std::shared_ptr<MetaInde
     }
     auto indexer = std::make_shared<MetaIndexer>(std::move(instance_info));
     const auto &resolved = boundaries.empty() ? revisit_boundaries_ : boundaries;
-    indexer->initial_config_json_ = config->ToJsonString();
+    indexer->initial_config_json_ = config->ReplicationConfigJson();
     indexer->initial_histogram_boundaries_ = resolved;
     indexer->SetQueryExecutor(query_executor_);
     std::shared_ptr<RevisitIntervalHistogram> histogram;
@@ -215,7 +222,7 @@ ErrorCode MetaIndexerManager::GetMetaIndexerForReuse(const std::string &instance
         return EC_MISMATCH;
     }
     const std::vector<double> &resolved = boundaries.empty() ? revisit_boundaries_ : boundaries;
-    if (indexer->initial_config_json_ != config->ToJsonString() || indexer->initial_histogram_boundaries_ != resolved) {
+    if (indexer->initial_config_json_ != config->ReplicationConfigJson() || indexer->initial_histogram_boundaries_ != resolved) {
         KVCM_LOG_ERROR("cannot reuse meta indexer, instance[%s]: configuration mismatch", instance_id.c_str());
         return EC_MISMATCH;
     }

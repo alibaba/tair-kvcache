@@ -353,6 +353,66 @@ protected:
     std::string barrier_;
 };
 
+TEST_F(MultiStandbyHotRetryTest, CapacityOnlyRefreshPreservesHotMemoryAndReplicationIdentity) {
+    auto &registry = *server_->registry_manager_;
+    const auto current = registry.GetInstanceGroupConfig("group");
+    InstanceGroup next;
+    ASSERT_TRUE(next.FromJsonString(current->ToJsonString()));
+    const auto index = next.cache_config()->meta_indexer_config();
+    auto storage = index->GetMetaStorageBackendConfig();
+    auto uri = storage->GetStorageUri();
+    const auto start = uri.find("capacity=32");
+    ASSERT_NE(std::string::npos, start);
+    uri.replace(start, 11, "capacity=64");
+    storage->SetStorageUri(uri);
+    next.set_version(current->version() + 1);
+    ASSERT_EQ(EC_OK, registry.storage_->UpsertField("instance_group", "group", next.ToJsonString()));
+    ASSERT_TRUE(server_->RefreshRecoveryRegistry());
+    const auto resized = registry.GetInstanceGroupConfig("group");
+    EXPECT_EQ(next.ToJsonString(), resized->ToJsonString());
+    EXPECT_EQ(current->cache_budget(), resized->cache_budget());
+    EXPECT_EQ(64 * kCacheMiB, resized->cache_budget()->CapacityBytes());
+    EXPECT_TRUE(server_->ValidateRecoverySource(origin_));
+    EXPECT_EQ(EC_OK, server_->cache_manager_->ValidateHotReplica({origin_}, true));
+    std::vector<MetadataReplicationOrigin> copies;
+    ASSERT_EQ(EC_OK, server_->metadata_replica_store_->GetHotOrigins(copies));
+    ASSERT_EQ(1u, copies.size());
+    EXPECT_EQ(origin_.registration_fingerprint, copies.front().registration_fingerprint);
+    EXPECT_EQ(barrier_, server_->ReplicaMemoryBarrier(copies));
+    EXPECT_EQ(EC_MISMATCH, registry.RefreshReplicaGroupCapacity(*current));
+
+    RequestContext request("resize");
+    const auto instance = registry.GetInstanceInfo(&request, "hot-instance");
+    storage->SetStorageUri(uri + "&async_max_batch=99");
+    EXPECT_NE(origin_.registration_fingerprint, MetaIndexerManager::RegistrationFingerprint(*instance, *index));
+}
+
+TEST_F(MultiStandbyHotRetryTest, PreparedRegistrationCannotSwitchDirectoriesOnOpenOrRetry) {
+    auto &registry = *server_->registry_manager_;
+    RequestContext request("prepared-directory");
+    const auto current = registry.GetInstanceGroupConfig("group");
+    ASSERT_EQ(EC_OK, registry.RegisterInstance(&request, "group", "new", 128, {}, {}, {}, 0, current));
+    const auto instance = registry.GetInstanceInfo(&request, "new");
+    ASSERT_TRUE(instance);
+    InstanceGroup next;
+    ASSERT_TRUE(next.FromJsonString(current->ToJsonString()));
+    next.set_version(current->version() + 1);
+    const auto storage = next.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig();
+    const auto original = storage->GetStorageUri();
+    storage->SetStorageUri("rocksdb:///different" + original.substr(original.find('?')));
+    EXPECT_EQ(EC_MISMATCH, registry.UpdateInstanceGroup(&request, next, current->version()));
+    registry.ReleaseFailedIndex(instance);
+    EXPECT_EQ(EC_MISMATCH, registry.UpdateInstanceGroup(&request, next, current->version()));
+    auto resized = original;
+    resized.replace(resized.find("capacity=32"), 11, "capacity=64");
+    storage->SetStorageUri(resized);
+    ASSERT_EQ(EC_OK, registry.UpdateInstanceGroup(&request, next, current->version()));
+    InstanceInfoConstPtr reopened;
+    std::shared_ptr<const InstanceGroup> group;
+    ASSERT_EQ(EC_OK, registry.PrepareIndexCreation(&request, "new", reopened, group));
+    EXPECT_EQ(resized, group->cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig()->GetStorageUri());
+}
+
 TEST_F(MultiStandbyHotRetryTest, NacosFallbackRebindFencesOldPacketsAndRetainsEligibilityBeforeRegistration) {
     PrepareFallback();
     backend_->allow_degraded = true;

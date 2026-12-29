@@ -227,8 +227,11 @@ bool Server::InitMetadataReplication() {
     store_options.recovery_replay_workers = config_.MetaRecoveryReplayWorkers();
     store_options.recovery_cancelled = [this] { return stop_.load(); };
     metadata_replica_store_ = std::make_shared<MetadataReplicaStore>(std::move(store_options));
-    cache_manager_->SetReplicaStore(metadata_replica_store_,
-                                    StandardUri::FromUri(config_.GetRegistryStorageUri()).GetProtocol() == "nacos");
+    const bool nacos_registry = StandardUri::FromUri(config_.GetRegistryStorageUri()).GetProtocol() == "nacos";
+    cache_manager_->SetReplicaStore(metadata_replica_store_, nacos_registry);
+    if (nacos_registry && config_.MetaReplicationMulti()) {
+        registry_manager_->TrackReplicaRetirements();
+    }
     MetadataReplicationBuffer::Options buffer_options;
     buffer_options.max_records = config_.MetaReplicationBufferRecords();
     buffer_options.max_bytes = static_cast<size_t>(config_.MetaReplicationBufferBytes());
@@ -486,17 +489,32 @@ bool HasFreshMetadataDirectory(const InstanceGroup &group) {
 }
 } // namespace
 
-bool Server::CheckMetadataBootstrap(StartupConfig &startup) const {
+bool Server::CheckMetadataBootstrap(StartupConfig &startup, bool &resume) {
+    const auto &key = replication_lock_key_;
+    const auto &baseline = config_.MetaReplicationBaselineId();
+    std::string owner, payload;
+    uint64_t epoch = 0;
+    const auto claim = coordination_backend_->GetEpochBootstrap(key, baseline, owner, epoch);
+    resume = claim == EC_OK;
+    if ((claim != EC_NOENT && !resume) ||
+        (resume && (StandardUri::FromUri(config_.GetCoordinationUri()).GetProtocol() != "nacos" ||
+                    StandardUri::FromUri(config_.GetRegistryStorageUri()).GetProtocol() != "nacos" ||
+                    ReadMetadataReady(false, owner, epoch, payload) != EC_NOENT)) ||
+        coordination_backend_->GetValue(key + ".replication-bootstrap/" + baseline, payload) != EC_NOENT) {
+        return false;
+    }
     RegistryManager::InstanceCatalog instances;
     RegistryManager::GroupCatalog groups;
     std::map<std::string, StorageConfig> storages;
     std::vector<std::string> retired;
-    if (registry_manager_->ReadPersistentInstanceCatalog(instances, groups, &storages, &retired) != EC_OK ||
-        !retired.empty()) {
+    const auto catalog = registry_manager_->ReadPersistentInstanceCatalog(instances, groups, &storages, &retired);
+    if ((catalog != EC_OK && (!resume || catalog != EC_MISMATCH)) || !retired.empty()) {
         return false;
     }
-    if (!groups.empty()) {
-        return !instances.empty() && std::all_of(groups.begin(), groups.end(), [](const auto &entry) {
+    if (!groups.empty() && !instances.empty()) {
+        // A fully pre-provisioned catalog uses the normal adoption path, without replaying a seed.
+        resume = false;
+        return registry_manager_->IsRecoverComplete() && std::all_of(groups.begin(), groups.end(), [](const auto &entry) {
             return HasFreshMetadataDirectory(*entry.second);
         });
     }
@@ -505,7 +523,7 @@ bool Server::CheckMetadataBootstrap(StartupConfig &startup) const {
     // Read the explicit seed without writing to the shared registry or opening a database.
     std::error_code error;
     const auto registry = StandardUri::FromUri(config_.GetRegistryStorageUri()).GetProtocol();
-    if (!storages.empty() || (registry != "redis" && registry != "nacos") ||
+    if ((!resume && (!groups.empty() || !storages.empty())) || (registry != "redis" && registry != "nacos") ||
         !std::filesystem::is_regular_file(config_.startup_config(), error) || !startup.Load(config_.startup_config())) {
         KVCM_INTERVAL_LOG_WARN(100, "empty metadata registry requires shared storage and explicit startup config");
         return false;
@@ -535,7 +553,7 @@ bool Server::CheckMetadataBootstrap(StartupConfig &startup) const {
             100, "Invalid startup group budget=[%s] error=[%s]", group.name().c_str(), invalid.c_str());
         return false;
     }
-    if (!registry_manager_->ValidateReplicaSeed(startup)) {
+    if (!registry_manager_->ValidateReplicaSeed(startup) || (resume && !registry_manager_->CanResumeReplicaSeed(startup))) {
         return false;
     }
     MetaRocksBackend probe;
@@ -743,6 +761,10 @@ void Server::RefreshReplicaRoster(uint64_t epoch, const CoordinationBackend::Rep
     if (ready.owner != owner || ready.epoch != epoch || !leader_elector_->IsServingEpoch(epoch)) {
         return;
     }
+    const auto term = leader_elector_->CurrentTerm();
+    if (!ready.fallback && leader_elector_->IsServingEpoch(epoch)) {
+        registry_manager_->DrainReplicaRetirement(term);
+    }
     const auto snapshot = metadata_replication_->GetSnapshot();
     for (uint32_t slot = 0; slot < config_.MetaReplicationMembers().size(); ++slot) {
         if (slot == config_.MetaReplicationLocalSlot()) {
@@ -940,8 +962,14 @@ void Server::RefreshMetadataRole() {
         }
         if (!registry_manager_->IsRecoverComplete() &&
             (registry_manager_->LoadStandbyRegistry() != EC_OK || !registry_manager_->IsRecoverComplete())) {
-            metadata_campaign_eligible_.store(false);
-            leader_elector_->SetCampaignEnabled(false);
+            // A pending seed cannot be loaded as a serving catalog. Only a fenced bootstrap may complete it.
+            StartupConfig startup;
+            bool resume = false;
+            const bool eligible = role == MetadataRole::kPreparing && !metadata_ever_served_.load() &&
+                                  !metadata_bound_source_.load() && ready == EC_NOENT &&
+                                  CheckMetadataBootstrap(startup, resume) && resume;
+            metadata_campaign_eligible_.store(eligible);
+            leader_elector_->SetCampaignEnabled(eligible);
             return;
         }
         if (metadata_ever_served_.load()) {
@@ -1005,14 +1033,9 @@ void Server::RefreshMetadataRole() {
         // Do not revoke an in-flight first election on every monitor tick. The
         // bootstrap marker is checked again under the acquired lease.
         if (role == MetadataRole::kPreparing && !metadata_bound_source_.load() && ready == EC_NOENT) {
-            std::string bootstrap_owner, legacy;
-            uint64_t bootstrap_epoch = 0;
             StartupConfig startup;
-            if (coordination_backend_->GetEpochBootstrap(key, config_.MetaReplicationBaselineId(),
-                                                         bootstrap_owner, bootstrap_epoch) == EC_NOENT &&
-                coordination_backend_->GetValue(key + ".replication-bootstrap/" + config_.MetaReplicationBaselineId(),
-                                                legacy) == EC_NOENT &&
-                CheckMetadataBootstrap(startup) && metadata_role_.load() == MetadataRole::kPreparing &&
+            bool resume = false;
+            if (CheckMetadataBootstrap(startup, resume) && metadata_role_.load() == MetadataRole::kPreparing &&
                 !metadata_bound_source_.load()) {
                 metadata_campaign_eligible_.store(true);
                 leader_elector_->SetCampaignEnabled(true);
@@ -1179,9 +1202,10 @@ bool Server::PromoteMetadataPrimary() {
             !leader_elector_->AdvancePromotion(epoch)) {
             return fail();
         }
-        if (!retired.empty() && !adopted) {
+        if (!adopted) {
             origins.erase(std::remove_if(origins.begin(), origins.end(), [&](const auto &origin) {
-                              return std::find(retired.begin(), retired.end(), origin.instance_id) != retired.end();
+                              return registry_manager_->GetRemovingInstanceInfo(origin.instance_id) ||
+                                     std::find(retired.begin(), retired.end(), origin.instance_id) != retired.end();
                           }),
                           origins.end());
         }
@@ -1209,13 +1233,15 @@ bool Server::PromoteMetadataPrimary() {
     } else {
         // Only the first explicit empty baseline may initialize a cold process.
         StartupConfig startup;
-        if (!CheckMetadataBootstrap(startup) ||
+        bool resume = false;
+        if (!CheckMetadataBootstrap(startup, resume) ||
+            (startup.bootstrap_instance() && registry_manager_->PreflightReplicaStorage(startup) != EC_OK) ||
             AuthorizeReplicationBootstrap(leader_elector_->GetSelfNodeID(), epoch) != EC_OK) {
             return fail();
         }
         const auto *instance = startup.bootstrap_instance();
         if (!leader_elector_->AdvancePromotion(epoch) ||
-            registry_manager_->ActivateReplica(term, instance ? &startup : nullptr) != EC_OK ||
+            registry_manager_->ActivateReplica(term, instance ? &startup : nullptr, nullptr, resume) != EC_OK ||
             !leader_elector_->AdvancePromotion(epoch)) {
             return fail();
         }
@@ -1267,8 +1293,9 @@ bool Server::PromoteMetadataPrimary() {
             return fail();
         }
         cache_manager_->meta_indexer_manager()->RecordReplicationRecoveryOrigins();
-        // Keep the marker for other candidates until this primary has published Ready.
-        if (!retired.empty() && registry_manager_->FinishReplicaRetirements(term, retired) != EC_OK) {
+        // In multi-standby mode the roster monitor waits for all inherited copies to be replaced.
+        if (!config_.MetaReplicationMulti() && !retired.empty() &&
+            registry_manager_->FinishReplicaRetirements(term, retired) != EC_OK) {
             return fail();
         }
     }

@@ -37,6 +37,8 @@ public:
         , meta_storage_backend_config_(meta_storage_backend_config) {}
 
     ~MetaIndexerConfig() override;
+    static std::string WithoutCapacityParams(const std::string &uri, std::string *capacity_query = nullptr);
+    std::string ReplicationConfigJson() const;
     size_t GetMaxKeyCount() const { return max_key_count_; }
     size_t GetMutexShardNum() const { return mutex_shard_num_; }
     size_t GetBatchKeySize() const { return batch_key_size_; }

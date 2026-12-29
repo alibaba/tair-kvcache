@@ -48,13 +48,20 @@ public:
     // Standby observation must not complete a pending seed or a retired deletion.
     ErrorCode LoadStandbyRegistry();
     bool ValidateReplicaSeed(const StartupConfig &seed) const;
+    bool CanResumeReplicaSeed(const StartupConfig &seed) const;
+    ErrorCode PreflightReplicaStorage(const StartupConfig &seed) const;
     bool ValidateStartupGroupBudget(const InstanceGroup &group, std::string &error) const;
     ErrorCode ActivateReplica(LeaseTerm lease,
                               const StartupConfig *seed = nullptr,
-                              std::vector<std::string> *retired = nullptr);
+                              std::vector<std::string> *retired = nullptr,
+                              bool resume_seed = false);
+    void TrackReplicaRetirements() { track_replica_retirements_ = true; }
+    void DrainReplicaRetirement(LeaseTerm lease);
     void DiscardRetired(const std::vector<std::string> &retired);
     ErrorCode FinishReplicaRetirements(LeaseTerm lease, const std::vector<std::string> &retired);
     using InstanceCatalog = std::map<std::string, std::shared_ptr<const InstanceInfo>>;
+    // Apply a capacity-only catalog update to the existing local budget, without writing to the registry.
+    ErrorCode RefreshReplicaGroupCapacity(const InstanceGroup &observed);
     using GroupCatalog = std::map<std::string, std::shared_ptr<const InstanceGroup>>;
     // Read current persisted configuration without changing loaded objects or running storage lifecycle.
     ErrorCode ReadPersistentInstanceCatalog(InstanceCatalog &instances,
@@ -196,6 +203,10 @@ private:
     };
     // 需要清理 - DoRecover 从持久化删除意图中恢复。
     std::unordered_map<std::string, RemovingInstanceEntry> removing_instance_infos_;
+    // A multi-standby primary keeps terminal markers until the last inherited copy has been replaced.
+    // The setting survives role changes. Activation rebuilds the queue and DoCleanup clears it.
+    bool track_replica_retirements_ = false;
+    std::vector<std::string> pending_retirements_;
     // 需要清理 - 在DoCleanup()中clear()
     std::unordered_map<std::string, std::shared_ptr<Account>> accounts_;
     // 无需清理 - 主备切换不改变到registry后端存储的配置

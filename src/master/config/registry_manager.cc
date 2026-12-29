@@ -185,27 +185,14 @@ std::shared_ptr<MetaIndexerConfig> LocalIndexConfig(const InstanceGroup &group) 
     return index;
 }
 
-// Keep the raw endpoint, credentials and all non-capacity options (including repeats).
-// A cleanup retry must never be redirected to a different persistent store.
-std::string WithoutCapacityParams(const std::string &uri, std::string *capacity_query = nullptr) {
-    const auto query = uri.find('?');
-    if (query == std::string::npos) {
-        return uri;
+std::string ReplicaDirectory(const InstanceGroup &group) {
+    const auto index = LocalIndexConfig(group);
+    const auto backend = index ? index->GetMetaStorageBackendConfig() : nullptr;
+    if (!backend || backend->GetStorageType() != "cached" || !backend->GetMemoryPrimary()) {
+        return {};
     }
-    auto result = uri.substr(0, query);
-    char separator = '?';
-    for (const auto &field : StringUtil::Split(uri.substr(query + 1), "&")) {
-        const auto key = field.substr(0, field.find('='));
-        if (key != "capacity" && key != "index_capacity_ratio") {
-            result += separator;
-            result += field;
-            separator = '&';
-        } else if (capacity_query) {
-            *capacity_query += capacity_query->empty() ? '?' : '&';
-            *capacity_query += field;
-        }
-    }
-    return result;
+    const auto uri = StandardUri::FromUri(backend->GetStorageUri());
+    return uri.GetProtocol() == "rocksdb" && uri.GetParam("persistent_type") == "rocksdb" ? uri.GetPath() : "";
 }
 
 bool IsCapacityOnlyUpdate(const InstanceGroup &current, const InstanceGroup &updated) {
@@ -217,8 +204,8 @@ bool IsCapacityOnlyUpdate(const InstanceGroup &current, const InstanceGroup &upd
     const auto &old_uri = previous->GetMetaStorageBackendConfig()->GetStorageUri();
     const auto &new_uri = next->GetMetaStorageBackendConfig()->GetStorageUri();
     const auto &type = previous->GetMetaStorageBackendConfig()->GetStorageType();
-    const auto original = old_uri.empty() && type == "local" ? "local://" : WithoutCapacityParams(old_uri);
-    if (old_uri == new_uri || original != WithoutCapacityParams(new_uri)) {
+    const auto original = old_uri.empty() && type == "local" ? "local://" : MetaIndexerConfig::WithoutCapacityParams(old_uri);
+    if (old_uri == new_uri || original != MetaIndexerConfig::WithoutCapacityParams(new_uri)) {
         return false;
     }
     // Compare the full persisted group after allowing just the version and the checked URI.
@@ -336,7 +323,7 @@ bool RegistryManager::ValidateCacheSizingUnsafe(const InstanceGroup &group,
         IsCapacityOnlyUpdate(*current, group)) {
         // Cleanup may have to retain a legacy shard option. Strictly validate all editable fields.
         std::string query;
-        WithoutCapacityParams(backend->GetStorageUri(), &query);
+        MetaIndexerConfig::WithoutCapacityParams(backend->GetStorageUri(), &query);
         error.clear();
         if (ValidateCapacityQuery(query, error) && ParseSizingPolicy(StandardUri("local://" + query), error)) {
             policy = GroupPolicy(group, error, /*stored=*/true);
@@ -596,6 +583,16 @@ ErrorCode RegistryManager::UpdateInstanceGroup(RequestContext *request_context,
     if (!updated->has_empty_instance_idle_timeout_seconds()) {
         updated->set_empty_instance_idle_timeout_seconds(iter->second->empty_instance_idle_timeout_seconds());
     }
+    // A prepared registration can outlive an unsuccessful open. Never redirect its retry to an unchecked DB.
+    const auto prepared = std::any_of(instance_infos_.begin(), instance_infos_.end(), [&](const auto &entry) {
+        return entry.second->has_prepared_storage() && entry.second->instance_group_name() == instance_group_name;
+    });
+    if (prepared && ReplicaDirectory(*iter->second) != ReplicaDirectory(*updated)) {
+        if (validation_error) {
+            *validation_error += "cannot replace the prepared RocksDB directory of a registered replica";
+        }
+        return EC_MISMATCH;
+    }
     if (RemovalBlocksGroupChangeUnsafe(*iter->second, updated.get())) {
         RETURN_IF_EC_NOT_OK_WITH_LOG_G(WARN, EC_ERROR, "update instance group failed: instance removal pending");
     }
@@ -622,6 +619,31 @@ ErrorCode RegistryManager::UpdateInstanceGroup(RequestContext *request_context,
     BindGroupBudget(*updated, sizing, iter->second.get());
     iter->second = std::move(updated);
     PREFIX_LOG_G(INFO, "update instance group OK");
+    return EC_OK;
+}
+
+ErrorCode RegistryManager::RefreshReplicaGroupCapacity(const InstanceGroup &observed) {
+    std::unique_lock lock(mutex_);
+    auto it = instance_group_configs_.find(observed.name());
+    if (it == instance_group_configs_.end()) {
+        return EC_MISMATCH;
+    }
+    auto &current = it->second;
+    if (current->ToJsonString() == observed.ToJsonString()) {
+        return EC_OK;
+    }
+    if (observed.version() <= current->version() || !IsCapacityOnlyUpdate(*current, observed)) {
+        return EC_MISMATCH;
+    }
+    std::optional<MetaCacheSizing> sizing;
+    std::string error;
+    if (!ValidateCacheSizingUnsafe(observed, sizing, error, current.get())) {
+        KVCM_INTERVAL_LOG_WARN(100, "cannot apply replica capacity update for [%s]: %s", observed.name().c_str(), error.c_str());
+        return EC_BADARGS;
+    }
+    auto updated = std::make_shared<InstanceGroup>(observed);
+    BindGroupBudget(*updated, sizing, current.get());
+    current = std::move(updated);
     return EC_OK;
 }
 
@@ -721,6 +743,9 @@ ErrorCode RegistryManager::RegisterInstance(RequestContext *request_context,
                                                         model_deployment,
                                                         location_spec_groups,
                                                         default_query_type);
+    if (prepared_group) {
+        instance_info->BindPreparedStorage();
+    }
     // Both APIs enter this critical section. Checking at the caller leaves a
     // race in which ordinary and generic-object instances join the same group.
     const bool is_kv_meta = IsKvMetaInstance(*instance_info);
@@ -853,6 +878,12 @@ ErrorCode RegistryManager::CompleteRemoveInstance(const std::string &instance_id
     ErrorCode ec = storage_->UpsertField(kRegistryInstanceKey, instance_id, instance_id + kRegistryRetiredSuffix);
     if (ec != EC_OK) {
         return ec;
+    }
+    if (track_replica_retirements_) {
+        // Nacos atomically replaces the detail with the terminal marker.
+        pending_retirements_.push_back(instance_id);
+        removing_instance_infos_.erase(instance_id);
+        return EC_OK;
     }
     ec = DeleteRegistryField(instance_id, instance_id);
     if (ec != EC_OK) {
@@ -1223,14 +1254,51 @@ ErrorCode RegistryManager::LoadStandbyRegistry() {
     return ec;
 }
 
+static bool CompatibleSeed(const RegistryStorageBackend::Snapshot &snapshot, const StartupConfig &seed) {
+    using Startup = RegistryStorageBackend::Startup;
+    if (!snapshot.instances.empty() || !snapshot.accounts.empty() || !snapshot.retired.empty()) {
+        return false;
+    }
+    if (snapshot.startup.state == Startup::Empty) {
+        return snapshot.storages.empty() && snapshot.groups.empty();
+    }
+    const auto &storage = seed.storage_config();
+    const auto &group = seed.instance_group();
+    const bool has_storage = snapshot.storages == RegistryStorageBackend::Fields{
+        {storage.global_unique_name(), storage.ToJsonString()}};
+    const bool has_group = snapshot.groups == RegistryStorageBackend::Fields{{group.name(), group.ToJsonString()}};
+    if (snapshot.startup.state == Startup::Pending) {
+        return snapshot.startup.seed == seed.ToJsonString() && (snapshot.storages.empty() || has_storage) &&
+               (snapshot.groups.empty() || (has_storage && has_group));
+    }
+    // InstallSeed writes Complete just before the bootstrap instance registration.
+    return has_storage && has_group;
+}
+
+bool RegistryManager::CanResumeReplicaSeed(const StartupConfig &seed) const {
+    auto *nacos = dynamic_cast<RegistryNacosBackend *>(storage_.get());
+    RegistryStorageBackend::Snapshot snapshot;
+    return nacos && nacos->ReadBootstrapSnapshot(snapshot) == EC_OK && CompatibleSeed(snapshot, seed);
+}
+
+ErrorCode RegistryManager::PreflightReplicaStorage(const StartupConfig &seed) const {
+    RequestContext context("replica-seed-preflight");
+    DataStorageManager::PreparedStorage prepared;
+    const auto ec = data_storage_manager_->PrepareStorage(&context, seed.storage_config(), prepared);
+    RETURN_IF_EC_NOT_OK(ec);
+    std::string error;
+    return ValidateGroupStorages(seed.instance_group(), error, prepared.backend) ? EC_OK : EC_BADARGS;
+}
+
 ErrorCode RegistryManager::ActivateReplica(LeaseTerm lease,
                                            const StartupConfig *seed,
-                                           std::vector<std::string> *retired) {
+                                           std::vector<std::string> *retired,
+                                           bool resume_seed) {
     if (retired) {
         retired->clear();
     }
     auto *nacos = dynamic_cast<RegistryNacosBackend *>(storage_.get());
-    if (!IsRecoverComplete() || !lease.IsValid() || (nacos && !lease.IsBound())) {
+    if ((resume_seed ? !seed || !nacos : !IsRecoverComplete()) || !lease.IsValid() || (nacos && !lease.IsBound())) {
         return EC_MISMATCH;
     }
     // Hot adoption already checks the catalog. Do not reopen storage underneath its live index.
@@ -1242,28 +1310,96 @@ ErrorCode RegistryManager::ActivateReplica(LeaseTerm lease,
     // fence delayed writes from the previous owner before validating the replica.
     auto ec = seed ? storage_->LoadAll(lease, snapshot) : nacos->ClaimExisting(lease, snapshot);
     RETURN_IF_EC_NOT_OK(ec);
-    if (!lease.IsValid() || !ReplicaSnapshotReady(snapshot, nacos && !seed && retired)) {
+    if (!lease.IsValid() || (!resume_seed && !ReplicaSnapshotReady(snapshot, nacos && !seed && retired))) {
         return EC_MISMATCH;
     }
     if (seed) {
-        if (snapshot.startup.state != Startup::Empty || !snapshot.storages.empty() || !snapshot.groups.empty() ||
-            !snapshot.instances.empty() || !snapshot.accounts.empty()) {
+        if ((!resume_seed && snapshot.startup.state != Startup::Empty) || !CompatibleSeed(snapshot, *seed)) {
             return EC_MISMATCH;
         }
-        ec = InstallSeed(*seed, false);
+        ec = InstallSeed(*seed, snapshot.startup.state != Startup::Empty);
         RETURN_IF_EC_NOT_OK(ec);
+        recover_complete_.store(lease.IsValid());
     } else {
         // Accounts may have changed independently since the standby last read the catalog.
         decltype(accounts_) users;
         ec = DecodeAccounts(snapshot.accounts, users);
         RETURN_IF_EC_NOT_OK(ec);
         std::unique_lock lock(mutex_);
+        if (!lease.IsValid()) {
+            return EC_MISMATCH;
+        }
+        // Keep the durable intent and the exact registration for a retry of RemoveInstance.
+        // A pending delete must neither resurrect an instance nor block unrelated hot copies.
+        decltype(removing_instance_infos_) deleting;
+        for (const auto &[id, json] : snapshot.instances) {
+            auto info = std::make_shared<InstanceInfo>();
+            if (!info->FromJsonString(json) || info->instance_id() != id) {
+                return EC_MISMATCH;
+            }
+            if (info->state() != InstanceInfo::State::kDeleting) {
+                continue;
+            }
+            const auto active = instance_infos_.find(id);
+            const auto pending = removing_instance_infos_.find(id);
+            if (!retired || !snapshot.groups.count(info->instance_group_name()) || IsKvMetaInstance(*info)) {
+                return EC_MISMATCH;
+            }
+            if (active != instance_infos_.end()) {
+                auto expected = *active->second;
+                expected.set_state(InstanceInfo::State::kDeleting);
+                expected.set_idle_removal_id(info->idle_removal_id());
+                if (expected.ToJsonString() != info->ToJsonString()) {
+                    return EC_MISMATCH;
+                }
+                info->set_cache_budget(active->second->cache_budget());
+            } else if (pending == removing_instance_infos_.end() || pending->second.retired ||
+                       pending->second.info->ToJsonString() != info->ToJsonString()) {
+                return EC_MISMATCH;
+            } else {
+                info = pending->second.info;
+            }
+            deleting.emplace(id, RemovingInstanceEntry{std::move(info)});
+        }
+        if ((!deleting.empty() && deleting.size() == snapshot.instances.size()) ||
+            !std::all_of(removing_instance_infos_.begin(), removing_instance_infos_.end(), [&](const auto &entry) {
+                return deleting.count(entry.first) ||
+                       std::find(snapshot.retired.begin(), snapshot.retired.end(), entry.first) != snapshot.retired.end();
+            })) {
+            return EC_MISMATCH;
+        }
+        for (const auto &[id, entry] : deleting) {
+            instance_infos_.erase(id);
+        }
+        removing_instance_infos_.swap(deleting);
+        if (track_replica_retirements_) {
+            pending_retirements_ = snapshot.retired;
+        }
         if (retired) {
             retired->swap(snapshot.retired);
         }
         accounts_.swap(users);
     }
     return lease.IsValid() ? EC_OK : EC_MISMATCH;
+}
+
+void RegistryManager::DrainReplicaRetirement(LeaseTerm lease) {
+    if (!track_replica_retirements_) {
+        return;
+    }
+    // The caller observed an empty fallback roster in this serving term. Bound each tick to one CAS.
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || pending_retirements_.empty()) {
+        return;
+    }
+    const auto id = pending_retirements_.back();
+    lock.unlock();
+    if (FinishReplicaRetirements(lease, {id}) == EC_OK) {
+        lock.lock();
+        if (lease.IsValid() && !pending_retirements_.empty() && pending_retirements_.back() == id) {
+            pending_retirements_.pop_back();
+        }
+    }
 }
 
 void RegistryManager::DiscardRetired(const std::vector<std::string> &retired) {
@@ -1314,9 +1450,16 @@ ErrorCode RegistryManager::ReadPersistentInstanceCatalog(InstanceCatalog &instan
     for (const auto &[id, json] : snapshot.instances) {
         auto instance = std::make_shared<InstanceInfo>();
         if (!instance->FromJsonString(json) || instance->instance_id() != id ||
-            instance->state() != InstanceInfo::State::kServing ||
             fresh_groups.find(instance->instance_group_name()) == fresh_groups.end()) {
             return EC_MISMATCH;
+        }
+        if (instance->state() == InstanceInfo::State::kDeleting) {
+            const auto pending = removing_instance_infos_.find(id);
+            if (!dynamic_cast<RegistryNacosBackend *>(storage_.get()) || pending == removing_instance_infos_.end() ||
+                pending->second.retired || pending->second.info->ToJsonString() != instance->ToJsonString()) {
+                return EC_MISMATCH;
+            }
+            continue;
         }
         fresh_instances.emplace(id, std::move(instance));
     }
@@ -1479,6 +1622,7 @@ ErrorCode RegistryManager::DoCleanup() {
     instance_group_configs_.clear();
     instance_infos_.clear();
     removing_instance_infos_.clear();
+    pending_retirements_.clear();
     accounts_.clear();
 
     KVCM_LOG_INFO("registry manager cleanup completed");

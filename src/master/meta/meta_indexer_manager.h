@@ -73,6 +73,9 @@ public:
     std::optional<StorageBackendConfigs> TryGetStorageBackendConfigs() const;
 
     static std::string RegistrationFingerprint(const InstanceInfo &instance, const MetaIndexerConfig &config);
+    static bool MatchesRegistration(const InstanceInfo &instance,
+                                    const MetaIndexerConfig &config,
+                                    const std::string &fingerprint);
 
     // The caller keeps business admission closed until source preparation ends.
     ErrorCode PrepareReplicationSource(const MetadataReplicationOrigin &base,

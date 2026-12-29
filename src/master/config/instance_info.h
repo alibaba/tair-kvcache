@@ -160,6 +160,8 @@ public:
     State state() const { return state_; }
     const std::string &idle_removal_id() const { return idle_removal_id_; }
     const std::shared_ptr<MetaCacheBudget> &cache_budget() const { return cache_budget_; }
+    bool has_prepared_storage() const { return prepared_storage_; }
+    void BindPreparedStorage() { prepared_storage_ = true; }
     bool has_index_binding() const { return cache_budget_ || nonlocal_index_bound_; }
     void set_cache_budget(std::shared_ptr<MetaCacheBudget> budget) {
         cache_budget_ = std::move(budget);
@@ -232,6 +234,8 @@ private:
     std::shared_ptr<MetaCacheBudget> cache_budget_;
     // A non-local index has no LRU budget but still blocks backend changes until released.
     bool nonlocal_index_bound_{false};
+    // Survives a failed index open and its retries. The registered disk was prepared before publication.
+    bool prepared_storage_{false};
 };
 
 using InstanceInfoConstPtr = std::shared_ptr<const InstanceInfo>;
