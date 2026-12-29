@@ -264,6 +264,7 @@ cc_test(
     copts = ["-fno-access-control"],
     linkstatic = True,
     local_defines = ["KVCM_REAL_REDIS_TEST"],
+    data = ["//package/etc:default_server_confs"],
     tags = [
         "manual",
         "redis",

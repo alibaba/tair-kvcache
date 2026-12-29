@@ -231,11 +231,11 @@ TEST_F(AdminServiceImplTest, GroupCacheSizingReportsPolicyOnlyForLocalIndexes) {
     ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(&cleanup, "default", kInstance));
     const auto defaults = get_group();
     ASSERT_TRUE(defaults.has_cache_sizing());
-    EXPECT_TRUE(defaults.cache_sizing().capacity_auto());
+    EXPECT_FALSE(defaults.cache_sizing().capacity_auto());
     EXPECT_TRUE(defaults.cache_sizing().num_shard_bits_auto());
-    EXPECT_FALSE(defaults.cache_sizing().has_capacity_mib());
+    EXPECT_EQ(64u, defaults.cache_sizing().capacity_mib());
     EXPECT_FALSE(defaults.cache_sizing().has_num_shard_bits());
-    EXPECT_DOUBLE_EQ(0.75, defaults.cache_sizing().index_capacity_ratio());
+    EXPECT_FALSE(defaults.cache_sizing().has_index_capacity_ratio());
     EXPECT_DOUBLE_EQ(0.90, defaults.cache_sizing().max_total_index_capacity_ratio());
 
     UpdateIndexPolicy("local", "local://?capacity=24&num_shard_bits=0");
