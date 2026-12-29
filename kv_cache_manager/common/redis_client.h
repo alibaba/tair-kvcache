@@ -79,6 +79,9 @@ public:
     // Returns per-command ErrorCode; empty vector on total connection failure.
     // Sets all_ok to true if every command succeeded.
     std::vector<ErrorCode> BatchWrite(const std::vector<CmdArgs> &cmds, bool &out_all_ok);
+    ErrorCode CompareAndSetHashFields(const std::string &key,
+                                      const std::map<std::string, std::string> &expected,
+                                      const std::map<std::string, std::string> &replacement);
 
     // --- Static command builders ---
     // Pure utility functions that construct Redis CmdArgs without any connection or state.
