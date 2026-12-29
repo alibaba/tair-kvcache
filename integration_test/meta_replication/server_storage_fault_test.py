@@ -9,6 +9,7 @@ import resource
 import signal
 import subprocess
 import sys
+import time
 import unittest
 import urllib.request
 from unittest import mock
@@ -160,11 +161,29 @@ class ServerStorageFaultTest(ServerRecoveryFaultTestBase):
         self.assertGreater(values["recovery_downloaded_bytes"], 0)
         self.assertEqual(values["recovery_total_bytes"], values["recovery_downloaded_bytes"])
 
-    def test_download_timeout_keeps_source_available_until_retry(self):
+    def test_slow_download_outlives_idle_timeout_without_retry(self):
         self._prepare_replacement()
         self._start(2, {"kvcm.meta_recovery.chunk_bytes": 4096, "kvcm.meta_recovery.bytes_per_second": 16384,
-                        "kvcm.meta_recovery.timeout_ms": 3000, "kvcm.meta_recovery.retry_interval_ms": 5000})
-        path = Path(self._wait(lambda: self._partial_checkpoint(1, 2))[0])
+                        "kvcm.meta_recovery.timeout_ms": 2000})
+        self._wait(lambda: self._partial_checkpoint(1, 2))
+        start = time.monotonic()
+        attempt = self._node_values(2)
+        self._write(1, self.KEY + 500)
+        self._wait(lambda: self._recovery_complete(2))
+        self.assertGreater(time.monotonic() - start, 2)
+        finished = self._node_values(2)
+        self.assertEqual(attempt["recovery_attempts_total"], finished["recovery_attempts_total"], (attempt, finished))
+        self.assertEqual(attempt["recovery_failures_total"], finished["recovery_failures_total"])
+        self._verify_recovered_peer()
+
+    def test_stalled_download_keeps_source_available_until_retry(self):
+        self._prepare_replacement()
+        self._start(2, {"kvcm.meta_recovery.chunk_bytes": 4096, "kvcm.meta_recovery.bytes_per_second": 16384,
+                        "kvcm.meta_recovery.timeout_ms": 2000, "kvcm.meta_recovery.retry_interval_ms": 10000})
+        path = Path(self._pause_download(1, 2)[0])
+        self._write(1, self.KEY + 499)
+        time.sleep(2.5)
+        self.processes[2].send_signal(signal.SIGCONT)
         self._assert_failed_download(path)
         self.assertEqual(8, self._node_values(2)["recovery_last_failure"])
         self._stop(2, require_clean=True)
