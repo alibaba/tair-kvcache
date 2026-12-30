@@ -29,6 +29,7 @@ enum ErrorCode {
     SERVICE_BUSY = 15; // The request was rejected because the worker queue is full.
 
     IO_ERROR = 20;
+    DEADLINE_EXCEEDED = 21;
     UNKNOWN_ERROR = 100;
     ERROR_MAX = 65535;
 }

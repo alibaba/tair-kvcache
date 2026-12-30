@@ -94,6 +94,15 @@ curl -g -vvv -X POST http://localhost:6382/api/getCacheLocation \
 
 ## Start Write Cache
 
+存储分配失败时，响应不返回写入会话或可写位置。调用方可以根据 `header.status.code` 区分以下情况。
+
+| 错误码 | 含义 |
+| --- | --- |
+| `REACH_MAX_ENTITY_CAPACITY` | 本次请求超过当前可分配容量，可能已触发水位限制。 |
+| `NODE_NOT_REGISTERED` | 暂无符合请求条件的可用存储节点。 |
+| `DEADLINE_EXCEEDED` | 分配请求或节点分配尝试超时。 |
+| `INTERNAL_ERROR` | 存储返回异常结果，或无法确定失败原因。 |
+
 `StartWriteCache` 判断是否需要补写时，`DELETING` 状态的 Location 不计入已有副本。该规则适用于普通写入、`min_replica_count` 和按存储类型补写。
 
 可选的 `session_id` 是写入位置偏好，最多 1024 字节。它与 `emb_key` 共用 `routing_key`，不改变实例隔离、缓存键或 `FinishWriteCache` 使用的 `write_session_id`。使用 C++ 时可向 `StartWrite` 或 `StartWriteWithMeta` 的完整参数列表末尾追加会话标识，空字符串沿用原行为。仅支持该偏好的存储后端参与选址，其他后端仍按原策略分配。

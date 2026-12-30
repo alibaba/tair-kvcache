@@ -63,6 +63,15 @@ StartWriteCacheForMetrics(CacheManager *,
                           int64_t,
                           int32_t,
                           std::optional<CacheManager::StorageReplicaRequirement>) {
+    if (context->trace_id() == "full") {
+        return {EC_NOSPC, StartWriteCacheInfo{}};
+    }
+    if (context->trace_id() == "offline") {
+        return {EC_NODE_NOT_REGISTERED, StartWriteCacheInfo{}};
+    }
+    if (context->trace_id() == "timeout") {
+        return {EC_TIMEOUT, StartWriteCacheInfo{}};
+    }
     return {RequestResult(context), StartWriteCacheInfo{}};
 }
 
@@ -469,6 +478,28 @@ TEST_F(MetaServiceImplTest, StartWriteAllocationSessionBoundary) {
         EXPECT_EQ(bytes > 1024 ? proto::meta::INVALID_ARGUMENT : proto::meta::OK, response.header().status().code());
         EXPECT_EQ(bytes > 1024 ? std::string{} : request.session_id(), context.allocation_session_id());
     }
+}
+
+TEST_F(MetaServiceImplTest, StartWriteCachePreservesAllocationFailures) {
+    Stub stub;
+    stub.set(ADDR(CacheManager, StartWriteCache), StartWriteCacheForMetrics);
+    service_->EnableLeaderOnlyRequests();
+    const auto check = [&](const char *trace, proto::meta::ErrorCode expected) {
+        RequestContext context(trace);
+        proto::meta::StartWriteCacheRequest request;
+        request.set_trace_id(trace);
+        request.set_instance_id("test-instance");
+        request.add_block_keys(1);
+        proto::meta::StartWriteCacheResponse response;
+        service_->StartWriteCache(&context, &request, &response);
+        EXPECT_EQ(expected, response.header().status().code());
+        EXPECT_TRUE(response.write_session_id().empty());
+        EXPECT_EQ(0, response.locations_size());
+    };
+    check("full", proto::meta::REACH_MAX_ENTITY_CAPACITY);
+    check("offline", proto::meta::NODE_NOT_REGISTERED);
+    check("timeout", proto::meta::DEADLINE_EXCEEDED);
+    check("failure", proto::meta::INTERNAL_ERROR);
 }
 
 TEST_F(MetaServiceImplTest, StartWriteCacheErrorMetrics) {

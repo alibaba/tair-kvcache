@@ -836,7 +836,19 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
     CacheLocationViewVecWrapper cache_locations_res(std::move(start_write_cache.second.locations_mut()));
 
     if (ec_info != EC_OK) {
-        status->set_code(ToMetaPbError(ec_info));
+        switch (ec_info) {
+        case EC_NOSPC:
+            status->set_code(proto::meta::REACH_MAX_ENTITY_CAPACITY);
+            break;
+        case EC_NODE_NOT_REGISTERED:
+            status->set_code(proto::meta::NODE_NOT_REGISTERED);
+            break;
+        case EC_TIMEOUT:
+            status->set_code(proto::meta::DEADLINE_EXCEEDED);
+            break;
+        default:
+            status->set_code(ToMetaPbError(ec_info));
+        }
         request_context->set_status_code(status->code());
         status->set_message("Failed to start write cache : " + request_context->error_tracer()->ToJsonString());
         KVCM_LOG_ERROR("[traceId: %s] StartWriteCache failed", request->trace_id().c_str());

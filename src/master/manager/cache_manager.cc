@@ -3556,6 +3556,26 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
     return EC_OK;
 }
 
+namespace {
+// A malformed or ambiguous result must not turn into a retryable allocation rejection.
+// Aggregate across all specs, independent of their order, before returning after rollback.
+ErrorCode MergeCreateError(ErrorCode current, ErrorCode next) {
+    if (next == EC_OK) {
+        return current;
+    }
+    if (current == EC_ERROR || (next != EC_NOSPC && next != EC_TIMEOUT && next != EC_NODE_NOT_REGISTERED)) {
+        return EC_ERROR;
+    }
+    if (current == EC_TIMEOUT || next == EC_TIMEOUT) {
+        return EC_TIMEOUT;
+    }
+    if (current == EC_NOSPC || next == EC_NOSPC) {
+        return EC_NOSPC;
+    }
+    return EC_NODE_NOT_REGISTERED;
+}
+} // namespace
+
 ErrorCode
 CacheManager::CreateInSingleBatch(RequestContext *request_context,
                                   const std::string &instance_id,
@@ -3566,7 +3586,6 @@ CacheManager::CreateInSingleBatch(RequestContext *request_context,
                                   const std::string &unique_name,
                                   std::vector<DataStorageUri> &allocated_uris,
                                   std::vector<std::vector<std::pair<size_t, const LocationSpecInfo *>>> &key_to_uris,
-                                  bool &is_create_success,
                                   int64_t common_size) {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
@@ -3607,30 +3626,25 @@ CacheManager::CreateInSingleBatch(RequestContext *request_context,
     std::vector<std::pair<ErrorCode, DataStorageUri>> results = data_storage_manager->Create(
         request_context, unique_name, merged_block_keys, common_size, []() { /* do nothing */ });
 
+    ErrorCode error = EC_OK;
     for (size_t i = 0; i < results.size(); i++) {
-        if (results[i].first == ErrorCode::EC_OK) {
+        if (results[i].first != EC_OK) {
+            error = MergeCreateError(error, results[i].first);
+        } else {
             allocated_uris.push_back(results[i].second);
             if (i < merged_keys_idx.size()) {
                 key_to_uris[merged_keys_idx[i]].push_back({allocated_uris.size() - 1, spec_info_mapping[i]});
             }
         }
     }
-    // TODO: move check to another function
     if (results.size() != merged_block_keys.size()) {
-        is_create_success = false;
+        error = EC_ERROR;
         PREFIX_LOG(WARN,
                    "create data storage fail, results size:%ld, request size: %ld",
                    results.size(),
                    merged_block_keys.size());
     }
-    for (auto &result : results) {
-        if (result.first != ErrorCode::EC_OK) {
-            is_create_success = false;
-            PREFIX_LOG(WARN, "create data storage fail, ec_code: %d", result.first);
-            break;
-        }
-    }
-    return EC_OK;
+    return error;
 }
 
 ErrorCode CacheManager::CreateBySpec(RequestContext *request_context,
@@ -3641,8 +3655,7 @@ ErrorCode CacheManager::CreateBySpec(RequestContext *request_context,
                                      const std::shared_ptr<DataStorageManager> &data_storage_manager,
                                      const std::string &unique_name,
                                      std::vector<DataStorageUri> &allocated_uris,
-                                     std::vector<std::vector<std::pair<size_t, const LocationSpecInfo *>>> &key_to_uris,
-                                     bool &is_create_success) {
+                                     std::vector<std::vector<std::pair<size_t, const LocationSpecInfo *>>> &key_to_uris) {
     // avoid use file across tp ranks
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
@@ -3691,8 +3704,9 @@ ErrorCode CacheManager::CreateBySpec(RequestContext *request_context,
     }
 
     const auto batch_results = data_storage_manager->CreateBatch(request_context, unique_name, requests, nullptr);
+    ErrorCode error = EC_OK;
     if (batch_results.size() != requests.size()) {
-        is_create_success = false;
+        error = EC_ERROR;
         PREFIX_LOG(WARN,
                    "create data storage fail, batch results size:%zu, request size: %zu",
                    batch_results.size(),
@@ -3703,7 +3717,9 @@ ErrorCode CacheManager::CreateBySpec(RequestContext *request_context,
     for (size_t batch = 0; batch < batch_results.size(); ++batch) {
         const auto &results = batch_results[batch];
         for (size_t i = 0; i < results.size(); i++) {
-            if (results[i].first == ErrorCode::EC_OK) {
+            if (results[i].first != EC_OK) {
+                error = MergeCreateError(error, results[i].first);
+            } else {
                 allocated_uris.push_back(results[i].second);
                 if (batch < request_keys_idx.size() && i < request_keys_idx[batch].size()) {
                     key_to_uris[request_keys_idx[batch][i]].push_back(
@@ -3712,21 +3728,14 @@ ErrorCode CacheManager::CreateBySpec(RequestContext *request_context,
             }
         }
         if (batch < requests.size() && results.size() != requests[batch].keys.size()) {
-            is_create_success = false;
+            error = EC_ERROR;
             PREFIX_LOG(WARN,
                        "create data storage fail, results size:%zu, request size: %zu",
                        results.size(),
                        requests[batch].keys.size());
         }
-        for (const auto &result : results) {
-            if (result.first != ErrorCode::EC_OK) {
-                is_create_success = false;
-                PREFIX_LOG(WARN, "create data storage fail, ec_code: %d", result.first);
-                break;
-            }
-        }
     }
-    return EC_OK;
+    return error;
 }
 
 ErrorCode CacheManager::GenWriteLocationOnStorage(RequestContext *request_context,
@@ -3755,7 +3764,7 @@ ErrorCode CacheManager::GenWriteLocationOnStorage(RequestContext *request_contex
     std::vector<DataStorageUri> allocated_uris;
     allocated_uris.reserve(spec_infos.size() * keys.size());
     std::vector<std::vector<std::pair<size_t, const LocationSpecInfo *>>> key_to_uris(keys.size());
-    bool is_create_success = true;
+    ErrorCode create_error;
 
     const bool merge =
         spec_infos.empty() || std::all_of(spec_infos.begin() + 1, spec_infos.end(), [&](const LocationSpecInfo &spec) {
@@ -3764,34 +3773,33 @@ ErrorCode CacheManager::GenWriteLocationOnStorage(RequestContext *request_contex
     const int64_t common_size = merge && !spec_infos.empty() ? spec_infos.front().size() : 0;
 
     if (merge) {
-        auto ec = CreateInSingleBatch(request_context,
-                                      instance_id,
-                                      keys,
-                                      location_spec_group_names,
-                                      instance_info,
-                                      data_storage_manager,
-                                      storage_name,
-                                      allocated_uris,
-                                      key_to_uris,
-                                      is_create_success,
-                                      common_size);
-        RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "CreateInSingleBatch failed");
+        create_error = CreateInSingleBatch(request_context,
+                                           instance_id,
+                                           keys,
+                                           location_spec_group_names,
+                                           instance_info,
+                                           data_storage_manager,
+                                           storage_name,
+                                           allocated_uris,
+                                           key_to_uris,
+                                           common_size);
     } else {
-        auto ec = CreateBySpec(request_context,
-                               instance_id,
-                               keys,
-                               location_spec_group_names,
-                               instance_info,
-                               data_storage_manager,
-                               storage_name,
-                               allocated_uris,
-                               key_to_uris,
-                               is_create_success);
-        RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "CreateBySpec failed");
+        create_error = CreateBySpec(request_context,
+                                    instance_id,
+                                    keys,
+                                    location_spec_group_names,
+                                    instance_info,
+                                    data_storage_manager,
+                                    storage_name,
+                                    allocated_uris,
+                                    key_to_uris);
     }
 
-    if (!is_create_success) {
-        request_context->error_tracer()->AddErrorMsg("some internal error when GenWriteLocation");
+    if (create_error != EC_OK) {
+        request_context->error_tracer()->AddErrorMsg("storage allocation failed");
+        if (allocated_uris.empty()) {
+            return create_error;
+        }
         auto error_codes =
             data_storage_manager->Delete(request_context, storage_name, allocated_uris, []() { /* do nothing */ });
         for (size_t i = 0; i < error_codes.size(); i++) {
@@ -3809,7 +3817,7 @@ ErrorCode CacheManager::GenWriteLocationOnStorage(RequestContext *request_contex
                            allocated_uris[i].ToUriString().c_str());
             }
         }
-        return EC_ERROR;
+        return create_error;
     }
 
     for (size_t i = 0; i < key_to_uris.size(); ++i) {
@@ -3853,13 +3861,11 @@ ErrorCode CacheManager::GenWriteLocation(RequestContext *request_context,
     auto data_storage_manager = registry_manager_->data_storage_manager();
     if (data_storage_manager == nullptr) {
         request_context->error_tracer()->AddErrorMsg("data storage manager not found");
-        RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_ERROR, "data storage manager not found");
     }
 
     auto instance_info = registry_manager_->GetInstanceInfo(request_context, instance_id);
     if (instance_info == nullptr) {
         request_context->error_tracer()->AddErrorMsg("instance not found");
-        RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_INSTANCE_NOT_EXIST, "instance not found");
     }
 
     // Filtering has removed pure hits. Check once for the remaining batch, including explicit tiered targets.
