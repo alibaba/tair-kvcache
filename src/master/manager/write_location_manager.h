@@ -104,7 +104,7 @@ public:
 
 private:
     void ExpireLoop();
-    void StoreMinNextSleepTimeUs(int64_t next_sleep_time_us);
+    bool AdvanceWakeup(int64_t expire_point);
     struct ExpireUnit {
         int64_t expire_point;
         std::string write_session_id;
@@ -194,7 +194,7 @@ private:
     std::thread expire_thread_;
     bool started_ = false;
     std::atomic_bool stop_ = false;
-    alignas(64) std::atomic_int64_t next_sleep_time_us_;
+    alignas(64) std::atomic_int64_t next_wakeup_point_us_{0};
     std::mutex stop_mutex_;
     std::condition_variable stop_cond_;
     bool expiration_paused_ = false;

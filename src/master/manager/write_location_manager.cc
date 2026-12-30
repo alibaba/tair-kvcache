@@ -8,7 +8,8 @@
 namespace kv_cache_manager {
 
 namespace {
-constexpr int kDefaultExpireLoopSleepTimeUs = 5 * 1000 * 1000; // us
+constexpr int64_t kDefaultExpireLoopSleepTimeUs = 5 * 1000 * 1000;
+constexpr int64_t kMinExpireLoopSleepTimeUs = 1000;
 } // namespace
 
 WriteLocationManager::SessionIdMap::SessionIdMap(size_t session_shard_count, size_t location_shard_count) {
@@ -75,6 +76,7 @@ bool WriteLocationManager::SessionIdMap::IsLocationIndexEmpty() const {
 
 int64_t WriteLocationManager::SessionIdMap::DropByExpirePoint(int64_t cur_point) {
     std::vector<ExpireUnitPtr> prepare_to_expire_units;
+    int64_t min_next_point = 0;
     for (size_t i = 0; i < session_shard_count_; ++i) {
         auto &shard = session_shards_[i];
         std::lock_guard<std::mutex> lock(shard.mux);
@@ -84,9 +86,9 @@ int64_t WriteLocationManager::SessionIdMap::DropByExpirePoint(int64_t cur_point)
             it = shard.unit_map.erase(it);
         }
         shard.size.store(shard.unit_map.size(), std::memory_order_release);
-    }
-    if (prepare_to_expire_units.empty()) {
-        return 0;
+        if (!shard.unit_map.empty() && (min_next_point == 0 || shard.unit_map.begin()->first < min_next_point)) {
+            min_next_point = shard.unit_map.begin()->first;
+        }
     }
     for (auto &unit : prepare_to_expire_units) {
         RemoveFromLocationIndex(unit->write_location_info.location_ids);
@@ -96,17 +98,6 @@ int64_t WriteLocationManager::SessionIdMap::DropByExpirePoint(int64_t cur_point)
         std::unique_ptr<WriteLocationInfo> write_location_info = std::make_unique<WriteLocationInfo>();
         *write_location_info = std::move(unit->write_location_info);
         unit->callback(std::move(write_location_info));
-    }
-    int64_t min_next_point = 0;
-    for (size_t i = 0; i < session_shard_count_; ++i) {
-        const auto &shard = session_shards_[i];
-        std::lock_guard<std::mutex> lock(shard.mux);
-        if (!shard.unit_map.empty()) {
-            const int64_t pt = shard.unit_map.begin()->first;
-            if (min_next_point == 0 || pt < min_next_point) {
-                min_next_point = pt;
-            }
-        }
     }
     return min_next_point;
 }
@@ -155,15 +146,26 @@ void WriteLocationManager::SessionIdMap::Put(ExpireUnitPtr unit) {
     // conservatively protects in-flight writes.
     AddToLocationIndex(unit->write_location_info.location_ids);
     auto &shard = session_shards_[SessionShardIndex(unit->write_session_id)];
+    ExpireUnitPtr replaced;
     {
         std::lock_guard<std::mutex> lock(shard.mux);
+        auto [session, inserted] = shard.session_id_map_impl.try_emplace(unit->write_session_id);
+        if (!inserted) {
+            auto old = shard.unit_map.find(session->second);
+            assert(old != shard.unit_map.end());
+            replaced = std::move(old->second);
+            shard.unit_map.erase(old);
+        }
         while (shard.unit_map.find(unit->expire_point) != shard.unit_map.end()) {
             unit->expire_point++;
         }
         const int64_t expire_point = unit->expire_point;
-        shard.session_id_map_impl[unit->write_session_id] = expire_point;
+        session->second = expire_point;
         shard.unit_map[expire_point] = std::move(unit);
         shard.size.store(shard.unit_map.size(), std::memory_order_release);
+    }
+    if (replaced) {
+        RemoveFromLocationIndex(replaced->write_location_info.location_ids);
     }
 }
 
@@ -233,7 +235,6 @@ WriteLocationManager::WriteLocationManager(const Config &config)
     : session_id_map_(SessionIdMap::NormalizeShardCount(config.session_shard_count),
                       SessionIdMap::NormalizeShardCount(config.location_shard_count)) {
     assert(config.IsValid());
-    next_sleep_time_us_.store(kDefaultExpireLoopSleepTimeUs, std::memory_order_relaxed);
     KVCM_LOG_DEBUG("WriteLocationManager constructed with session_shards=%zu, location_shards=%zu",
                    session_id_map_.session_shard_count(),
                    session_id_map_.location_shard_count());
@@ -300,19 +301,18 @@ void WriteLocationManager::Stop() {
 void WriteLocationManager::DoCleanup() {
     KVCM_LOG_DEBUG("Cleaning up all write sessions");
     session_id_map_.DropAll();
-    next_sleep_time_us_.store(kDefaultExpireLoopSleepTimeUs, std::memory_order_relaxed);
 }
 
-void WriteLocationManager::ClearSessionsWithoutCallbacks() {
-    session_id_map_.Clear();
-    next_sleep_time_us_.store(kDefaultExpireLoopSleepTimeUs, std::memory_order_relaxed);
-}
+void WriteLocationManager::ClearSessionsWithoutCallbacks() { session_id_map_.Clear(); }
 
-void WriteLocationManager::StoreMinNextSleepTimeUs(int64_t next_sleep_time_us) {
-    int64_t expected = next_sleep_time_us_.load(std::memory_order_relaxed);
-    while (next_sleep_time_us < expected &&
-           !next_sleep_time_us_.compare_exchange_weak(expected, next_sleep_time_us, std::memory_order_relaxed)) {
+bool WriteLocationManager::AdvanceWakeup(int64_t expire_point) {
+    int64_t expected = next_wakeup_point_us_.load(std::memory_order_relaxed);
+    while (expire_point < expected) {
+        if (next_wakeup_point_us_.compare_exchange_weak(expected, expire_point, std::memory_order_relaxed)) {
+            return true;
+        }
     }
+    return false;
 }
 
 bool WriteLocationManager::SetExpirationPaused(bool paused) {
@@ -341,24 +341,26 @@ void WriteLocationManager::ExpireLoop() {
     KVCM_LOG_INFO("ExpireLoop started");
     std::unique_lock lock(stop_mutex_);
     while (!stop_.load(std::memory_order_relaxed)) {
-        stop_cond_.wait_for(lock, std::chrono::microseconds(next_sleep_time_us_), [this] {
-            return stop_.load(std::memory_order_relaxed) || expiration_paused_;
-        });
-        stop_cond_.wait(lock, [this] { return stop_.load(std::memory_order_relaxed) || !expiration_paused_; });
-        if (stop_.load(std::memory_order_relaxed)) {
-            return;
+        if (expiration_paused_) {
+            stop_cond_.wait(lock, [this] { return stop_.load(std::memory_order_relaxed) || !expiration_paused_; });
+            continue;
         }
-        if (session_id_map_.Empty()) {
-            KVCM_INTERVAL_LOG_DEBUG(100, "expire queue empty");
+        const int64_t wakeup = next_wakeup_point_us_.load(std::memory_order_relaxed);
+        const int64_t sleep_us = std::max(kMinExpireLoopSleepTimeUs, wakeup - TimestampUtil::GetSteadyTimeUs());
+        if (stop_cond_.wait_for(lock, std::chrono::microseconds(sleep_us), [this, wakeup] {
+                return stop_.load(std::memory_order_relaxed) || expiration_paused_ ||
+                       next_wakeup_point_us_.load(std::memory_order_relaxed) < wakeup;
+            })) {
             continue;
         }
         expiring_ = true;
         lock.unlock();
         const int64_t cur_point = TimestampUtil::GetSteadyTimeUs();
+        // Reset before scanning. A concurrent Put is either seen in its shard or
+        // can advance this deadline even if the scan has already passed it.
+        next_wakeup_point_us_.store(cur_point + kDefaultExpireLoopSleepTimeUs, std::memory_order_relaxed);
         if (int64_t next_point = session_id_map_.DropByExpirePoint(cur_point); next_point > 0) {
-            StoreMinNextSleepTimeUs(next_point - cur_point);
-        } else {
-            next_sleep_time_us_.store(kDefaultExpireLoopSleepTimeUs, std::memory_order_relaxed);
+            AdvanceWakeup(next_point);
         }
         lock.lock();
         expiring_ = false;
@@ -411,7 +413,11 @@ void WriteLocationManager::Put(const std::string &write_session_id,
     unit_ptr->write_location_info.location_ids = std::move(location_ids);
     unit_ptr->write_location_info.location_spec_names = std::move(location_spec_names);
     session_id_map_.Put(unit_ptr);
-    StoreMinNextSleepTimeUs(write_timeout_seconds * 1000 * 1000);
+    if (AdvanceWakeup(unit_ptr->expire_point)) {
+        // Synchronize with the transition from checking the predicate to waiting.
+        std::lock_guard lock(stop_mutex_);
+        stop_cond_.notify_one();
+    }
 }
 
 bool WriteLocationManager::GetAndDelete(const std::string &write_session_id, WriteLocationInfo &location_info) {
