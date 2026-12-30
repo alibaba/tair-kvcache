@@ -1,4 +1,4 @@
-package(default_visibility = ["//src/master:layer_optimizer_visibility"])
+package(default_visibility = ["//bazel:layer_optimizer_visibility"])
 
 cc_library(
     name = "dynamic_fenwick_tree",

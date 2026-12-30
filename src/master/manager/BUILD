@@ -1,4 +1,4 @@
-package(default_visibility = ["//src/master:layer_manager_visibility"])
+package(default_visibility = ["//bazel:layer_manager_visibility"])
 
 cc_library(
     name = "primary_epoch_guard",
@@ -36,7 +36,7 @@ cc_library(
     # Documented reverse edge from metrics:metrics_reporter + in-process client stub test.
     visibility = [
         "//kv_cache_manager/client/src/internal/stub/test:__pkg__",
-        "//src/master:layer_manager_visibility",
+        "//bazel:layer_manager_visibility",
         "//src/master/metrics:__pkg__",
         "//src/master/metrics/test:__pkg__",
     ],
@@ -132,7 +132,7 @@ cc_library(
     ],
     # Legacy test-only dependency from TtlEvictionPolicyTest.
     visibility = [
-        "//src/master:layer_manager_visibility",
+        "//bazel:layer_manager_visibility",
         "//src/master/optimizer/test:__pkg__",
     ],
     deps = [

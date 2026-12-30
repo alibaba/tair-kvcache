@@ -1,4 +1,4 @@
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//visibility:private"])
 
 cc_binary(
     name = "metadata_replication_benchmark",
@@ -154,6 +154,7 @@ cc_test(
 
 cc_library(
     name = "meta_indexer_testlib",
+    testonly = True,
     srcs = [
         "meta_indexer_test_base.cc",
     ],
@@ -213,6 +214,7 @@ cc_test(
 
 cc_library(
     name = "meta_storage_backend_testlib",
+    testonly = True,
     srcs = [
         "meta_storage_backend_test_base.cc",
     ],

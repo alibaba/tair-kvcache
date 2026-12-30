@@ -1,4 +1,4 @@
-package(default_visibility = ["//src/master:layer_service_visibility"])
+package(default_visibility = ["//bazel:layer_service_visibility"])
 
 label_flag(
     name = "process_extension_impl",
@@ -153,7 +153,7 @@ cc_library(
     # In-process gRPC stub test starts a local server executor.
     visibility = [
         "//kv_cache_manager/client/src/internal/stub/test:__pkg__",
-        "//src/master:layer_service_visibility",
+        "//bazel:layer_service_visibility",
     ],
     deps = ["//src/master/common"],
 )
@@ -285,7 +285,7 @@ cc_library(
     ],
     # Legacy test-only dependency from CacheManagerTest.
     visibility = [
-        "//src/master:layer_service_visibility",
+        "//bazel:layer_service_visibility",
         "//src/master/manager/test:__pkg__",
     ],
     deps = [

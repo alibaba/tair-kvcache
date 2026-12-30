@@ -1,4 +1,4 @@
-package(default_visibility = ["//src/master:layer_optimizer_visibility"])
+package(default_visibility = ["//bazel:layer_optimizer_visibility"])
 
 label_flag(
     name = "metrics_extension",

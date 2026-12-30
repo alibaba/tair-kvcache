@@ -1,4 +1,4 @@
-package(default_visibility = ["//src/master:layer_meta_visibility"])
+package(default_visibility = ["//bazel:layer_meta_visibility"])
 
 cc_library(
     name = "metadata_replication",
@@ -89,7 +89,7 @@ cc_library(
     ],
     # Redis health probe in metrics inspects indexer backends.
     visibility = [
-        "//src/master:layer_meta_visibility",
+        "//bazel:layer_meta_visibility",
         "//src/master/metrics:__pkg__",
         "//src/master/metrics/test:__pkg__",
     ],
@@ -132,7 +132,7 @@ cc_library(
     ],
     # Test-only dependency from RedisHealthMetricsTest.
     visibility = [
-        "//src/master:layer_meta_visibility",
+        "//bazel:layer_meta_visibility",
         "//src/master/metrics/test:__pkg__",
     ],
     deps = [
@@ -246,7 +246,7 @@ cc_library(
     ],
     # Shared value type used by spec_events and optimizer.
     visibility = [
-        "//src/master:layer_meta_visibility",
+        "//bazel:layer_meta_visibility",
         "//src/master/event/spec_events:__pkg__",
         "//src/master/optimizer:__subpackages__",
     ],

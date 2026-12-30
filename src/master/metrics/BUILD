@@ -1,4 +1,4 @@
-package(default_visibility = ["//src/master:layer_metrics_visibility"])
+package(default_visibility = ["//bazel:layer_metrics_visibility"])
 
 label_flag(
     name = "reporter_extension",
@@ -16,7 +16,7 @@ cc_library(
     # In-process gRPC stub test constructs a local MetricsRegistry.
     visibility = [
         "//kv_cache_manager/client/src/internal/stub/test:__pkg__",
-        "//src/master:layer_metrics_visibility",
+        "//bazel:layer_metrics_visibility",
     ],
 )
 
@@ -37,7 +37,7 @@ cc_library(
     ],
     # Documented reverse edge: common:request_context records per-request metrics.
     visibility = [
-        "//src/master:layer_metrics_visibility",
+        "//bazel:layer_metrics_visibility",
         "//src/master/common:__pkg__",
     ],
     deps = [
@@ -61,6 +61,12 @@ cc_library(
         "logging_metrics_reporter.h",
         "metrics_reporter.h",
     ],
+    # Depends on manager:cache_manager; keep visible only to service layer and tests.
+    visibility = [
+        "//bazel:layer_service_visibility",
+        "//src/master/manager/test:__pkg__",
+        "//src/master/metrics/test:__pkg__",
+    ],
     deps = [
         ":metrics_lifecycle",
         ":metrics_registry",
@@ -80,6 +86,11 @@ cc_library(
     ],
     hdrs = [
         "node_status_metrics.h",
+    ],
+    # Depends on config:leader_elector_base; keep visible only to service layer and tests.
+    visibility = [
+        "//bazel:layer_service_visibility",
+        "//src/master/metrics/test:__pkg__",
     ],
     deps = [
         ":metrics_registry",
@@ -121,10 +132,11 @@ cc_library(
     hdrs = [
         "metrics_reporter_factory.h",
     ],
-    # In-process gRPC stub test constructs a local reporter via factory.
+    # Transitively depends on manager via metrics_reporter; restrict to service layer + tests.
     visibility = [
+        "//bazel:layer_service_visibility",
         "//kv_cache_manager/client/src/internal/stub/test:__pkg__",
-        "//src/master:layer_metrics_visibility",
+        "//src/master/metrics/test:__pkg__",
     ],
     deps = [
         ":metrics_registry",
@@ -138,6 +150,11 @@ cc_library(
     name = "redis_health_metrics",
     srcs = ["redis_health_metrics.cc"],
     hdrs = ["redis_health_metrics.h"],
+    # Depends on meta:meta_indexer_manager and config; keep visible only to service layer and tests.
+    visibility = [
+        "//bazel:layer_service_visibility",
+        "//src/master/metrics/test:__pkg__",
+    ],
     deps = [
         ":metrics_lifecycle",
         ":metrics_registry",

@@ -15,7 +15,7 @@ pybind_extension(
         "//src/master/meta:cache_location",
         "//src/master/common:logger",
     ],
-    visibility = ["//visibility:public"],
+    visibility = ["//bazel:layer_optimizer_visibility"],
 )
 
 py_library(
@@ -24,7 +24,7 @@ py_library(
         "//src/master/optimizer/pybind:kvcm_py_optimizer.so",
     ],
     imports = ["."],
-    visibility = ["//visibility:public"],
+    visibility = ["//bazel:layer_optimizer_visibility"],
 )
 
 py_package(

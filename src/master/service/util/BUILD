@@ -1,4 +1,4 @@
-package(default_visibility = ["//src/master:layer_service_visibility"])
+package(default_visibility = ["//bazel:layer_service_visibility"])
 
 config_setting(
     name = "client_only_header",
@@ -18,7 +18,7 @@ cc_library(
     include_prefix = "service/util",
     # Legacy test-only dependency from instance_group_test.
     visibility = [
-        "//src/master:layer_service_visibility",
+        "//bazel:layer_service_visibility",
         "//src/master/config/test:__pkg__",
     ],
     deps = [
@@ -57,7 +57,7 @@ cc_library(
     # Documented client stub proto conversion helper + config test usage.
     visibility = [
         "//kv_cache_manager/client/src/internal/stub:__pkg__",
-        "//src/master:layer_service_visibility",
+        "//bazel:layer_service_visibility",
         "//src/master/config/test:__pkg__",
     ],
     deps = [
@@ -88,7 +88,7 @@ cc_library(
     hdrs = ["service_call_guard.h"],
     # Legacy test-only dependency from LocalMetricsReporterTest.
     visibility = [
-        "//src/master:layer_service_visibility",
+        "//bazel:layer_service_visibility",
         "//src/master/metrics/test:__pkg__",
     ],
     deps = [
@@ -114,7 +114,7 @@ cc_library(
     hdrs = ["common.h"],
     # Reused by online optimizer gRPC/event subscriber targets.
     visibility = [
-        "//src/master:layer_service_visibility",
+        "//bazel:layer_service_visibility",
         "//src/master/optimizer:__pkg__",
     ],
     deps = [
