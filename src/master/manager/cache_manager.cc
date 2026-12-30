@@ -6553,8 +6553,10 @@ ErrorCode CacheManager::GetCacheLocationByQueryType(MetaSearcher *meta_searcher,
             request_context->error_tracer()->AddErrorMsg("instance not found");
             RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_INSTANCE_NOT_EXIST, "instance not found");
         }
-        std::vector<uint32_t> spec_name_ids;
-        FillEmptyLocationSpecs(instance_info, spec_name_ids, cache_locations);
+        if (query_type == QueryType::QT_REVERSE_ROLL_SW_MATCH) {
+            std::vector<uint32_t> spec_name_ids;
+            FillEmptyLocationSpecs(instance_info, spec_name_ids, cache_locations);
+        }
     }
     return ec;
 }

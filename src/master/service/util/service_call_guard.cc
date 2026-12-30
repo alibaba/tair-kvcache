@@ -83,6 +83,9 @@ ServiceCallGuard::~ServiceCallGuard() {
 }
 
 void ServiceCallGuard::PrintAccessLog(RequestContext *request_context) {
+    if (!LoggerBroker::ShouldBuildAccessLog()) {
+        return;
+    }
     std::string access_log = AccessLogWriter::Build(*request_context, include_access_log_payload_);
     KVCM_ACCESS_LOG(access_log);
 }

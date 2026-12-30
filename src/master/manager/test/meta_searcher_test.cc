@@ -7412,6 +7412,22 @@ TEST_F(MetaSearcherTest, MergedSpecsPreferWinnerThenStableReplicaAndReportOnlyCo
     check({}, {"", "", "", ""});
 }
 
+TEST_F(MetaSearcherTest, BatchMissesShareAnEmptyLocationWithinEachRequest) {
+    CacheLocationVector first;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchGetBestLocation(request_context_.get(), {1, 2, 3}, first, &policy_));
+    ASSERT_EQ(3u, first.size());
+    ASSERT_NE(nullptr, first[0]);
+    EXPECT_FALSE(first[0]->HasSpecs());
+    EXPECT_EQ(first[0], first[1]);
+    EXPECT_EQ(first[0], first[2]);
+
+    CacheLocationVector second;
+    ASSERT_EQ(EC_OK, meta_searcher_->BatchGetBestLocation(request_context_.get(), {1}, second, &policy_));
+    ASSERT_EQ(1u, second.size());
+    ASSERT_NE(nullptr, second[0]);
+    EXPECT_NE(first[0], second[0]);
+}
+
 // Specs merged from distinct locations keep their own independent checksum.
 TEST_F(MetaSearcherTest, TestBatchGetBestLocationPreservesPerSpecChecksums) {
     MetaSearcher::KeyVector keys = {61000};

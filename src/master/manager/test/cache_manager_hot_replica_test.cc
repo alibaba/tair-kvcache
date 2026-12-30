@@ -147,8 +147,7 @@ TEST_F(CacheManagerHotReplicaTest, StandbyQueriesUseOnlyReplicatedLocationsAndTh
     EXPECT_EQ("key-meta", locations.front().cache_key_meta());
     EXPECT_EQ("checksum", locations.front().SpecChecksum(0));
     for (size_t i = 1; i <= 3; ++i) {
-        ASSERT_EQ(1u, locations[i].SpecCount());
-        EXPECT_TRUE(locations[i].SpecUriString(0).empty());
+        EXPECT_EQ(0u, locations[i].SpecCount()) << "BatchGet index " << i;
     }
     EXPECT_EQ("key-meta", locations.back().cache_key_meta());
     auto [prefix_ec, prefix] =

@@ -86,6 +86,7 @@ public:
     explicit Logger(void *real_logger);
     ~Logger();
     void SetLogLevel(uint32_t level);
+    bool ShouldLogOrFlush(uint32_t level) const;
     void Log(uint32_t level, const char *file, int line, const char *func, const char *format, va_list args);
     void Log(uint32_t level, const std::string &msg);
 
@@ -130,6 +131,9 @@ public:
     static void SetLogLevel(uint32_t level);
     static void Log(int level, const char *file, int line, const char *func, const char *format, ...)
         __attribute__((format(printf, 5, 6)));
+    static bool ShouldBuildAccessLog() {
+        return !access_logger_ || access_logger_->ShouldLogOrFlush(Logger::LEVEL_INFO);
+    }
     static void AccessLog(int level, const std::string &msg);
     static void MetricsLog(int level, const std::string &msg);
     // COMPAT(legacy-json-event-log): Only used when LogEventPublisher runs with format="json".

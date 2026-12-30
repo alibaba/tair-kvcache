@@ -85,6 +85,8 @@ curl -g -vvv -X POST http://localhost:6382/api/getCacheLocation \
 }'
 ```
 
+`QT_BATCH_GET` 按输入 Block 的顺序返回 `locations`。未命中的 Block 保留原位置，对应的 `location_specs` 为空数组。
+
 `include_checksums` 默认为 `false`；只有显式设为 `true`，服务端才把已保存的 checksum 放入响应。
 响应中每个 `locations[].location_specs[]` 都可能包含独立的 `checksum`。它是不透明字符串，
 非空表示返回了校验值；空字符串或字段省略表示未返回校验值。
