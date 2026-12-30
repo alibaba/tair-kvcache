@@ -2757,14 +2757,40 @@ ErrorCode CacheManager::RemoveCache(RequestContext *request_context,
                                     const KeyVector &keys,
                                     const TokenIdsVector &tokens,
                                     const BlockMask &block_mask /*TODO*/) {
+    CacheMetaDelRequest request;
+    const auto ec = PrepareRemoveCache(request_context, instance_id, keys, tokens, request);
+    RETURN_IF_EC_NOT_OK(ec);
+    return reclaimer_task_supervisor_->Submit(request_context->trace_id(), std::move(request));
+}
+
+void CacheManager::RemoveCacheAsync(RequestContext *request_context,
+                                    const std::string &instance_id,
+                                    const KeyVector &keys,
+                                    const TokenIdsVector &tokens,
+                                    std::function<void(ErrorCode)> done) {
+    CacheMetaDelRequest request;
+    const auto ec = PrepareRemoveCache(request_context, instance_id, keys, tokens, request);
+    if (ec != EC_OK) {
+        return done(ec);
+    }
+    // The completion may run before SubmitRemoveCache returns. Finish all
+    // request-local tracing before handing off to the scheduler.
+    reclaimer_task_supervisor_->SubmitRemoveCache(request_context->trace_id(), std::move(request), std::move(done));
+}
+
+ErrorCode CacheManager::PrepareRemoveCache(RequestContext *request_context,
+                                           const std::string &instance_id,
+                                           const KeyVector &keys,
+                                           const TokenIdsVector &tokens,
+                                           CacheMetaDelRequest &request) {
     SPAN_TRACER(request_context);
-    const std::string &trace_id = request_context->trace_id();
-    RETURN_IF_EC_NOT_OK(CheckFixedBlockInstance(request_context, instance_id));
+    const auto &trace_id = request_context->trace_id();
+    const auto check = CheckFixedBlockInstance(request_context, instance_id);
+    RETURN_IF_EC_NOT_OK(check);
     assert(schedule_plan_executor_);
     if (keys.empty() && tokens.empty()) {
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_BADARGS, "remove cache failed: empty input");
     }
-    CacheMetaDelRequest request;
     request.instance_id = instance_id;
     if (!keys.empty()) {
         request.block_keys = keys;
@@ -2774,7 +2800,7 @@ ErrorCode CacheManager::RemoveCache(RequestContext *request_context,
         auto gen_keys = GenKeyVector(tokens, block_size);
         request.block_keys = std::move(gen_keys);
     }
-    return reclaimer_task_supervisor_->Submit(trace_id, std::move(request));
+    return EC_OK;
 }
 
 ErrorCode CacheManager::TrimCache(RequestContext *request_context,

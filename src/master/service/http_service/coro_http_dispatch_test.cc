@@ -112,6 +112,24 @@ public:
     HandlerType SynchronousHandler() {
         return GetHandler<DispatchService, StringMessage, StringMessage>(&DispatchService::SynchronousCall);
     }
+    HandlerType DeferredHandler(std::promise<std::function<void()>> &pending) {
+        return GetHandler<DispatchService, StringMessage, StringMessage>([&pending](DispatchService *service,
+                                                                                    coro_http::coro_http_connection *,
+                                                                                    StringMessage *request,
+                                                                                    StringMessage *response) {
+            return DispatchHttpRequest(
+                service->executor_,
+                [&pending, request, response](HttpDone done) {
+                    pending.set_value([request, response, done = std::move(done)] {
+                        response->set_value(request->value());
+                        done(std::nullopt);
+                    });
+                },
+                [response](ServiceRequestExecutor::SubmitResult, const char *message) {
+                    response->set_value(message);
+                });
+        });
+    }
 
     async_simple::coro::Lazy<HttpDispatchResult>
     Call(coro_http::coro_http_connection *, StringMessage *request, StringMessage *response) {
@@ -158,6 +176,37 @@ TEST(CoroHttpDispatchTest, SlowBusinessAllowsAnotherHandlerOnSameIoAndReturnsToI
     EXPECT_EQ(slow.get().thread, io.thread_id());
     executor.CloseAdmission(ServiceRequestExecutor::ShutdownMode::kDrain);
     executor.Drain();
+}
+
+TEST(CoroHttpDispatchTest, DeferredReplyReleasesOnlyWorkerAndKeepsCompletionUntilCallback) {
+    ServiceRequestExecutor executor;
+    ASSERT_TRUE(executor.Init(1));
+    IoLoop io;
+    DispatchService service(executor, [](StringMessage *request, StringMessage *response) {
+        response->set_value(request->value());
+        return CoroHttpService::CachedJsonResponse{};
+    });
+    std::promise<std::function<void()>> pending;
+    auto callback = pending.get_future();
+    auto slow = io.Start(service.DeferredHandler(pending), R"("deferred")");
+    ASSERT_EQ(callback.wait_for(5s), std::future_status::ready);
+    // The only worker must be available while the first HTTP coroutine is suspended.
+    auto fast = io.Start(service.Handler(), R"("fast")");
+    const auto fast_status = fast.wait_for(5s);
+    EXPECT_EQ(fast_status, std::future_status::ready);
+    if (fast_status == std::future_status::ready) {
+        EXPECT_EQ(fast.get().body, R"("fast")");
+    }
+    executor.CloseAdmission(ServiceRequestExecutor::ShutdownMode::kDrain);
+    EXPECT_EQ(slow.wait_for(0ms), std::future_status::timeout);
+    EXPECT_EQ(executor.GetSnapshot().completion_tokens, 1u);
+    callback.get()();
+    ASSERT_EQ(slow.wait_for(5s), std::future_status::ready);
+    const auto reply = slow.get();
+    EXPECT_EQ(reply.body, R"("deferred")");
+    EXPECT_EQ(reply.thread, io.thread_id());
+    executor.Drain();
+    EXPECT_EQ(executor.GetSnapshot().completion_tokens, 0u);
 }
 
 TEST(CoroHttpDispatchTest, ArenaAndCachedJsonSurviveDispatch) {

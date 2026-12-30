@@ -4022,7 +4022,7 @@ TEST_F(CacheManagerTest, TestWriteCacheTimeout) {
             request_context_.get(), "test_instance", start_write_cache_info.write_session_id(), block_mask);
         ASSERT_EQ(EC_ERROR, ec);
     }
-    ASSERT_EQ(1, cache_manager_->reclaimer_task_supervisor_->cell_queue_.Size());
+    ASSERT_EQ(1, cache_manager_->reclaimer_task_supervisor_->cell_queue_->Size());
 }
 
 TEST_F(CacheManagerTest, TestGetCacheLocationPrefixMatch) {

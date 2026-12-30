@@ -250,6 +250,10 @@ public:
     }
 
     std::future<PlanExecuteResult> Submit(const CacheMetaDelRequest &task, ErrorCode *admission_ec = nullptr);
+    // Complete admission exactly once, possibly inline on rejection. The future
+    // tracks physical cleanup separately and is invalid if admission never ran.
+    using RemoveCacheCallback = std::function<void(ErrorCode, std::future<PlanExecuteResult>)>;
+    void SubmitRemoveCache(CacheMetaDelRequest task, RemoveCacheCallback done);
     // RemoveInstance supplies the indexer after extracting it from MetaIndexerManager.
     std::future<PlanExecuteResult> Submit(const CacheMetaDelRequest &task, std::shared_ptr<MetaIndexer> indexer);
     std::future<PlanExecuteResult> Submit(const CacheLocationDelRequest &task);
@@ -323,6 +327,7 @@ private:
     CopyFenceSnapshotReader copy_fence_snapshot_reader_;
     std::shared_ptr<MetricsRegistry> metrics_registry_;
     std::vector<std::thread> workers_;
+    std::atomic<std::size_t> pending_remove_cache_{0};
     std::atomic<bool> stop_;
 
     static constexpr std::size_t kTaskClassCount = static_cast<std::size_t>(ScheduleTaskClass::kCount);

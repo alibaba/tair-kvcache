@@ -9,6 +9,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 
 #include "google/protobuf/arena.h"
 #include "google/protobuf/message.h"
@@ -55,9 +56,15 @@ protected:
     void RegisterPostHandler(const std::string &api, HandlerType handler);
     HandlerType WrapWithLogger(const std::string &api, HandlerType handler);
 
+    // Deferred handlers call done exactly once, inline or after returning.
+    // Throwing before handing off completion reports a worker failure.
+    using HttpDone = std::function<void(CachedJsonResponse)>;
+    using DeferredHttpRun = std::function<void(HttpDone)>;
+    using HttpRun = std::variant<std::function<CachedJsonResponse()>, DeferredHttpRun>;
+
     static async_simple::coro::Lazy<HttpDispatchResult>
     DispatchHttpRequest(ServiceRequestExecutor &executor,
-                        std::function<CachedJsonResponse()> run,
+                        HttpRun run,
                         std::function<void(ServiceRequestExecutor::SubmitResult, const char *)> reject,
                         const char *request_type = "",
                         std::shared_ptr<const RequestContext> context = nullptr);

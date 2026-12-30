@@ -18,10 +18,14 @@
 #include "src/master/common/standard_uri.h"
 #include "src/master/common/unittest.h"
 #include "src/master/config/coordination_memory_backend.h"
+#include "src/master/config/instance_info.h"
 #include "src/master/config/leader_elector.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/manager/cache_manager.h"
 #include "src/master/manager/migration_manager.h"
+#include "src/master/meta/meta_indexer.h"
+#include "src/master/meta/meta_indexer_manager.h"
+#include "src/master/meta/meta_local_backend.h"
 #include "src/master/meta/metadata_replica_store.h"
 #include "src/master/metrics/local_metrics_reporter.h"
 #include "src/master/metrics/metrics_lifecycle.h"
@@ -570,6 +574,94 @@ TEST_P(MetaServiceGrpcDispatchTest, ReadCallsUseExpectedArenaThroughFinish) {
     ASSERT_NO_FATAL_FAILURE(CheckResponseArena(&MetaService::Stub::GetCacheLocationsByBackend, "arena"));
     ASSERT_NO_FATAL_FAILURE(CheckResponseArena(&MetaService::Stub::GetCacheMeta, "arena"));
     ASSERT_NO_FATAL_FAILURE(CheckResponseArena(&MetaService::Stub::GetHostCacheState, "heap"));
+}
+
+TEST_P(MetaServiceGrpcDispatchTest, RemoveCacheWaitsForDeletingSyncWithoutOccupyingTheOnlyMetaWorker) {
+    // Gate the final DELETING barrier, not the pre-read Sync. All scheduling,
+    // admission, metadata writes and RPC completion use their production paths.
+    struct GatedBackend final : MetaLocalBackend {
+        bool Sync(const KeyTypeVec &keys) noexcept override {
+            CacheLocationMapVector rows;
+            if (keys.empty() || GetLocations(nullptr, keys, rows) != std::vector<ErrorCode>{EC_OK} || rows.empty() ||
+                rows[0].empty() || rows[0].begin()->second->status() != CLS_DELETING || gated.exchange(true)) {
+                return true;
+            }
+            entered.set_value();
+            auto result = release.get_future();
+            return result.wait_for(20s) == std::future_status::ready && result.get();
+        }
+        std::atomic<bool> gated{false};
+        std::promise<void> entered;
+        std::promise<bool> release;
+    };
+
+    auto coordination = std::make_shared<CoordinationMemoryBackend>();
+    ASSERT_EQ(EC_OK, coordination->Init(StandardUri("memory://")));
+    auto elector = std::make_shared<LeaderElector>(coordination, "lock", "delete-test", 10000, 100);
+    ASSERT_NO_FATAL_FAILURE(Start(0, true, 1, elector, false));
+    ASSERT_TRUE(registry_->Init());
+    ASSERT_TRUE(cache_manager_->Init());
+    impl_->EnableLeaderOnlyRequests();
+    service_->StartAccepting();
+
+    for (const bool sync_ok : {false, true}) {
+        SCOPED_TRACE(sync_ok);
+        const std::string instance = sync_ok ? "delete-ok" : "delete-failed";
+        auto info = std::make_shared<InstanceInfo>();
+        info->set_instance_id(instance);
+        info->set_instance_group_name("delete-test");
+        {
+            std::unique_lock lock(registry_->mutex_);
+            registry_->instance_infos_[instance] = info;
+        }
+        auto config = std::make_shared<MetaIndexerConfig>();
+        config->GetMetaStorageBackendConfig()->SetStorageType(META_LOCAL_BACKEND_TYPE_STR);
+        auto indexer = std::make_shared<MetaIndexer>(info);
+        ASSERT_EQ(EC_OK, indexer->Init(instance, config));
+        auto backend = std::make_unique<GatedBackend>();
+        auto *gate = backend.get();
+        ASSERT_EQ(EC_OK, backend->Init(instance, config->GetMetaStorageBackendConfig()));
+        ASSERT_EQ(EC_OK, backend->Open());
+        ASSERT_EQ(EC_OK, indexer->backend_manager_->persistent_backend_->Close());
+        indexer->backend_manager_->persistent_backend_ = std::move(backend);
+        RequestContext seed("seed-delete");
+        auto location = std::make_shared<CacheLocation>("live",
+                                                        CLS_SERVING,
+                                                        DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2,
+                                                        1,
+                                                        std::vector<LocationSpec>{{"tp0", "event://node/block"}});
+        CacheLocationMapVector locations{{{"live", location}}};
+        PropertyMapVector properties(1);
+        ASSERT_EQ(EC_OK, indexer->Put(&seed, {42}, locations, properties).ec);
+        ASSERT_TRUE(cache_manager_->meta_indexer_manager_->RestoreMetaIndexer(instance, indexer));
+
+        auto entered = gate->entered.get_future();
+        auto removal = std::async(std::launch::async, [this, instance] {
+            auto client = proto::meta::MetaService::NewStub(channel_);
+            grpc::ClientContext context;
+            context.set_deadline(std::chrono::system_clock::now() + 15s);
+            proto::meta::RemoveCacheRequest request;
+            request.set_trace_id("remove-" + instance);
+            request.set_instance_id(instance);
+            request.add_block_keys(42);
+            proto::meta::CommonResponse response;
+            auto status = client->RemoveCache(&context, request, &response);
+            return std::make_pair(std::move(status), std::move(response));
+        });
+        // Keep all checks nonfatal until the backend is released, including
+        // when testing the old synchronous worker path.
+        EXPECT_EQ(std::future_status::ready, entered.wait_for(5s));
+        const auto discovery = GetClusterInfo();
+        EXPECT_TRUE(discovery.status.ok());
+        EXPECT_EQ(proto::meta::OK, discovery.response.header().status().code());
+        EXPECT_EQ("delete-test", discovery.response.self_node_id());
+        EXPECT_EQ(std::future_status::timeout, removal.wait_for(0s));
+        gate->release.set_value(sync_ok);
+        const auto [status, response] = removal.get();
+        ASSERT_TRUE(status.ok()) << status.error_message();
+        EXPECT_FALSE(response.header().request_id().empty());
+        EXPECT_EQ(sync_ok ? proto::meta::OK : proto::meta::INTERNAL_ERROR, response.header().status().code());
+    }
 }
 
 TEST_P(MetaServiceGrpcDispatchTest, QueuedMetaDoesNotBlockSharedOrIndependentAdmin) {

@@ -1043,6 +1043,63 @@ bool SchedulePlanExecutor::SubmitRaw(std::function<void()> task,
     return true;
 }
 
+void SchedulePlanExecutor::SubmitRemoveCache(CacheMetaDelRequest task, RemoveCacheCallback done) {
+    // Pin the original owner before handing the request to a worker. A queued
+    // request must never acquire an indexer from a replacement instance.
+    EpochScope epoch(*this);
+    const auto generation = Deletes().Generation();
+    std::shared_ptr<MetaIndexer> indexer;
+    try {
+        indexer = meta_manager_->GetMetaIndexer(task.instance_id);
+    } catch (...) {
+        KVCM_LOG_ERROR("RemoveCache indexer lookup threw, instance[%s]", task.instance_id.c_str());
+        return done(EC_ERROR, {});
+    }
+    if (!TaskEpochIsCurrent() || !Deletes().Accepting(generation)) {
+        return done(EC_SERVICE_NOT_LEADER, {});
+    }
+    if (!indexer) {
+        return done(EC_NOENT, {});
+    }
+    auto finish = [this, done = std::move(done)](ErrorCode ec, std::future<PlanExecuteResult> result) {
+        pending_remove_cache_.fetch_sub(1, std::memory_order_relaxed);
+        done(ec, std::move(result));
+    };
+    // SubmitRaw either rejects, runs or cancels the job, never more than one.
+    // Share the request so dequeue does not copy a batch under queue_mutex_.
+    auto request = std::make_shared<CacheMetaDelRequest>(std::move(task));
+    std::function<void()> run = [this, request, indexer, generation, finish] {
+        ErrorCode ec = EC_ERROR;
+        std::future<PlanExecuteResult> result;
+        try {
+            result = SubmitMetaDelete(*request,
+                                      ScheduleTaskClass::kSystem,
+                                      indexer,
+                                      generation,
+                                      /*reject_fenced=*/true,
+                                      &ec);
+        } catch (...) {
+            KVCM_LOG_ERROR("RemoveCache admission threw, instance[%s]", request->instance_id.c_str());
+            ec = EC_ERROR;
+        }
+        finish(ec, std::move(result));
+    };
+    std::function<void()> cancel = [this, finish] { finish(stop_ ? EC_ERROR : EC_SERVICE_NOT_LEADER, {}); };
+    // Bound queued + running barriers before CAS. Leave workers available for
+    // physical deletes and other work even if backend progress stalls.
+    const auto limit = std::max<std::size_t>(1, GetWorkerCount() / 2);
+    if (pending_remove_cache_.fetch_add(1, std::memory_order_relaxed) >= limit) {
+        return finish(EC_OUT_OF_LIMIT, {});
+    }
+    if (!SubmitRaw(std::move(run),
+                   std::chrono::microseconds::zero(),
+                   std::move(cancel),
+                   ScheduleTaskClass::kSystem,
+                   generation)) {
+        finish(!TaskEpochIsCurrent() || !Deletes().Accepting(generation) ? EC_SERVICE_NOT_LEADER : EC_ERROR, {});
+    }
+}
+
 std::future<PlanExecuteResult> SchedulePlanExecutor::Submit(const CacheMetaDelRequest &task, ErrorCode *admission_ec) {
     const auto generation = Deletes().Generation();
     return SubmitMetaDelete(task,
@@ -1140,7 +1197,11 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
     if (stop_) {
         return fail_admission(EC_ERROR, "SchedulePlanExecutor stopped.");
     }
-    if (!TaskEpochIsCurrent() || (generation && !Deletes().Accepting(*generation))) {
+    const auto owner_current = [&] {
+        return TaskEpochIsCurrent() && (!generation || (Deletes().Accepting(*generation) &&
+                                                        meta_manager_->GetMetaIndexer(task.instance_id) == indexer));
+    };
+    if (!owner_current()) {
         return fail_admission(EC_SERVICE_NOT_LEADER, "Delete admission paused or leader changed");
     }
     if (!indexer) {
@@ -1215,6 +1276,10 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
     completion->lease = std::make_unique<ActiveDeleteTracker::Lease>(active_deletes_, task.instance_id);
     const auto conflicts = completion->lease->Acquire(batch_cas_block_keys, batch_cas_tasks);
     if (conflicts) {
+        if (reject_fenced && admission_ec) {
+            // The other caller may still fail its durability barrier.
+            return fail_admission(EC_EXIST, "Retry cache removal after the active delete finishes");
+        }
         completion->skipped = true;
         Deletes().resources->RecordRetained("delete_in_progress", conflicts);
         KVCM_INTERVAL_LOG_WARN(10,
@@ -1223,19 +1288,26 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
                                block_keys.size(),
                                conflicts);
     }
+    if (!owner_current()) {
+        return fail_admission(EC_SERVICE_NOT_LEADER, "Delete owner changed before CAS");
+    }
     if (batch_cas_block_keys.empty()) {
         completion->Complete(EC_OK, "");
         return future;
-    }
-    if (!TaskEpochIsCurrent() ||
-        (generation &&
-         (meta_manager_->GetMetaIndexer(task.instance_id) != indexer || !Deletes().Accepting(*generation)))) {
-        return fail_admission(EC_SERVICE_NOT_LEADER, "Delete owner changed before CAS");
     }
     std::vector<std::vector<ErrorCode>> cas_results;
     const auto delete_check = reject_fenced ? LocationDeleteCheck::kAdmission : LocationDeleteCheck::kNone;
     ErrorCode update_ec = meta_searcher.BatchCASLocationStatus(
         request_context.get(), batch_cas_block_keys, batch_cas_tasks, cas_results, false, delete_check);
+    // A concurrent delete can win after both callers read SERVING. A skipped
+    // CAS may leave the batch status OK even though the winner has not synced.
+    // Still sync and schedule the slots we did win in a mixed batch.
+    if (reject_fenced && admission_ec && update_ec == EC_OK &&
+        std::any_of(cas_results.begin(), cas_results.end(), [](const auto &row) {
+            return std::find(row.begin(), row.end(), EC_MISMATCH) != row.end();
+        })) {
+        update_ec = EC_EXIST;
+    }
     if (update_ec != ErrorCode::EC_OK) {
         KVCM_LOG_DEBUG("Location status BatchCASLocationStatus not ok, ec: %d", update_ec);
     }
@@ -1247,6 +1319,9 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
     }
     actual_task.generation = generation;
     completion->lease->RetainSuccessful(cas_results);
+    if (!owner_current()) {
+        return fail_admission(EC_SERVICE_NOT_LEADER, "Delete owner changed before Sync");
+    }
     if (actual_task.block_keys.empty()) {
         if (update_ec != EC_OK) {
             return fail_admission(
@@ -1256,10 +1331,14 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
         return future;
     }
 
-    // Sync: ensure CAS(→DELETING) is persisted before scheduling Phase 2.
+    // Keep the successful CAS leases through the barrier and ownership check.
+    // The online RPC runs this entire admission on a scheduler worker.
     if (!indexer->Sync(actual_task.block_keys)) {
         return fail_admission(
             EC_ERROR, "Sync failed or timed out for location delete, instance[%s]", task.instance_id.c_str());
+    }
+    if (!owner_current()) {
+        return fail_admission(EC_SERVICE_NOT_LEADER, "Delete owner changed during Sync");
     }
 
     KVCM_LOG_DEBUG("Location statuses updated, submitting task to worker pool with delay: %lld microseconds",
