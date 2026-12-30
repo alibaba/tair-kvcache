@@ -6,9 +6,9 @@
 
 ## `[DECISION]` memory_primary 不做容量不足自动回退，Recover 阶段禁止切为 local-first
 
-- **结论**：`memory_primary`（仅支持 `cached + local + async_redis`）在 `Recover` 阶段必须保持 Redis Open、辅助计数恢复与 `persistent-first` 阻塞写，进入 `Running` 后普通写才切为 `local-first` 非等待异步备份；物理删除与回滚始终保留 shard lock 外的真实 `Sync`。
-- **禁止改写**：local 容量须按全量索引配置（`strict_capacity_limit=true`、`no_evict_on_insert=true`），不要将其改造成容量不足时自动切回 Redis-first 的降级模式，也不建设在线自动全量校准或 WAL；普通写成功不代表 Redis 落盘，故障重启允许恢复较旧状态。
-- **详见**：[Meta 内存主存储与 Redis 异步备份](../../../docs/design/meta_memory_primary_async_backup.md#1-结论与适用边界)、[重启与备份校准](../../../docs/design/meta_memory_primary_async_backup.md#93-重启与备份校准)
+- **结论**：`memory_primary`（支持 `cached + local` 搭配 `async_redis` 或 `rocksdb`）在 `Recover` 阶段保持持久层优先写（`persistent-first`），进入 `Running` 后普通写才切为 `local-first` 非等待异步备份；物理删除与回滚始终保留 shard lock 外的真实 `Sync`。其中 `async_redis` 启动仍依赖 Redis Open 与辅助计数恢复。
+- **禁止改写**：local 容量须按全量索引配置（`strict_capacity_limit=true`、`no_evict_on_insert=true`），不要将其改造成容量不足时自动切回持久层优先的降级模式，也不建设在线自动全量校准或 WAL；普通写成功仅代表 local 已提交，故障重启允许恢复较旧持久状态。
+- **详见**：[Meta 内存主存储与 Redis 异步备份](../../../docs/design/meta_memory_primary_async_backup.md#1-结论与适用边界)、[Local 与 RocksDB 组合后端](../../../docs/design/local_rocksdb_metadata.md)、[重启与备份校准](../../../docs/design/meta_memory_primary_async_backup.md#93-重启与备份校准)
 
 ## `[DECISION]` 元数据内存紧凑化的锁序不变量、计费口径与暂不实施项
 

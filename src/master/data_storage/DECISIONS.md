@@ -6,8 +6,8 @@
 
 ## `[DECISION]` 内置文件与对象后端每次分配必须生成唯一物理路径/Key，多块文件通过 .retired 追踪回收
 
-- **结论**：`HF3FS`、`NFS`（`AllocateStorageFiles`/`RetireStorageFiles`）与 `Mooncake`（`MakeObjectKey`）每次分配附加唯一物理文件名/对象 key，防止延迟删除或并发补写复用旧物理地址导致误删新数据；多块共享同一文件时在同目录写 `.retired` 标记，全部块回收后再删数据文件。
-- **禁止改写与边界**：切勿为了“去重”或“路径可读”将分配命名改回仅按逻辑 `block_key` 确定性生成；若共享挂载不支持文件锁、按偏移读写与数据同步，或客户端可能在部分块回收后才创建文件，应配置 `key_count_per_file=1`；旧版缺少分配标识的 URI 仍可读取但需另行清理。
+- **结论**：`HF3FS`、`NFS`（`AllocateStorageFiles`/`RetireStorageFiles`）与 `Mooncake`（`MakeObjectKey`）每次分配附加唯一物理文件名/对象 key，防止延迟删除或并发补写复用旧物理地址导致误删新数据；`HF3FS`/`NFS` 多块共享同一文件时在同目录写 `.retired` 标记，全部块回收后再删数据文件。
+- **禁止改写与边界**：切勿为了“去重”或“路径可读”将分配命名改回仅按逻辑 `block_key` 确定性生成；对 `HF3FS`/`NFS`，若共享挂载不支持文件锁、按偏移读写与数据同步，或客户端可能在部分块回收后才创建文件，应配置 `key_count_per_file=1`，且缺少分配标识的旧文件路径会被 `RetireStorageFiles` 跳过、需另行清理（`Mooncake` 普通 `Delete` 仍直接按 URI `key` 删除，不要求新后缀）。
 - **详见**：[file_allocation.h](file_allocation.h)、[mooncake_backend.cc](mooncake_backend.cc)、[元数据异步复制](../../../docs/design/metadata_replication.md#4-异常处理)
 
 ## `[ACCEPTED]` EventReportBackend 优先保证缓存可用性，不提供原子 snapshot 视图或 version 持久化
