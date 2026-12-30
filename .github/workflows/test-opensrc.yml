@@ -100,29 +100,23 @@ jobs:
           test "$(valkey-cli -h valkey --pass "${primary_auth_token}" --no-auth-warning ping)" = "PONG"
           test "$(valkey-cli -h valkey --pass "${secondary_auth_token}" --no-auth-warning ping)" = "PONG"
       - &bazel_test_step
-        name: Compare transfer times for one locked wheel
+        name: Compare index overrides and direct downloads
         shell: bash
         run: |
-          python3 - <<'PY'
-          import hashlib, pathlib, re, subprocess, tempfile
+          redis_test_targets="$(bazelisk query 'attr(tags, "manual", attr(tags, "redis", tests(//src/master/... + //kv_cache_manager/... + //integration_test/...)))' --output=label --repo_env=PYTHON_BIN_PATH=/usr/bin/python3)"
+          test -n "$redis_test_targets"
+          python3 - ${{ matrix.test_target }} ${redis_test_targets} ${{ matrix.test_args }} <<'PY'
+          import gzip, hashlib, json, os, pathlib, re, subprocess, sys, tempfile, time
           from urllib.parse import urlsplit
           package = "80/50/540cd3aeefc041beb111125c4bff779831a2111fc6b15a9138cda277d32c/pydantic_core-2.46.4-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
           expected = "f9fa868638bf362d3d138ea55829cefb3d5f4b0d7f142234382a15e2485dbec4"
-          lock = pathlib.Path("open_source/deps/requirements_lock_cpu.txt").read_text()
-          assert "--hash=sha256:" + expected in lock
-
-          def measure(name, root):
-              with tempfile.TemporaryDirectory() as temp:
-                  path = pathlib.Path(temp) / "wheel"
-                  result = subprocess.run([
-                      "curl", "-q", "-fs", "--connect-timeout", "6", "--max-time", "155",
-                      "--output", str(path), "--write-out",
-                      "%{http_code} %{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total} %{size_download}",
-                      root + "/" + package,
-                  ], capture_output=True, text=True)
-                  ok = (result.returncode == 0 and hashlib.sha256(path.read_bytes()).hexdigest() == expected)
-                  print("TRANSFER", name, result.returncode, result.stdout, "verified", ok, flush=True)
-
+          deps = pathlib.Path("open_source/deps")
+          lock = (deps / "requirements_lock_cpu.txt").read_bytes()
+          assert expected.encode() in lock
+          rules = deps / "pip.bzl"
+          original = rules.read_text()
+          tmp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          targets = sys.argv[1:]
           # Compare the base image's packaged mirror with public endpoints.
           mirrors = set()
           for file in pathlib.Path("/etc/yum.repos.d").glob("*.repo.bak"):
@@ -130,13 +124,69 @@ jobs:
                   origin = urlsplit(url)
                   if origin.hostname and origin.hostname.endswith(".aliyuncs.com") and origin.hostname.startswith("mirrors."):
                       mirrors.add(origin.hostname)
-          if len(mirrors) == 1:
-              measure("image-default", "http://" + mirrors.pop() + "/pypi/packages")
-          else:
-              print("No unique image default")
-          measure("aliyun", "https://mirrors.aliyun.com/pypi/packages")
-          measure("tuna", "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages")
-          measure("pypi", "https://files.pythonhosted.org/packages")
+
+          assert len(mirrors) == 1
+          image_host = mirrors.pop()
+          public = "https://mirrors.aliyun.com/pypi/packages"
+
+          for key, index in (("pypi", "https://pypi.org/simple/"), ("image-default", "http://" + image_host + "/pypi/simple/")):
+              work = tmp / key
+              work.mkdir()
+              conf = original.replace("~/.cache/pip", str(work / "cache"))
+              conf = conf.replace("https://mirrors.aliyun.com/pypi/simple/", "$CI_PYPI_INDEX")
+              conf = conf.replace('name = "pip_cpu",', 'name = "pip_cpu", envsubst = ["CI_PYPI_INDEX"],')
+              args = ["--only-binary=:all:", "--require-hashes", "--log=" + str(work / "pip.log")]
+              if key == "image-default":
+                  args.append("--trusted-host=" + image_host)
+              rules.write_text(conf.replace('"--verbose",', '"--verbose", ' + ", ".join(map(json.dumps, args)) + ","))
+              try:
+                  command = ["timeout", "-k", "30", "360", "bazelisk", "--batch", "--output_base=" + str(work / "base"),
+                             "build", *targets, "--config=ci_fast", "--nobuild", "--repo_env=CI_PYPI_INDEX",
+                             "--experimental_profile_additional_tasks=starlark_repository_fn", "--profile=" + str(work / "profile.json.gz")]
+                  result = subprocess.run(command, env=dict(os.environ, CI_PYPI_INDEX=index), capture_output=True, text=True)
+              finally:
+                  rules.write_text(original)
+              assert (deps / "requirements_lock_cpu.txt").read_bytes() == lock
+              print("RESULT", key, result.returncode)
+              if result.returncode == 0:
+                  events = json.load(gzip.open(work / "profile.json.gz"))["traceEvents"]
+                  for e in sorted(events, key=lambda v: -v.get("dur", 0)):
+                      name = e.get("name", "")
+                      if name == "runAnalysisPhase" or re.fullmatch(r"//external:pip_cpu_[\w.-]+", name):
+                          print("TIMING", key, name, round(e["dur"]/1e6, 3))
+              if (work / "pip.log").is_file():
+                  data = (work / "pip.log").read_text(errors="replace")
+                  print("DOWNLOAD", key, "saved", len(re.findall(r"Saved \S+\.whl", data)),
+                        "selected", data.count(urlsplit(index).hostname), "previous", data.count("mirrors.aliyun.com"))
+                  for category in ("No matching distribution", "Retrying", "SSLError", "403 Forbidden", "THESE PACKAGES DO NOT MATCH"):
+                      if category in data:
+                          print("DIAGNOSTIC", key, category, data.count(category))
+          def measure(name, root, flags):
+              with tempfile.TemporaryDirectory() as temp:
+                  path = pathlib.Path(temp) / "wheel"
+                  result = subprocess.run([
+                      "curl", "-q", "-fs", *flags, "--connect-timeout", "6", "--max-time", "155",
+                      "--output", str(path), "--write-out",
+                      "%{http_code} %{http_version} %{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total} %{size_download}",
+                      root + "/" + package,
+                  ], capture_output=True, text=True)
+                  ok = (result.returncode == 0 and hashlib.sha256(path.read_bytes()).hexdigest() == expected)
+                  print("TRANSFER", name, result.returncode, result.stdout, "verified", ok, flush=True)
+
+
+          measure("curl", public, [])
+          measure("curl-h1", public, ["--http1.1"])
+          env = dict(os.environ, PYTHONPATH=str(tmp / "pypi/base/external/pypi__pip"))
+          with tempfile.TemporaryDirectory() as folder:
+              start = time.monotonic()
+              command = ["timeout", "155", "python3", "-m", "pip", "--isolated", "download", "--no-deps", "--no-index",
+                         "--no-cache-dir", "--only-binary=:all:", "--disable-pip-version-check", "--dest", folder,
+                         "--python-version=3.11", "--abi=cp311", "--implementation=cp", "--platform=manylinux2014_x86_64",
+                         public + "/" + package + "#sha256=" + expected]
+              result = subprocess.run(command, env=env, capture_output=True)
+              path = pathlib.Path(folder) / pathlib.Path(package).name
+              ok = path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == expected
+              print("DIRECT pip", result.returncode, "seconds", round(time.monotonic()-start, 3), "verified", ok)
           PY
       - &delete_old_disk_cache_step
         name: delete_old_disk_cache
