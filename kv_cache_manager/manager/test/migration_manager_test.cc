@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <limits>
 #include <mutex>
@@ -12,6 +13,7 @@
 #include <thread>
 #include <vector>
 
+#include "kv_cache_manager/common/env_util.h"
 #include "kv_cache_manager/common/request_context.h"
 #include "kv_cache_manager/common/string_util.h"
 #include "kv_cache_manager/common/unittest.h"
@@ -25,6 +27,7 @@
 #include "kv_cache_manager/data_storage/data_storage_uri.h"
 #include "kv_cache_manager/event/event_manager.h"
 #include "kv_cache_manager/event/event_publisher.h"
+#include "kv_cache_manager/manager/data_storage_selector.h"
 #include "kv_cache_manager/manager/meta_searcher.h"
 #include "kv_cache_manager/manager/migration_manager.h"
 #include "kv_cache_manager/manager/schedule_plan_executor.h"
@@ -36,6 +39,30 @@
 #include "stub.h"
 
 using namespace kv_cache_manager;
+
+TEST(MigrationCopyBatchConfigTest, ReadsAliasesOnceAndDefaultsInvalidLimits) {
+    const ScopedEnv uri_env("KVCM_MIGRATION_COPY_BATCH_MAX_URIS", "6");
+    const ScopedEnv bytes_env("KVCM_MIGRATION_COPY_BATCH_MAX_BYTES", "4096");
+    const ScopedEnv uri_alias("kvcm.migration.copy_batch_max_uris", nullptr);
+    const ScopedEnv bytes_alias("kvcm.migration.copy_batch_max_bytes", nullptr);
+    const MigrationManager fallback(nullptr, nullptr, nullptr);
+    EXPECT_EQ(6u, fallback.copy_batch_max_uris_);
+    EXPECT_EQ(4096u, fallback.copy_batch_max_bytes_);
+
+    const ScopedEnv uri_override("kvcm.migration.copy_batch_max_uris", "64");
+    const ScopedEnv bytes_override("kvcm.migration.copy_batch_max_bytes", "8192");
+    const MigrationManager overridden(nullptr, nullptr, nullptr);
+    EXPECT_EQ(64u, overridden.copy_batch_max_uris_);
+    EXPECT_EQ(8192u, overridden.copy_batch_max_bytes_);
+    EXPECT_EQ(6u, fallback.copy_batch_max_uris_);
+    EXPECT_EQ(4096u, fallback.copy_batch_max_bytes_);
+
+    const ScopedEnv bad_uri("kvcm.migration.copy_batch_max_uris", "65");
+    const ScopedEnv bad_bytes("kvcm.migration.copy_batch_max_bytes", "4GiB");
+    const MigrationManager invalid(nullptr, nullptr, nullptr);
+    EXPECT_EQ(64u, invalid.copy_batch_max_uris_);
+    EXPECT_EQ(4294967296ULL, invalid.copy_batch_max_bytes_);
+}
 
 namespace {
 class FaultyUpsertBackend : public MetaLocalBackend {
@@ -233,46 +260,57 @@ ErrorCode BatchAddLocation_stub(void * /*obj*/,
 }
 } // namespace destination_specs_capture_stub
 
-// ---- orphan cleanup 测试用 DataStorageManager::Create/Delete 存根 ----
-// 复现"异构 size spec 分散到多个 create_group、某 group 失败使 block ineligible、
-// 后处理 group 已成功分配的 URI 被跳过 → rollback 漏删 → orphan"的场景。
-namespace orphan_cleanup_stub {
-std::vector<DataStorageUri> g_created_uris;
+namespace prepared_batch_allocation_stub {
+int g_create_batch_calls = 0;
+std::vector<DataStorageCreateRequest> g_requests;
+DataStorageBatchCreateResult g_results;
 std::vector<DataStorageUri> g_deleted_uris;
-int g_create_call_count = 0;
+std::function<void(DataStorageBatchCreateResult &)> g_reply;
 
-std::vector<std::pair<ErrorCode, DataStorageUri>> Create_stub(void * /*obj*/,
-                                                              RequestContext * /*rc*/,
-                                                              const std::string & /*name*/,
-                                                              const std::vector<std::string> &keys,
-                                                              size_t size,
-                                                              std::function<void()> /*cb*/) {
-    ++g_create_call_count;
-    const bool fail = (g_create_call_count == 1); // 第一个被处理的 group 失败(与迭代序无关地触发泄漏路径)
-    std::vector<std::pair<ErrorCode, DataStorageUri>> results;
-    for (const auto &k : keys) {
-        if (fail) {
-            results.emplace_back(ErrorCode::EC_ERROR, DataStorageUri{});
-            continue;
+void Reset(std::function<void(DataStorageBatchCreateResult &)> reply) {
+    g_create_batch_calls = 0;
+    g_requests.clear();
+    g_results.clear();
+    g_deleted_uris.clear();
+    g_reply = std::move(reply);
+}
+
+DataStorageBatchCreateResult CreateBatch_stub(void * /*obj*/,
+                                               RequestContext * /*rc*/,
+                                               const std::string &name,
+                                               const std::vector<DataStorageCreateRequest> &requests,
+                                               std::function<void()> /*cb*/) {
+    EXPECT_EQ("cold_01", name);
+    ++g_create_batch_calls;
+    g_requests = requests;
+    g_results.assign(requests.size(), {});
+    for (size_t i = 0; i < requests.size(); ++i) {
+        const auto &request = requests[i];
+        for (const auto &key : request.keys) {
+            g_results[i].emplace_back(
+                EC_OK, DataStorageUri("dummy://" + name + "/" + key + "?size=" + std::to_string(request.size_per_key)));
         }
-        DataStorageUri uri("dummy://cold_01/" + k + "?size=" + std::to_string(size));
-        g_created_uris.push_back(uri);
-        results.emplace_back(ErrorCode::EC_OK, uri);
     }
-    return results;
+    g_reply(g_results);
+    return g_results;
 }
 
 std::vector<ErrorCode> Delete_stub(void * /*obj*/,
                                    RequestContext * /*rc*/,
-                                   const std::string & /*name*/,
+                                   const std::string &name,
                                    const std::vector<DataStorageUri> &uris,
                                    std::function<void()> /*cb*/) {
-    for (const auto &u : uris) {
-        g_deleted_uris.push_back(u);
-    }
-    return std::vector<ErrorCode>(uris.size(), ErrorCode::EC_OK);
+    EXPECT_EQ("cold_01", name);
+    g_deleted_uris.insert(g_deleted_uris.end(), uris.begin(), uris.end());
+    return std::vector<ErrorCode>(uris.size(), EC_OK);
 }
-} // namespace orphan_cleanup_stub
+
+bool WasDeleted(const DataStorageUri &uri) {
+    return std::any_of(g_deleted_uris.begin(), g_deleted_uris.end(), [&](const DataStorageUri &deleted) {
+        return deleted.ToUriString() == uri.ToUriString();
+    });
+}
+} // namespace prepared_batch_allocation_stub
 
 // ---- batch Create 返回 shape 测试存根 ----
 // DataStorageBackend::Create 的契约是 keys/results 按下标一一对应；这里分别制造短返回和长返回，
@@ -526,6 +564,8 @@ bool cancel_on_submit = false;
 bool acceptance_unknown = false;
 bool accepted = false;
 size_t calls = 0;
+size_t expected_active = 1;
+AsyncCopyCompletion *defer_completion = nullptr;
 
 AsyncCopySubmitResult CopyAsync(void *,
                                 RequestContext *,
@@ -536,8 +576,8 @@ AsyncCopySubmitResult CopyAsync(void *,
                                 const AsyncCopyOptions &,
                                 AsyncCopyCompletion completion) {
     ++calls;
-    EXPECT_EQ(1u, manager->ActiveTaskCount());
-    EXPECT_EQ(1u, manager->GetStats().async_copy_inflight_operations);
+    EXPECT_EQ(expected_active, manager->ActiveTaskCount());
+    EXPECT_EQ(expected_active, manager->GetStats().async_copy_inflight_operations);
     if (cancel_on_submit) {
         EXPECT_EQ(EC_OK, manager->Cancel(instance, block_key));
     }
@@ -547,7 +587,9 @@ AsyncCopySubmitResult CopyAsync(void *,
     result.accepted = accepted;
     result.acceptance_unknown = acceptance_unknown;
     result.detail = "local coordinator admission";
-    if (accepted) {
+    if (accepted && defer_completion) {
+        *defer_completion = std::move(completion);
+    } else if (accepted) {
         AsyncCopyBatchResult failure;
         failure.status = EC_ERROR;
         completion(std::move(failure));
@@ -577,13 +619,15 @@ std::condition_variable g_cv;
 bool g_block_first_create = false;
 bool g_first_create_entered = false;
 bool g_release_first_create = false;
+bool g_fail_first_create = false;
 int g_create_calls = 0;
 
-void Reset(bool block_first_create = true) {
+void Reset(bool block_first_create = true, bool fail_first_create = false) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_block_first_create = block_first_create;
     g_first_create_entered = false;
     g_release_first_create = false;
+    g_fail_first_create = fail_first_create;
     g_create_calls = 0;
 }
 
@@ -618,6 +662,9 @@ std::vector<std::pair<ErrorCode, DataStorageUri>> Create_stub(void * /*obj*/,
             g_first_create_entered = true;
             g_cv.notify_all();
             g_cv.wait(lock, []() { return g_release_first_create; });
+        }
+        if (g_fail_first_create && call_index == 1) {
+            return std::vector<std::pair<ErrorCode, DataStorageUri>>(keys.size(), {EC_ERROR, DataStorageUri{}});
         }
     }
 
@@ -884,6 +931,41 @@ public:
         return (it == maps[0].end()) ? nullptr : it->second;
     }
 
+    MigrationManager::MigrationRequest
+    MakePreparedAllocationRequest(int64_t block_key, const std::vector<size_t> &sizes) {
+        MigrationManager::MigrationRequest request;
+        request.instance_id = kInstance;
+        request.block_key = block_key;
+        request.src_storage_name = "hot_01";
+        request.dst_storage_name = "cold_01";
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            const auto spec_name = "TP" + std::to_string(i);
+            request.src_specs.emplace_back(spec_name,
+                                           "dummy://hot_01/" + std::to_string(block_key) + "/" + spec_name +
+                                               "?size=" + std::to_string(sizes[i]));
+            request.src_specs.back().set_checksum("checksum-" + spec_name);
+        }
+        // Only metadata is needed. These tests stop at allocation and Copy submission.
+        RequestContext rc("allocation_source");
+        MetaSearcher searcher(meta_manager_->GetMetaIndexer(kInstance));
+        auto source = std::make_shared<CacheLocation>(
+            DataStorageType::DATA_STORAGE_TYPE_DUMMY, sizes.size(), request.src_specs);
+        LocationIdVector ids;
+        EXPECT_EQ(EC_OK, BatchAddLocationForTest(&searcher, &rc, {block_key}, {source}, ids));
+        if (ids.size() != 1) {
+            ADD_FAILURE() << "source metadata was not created";
+            return request;
+        }
+        const MetaSearcher::LocationCASTask make_serving{ids.front(), CLS_WRITING, CLS_SERVING};
+        std::vector<std::vector<ErrorCode>> cas_results;
+        EXPECT_EQ(EC_OK, searcher.BatchCASLocationStatus(&rc, {block_key}, {{make_serving}}, cas_results));
+        request.src_location_id = ids.front();
+        if (const auto persisted = GetLocation(block_key, request.src_location_id)) {
+            request.src_create_time = persisted->create_time();
+        }
+        return request;
+    }
+
     MigrationManager::MigrationRequest MakeSizedAsyncMigrationRequest(int64_t block_key, uint64_t bytes) {
         MigrationManager::MigrationRequest request;
         request.instance_group_name = "byte-slot-group";
@@ -994,6 +1076,89 @@ public:
         if (!results.empty() && results[0].HasValidMark()) {
             mgr.ClearTieredWriteMarkIfMatch(instance_id, block_key, results[0].target, results[0].deadline_ms);
         }
+    }
+
+    std::shared_ptr<RegistryManager> MakeTargetQuotaRegistry(const std::string &group_name,
+                                                            const InstanceGroupQuota &quota) {
+        auto registry = std::make_shared<RegistryManager>("", metrics_registry_);
+        registry->data_storage_manager_ = data_storage_manager_;
+        auto group = std::make_shared<InstanceGroup>();
+        group->set_name(group_name);
+        group->set_quota(quota);
+        registry->instance_group_configs_[group_name] = group;
+        auto info = std::make_shared<InstanceInfo>();
+        info->set_instance_id(kInstance);
+        info->set_instance_group_name(group_name);
+        registry->instance_infos_[kInstance] = info;
+        return registry;
+    }
+
+    void CheckParallelPreparedTargetQuota(bool fail_first_create) {
+        ASSERT_TRUE(CreateMetaIndexer(kInstance));
+        ASSERT_TRUE(CreateDummyStorage("hot_01", GetPrivateTestRuntimeDataPath() + "target_quota_hot/"));
+        ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "target_quota_cold_01/"));
+        ASSERT_TRUE(CreateDummyStorage("cold_02", GetPrivateTestRuntimeDataPath() + "target_quota_cold_02/"));
+        auto first_req = MakeSizedAsyncMigrationRequest(831, 4);
+        auto second_req = MakeSizedAsyncMigrationRequest(832, 4);
+        first_req.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+        second_req.copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+        // Different targets share the group and the normalized type byte quotas.
+        second_req.dst_storage_name = "cold_02";
+        const auto &group_name = first_req.instance_group_name;
+        auto registry = MakeTargetQuotaRegistry(group_name, InstanceGroupQuota(fail_first_create ? -1 : 12, {}));
+        auto selector = std::make_shared<DataStorageSelector>(meta_manager_, registry);
+        MigrationManager mgr(
+            schedule_plan_executor_, meta_manager_, data_storage_manager_, nullptr, nullptr, registry, selector);
+        mgr.DebugEnableCopySubmissionsForTest();
+        const auto indexer = meta_manager_->GetMetaIndexer(kInstance);
+        ASSERT_EQ(8u, indexer->GetStorageUsage());
+        const MigrationManager::CopyConcurrencyLimit limit(group_name, 2);
+
+        submission_concurrency_stub::Reset(true, fail_first_create);
+        Stub stub;
+        stub.set(ADDR(DataStorageManager, Create), submission_concurrency_stub::Create_stub);
+        auto first = std::async(std::launch::async, [&]() {
+            return mgr.BatchSubmit("target_quota_first", {first_req}, limit);
+        });
+        const bool first_entered = submission_concurrency_stub::WaitForFirstCreate();
+        if (!first_entered) {
+            submission_concurrency_stub::ReleaseFirstCreate();
+            first.wait();
+            FAIL() << "First batch did not reach Create";
+        }
+        if (fail_first_create) {
+            // Add a type limit while the first batch is preparing under an unlimited quota.
+            auto updated = std::make_shared<InstanceGroup>();
+            updated->set_name(group_name);
+            updated->set_quota(InstanceGroupQuota(-1, {{12, DataStorageType::DATA_STORAGE_TYPE_DUMMY}}));
+            std::unique_lock lock(registry->mutex_);
+            registry->instance_group_configs_[group_name] = std::move(updated);
+        }
+        auto second = std::async(std::launch::async, [&]() {
+            return mgr.BatchSubmit("target_quota_second", {second_req}, limit);
+        });
+        const auto second_status = second.wait_for(std::chrono::seconds(5));
+        const int create_calls_before_release = submission_concurrency_stub::CreateCallCount();
+        EXPECT_EQ(8u, indexer->GetStorageUsage()); // No target location has been charged yet.
+        submission_concurrency_stub::ReleaseFirstCreate();
+        const auto first_results = first.get();
+        const auto second_results = second.get();
+
+        ASSERT_EQ(std::future_status::ready, second_status) << "Second admission waited for slow Create";
+        EXPECT_EQ(1, create_calls_before_release);
+        EXPECT_EQ((std::vector<ErrorCode>{EC_NOSPC}), second_results);
+        EXPECT_EQ((std::vector<ErrorCode>{fail_first_create ? EC_ERROR : EC_OK}), first_results);
+        if (fail_first_create) {
+            EXPECT_EQ(8u, indexer->GetStorageUsage());
+            EXPECT_FALSE(mgr.HasMigrationTask(kInstance, first_req.block_key));
+            EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), mgr.BatchSubmit("target_quota_retry", {second_req}, limit));
+            EXPECT_EQ(2, submission_concurrency_stub::CreateCallCount());
+        } else {
+            EXPECT_EQ((std::vector<ErrorCode>{EC_NOSPC}), mgr.BatchSubmit("target_quota_full", {second_req}, limit));
+            EXPECT_EQ(EC_NOSPC, mgr.MarkForTieredWrite(kInstance, {second_req.block_key}, second_req.dst_storage_name));
+            EXPECT_EQ(1, submission_concurrency_stub::CreateCallCount());
+        }
+        EXPECT_EQ(12u, indexer->GetStorageUsage());
     }
 
     void CheckDispatchByteAdmission(bool through_async_prepare) {
@@ -1643,13 +1808,18 @@ TEST_F(MigrationManagerTest, TestMarkExpiresByBackgroundCleanup) {
     ASSERT_TRUE(CreateDummyStorage("hot_01", GetPrivateTestRuntimeDataPath() + "mark_bg_expire_hot/"));
     ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "mark_bg_expire_cold/"));
     CreateSourceLocation(6, "hot_01", false, "f");
+    CreateSourceLocation(60, "hot_01", false, "later");
 
-    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
+    ASSERT_EQ(EC_OK, mgr.MarkForTieredWrite(kInstance, {60}, "cold_01", 60000));
     mgr.Start();
-    ASSERT_EQ(ErrorCode::EC_OK, mgr.MarkForTieredWrite(kInstance, {6}, "cold_01", /*timeout_ms*/ 10));
-    ASSERT_TRUE(WaitFor([&]() { return GetRawTieredWriteTarget(6).empty(); }, 1000));
-    ASSERT_FALSE(mgr.IsMarkedForTieredWrite(kInstance, 6));
+    ASSERT_EQ(EC_OK, mgr.MarkForTieredWrite(kInstance, {6}, "cold_01", 10));
+    ASSERT_TRUE(WaitFor([&]() { return GetRawTieredWriteTarget(6).empty(); }));
     mgr.Stop();
+    EXPECT_EQ("cold_01", GetRawTieredWriteTarget(60));
+    EXPECT_EQ(1u, mgr.GetStats().marks_cleared);
+    EXPECT_EQ(1u, metrics_registry_->GetCounter("migration.marks_expired_total").Get());
+    EXPECT_EQ(0u, metrics_registry_->GetCounter("migration.marks_consumed_total").Get());
 }
 
 TEST_F(MigrationManagerTest, TestExpiredCleanupDoesNotClearRefreshedMark) {
@@ -1785,6 +1955,61 @@ TEST_F(MigrationManagerTest, TestAsyncRejectedSubmissionCleansUpWithoutTerminalA
         EXPECT_EQ(1u, metrics->GetCounter("migration.tasks_completed_total", {{"status", "failed"}}).Get());
         ASSERT_TRUE(WaitFor([&]() { return LocationCount(request.block_key) == 1; }));
     }
+}
+
+TEST_F(MigrationManagerTest, TestNativeCopyCompletionWakesMonitorWithoutWaitingForEarlierCopy) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("hot_01", GetPrivateTestRuntimeDataPath() + "ready_async_hot/"));
+    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "ready_async_cold/"));
+    auto event_manager = std::make_shared<EventManager>();
+    ASSERT_TRUE(event_manager->Init());
+    auto publisher = std::make_shared<CaptureEventPublisher>();
+    ASSERT_TRUE(event_manager->RegisterPublisher("capture", publisher));
+    Stub stub;
+    stub.set(ADDR(DataStorageManager, SupportsAsyncCopy), async_admission_stub::SupportsAsyncCopy_stub);
+    stub.set(ADDR(DataStorageManager, CopyAsync), async_submission_accounting_stub::CopyAsync);
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_, nullptr, event_manager);
+    mgr.Start();
+
+    const auto first = MakeSizedAsyncMigrationRequest(37, 7);
+    const auto second = MakeSizedAsyncMigrationRequest(38, 7);
+    AsyncCopyCompletion complete_first;
+    using namespace async_submission_accounting_stub;
+    manager = &mgr;
+    instance = kInstance;
+    block_key = first.block_key;
+    cancel_on_submit = false;
+    acceptance_unknown = false;
+    accepted = true;
+    defer_completion = &complete_first;
+    const auto first_ec = mgr.Submit("deferred", first);
+    defer_completion = nullptr;
+    ASSERT_EQ(EC_OK, first_ec);
+    ASSERT_TRUE(complete_first);
+    EXPECT_EQ(0u, mgr.GetStats().copy_failed);
+
+    block_key = second.block_key;
+    expected_active = 2;
+    const auto second_ec = mgr.Submit("inline", second);
+    expected_active = 1;
+    ASSERT_EQ(EC_OK, second_ec);
+    ASSERT_TRUE(WaitFor([&]() { return mgr.GetStats().copy_failed == 1; }));
+    EXPECT_TRUE(mgr.HasMigrationTask(kInstance, first.block_key));
+    EXPECT_FALSE(mgr.HasMigrationTask(kInstance, second.block_key));
+    EXPECT_EQ(7u, mgr.GetStats().async_copy_inflight_bytes);
+
+    // The only work left is pending completion. No new submission wakes the monitor.
+    AsyncCopyBatchResult failure;
+    failure.status = EC_ERROR;
+    complete_first(std::move(failure));
+    ASSERT_TRUE(WaitFor([&]() { return mgr.GetStats().copy_failed == 2; }));
+    mgr.Stop();
+    EXPECT_EQ(0u, mgr.GetStats().async_copy_inflight_bytes);
+    ASSERT_EQ(4u, publisher->events.size());
+    EXPECT_EQ("MigrationSubmitted", publisher->events[0]->event_type());
+    EXPECT_EQ("MigrationSubmitted", publisher->events[1]->event_type());
+    EXPECT_EQ("MigrationCompleted", publisher->events[2]->event_type());
+    EXPECT_EQ("MigrationCompleted", publisher->events[3]->event_type());
 }
 
 TEST_F(MigrationManagerTest, TestAsyncAcceptedMissingFutureAccounting) {
@@ -3045,11 +3270,12 @@ TEST_F(MigrationManagerTest, TestReplicaConcurrencyIsIndependentFromMigration) {
         return request;
     };
 
-    // 复制额度 2：第三个 block 按背压拒绝。
-    const auto results =
-        mgr.SubmitReplicaBatch("replication",
-                                    {make_replication_request(910), make_replication_request(911), make_replication_request(912)},
-                                    MigrationManager::CopyConcurrencyLimit("", 2));
+    // 副本入口忽略调用方的组名，但仍按并发额度拒绝第三个 block。
+    const MigrationManager::CopyConcurrencyLimit replica_limit("replication_limit_group", 2);
+    const auto results = mgr.SubmitReplicaBatch(
+        "replication",
+        {make_replication_request(910), make_replication_request(911), make_replication_request(912)},
+        replica_limit);
     ASSERT_EQ(3u, results.size());
     ASSERT_EQ(ErrorCode::EC_OK, results[0]);
     ASSERT_EQ(ErrorCode::EC_OK, results[1]);
@@ -4239,6 +4465,47 @@ TEST_F(MigrationManagerTest, TestConcurrentBatchSubmitDoesNotOverissueGroupLimit
     ASSERT_EQ(1, submission_concurrency_stub::CreateCallCount());
 }
 
+TEST_F(MigrationManagerTest, PreparedBatchesShareGroupTargetQuotaBeforeAddLocation) {
+    CheckParallelPreparedTargetQuota(false);
+}
+
+TEST_F(MigrationManagerTest, PreparedBatchesHonorNewTypeQuotaAndReleaseOnCreateFailure) {
+    CheckParallelPreparedTargetQuota(true);
+}
+
+TEST_F(MigrationManagerTest, PreparedBatchReleasesTargetQuotaAfterPartialAdd) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("hot_01", GetPrivateTestRuntimeDataPath() + "partial_target_quota_hot/"));
+    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "partial_target_quota_cold/"));
+    auto oversized = MakeSizedAsyncMigrationRequest(841, 9);
+    auto missing_source = MakeSizedAsyncMigrationRequest(842, 4);
+    auto admitted = MakeSizedAsyncMigrationRequest(843, 4);
+    auto refill = MakeSizedAsyncMigrationRequest(844, 4);
+    for (auto *request : {&oversized, &missing_source, &admitted, &refill}) {
+        request->copy_execution_mode = MigrationCopyExecutionMode::SYNC;
+    }
+    missing_source.src_location_id = "missing_source";
+    const auto &group_name = admitted.instance_group_name;
+    const auto indexer = meta_manager_->GetMetaIndexer(kInstance);
+    ASSERT_EQ(21u, indexer->GetStorageUsage());
+    auto registry = MakeTargetQuotaRegistry(group_name, InstanceGroupQuota(29, {}));
+    auto selector = std::make_shared<DataStorageSelector>(meta_manager_, registry);
+    MigrationManager mgr(
+        schedule_plan_executor_, meta_manager_, data_storage_manager_, nullptr, nullptr, registry, selector);
+    mgr.DebugEnableCopySubmissionsForTest();
+    const MigrationManager::CopyConcurrencyLimit limit(group_name, 2);
+
+    EXPECT_EQ((std::vector<ErrorCode>{EC_NOSPC, EC_NOENT, EC_OK}),
+              mgr.BatchSubmit("target_quota_partial", {oversized, missing_source, admitted}, limit));
+    EXPECT_EQ(25u, indexer->GetStorageUsage());
+    EXPECT_FALSE(mgr.HasMigrationTask(kInstance, oversized.block_key));
+    EXPECT_FALSE(mgr.HasMigrationTask(kInstance, missing_source.block_key));
+    EXPECT_TRUE(mgr.HasMigrationTask(kInstance, admitted.block_key));
+    // Success now counts as metadata usage only. Failure returned its reservation after rollback.
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK}), mgr.BatchSubmit("target_quota_refill", {refill}, limit));
+    EXPECT_EQ(29u, indexer->GetStorageUsage());
+}
+
 // 覆盖带 src_specs 的 BatchSubmit 主路径，确保批量 Copy 到 cold_02
 // 不会消费 block 上仍指向 cold_01 的 mark。
 TEST_F(MigrationManagerTest, TestBatchSubmitSuccessDoesNotClearMarkForDifferentTarget) {
@@ -4381,53 +4648,148 @@ TEST_F(MigrationManagerTest, TestBatchSubmitPartialFailure) {
     ASSERT_EQ(2u, LocationCount(902));
 }
 
-// 异构 size spec 分散到多个 create_group，某 group 的 Create 失败使 block
-// ineligible;后处理 group 里同 block 已成功分配的 URI 不能被跳过泄漏,必须 Delete。
-TEST_F(MigrationManagerTest, TestBatchSubmitHeteroSpecCreateFailNoOrphan) {
+TEST_F(MigrationManagerTest, TestBatchSubmitCreateBatchRollsBackOnlyFailedLocation) {
+    using namespace prepared_batch_allocation_stub;
     ASSERT_TRUE(CreateMetaIndexer(kInstance));
-    ASSERT_TRUE(CreateDummyStorage("hot_01", GetPrivateTestRuntimeDataPath() + "orphan_hot/"));
-    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "orphan_cold/"));
+    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "batch_allocation_cold/"));
+    const auto failed = MakePreparedAllocationRequest(700, {111, 222, 333});
+    const auto kept = MakePreparedAllocationRequest(701, {333, 111, 222});
+    ASSERT_FALSE(failed.src_location_id.empty());
+    ASSERT_FALSE(kept.src_location_id.empty());
 
-    orphan_cleanup_stub::g_created_uris.clear();
-    orphan_cleanup_stub::g_deleted_uris.clear();
-    orphan_cleanup_stub::g_create_call_count = 0;
+    Reset([](auto &results) {
+        ASSERT_EQ(3u, results.size());
+        ASSERT_EQ(2u, results[1].size());
+        results[1][0] = {EC_ERROR, DataStorageUri{}};
+    });
+    preparing_reservation_stub::Reset();
     Stub stub;
-    stub.set(ADDR(DataStorageManager, Create), orphan_cleanup_stub::Create_stub);
-    stub.set(ADDR(DataStorageManager, Delete), orphan_cleanup_stub::Delete_stub);
-
+    stub.set(ADDR(DataStorageManager, CreateBatch), CreateBatch_stub);
+    stub.set(ADDR(DataStorageManager, Delete), Delete_stub);
+    stub.set(static_cast<preparing_reservation_stub::CopySubmitLocation>(ADDR(SchedulePlanExecutor, Submit)),
+             preparing_reservation_stub::CopySubmitPending_stub);
     MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
     mgr.DebugEnableCopySubmissionsForTest();
 
-    // 单 block,两个不同 size 的 spec → 落到两个 create_group。
-    MigrationManager::MigrationRequest req;
-    req.instance_id = kInstance;
-    req.block_key = 700;
-    req.src_location_id = "src_700";
-    req.src_storage_name = "hot_01";
-    req.dst_storage_name = "cold_01";
-    req.src_specs = {
-        LocationSpec("tp0", "dummy://hot_01/src_700_tp0?size=111"),
-        LocationSpec("tp1", "dummy://hot_01/src_700_tp1?size=222"),
-    };
-    std::vector<MigrationManager::MigrationRequest> reqs;
-    reqs.push_back(std::move(req));
-
-    auto results = mgr.BatchSubmit("t", reqs);
-    ASSERT_EQ(1u, results.size());
-    ASSERT_NE(ErrorCode::EC_OK, results[0]); // 整块失败(一个 group Create 失败)
-
-    // 一个 group 失败、一个成功 → 恰好 1 个 URI 被成功 Create。
-    ASSERT_EQ(1u, orphan_cleanup_stub::g_created_uris.size());
-    // 关键: 成功 Create 的 URI 必须被 Delete,不能 orphan(修复前会被跳过泄漏)。
-    for (const auto &created : orphan_cleanup_stub::g_created_uris) {
-        const bool deleted =
-            std::any_of(orphan_cleanup_stub::g_deleted_uris.begin(),
-                        orphan_cleanup_stub::g_deleted_uris.end(),
-                        [&](const DataStorageUri &d) { return d.ToUriString() == created.ToUriString(); });
-        ASSERT_TRUE(deleted) << "created URI leaked (not deleted): " << created.ToUriString();
+    EXPECT_EQ((std::vector<ErrorCode>{EC_ERROR, EC_OK}), mgr.BatchSubmit("allocation_partial", {failed, kept}));
+    ASSERT_EQ(1, g_create_batch_calls);
+    ASSERT_EQ(3u, g_requests.size());
+    const std::vector<size_t> sizes{111, 222, 333};
+    const std::vector<size_t> kept_spec_indices{1, 2, 0};
+    for (size_t group = 0; group < sizes.size(); ++group) {
+        EXPECT_EQ(sizes[group], g_requests[group].size_per_key);
+        ASSERT_EQ(2u, g_requests[group].keys.size());
+        const auto &kept_spec = kept.src_specs[kept_spec_indices[group]];
+        const auto prefix = kInstance + "/" + kept_spec.name() + "/" + StringUtil::Uint64ToHex(kept.block_key) + "_";
+        EXPECT_EQ(0u, g_requests[group].keys[1].find(prefix));
     }
-    ASSERT_FALSE(mgr.HasMigrationTask(kInstance, 700));
-    ASSERT_EQ(0u, mgr.ActiveTaskCount()) << "failed batch item leaked its preparing reservation";
+
+    // The first success was already attached to the failed item. The later success has no owner.
+    EXPECT_EQ(2u, g_deleted_uris.size());
+    EXPECT_TRUE(WasDeleted(g_results[0][0].second));
+    EXPECT_TRUE(WasDeleted(g_results[2][0].second));
+    EXPECT_EQ(1u, preparing_reservation_stub::g_pending_copy_promises.size());
+    EXPECT_EQ(1u, mgr.ActiveTaskCount());
+    EXPECT_FALSE(mgr.HasMigrationTask(kInstance, failed.block_key));
+    EXPECT_EQ(1u, LocationCount(failed.block_key));
+    EXPECT_EQ(CLS_SERVING, GetLocationStatus(failed.block_key, failed.src_location_id));
+
+    const auto dst = GetLocation(kept.block_key, mgr.GetActiveTaskDstLocation(kInstance, kept.block_key));
+    ASSERT_NE(nullptr, dst);
+    EXPECT_EQ(CLS_WRITING, dst->status());
+    ASSERT_EQ(3u, dst->SpecCount());
+    for (size_t group = 0; group < sizes.size(); ++group) {
+        const auto &entry = g_results[group][1];
+        EXPECT_FALSE(WasDeleted(entry.second));
+        const auto &kept_spec = kept.src_specs[kept_spec_indices[group]];
+        bool found = false;
+        for (size_t i = 0; i < dst->SpecCount(); ++i) {
+            if (dst->SpecNameId(i) == kept_spec.name_id()) {
+                EXPECT_EQ(entry.second.ToUriString(), dst->SpecUriString(i));
+                EXPECT_EQ(kept_spec.checksum(), dst->SpecChecksum(i));
+                found = true;
+            }
+        }
+        EXPECT_TRUE(found) << kept_spec.name();
+    }
+}
+
+TEST_F(MigrationManagerTest, TestBatchSubmitCreateBatchMalformedGroupAndSkippedGroup) {
+    using namespace prepared_batch_allocation_stub;
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "batch_skipped_cold/"));
+    const auto malformed = MakePreparedAllocationRequest(704, {111, 222, 333});
+    const auto kept = MakePreparedAllocationRequest(705, {111});
+    const auto skipped = MakePreparedAllocationRequest(706, {111, 333});
+    const DataStorageUri extra("dummy://cold_01/unexpected_inner?size=222");
+    Reset([extra](auto &results) {
+        ASSERT_EQ(3u, results.size());
+        results[1].emplace_back(EC_OK, extra);
+        results[2].clear(); // Default backend behavior after the malformed second group.
+    });
+    preparing_reservation_stub::Reset();
+    Stub stub;
+    stub.set(ADDR(DataStorageManager, CreateBatch), CreateBatch_stub);
+    stub.set(ADDR(DataStorageManager, Delete), Delete_stub);
+    stub.set(static_cast<preparing_reservation_stub::CopySubmitLocation>(ADDR(SchedulePlanExecutor, Submit)),
+             preparing_reservation_stub::CopySubmitPending_stub);
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    mgr.DebugEnableCopySubmissionsForTest();
+
+    EXPECT_EQ((std::vector<ErrorCode>{EC_ERROR, EC_OK, EC_ERROR}),
+              mgr.BatchSubmit("allocation_skipped", {malformed, kept, skipped}));
+    ASSERT_EQ(1, g_create_batch_calls);
+    ASSERT_EQ(3u, g_results.size());
+    ASSERT_EQ(3u, g_results[0].size());
+    ASSERT_EQ(2u, g_results[1].size());
+    EXPECT_EQ(4u, g_deleted_uris.size());
+    EXPECT_TRUE(WasDeleted(g_results[0][0].second));
+    EXPECT_TRUE(WasDeleted(g_results[0][2].second));
+    EXPECT_TRUE(WasDeleted(g_results[1][0].second));
+    EXPECT_TRUE(WasDeleted(extra));
+    EXPECT_FALSE(WasDeleted(g_results[0][1].second));
+    EXPECT_EQ(1u, mgr.ActiveTaskCount());
+    EXPECT_TRUE(mgr.HasMigrationTask(kInstance, kept.block_key));
+    EXPECT_EQ(1u, LocationCount(malformed.block_key));
+    EXPECT_EQ(2u, LocationCount(kept.block_key));
+    EXPECT_EQ(1u, LocationCount(skipped.block_key));
+}
+
+TEST_F(MigrationManagerTest, TestBatchSubmitCreateBatchWrongGroupCountRollsBackAll) {
+    using namespace prepared_batch_allocation_stub;
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "batch_group_count_cold/"));
+    const auto first = MakePreparedAllocationRequest(708, {111});
+    const auto second = MakePreparedAllocationRequest(709, {222});
+    for (const bool too_many : {false, true}) {
+        SCOPED_TRACE(too_many);
+        Reset([too_many](auto &results) {
+            ASSERT_EQ(2u, results.size());
+            if (too_many) {
+                results.push_back({{EC_OK, DataStorageUri("dummy://cold_01/unexpected_group?size=333")}});
+            } else {
+                results.pop_back();
+            }
+        });
+        Stub stub;
+        stub.set(ADDR(DataStorageManager, CreateBatch), CreateBatch_stub);
+        stub.set(ADDR(DataStorageManager, Delete), Delete_stub);
+        MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+        mgr.DebugEnableCopySubmissionsForTest();
+
+        EXPECT_EQ((std::vector<ErrorCode>{EC_ERROR, EC_ERROR}),
+                  mgr.BatchSubmit("allocation_group_count", {first, second}));
+        ASSERT_EQ(1, g_create_batch_calls);
+        ASSERT_EQ(too_many ? 3u : 1u, g_results.size());
+        EXPECT_EQ(g_results.size(), g_deleted_uris.size());
+        for (const auto &group : g_results) {
+            ASSERT_EQ(1u, group.size());
+            EXPECT_TRUE(WasDeleted(group.front().second));
+        }
+        EXPECT_EQ(0u, mgr.ActiveTaskCount());
+        EXPECT_EQ(1u, LocationCount(first.block_key));
+        EXPECT_EQ(1u, LocationCount(second.block_key));
+    }
 }
 
 // Batch Create 短返回时无法建立完整的位置映射。整组 request 都必须失败，且实际
@@ -5219,15 +5581,18 @@ TEST_F(MigrationManagerTest, TestPromotionSyncFailureEndsMonitorTaskAndPreserves
     credit.copy_max_inflight_bytes = ctx.total_bytes;
     ASSERT_TRUE(mgr.ReserveAsyncCopyCredit(credit, ctx.total_bytes));
 
-    mgr.RecordCopySubmission(ctx, "promotion_sync_failure");
+    CacheLocationCopyRequest copy_request;
+    const auto ready = mgr.AttachCopyReadiness(copy_request);
     std::promise<PlanExecuteResult> completion;
-    mgr.pending_copies_.push_back({kInstance, block_key, 1, completion.get_future(), true});
     Stub stub;
     cleanup_submission_stub::Install(stub);
     g_promotion_sync_call_count.store(0, std::memory_order_release);
     stub.set(ADDR(MetaIndexer, Sync), FailFirstPromotionSyncStub);
     mgr.Start();
+    mgr.RecordCopySubmission(ctx, "promotion_sync_failure");
+    mgr.RegisterCopyCompletion(ready, ctx, completion.get_future());
     completion.set_value(PlanExecuteResult{EC_OK, ""});
+    copy_request.on_ready();
     const bool completed = WaitFor([&]() { return mgr.GetStats().copy_failed == 1; });
     // Leave the monitor running beyond the former promotion retry interval.
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -5235,13 +5600,13 @@ TEST_F(MigrationManagerTest, TestPromotionSyncFailureEndsMonitorTaskAndPreserves
     EXPECT_EQ(0u, mgr.GetStats().async_copy_inflight_operations);
     EXPECT_EQ(0u, mgr.GetStats().async_copy_inflight_bytes);
     {
-        std::lock_guard<std::mutex> lock(mgr.pending_mutex_);
-        EXPECT_TRUE(mgr.pending_copies_.empty());
+        std::lock_guard lock(mgr.monitor_->mutex);
+        EXPECT_TRUE(mgr.monitor_->pending_copies.empty());
+        EXPECT_TRUE(mgr.monitor_->ready_copies.empty());
     }
     mgr.Stop();
     ASSERT_TRUE(completed);
     EXPECT_EQ(1, g_promotion_sync_call_count.load());
-    EXPECT_TRUE(mgr.pending_copies_.empty());
     EXPECT_FALSE(mgr.HasMigrationTask(kInstance, block_key));
     EXPECT_EQ(CLS_SERVING, GetLocationStatus(block_key, target_ids[0]));
     EXPECT_EQ(CLS_SERVING, GetLocationStatus(block_key, source_id));
@@ -5364,22 +5729,31 @@ TEST_F(MigrationManagerTest, TestStopDiscardsOldCompletionWithoutRecoveryOrPromo
     credit.copy_execution_mode = MigrationCopyExecutionMode::ASYNC_REQUIRED;
     credit.copy_max_inflight_bytes = ctx.total_bytes;
     ASSERT_TRUE(mgr.ReserveAsyncCopyCredit(credit, ctx.total_bytes));
+    CacheLocationCopyRequest copy_request;
+    const auto ready = mgr.AttachCopyReadiness(copy_request);
     std::promise<PlanExecuteResult> completion;
-    {
-        std::lock_guard<std::mutex> lock(mgr.pending_mutex_);
-        mgr.pending_copies_.push_back(
-            MigrationManager::PendingCopy{kInstance, block_key, 1, completion.get_future(), true});
-    }
+    mgr.RegisterCopyCompletion(ready, ctx, completion.get_future());
     mgr.Stop();
-    completion.set_value(PlanExecuteResult{.status = EC_OK, .terminal = true, .safe_to_reuse_dst = true});
-    EXPECT_TRUE(mgr.pending_copies_.empty());
     EXPECT_EQ(0u, mgr.GetStats().async_copy_inflight_operations);
     EXPECT_EQ(CLS_WRITING, GetLocationStatus(block_key, target_ids[0]));
     mgr.Start();
     EXPECT_FALSE(mgr.HasMigrationTask(kInstance, block_key));
-    EXPECT_EQ(0u, mgr.GetStats().copy_completed);
-    EXPECT_EQ(CLS_WRITING, GetLocationStatus(block_key, target_ids[0]));
+    {
+        std::lock_guard lock(mgr.task_mutex_);
+        ASSERT_TRUE(mgr.InsertActiveTaskLocked(ctx));
+    }
+    completion.set_value(PlanExecuteResult{EC_OK, ""});
+    copy_request.on_ready();
+    {
+        std::lock_guard lock(mgr.monitor_->mutex);
+        EXPECT_TRUE(mgr.monitor_->pending_copies.empty());
+        EXPECT_TRUE(mgr.monitor_->ready_copies.empty());
+    }
+    EXPECT_TRUE(mgr.HasMigrationTask(kInstance, block_key));
     mgr.Stop();
+    EXPECT_EQ(0u, mgr.GetStats().copy_completed);
+    EXPECT_EQ(0u, mgr.GetStats().copy_failed);
+    EXPECT_EQ(CLS_WRITING, GetLocationStatus(block_key, target_ids[0]));
 }
 
 TEST_F(MigrationManagerTest, TestCheckCopyAdmissionUnionCoverage) {
@@ -5702,4 +6076,91 @@ TEST_F(MigrationManagerTest, TestSubmitRejectedAfterStop) {
     ASSERT_EQ(0u, mgr.ActiveTaskCount());
     ASSERT_EQ(1u, LocationCount(block_key));
     ASSERT_EQ(CLS_SERVING, GetLocationStatus(block_key, src_loc));
+}
+
+TEST_F(MigrationManagerTest, ParallelReplicaPreparationReservesBudgetAtomically) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("replica_budget", GetPrivateTestRuntimeDataPath() + "replica_budget/"));
+    const auto first_id = CreateReplicationSourceLocation(90001, "replica_budget", "first", true);
+    const auto second_id = CreateReplicationSourceLocation(90002, "replica_budget", "second", true);
+    auto request = [&](int64_t key, const std::string &id) {
+        MigrationManager::MigrationRequest req;
+        req.instance_id = kInstance;
+        req.block_key = key;
+        req.src_storage_name = req.dst_storage_name = "replica_budget";
+        req.src_location_id = id;
+        const auto source = GetLocation(key, id);
+        req.src_specs = CopySourceSpecs(*source);
+        req.src_create_time = source->create_time();
+        return req;
+    };
+    const auto first = request(90001, first_id);
+    const auto second = request(90002, second_id);
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    mgr.DebugEnableCopySubmissionsForTest();
+    submission_concurrency_stub::Reset();
+    Stub stub;
+    stub.set(ADDR(DataStorageManager, Create), submission_concurrency_stub::Create_stub);
+    auto running = std::async(std::launch::async, [&] {
+        return mgr.SubmitReplicaBatch("first", {first}, MigrationManager::CopyConcurrencyLimit("", 1));
+    });
+    const bool entered = submission_concurrency_stub::WaitForFirstCreate();
+    EXPECT_TRUE(entered);
+    if (entered) {
+        EXPECT_EQ(std::vector<ErrorCode>({EC_OUT_OF_LIMIT}),
+                  mgr.SubmitReplicaBatch("second", {second}, MigrationManager::CopyConcurrencyLimit("", 1)));
+        EXPECT_EQ(1u, mgr.ActiveReplicaCount());
+        EXPECT_EQ(1, submission_concurrency_stub::CreateCallCount());
+    }
+    submission_concurrency_stub::ReleaseFirstCreate();
+    running.get();
+}
+
+TEST_F(MigrationManagerTest, ReplicaCapacityWaitWakesForOneSlot) {
+    MigrationManager manager(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
+    manager.DebugEnableCopySubmissionsForTest();
+    std::atomic<bool> trigger_running{true};
+    {
+        std::lock_guard<std::mutex> lock(manager.task_mutex_);
+        MigrationManager::CopyTaskContext task;
+        task.instance_id = kInstance;
+        task.is_replica_request = true;
+        task.block_key = 90001;
+        ASSERT_TRUE(manager.InsertActiveTaskLocked(task));
+        task.block_key = 90002;
+        ASSERT_TRUE(manager.InsertActiveTaskLocked(task));
+    }
+    auto waiter = std::async(std::launch::async, [&] {
+        return manager.AcquireReplicaSlots(2, 32, trigger_running).size();
+    });
+    EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+    {
+        std::lock_guard<std::mutex> lock(manager.task_mutex_);
+        EXPECT_TRUE(manager.RemoveActiveTaskLocked(kInstance, 90001));
+    }
+    const auto ready = waiter.wait_for(std::chrono::seconds(2));
+    trigger_running.store(false);
+    manager.WakeReplicaCapacityWaiters();
+    EXPECT_EQ(ready, std::future_status::ready);
+    EXPECT_EQ(1u, waiter.get());
+    EXPECT_EQ(1u, manager.ActiveReplicaCount());
+}
+
+TEST_F(MigrationManagerTest, ReplicaCapacityWaitWakesOnStop) {
+    MigrationManager manager(schedule_plan_executor_, meta_manager_, data_storage_manager_, metrics_registry_);
+    manager.DebugEnableCopySubmissionsForTest();
+    std::atomic<bool> trigger_running{true};
+    auto held = manager.AcquireReplicaSlots(1, 1, trigger_running);
+    ASSERT_EQ(1u, held.size());
+    auto waiter = std::async(std::launch::async, [&] {
+        return manager.AcquireReplicaSlots(1, 1, trigger_running).size();
+    });
+    EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+    manager.Stop();
+    if (waiter.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        ADD_FAILURE() << "Replica waiter did not wake on stop";
+        trigger_running.store(false);
+        manager.WakeReplicaCapacityWaiters();
+    }
+    EXPECT_EQ(0u, waiter.get());
 }
