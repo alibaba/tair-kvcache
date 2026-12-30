@@ -125,8 +125,13 @@ using AllLocationsModifierFunc = std::function<ModifierResult(const CacheLocatio
                                                              PropertyMap &,
                                                              CacheLocationMap &)>;
 
-// Location-level modifier: sees one (block_key, location_id, CacheLocation) at
-// a time. Backend only reads/writes the specified location field.
+// Location-level modifier: sees one key's requested locations at a time.
+// Backend only reads/writes the specified location fields.
+// Contract enforced by MetaIndexer before invoking the modifier:
+// - `get_ecs.size() == loc_ids.size() == locs.size()`
+// - Whenever `get_ecs[i] == EC_OK`, `locs[i]` is non-null and
+//   `locs[i]->id() == loc_ids[i]`. Malformed backend reads are downgraded to
+//   `EC_MISMATCH` (with `locs[i]` reset) before the modifier runs.
 using LocationModifierFunc = std::function<LocationModifierResult(const std::vector<ErrorCode> & /*get_ecs*/,
                                                                   const LocationIdVector & /*loc_ids*/,
                                                                   size_t /*key_index*/,

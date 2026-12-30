@@ -82,6 +82,13 @@ public:
         return result;
     }
 
+    std::vector<std::vector<ErrorCode>> GetLocationsForMaintenance(RequestContext *request_context,
+                                                                   const KeyTypeVec &keys,
+                                                                   const LocationIdsPerKey &location_ids,
+                                                                   LocationsPerKey &out_locations) noexcept override {
+        return GetLocations(request_context, keys, location_ids, out_locations);
+    }
+
     std::vector<ErrorCode> GetLocationValues(RequestContext * /*request_context*/,
                                              const KeyTypeVec &keys,
                                              LocationsPerKey &out_locations) noexcept override {
@@ -1023,12 +1030,26 @@ TEST_F(MetaIndexerTest, TestReadModifyWriteLocationRejectsMalformedBackendResult
     const KeyVector keys{123};
     const LocationIdsPerKey location_ids{{"loc"}};
     size_t modifier_calls = 0;
-    const auto modifier =
-        [&modifier_calls](
-            const std::vector<ErrorCode> &, const LocationIdVector &ids, size_t, CacheLocationVector &, PropertyMap &) {
-            ++modifier_calls;
-            return LocationModifierResult{ModifierAction::MA_SKIP, std::vector<ErrorCode>(ids.size(), EC_OK)};
-        };
+    std::vector<ErrorCode> last_modifier_get_ecs;
+    const auto modifier = [&modifier_calls, &last_modifier_get_ecs](const std::vector<ErrorCode> &get_ecs,
+                                                                    const LocationIdVector &ids,
+                                                                    size_t,
+                                                                    CacheLocationVector &locs,
+                                                                    PropertyMap &) {
+        ++modifier_calls;
+        EXPECT_EQ(ids.size(), get_ecs.size());
+        EXPECT_EQ(ids.size(), locs.size());
+        for (size_t idx = 0; idx < ids.size() && idx < get_ecs.size() && idx < locs.size(); ++idx) {
+            if (get_ecs[idx] == EC_OK) {
+                EXPECT_NE(nullptr, locs[idx]);
+                if (locs[idx]) {
+                    EXPECT_EQ(ids[idx], locs[idx]->id());
+                }
+            }
+        }
+        last_modifier_get_ecs = get_ecs;
+        return LocationModifierResult{ModifierAction::MA_SKIP, std::vector<ErrorCode>(ids.size(), EC_OK)};
+    };
 
     auto result =
         meta_indexer_->ReadModifyWriteLocation(request_context_.get(), keys, location_ids, modifier, true, false);
@@ -1049,6 +1070,14 @@ TEST_F(MetaIndexerTest, TestReadModifyWriteLocationRejectsMalformedBackendResult
     EXPECT_EQ(EC_ERROR, result.ec);
     ASSERT_EQ(1u, result.per_location_error_codes.size());
     EXPECT_EQ((std::vector<ErrorCode>{EC_MISMATCH}), result.per_location_error_codes[0]);
+    EXPECT_EQ(1u, modifier_calls);
+    EXPECT_EQ((std::vector<ErrorCode>{EC_MISMATCH}), last_modifier_get_ecs);
+
+    const auto rewrite_result =
+        meta_indexer_->RewriteExistingLocations(request_context_.get(), keys, location_ids, modifier);
+    EXPECT_EQ(EC_ERROR, rewrite_result.ec);
+    ASSERT_EQ(1u, rewrite_result.per_location_error_codes.size());
+    EXPECT_EQ((std::vector<ErrorCode>{EC_MISMATCH}), rewrite_result.per_location_error_codes[0]);
     EXPECT_EQ(1u, modifier_calls);
 
     LocationsPerKey locations;

@@ -4983,10 +4983,6 @@ ErrorCode MetaSearcher::BatchUpdateLocationStatus(RequestContext *request_contex
                 }
                 continue;
             }
-            if (!locs[loc_index]) {
-                modifier_ecs[loc_index] = ErrorCode::EC_NOENT;
-                continue;
-            }
             updated = true;
             // COW: copy the location, modify the copy, replace the pointer
             auto new_loc = std::make_shared<CacheLocation>(*locs[loc_index]);
@@ -5061,7 +5057,7 @@ ErrorCode MetaSearcher::BatchCASLocationStatus(RequestContext *request_context,
                 continue;
             }
             const auto &task = batch_tasks[key_index][loc_index];
-            if (!locs[loc_index] || (task.expected_location && !locs[loc_index]->Equals(*task.expected_location)) ||
+            if ((task.expected_location && !locs[loc_index]->Equals(*task.expected_location)) ||
                 (!task.expected_location_value.empty() &&
                  locs[loc_index]->ToJsonString() != task.expected_location_value) ||
                 locs[loc_index]->status() != task.old_status) {
@@ -5343,10 +5339,6 @@ ErrorCode MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
                 // The stable location id was refreshed after the cleanup
                 // scan. Treat the old delete request as stale.
                 modifier_ecs[k] = ErrorCode::EC_MISMATCH;
-                continue;
-            }
-            if (!locs[k]) {
-                modifier_ecs[k] = ErrorCode::EC_NOENT;
                 continue;
             }
             any_to_delete = true;

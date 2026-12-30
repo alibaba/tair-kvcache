@@ -61,6 +61,31 @@ void FillBatchKeys(const std::vector<int32_t> &global_indices, const KeyVector &
     }
 }
 
+// Single invocation gate for LocationModifierFunc: enforces the documented
+// contract at runtime so no MetaIndexer path can pass an EC_OK slot with a
+// null or mis-keyed CacheLocation.
+LocationModifierResult InvokeLocationModifier(const LocationModifierFunc &modifier,
+                                              std::vector<ErrorCode> &get_ecs,
+                                              const LocationIdVector &loc_ids,
+                                              size_t key_index,
+                                              CacheLocationVector &locs,
+                                              PropertyMap &upsert_property_map,
+                                              bool &out_invalid_read) {
+    out_invalid_read = false;
+    if (!modifier || get_ecs.size() != loc_ids.size() || locs.size() != loc_ids.size()) {
+        out_invalid_read = true;
+        return {ModifierAction::MA_FAIL, std::vector<ErrorCode>(loc_ids.size(), ErrorCode::EC_MISMATCH)};
+    }
+    for (size_t i = 0; i < loc_ids.size(); ++i) {
+        if (get_ecs[i] == ErrorCode::EC_OK && (!locs[i] || locs[i]->id() != loc_ids[i])) {
+            get_ecs[i] = ErrorCode::EC_MISMATCH;
+            locs[i].reset();
+            out_invalid_read = true;
+        }
+    }
+    return modifier(get_ecs, loc_ids, key_index, locs, upsert_property_map);
+}
+
 bool MatchesTrimPrimaryLocation(const CacheLocation &expected, const CacheLocationMap &primary) {
     const auto row = primary.find(expected.id());
     if (row == primary.end() || !row->second || !expected.Equals(*row->second)) {
@@ -1213,7 +1238,7 @@ MetaIndexer::LocationResult MetaIndexer::RewriteExistingLocations(RequestContext
                 return EC_TIMEOUT;
             }
             const auto modify = [&](LocationsPerKey &rows,
-                                    const std::vector<std::vector<ErrorCode>> &codes,
+                                    std::vector<std::vector<ErrorCode>> &codes,
                                     CacheLocationMap &expected) {
                 if (rows.size() != 1 || codes.size() != 1 || rows[0].size() != ids.size() ||
                     codes[0].size() != ids.size()) {
@@ -1229,8 +1254,10 @@ MetaIndexer::LocationResult MetaIndexer::RewriteExistingLocations(RequestContext
                     }
                 }
                 PropertyMap properties;
-                const auto [action, errors] = modifier(codes[0], ids, i, rows[0], properties);
-                if (errors.size() != ids.size() || !properties.empty()) {
+                bool invalid_read = false;
+                const auto [action, errors] =
+                    InvokeLocationModifier(modifier, codes[0], ids, i, rows[0], properties, invalid_read);
+                if (invalid_read || errors.size() != ids.size() || !properties.empty()) {
                     return EC_MISMATCH;
                 }
                 const auto failure = std::find_if(errors.begin(), errors.end(), [](auto ec) { return ec != EC_OK; });
@@ -1241,7 +1268,7 @@ MetaIndexer::LocationResult MetaIndexer::RewriteExistingLocations(RequestContext
             };
             LocationsPerKey hot;
             if (backend_manager_->HasCacheBackend() && !backend_manager_->IsMemoryPrimary()) {
-                const auto codes = backend_manager_->GetLocationsForMaintenance(request_context, key, requested, hot);
+                auto codes = backend_manager_->GetLocationsForMaintenance(request_context, key, requested, hot);
                 CacheLocationMap hot_before;
                 const auto ec = modify(hot, codes, hot_before);
                 if (ec != EC_OK) {
@@ -1249,7 +1276,7 @@ MetaIndexer::LocationResult MetaIndexer::RewriteExistingLocations(RequestContext
                 }
             }
             LocationsPerKey primary;
-            const auto codes = backend_manager_->GetLocationsFromPrimary(request_context, key, requested, primary);
+            auto codes = backend_manager_->GetLocationsFromPrimary(request_context, key, requested, primary);
             CacheLocationMap expected;
             const auto ec = modify(primary, codes, expected);
             if (ec != EC_OK) {
@@ -1516,8 +1543,17 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
             }
             const auto before_cas = compare_targets ? loc_values : CacheLocationVector{};
             PropertyMap upsert_property_map;
-            LocationModifierResult modified =
-                modifier(get_ecs, loc_ids, static_cast<size_t>(global_idx), loc_values, upsert_property_map);
+            bool invalid_read = false;
+            LocationModifierResult modified = InvokeLocationModifier(modifier,
+                                                                     get_ecs,
+                                                                     loc_ids,
+                                                                     static_cast<size_t>(global_idx),
+                                                                     loc_values,
+                                                                     upsert_property_map,
+                                                                     invalid_read);
+            if (invalid_read) {
+                key_level_failures[global_idx] = true;
+            }
             ModifierAction action = modified.first;
             std::vector<ErrorCode> &modifier_ecs = modified.second;
             if (modifier_ecs.size() != loc_ids.size() || loc_values.size() != loc_ids.size()) {
