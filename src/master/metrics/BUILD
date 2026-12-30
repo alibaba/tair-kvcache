@@ -3,6 +3,11 @@ package(default_visibility = ["//bazel:layer_metrics_visibility"])
 label_flag(
     name = "reporter_extension",
     build_setting_default = "//open_source/src/master/metrics:reporter",
+    # Default target depends on metrics_reporter (transitively manager); restrict to service layer.
+    visibility = [
+        "//bazel:layer_service_visibility",
+        "//src/master/metrics/test:__pkg__",
+    ],
 )
 
 cc_library(

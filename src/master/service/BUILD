@@ -265,6 +265,11 @@ cc_library(
 
 cc_library(
     name = "grpc_wrapper",
+    # Shared gRPC dependency wrapper also used by service/replication.
+    visibility = [
+        "//bazel:layer_service_visibility",
+        "//src/master/service/replication:__subpackages__",
+    ],
     deps = select({
         "client_only_header": [
             "@grpc//:grpc++_public_hdrs",

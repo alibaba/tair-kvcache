@@ -35,6 +35,7 @@ package_group(
         "-//src/master/metrics/...",
         "-//src/master/optimizer/...",
         "-//src/master/protocol/...",
+        "-//src/master/service/replication/...",
     ],
 )
 
