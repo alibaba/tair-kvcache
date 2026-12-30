@@ -115,7 +115,7 @@ private:
         std::shared_ptr<RpcStub> stub;
         uint64_t generation;
         uint64_t round;
-        std::chrono::system_clock::time_point deadline;
+        gpr_timespec deadline;
     };
     Route GetStub() const;
     void Observe(const Route &route, proto::meta::ErrorCode code, bool leader_only);
