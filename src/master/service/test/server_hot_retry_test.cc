@@ -393,7 +393,20 @@ TEST_F(MultiStandbyHotRetryTest, CapacityOnlyRefreshPreservesHotMemoryAndReplica
     storage->SetStorageUri(uri);
     next.set_version(current->version() + 1);
     ASSERT_EQ(EC_OK, registry.storage_->UpsertField("instance_group", "group", next.ToJsonString()));
+    backend_->roster.remaining_ttl_ms = 10000;
+    registry.memory_limit_probe_ = []() -> std::optional<uint64_t> { return 48 * kCacheMiB; };
+    ASSERT_FALSE(server_->RefreshRecoveryRegistry());
+    server_->RefreshMetadataRole();
+    EXPECT_FALSE(server_->metadata_campaign_eligible_.load());
+    EXPECT_FALSE(server_->ValidateMetadataHandoff(origin_));
+    EXPECT_EQ(current, registry.GetInstanceGroupConfig("group"));
+    ExpectRetainedMemory();
+
+    registry.memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1024 * kCacheMiB; };
     ASSERT_TRUE(server_->RefreshRecoveryRegistry());
+    server_->RefreshMetadataRole();
+    EXPECT_TRUE(server_->metadata_campaign_eligible_.load());
+    EXPECT_TRUE(server_->ValidateMetadataHandoff(origin_));
     const auto resized = registry.GetInstanceGroupConfig("group");
     EXPECT_EQ(next.ToJsonString(), resized->ToJsonString());
     EXPECT_EQ(current->cache_budget(), resized->cache_budget());
@@ -405,7 +418,7 @@ TEST_F(MultiStandbyHotRetryTest, CapacityOnlyRefreshPreservesHotMemoryAndReplica
     ASSERT_EQ(1u, copies.size());
     EXPECT_EQ(origin_.registration_fingerprint, copies.front().registration_fingerprint);
     EXPECT_EQ(barrier_, server_->ReplicaMemoryBarrier(copies));
-    EXPECT_EQ(EC_MISMATCH, registry.RefreshReplicaGroupCapacity(*current));
+    EXPECT_EQ(EC_MISMATCH, registry.RefreshReplicaGroupCapacities({{current->name(), current}}));
 
     RequestContext request("resize");
     const auto instance = registry.GetInstanceInfo(&request, "hot-instance");

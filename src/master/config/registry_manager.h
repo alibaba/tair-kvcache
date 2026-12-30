@@ -64,9 +64,9 @@ public:
     void DiscardRetired(const std::vector<std::string> &retired);
     ErrorCode FinishReplicaRetirements(LeaseTerm lease, const std::vector<std::string> &retired);
     using InstanceCatalog = std::map<std::string, std::shared_ptr<const InstanceInfo>>;
-    // Apply a capacity-only catalog update to the existing local budget, without writing to the registry.
-    ErrorCode RefreshReplicaGroupCapacity(const InstanceGroup &observed);
     using GroupCatalog = std::map<std::string, std::shared_ptr<const InstanceGroup>>;
+    // Validate the complete snapshot before resizing any live group budgets.
+    ErrorCode RefreshReplicaGroupCapacities(const GroupCatalog &groups);
     // Read current persisted configuration without changing loaded objects or running storage lifecycle.
     ErrorCode ReadPersistentInstanceCatalog(InstanceCatalog &instances,
                                             GroupCatalog &groups,
@@ -172,7 +172,7 @@ private:
                                    std::optional<MetaCacheSizing> &sizing,
                                    std::string &error,
                                    const InstanceGroup *current = nullptr,
-                                   std::optional<uint64_t> restored_bytes = std::nullopt) const;
+                                   std::optional<uint64_t> other_group_bytes = std::nullopt) const;
     bool PrepareInstanceBudgetUnsafe(const InstanceGroup &group, InstanceInfo &instance, std::string &error) const;
     bool RemovalBlocksGroupChangeUnsafe(const InstanceGroup &current, const InstanceGroup *updated = nullptr) const;
     ErrorCode BeginRemoveInstanceUnsafe(const std::string &instance_id, const std::string &idle_removal_id);

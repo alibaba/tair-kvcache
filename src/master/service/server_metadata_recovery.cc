@@ -158,7 +158,19 @@ bool Server::RefreshRecoveryRegistry() {
     if (group_ec != EC_OK || storage_ec != EC_OK) {
         return false;
     }
-    bool changed = local_groups.size() != groups.size() || local_storages.size() != storages.size();
+    const bool group_changed = local_groups.size() != groups.size() ||
+                               std::any_of(local_groups.begin(), local_groups.end(), [&](const auto &group) {
+                                   const auto found = groups.find(group->name());
+                                   return found == groups.end() || found->second->ToJsonString() != group->ToJsonString();
+                               });
+    const auto capacity = group_changed ? registry_manager_->RefreshReplicaGroupCapacities(groups) : EC_OK;
+    metadata_capacity_blocked_ = capacity == EC_BADARGS;
+    if (metadata_capacity_blocked_) {
+        // Retain the current indexes, but never volunteer for a handoff we cannot accept.
+        PauseMetadataCampaignForRecovery();
+        return false;
+    }
+    bool changed = capacity != EC_OK || local_storages.size() != storages.size();
     // A standby that started during deletion tracks the instance outside the serving catalog.
     // Reload it once the registry confirms that the deletion has completed.
     for (const auto &id : retired) {
@@ -167,16 +179,6 @@ bool Server::RefreshRecoveryRegistry() {
     bool has_retired_copy = false;
     size_t instance_count = 0;
     for (const auto &group : local_groups) {
-        const auto found = groups.find(group->name());
-        if (found == groups.end()) {
-            changed = true;
-        } else if (found->second->ToJsonString() != group->ToJsonString()) {
-            const auto result = registry_manager_->RefreshReplicaGroupCapacity(*found->second);
-            if (result == EC_BADARGS) {
-                return false; // Rebuilding cannot fix a local memory limit.
-            }
-            changed |= result != EC_OK;
-        }
         const auto [ec, instances] = registry_manager_->ListInstanceInfo(&context, group->name());
         if (ec != EC_OK) {
             return false;

@@ -6592,16 +6592,9 @@ ErrorCode CacheManager::ValidateHotReplica(const std::vector<MetadataReplication
                 instances.erase(id);
             }
         }
-        if (persisted_instances.size() != instances.size() || persisted_groups.size() != groups.size()) {
+        if (persisted_instances.size() != instances.size() ||
+            registry_manager_->RefreshReplicaGroupCapacities(persisted_groups) != EC_OK) {
             return EC_MISMATCH;
-        }
-        for (const auto &group : groups) {
-            const auto found = persisted_groups.find(group->name());
-            if (found == persisted_groups.end() ||
-                (found->second->ToJsonString() != group->ToJsonString() &&
-                 registry_manager_->RefreshReplicaGroupCapacity(*found->second) != EC_OK)) {
-                return EC_MISMATCH;
-            }
         }
         for (const auto &[id, instance] : instances) {
             const auto found = persisted_instances.find(id);

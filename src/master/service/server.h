@@ -258,6 +258,7 @@ private:
     std::shared_ptr<LoopThread> metadata_role_thread_;
     std::shared_ptr<LoopThread> metadata_recovery_thread_;
     std::mutex metadata_recovery_mutex_;
+    bool metadata_capacity_blocked_ = false; // Protected by metadata_recovery_mutex_.
     std::atomic<bool> metadata_role_refresh_pending_{false};
     std::atomic<bool> metadata_recovery_loading_{false};
     std::atomic<bool> metadata_local_recovered_{false};

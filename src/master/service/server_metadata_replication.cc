@@ -958,7 +958,8 @@ void Server::RefreshMetadataRole() {
             return;
         }
         const bool recovering = metadata_replication_->RecoveryRunning();
-        if (metadata_recovery_loading_.load() || recovering || metadata_replica_store_->HasParkedReplica()) {
+        if (metadata_capacity_blocked_ || metadata_recovery_loading_.load() || recovering ||
+            metadata_replica_store_->HasParkedReplica()) {
             if (recovering && config_.MetaReplicationMulti() && metadata_recovery_attempt_active_.load() &&
                 (ready == EC_NOENT || (ready == EC_OK && epoch != metadata_recovery_source_epoch_.load()))) {
                 metadata_replication_->CancelRecovery();

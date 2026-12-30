@@ -302,7 +302,7 @@ bool RegistryManager::ValidateCacheSizingUnsafe(const InstanceGroup &group,
                                                 std::optional<MetaCacheSizing> &sizing,
                                                 std::string &error,
                                                 const InstanceGroup *current,
-                                                std::optional<uint64_t> restored_bytes) const {
+                                                std::optional<uint64_t> other_group_bytes) const {
     const auto config = LocalIndexConfig(group);
     const auto previous = current ? LocalIndexConfig(*current) : nullptr;
     if (current && bool(config) != bool(previous) && HasBoundMembersUnsafe(*current)) {
@@ -315,7 +315,7 @@ bool RegistryManager::ValidateCacheSizingUnsafe(const InstanceGroup &group,
     // A metadata-only update need not rewrite a legacy URI. A new backend or URI must pass strict validation.
     const auto &backend = config->GetMetaStorageBackendConfig();
     const auto old_backend = previous ? previous->GetMetaStorageBackendConfig() : nullptr;
-    const bool stored = restored_bytes.has_value() ||
+    const bool stored = (!current && other_group_bytes.has_value()) ||
                         (old_backend && old_backend->GetStorageType() == backend->GetStorageType() &&
                          old_backend->GetStorageUri() == backend->GetStorageUri());
     auto policy = GroupPolicy(group, error, stored);
@@ -340,9 +340,9 @@ bool RegistryManager::ValidateCacheSizingUnsafe(const InstanceGroup &group,
         return false;
     }
     const auto allowed = memory ? CapacityBytes(*memory, max_total_index_capacity_ratio_) : UINT64_MAX;
-    // Restore validates a private snapshot, never the live map from a previous term.
-    uint64_t existing = restored_bytes.value_or(0);
-    if (!restored_bytes) {
+    // Restore and replica refresh charge the incoming snapshot, not the previous live capacities.
+    uint64_t existing = other_group_bytes.value_or(0);
+    if (!other_group_bytes) {
         for (const auto &[name, other] : instance_group_configs_) {
             if (name != group.name() && other->cache_budget()) {
                 existing += other->cache_budget()->CapacityBytes();
@@ -622,28 +622,57 @@ ErrorCode RegistryManager::UpdateInstanceGroup(RequestContext *request_context,
     return EC_OK;
 }
 
-ErrorCode RegistryManager::RefreshReplicaGroupCapacity(const InstanceGroup &observed) {
+ErrorCode RegistryManager::RefreshReplicaGroupCapacities(const GroupCatalog &groups) {
     std::unique_lock lock(mutex_);
-    auto it = instance_group_configs_.find(observed.name());
-    if (it == instance_group_configs_.end()) {
+    if (groups.size() != instance_group_configs_.size()) {
         return EC_MISMATCH;
     }
-    auto &current = it->second;
-    if (current->ToJsonString() == observed.ToJsonString()) {
-        return EC_OK;
+    struct Resize {
+        std::shared_ptr<InstanceGroup> &current;
+        std::shared_ptr<InstanceGroup> updated;
+        std::optional<MetaCacheSizing> sizing;
+        bool shrink;
+    };
+    std::vector<Resize> changes;
+    uint64_t total = 0;
+    for (const auto &[name, observed] : groups) {
+        auto it = instance_group_configs_.find(name);
+        if (it == instance_group_configs_.end() || !observed || observed->name() != name) {
+            return EC_MISMATCH;
+        }
+        auto &current = it->second;
+        if (current->ToJsonString() == observed->ToJsonString()) {
+            if (current->cache_budget()) {
+                total += current->cache_budget()->CapacityBytes();
+            }
+            continue;
+        }
+        if (observed->version() <= current->version() || !IsCapacityOnlyUpdate(*current, *observed)) {
+            return EC_MISMATCH;
+        }
+        changes.push_back({current, std::make_shared<InstanceGroup>(*observed), std::nullopt, false});
     }
-    if (observed.version() <= current->version() || !IsCapacityOnlyUpdate(*current, observed)) {
-        return EC_MISMATCH;
+    for (auto &change : changes) {
+        std::string error;
+        if (!ValidateCacheSizingUnsafe(*change.updated, change.sizing, error, change.current.get(), total)) {
+            KVCM_INTERVAL_LOG_WARN(
+                100, "cannot apply replica capacity update for [%s]: %s", change.updated->name().c_str(), error.c_str());
+            return EC_BADARGS;
+        }
+        const auto requested = change.sizing->EffectiveCapacityBytes();
+        const auto &budget = change.current->cache_budget();
+        change.shrink = budget && requested < budget->CapacityBytes();
+        total += requested;
     }
-    std::optional<MetaCacheSizing> sizing;
-    std::string error;
-    if (!ValidateCacheSizingUnsafe(observed, sizing, error, current.get())) {
-        KVCM_INTERVAL_LOG_WARN(100, "cannot apply replica capacity update for [%s]: %s", observed.name().c_str(), error.c_str());
-        return EC_BADARGS;
+    // Existing indexes observe their shared budgets directly. Release space before granting it to another group.
+    for (bool shrink : {true, false}) {
+        for (auto &change : changes) {
+            if (change.shrink == shrink) {
+                BindGroupBudget(*change.updated, change.sizing, change.current.get());
+                change.current = std::move(change.updated);
+            }
+        }
     }
-    auto updated = std::make_shared<InstanceGroup>(observed);
-    BindGroupBudget(*updated, sizing, current.get());
-    current = std::move(updated);
     return EC_OK;
 }
 
