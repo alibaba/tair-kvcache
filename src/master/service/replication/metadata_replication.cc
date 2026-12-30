@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <google/protobuf/arena.h>
 #include <grpcpp/grpcpp.h>
 #include <limits>
 #include <mutex>
@@ -659,7 +660,8 @@ struct MetadataReplicationController::Impl {
             }
             return;
         }
-        wire::ApplyBatchRequest request;
+        google::protobuf::Arena arena;
+        auto &request = *google::protobuf::Arena::CreateMessage<wire::ApplyBatchRequest>(&arena);
         request.set_instance_id(task.stream->spec.origin.instance_id);
         request.set_session_id(task.session_id);
         request.set_lane_id(task.lane);
@@ -1306,10 +1308,11 @@ bool MetadataReplicationController::StartSource(const MetadataReplicationSourceI
     for (auto *buffer : buffers) {
         buffer->SetWakeCallback([weak, generation](const MetadataReplicationOrigin &origin, uint32_t lane) {
             if (auto shared = weak.lock()) {
-                std::lock_guard lock(shared->mutex);
+                std::unique_lock lock(shared->mutex);
                 if (!shared->primary || shared->generation != generation) {
                     return;
                 }
+                bool wake = false;
                 const auto [first, last] = shared->by_instance.equal_range(origin.instance_id);
                 for (auto it = first; it != last; ++it) {
                     if (!SameOrigin(it->second->spec.origin, origin)) {
@@ -1317,11 +1320,18 @@ bool MetadataReplicationController::StartSource(const MetadataReplicationSourceI
                     }
                     if (lane == std::numeric_limits<uint32_t>::max()) {
                         Impl::NeedsBootstrap(*it->second);
+                        wake = true;
                     } else if (lane < it->second->lanes.size()) {
-                        it->second->lanes[lane].dirty = true;
+                        // A busy worker rechecks dirty after its RPC. Do not wake idle workers for the same work.
+                        auto &position = it->second->lanes[lane];
+                        wake |= !position.busy && !position.dirty;
+                        position.dirty = true;
                     }
                 }
-                shared->wake.notify_all();
+                lock.unlock();
+                if (wake) {
+                    shared->wake.notify_all();
+                }
             }
         });
     }

@@ -3,6 +3,7 @@ syntax = "proto3";
 package kv_cache_manager.proto.replication;
 
 option cc_generic_services = false;
+option cc_enable_arenas = true;
 
 enum ReplicationStatus {
     STATUS_UNSPECIFIED = 0;

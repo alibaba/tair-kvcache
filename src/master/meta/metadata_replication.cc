@@ -429,6 +429,11 @@ struct MetadataReplicationBuffer::Impl {
         }
         const auto start = static_cast<size_t>(after_sequence + 1 - result.first_available_sequence);
         size_t bytes = BatchHeaderBytes(result.origin.instance_id);
+        if (bytes < max_bytes) {
+            const size_t first_bytes = lane.entries[start]->wire_bytes;
+            const auto estimated = (max_bytes - bytes) / first_bytes;
+            result.records.reserve(std::min({lane.entries.size() - start, max_records, estimated}));
+        }
         for (size_t i = start; i < lane.entries.size() && result.records.size() < max_records; ++i) {
             const auto entry = lane.entries[i];
             if (bytes > max_bytes || entry->wire_bytes > max_bytes - bytes) {

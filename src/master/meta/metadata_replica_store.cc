@@ -1192,8 +1192,9 @@ ErrorCode MetadataReplicaStore::ApplyBatchInternal(const std::string &instance_i
             for (const auto &[id, location] : entry.locations) {
                 AdjustLocationUsage(location, lane->usage, /*remove=*/false);
             }
-            lane->memory.store(first_sequence + i);
         }
+        // Publish only a completed in-memory batch, before the independent disk submission.
+        lane->memory.store(last_sequence, std::memory_order_release);
         applying = false;
         applied_batch = true;
         const auto backup = instance->backup;
@@ -1266,6 +1267,8 @@ MetadataReplicaStore::GetProgress(const std::string &instance_id) const {
         return {};
     }
     std::pair<std::vector<uint64_t>, std::vector<uint64_t>> progress;
+    progress.first.reserve(instance->lanes.size());
+    progress.second.reserve(instance->lanes.size());
     for (const auto &lane : instance->lanes) {
         const auto durable = lane->durable.load();
         progress.first.push_back(
