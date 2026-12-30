@@ -185,14 +185,27 @@ bool IsExpectedForceDeleteError(ErrorCode batch_ec,
 
 void RestoreLocationDeleteResults(const LocationDeleteBatch &batch,
                                   const LocationIdsPerKey &input_ids,
+                                  ErrorCode batch_ec,
                                   const std::vector<std::vector<ErrorCode>> &results,
                                   std::vector<std::vector<ErrorCode>> &out_results) {
+    if (results.empty() && !batch.targets.empty()) {
+        out_results.clear();
+        return;
+    }
+    const ErrorCode fallback_ec = batch_ec != ErrorCode::EC_OK ? batch_ec : ErrorCode::EC_ERROR;
+    out_results.resize(input_ids.size());
     for (size_t i = 0; i < input_ids.size(); ++i) {
-        out_results[i].resize(input_ids[i].size());
+        out_results[i].assign(input_ids[i].size(), fallback_ec);
     }
     for (const auto &target : batch.targets) {
-        out_results[target.input_key_index][target.input_location_index] =
-            results[target.key_index][target.location_index];
+        if (target.input_key_index >= out_results.size() ||
+            target.input_location_index >= out_results[target.input_key_index].size()) {
+            continue;
+        }
+        if (target.key_index < results.size() && target.location_index < results[target.key_index].size()) {
+            out_results[target.input_key_index][target.input_location_index] =
+                results[target.key_index][target.location_index];
+        }
     }
 }
 
@@ -4970,6 +4983,10 @@ ErrorCode MetaSearcher::BatchUpdateLocationStatus(RequestContext *request_contex
                 }
                 continue;
             }
+            if (!locs[loc_index]) {
+                modifier_ecs[loc_index] = ErrorCode::EC_NOENT;
+                continue;
+            }
             updated = true;
             // COW: copy the location, modify the copy, replace the pointer
             auto new_loc = std::make_shared<CacheLocation>(*locs[loc_index]);
@@ -5044,7 +5061,7 @@ ErrorCode MetaSearcher::BatchCASLocationStatus(RequestContext *request_context,
                 continue;
             }
             const auto &task = batch_tasks[key_index][loc_index];
-            if ((task.expected_location && !locs[loc_index]->Equals(*task.expected_location)) ||
+            if (!locs[loc_index] || (task.expected_location && !locs[loc_index]->Equals(*task.expected_location)) ||
                 (!task.expected_location_value.empty() &&
                  locs[loc_index]->ToJsonString() != task.expected_location_value) ||
                 locs[loc_index]->status() != task.old_status) {
@@ -5111,7 +5128,7 @@ ErrorCode MetaSearcher::BatchCADLocationStatus(RequestContext *request_context,
         }
         std::vector<std::vector<ErrorCode>> results;
         const auto ec = BatchCADLocationStatus(request_context, batch.keys, unique_tasks, results);
-        RestoreLocationDeleteResults(batch, location_ids_per_key, results, out_batch_results);
+        RestoreLocationDeleteResults(batch, location_ids_per_key, ec, results, out_batch_results);
         return ec;
     }
 
@@ -5166,6 +5183,9 @@ ErrorCode MetaSearcher::BatchCADLocationStatus(RequestContext *request_context,
 
     // update the usage of each storage type
     for (std::size_t i = 0; i < keys.size(); ++i) {
+        if (i >= out_batch_results.size()) {
+            continue;
+        }
         for (std::size_t j = 0; j < batch_tasks[i].size(); ++j) {
             if (j < out_batch_results[i].size() && out_batch_results[i][j] == ErrorCode::EC_OK) {
                 meta_indexer_->SubStorageUsageByType(locs_sz[i][j].first, locs_sz[i][j].second);
@@ -5273,7 +5293,7 @@ ErrorCode MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
                                                   force_delete_on_noent,
                                                   check_expected_locations ? &unique_locations : nullptr,
                                                   allow_whole_key_delete);
-        RestoreLocationDeleteResults(batch, location_ids_per_key, results, out_per_location_ec);
+        RestoreLocationDeleteResults(batch, location_ids_per_key, ec, results, out_per_location_ec);
         return ec;
     }
 
@@ -5323,6 +5343,10 @@ ErrorCode MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
                 // The stable location id was refreshed after the cleanup
                 // scan. Treat the old delete request as stale.
                 modifier_ecs[k] = ErrorCode::EC_MISMATCH;
+                continue;
+            }
+            if (!locs[k]) {
+                modifier_ecs[k] = ErrorCode::EC_NOENT;
                 continue;
             }
             any_to_delete = true;

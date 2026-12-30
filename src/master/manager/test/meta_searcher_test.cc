@@ -6015,6 +6015,39 @@ TEST_F(DuplicateLocationDeletesTest, EmptyIdsAndRowsKeepTheirExistingResults) {
     }
 }
 
+TEST_F(DuplicateLocationDeletesTest, PausedMutationsReturnEarlyWithoutOutOfBoundsAccess) {
+    KeyType next_key = 96000;
+    for (const bool use_cad : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "cad=" << use_cad);
+        const KeyType key = next_key++;
+        const uint64_t initial_usage = meta_indexer_->GetStorageUsageByType(kStorageType);
+        const auto initial_key_count = meta_indexer_->GetKeyCount();
+        SeedLocation(key, "deleted", 17);
+        ASSERT_EQ(initial_usage + 17, meta_indexer_->GetStorageUsageByType(kStorageType));
+        ASSERT_EQ(initial_key_count + 1, meta_indexer_->GetKeyCount());
+
+        meta_indexer_->track_mutations_.store(true, std::memory_order_release);
+        meta_indexer_->SetMutationsPaused(true);
+        std::vector<std::vector<ErrorCode>> unique_results = {{EC_OK}};
+        EXPECT_EQ(EC_SERVICE_NOT_LEADER, Delete(use_cad, {key}, {{"deleted"}}, unique_results));
+        EXPECT_TRUE(unique_results.empty());
+
+        std::vector<std::vector<ErrorCode>> dup_results = {{EC_OK, EC_OK}, {EC_OK}};
+        EXPECT_EQ(EC_SERVICE_NOT_LEADER,
+                  Delete(use_cad, {key, key}, {{"deleted", "deleted"}, {"deleted"}}, dup_results));
+        EXPECT_TRUE(dup_results.empty());
+        meta_indexer_->SetMutationsPaused(false);
+        meta_indexer_->track_mutations_.store(false, std::memory_order_release);
+
+        EXPECT_EQ(initial_usage + 17, meta_indexer_->GetStorageUsageByType(kStorageType));
+        EXPECT_EQ(initial_key_count + 1, meta_indexer_->GetKeyCount());
+        CacheLocationMapVector maps;
+        ASSERT_EQ(EC_OK, meta_searcher_->BatchGetLocation(request_context_.get(), {key}, {}, maps));
+        ASSERT_EQ(1u, maps.size());
+        EXPECT_EQ(1u, maps[0].count("deleted"));
+    }
+}
+
 TEST_F(MetaSearcherTest, TestBatchDeleteLocationsCanPreserveKeyCountForUncertainAddRollback) {
     auto backend = ReplaceWithCommitThenFailUpsertBackend();
     ASSERT_NE(nullptr, backend);
