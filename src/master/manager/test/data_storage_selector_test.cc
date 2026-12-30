@@ -306,6 +306,20 @@ TEST_F(DataStorageSelectorTest, TestSelectTairMempoolSsdByExactType) {
     ASSERT_EQ(dram, selected);
 }
 
+TEST_F(DataStorageSelectorTest, TestVcnsPreferencesMatchConfiguredType) {
+    const auto hf3fs = std::make_shared<Hf3fsBackend>(metrics_registry_);
+    hf3fs->config_.set_type(DataStorageType::DATA_STORAGE_TYPE_HF3FS);
+    const auto vcns = std::make_shared<Hf3fsBackend>(metrics_registry_);
+    vcns->config_.set_type(DataStorageType::DATA_STORAGE_TYPE_VCNS_HF3FS);
+    const auto *ctx = request_context_.get();
+
+    EXPECT_EQ(vcns, DataStorageSelector::Select(ctx, {hf3fs, vcns}, CachePreferStrategy::CPS_ALWAYS_VCNS_3FS));
+    EXPECT_EQ(vcns, DataStorageSelector::Select(ctx, {hf3fs, vcns}, CachePreferStrategy::CPS_PREFER_VCNS_3FS));
+    EXPECT_EQ(nullptr, DataStorageSelector::Select(ctx, {hf3fs}, CachePreferStrategy::CPS_ALWAYS_VCNS_3FS));
+    EXPECT_EQ(hf3fs, DataStorageSelector::Select(ctx, {hf3fs}, CachePreferStrategy::CPS_PREFER_VCNS_3FS));
+    EXPECT_EQ(vcns, DataStorageSelector::Select(ctx, {vcns}, CachePreferStrategy::CPS_ALWAYS_3FS));
+}
+
 TEST_F(DataStorageSelectorTest, TestExplicitTypeOverridesPreferenceWithoutFallback) {
     instance_group_g->cache_config_->set_cache_prefer_strategy(CachePreferStrategy::CPS_ALWAYS_3FS);
     auto legacy =
