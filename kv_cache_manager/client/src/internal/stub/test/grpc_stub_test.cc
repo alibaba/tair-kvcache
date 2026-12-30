@@ -1109,6 +1109,29 @@ TEST_F(GrpcStubTest, TestGetClusterInfoWithLeaderElector) {
     leader_elector->Stop();
 }
 
+TEST(GrpcStubMetadataProtocolTest, WriteCapacityRejectionIsNotAnInternalError) {
+    class FullIndex final : public proto::meta::MetaService::Service {
+    public:
+        grpc::Status StartWriteCache(grpc::ServerContext *,
+                                     const proto::meta::StartWriteCacheRequest *,
+                                     proto::meta::StartWriteCacheResponse *response) override {
+            response->mutable_header()->mutable_status()->set_code(proto::meta::REACH_MAX_ENTITY_CAPACITY);
+            return grpc::Status::OK;
+        }
+    } service;
+    grpc::ServerBuilder builder;
+    int port = 0;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&service);
+    auto server = builder.BuildAndStart();
+    ASSERT_NE(nullptr, server);
+    GrpcStub stub(0, 1000);
+    ASSERT_EQ(ER_OK, stub.AddConnection("127.0.0.1:" + std::to_string(port), 1000));
+    EXPECT_EQ(ER_SERVICE_REACH_MAX_ENTITY_CAPACITY,
+              stub.StartWriteCache("full", "instance", {42}, {}, {"F"}, 60).first);
+    server->Shutdown();
+}
+
 TEST(GrpcStubMetadataProtocolTest, SendsReplicaBackendAndHostArgumentsAndKeepsMissPositions) {
     class MetadataService final : public proto::meta::MetaService::Service {
     public:

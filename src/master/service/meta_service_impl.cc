@@ -823,7 +823,8 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
         request->min_replica_count(),
         storage_replica_requirement,
         {request->cache_key_metas().begin(), request->cache_key_metas().end()},
-        refresh_target);
+        refresh_target,
+        request->reserve_part_checksum());
     ErrorCode ec_info = start_write_cache.first;
     std::string write_session_id_res = start_write_cache.second.write_session_id();
     BlockMask block_mask_res = start_write_cache.second.block_mask();

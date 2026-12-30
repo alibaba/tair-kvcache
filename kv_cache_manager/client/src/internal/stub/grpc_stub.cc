@@ -139,6 +139,7 @@ kv_cache_manager::ClientErrorCode ToClientError(kv_cache_manager::proto::meta::E
                   {proto::meta::DUPLICATE_ENTITY, ER_SERVICE_DUPLICATE_ENTITY},
                   {proto::meta::INSTANCE_NOT_EXIST, ER_SERVICE_INSTANCE_NOT_EXIST},
                   {proto::meta::SERVER_NOT_LEADER, ER_SERVICE_NOT_LEADER},
+                  {proto::meta::REACH_MAX_ENTITY_CAPACITY, ER_SERVICE_REACH_MAX_ENTITY_CAPACITY},
                   {proto::meta::SERVICE_BUSY, ER_SERVICE_BUSY}};
     if (auto iter = error_map.find(service_error); iter != error_map.end()) {
         return iter->second;
