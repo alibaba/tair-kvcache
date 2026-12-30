@@ -246,7 +246,7 @@ jobs:
             --config=debug --config=asan --test_env=KVCM_TEST_REDIS_HOST=valkey \
             --config=ci_fast --cache_test_results=no --test_output=errors \
             --test_arg=ServerRestartLeaseTest.test_different_boot_id_falls_back_to_lease_expiry \
-            --local_test_jobs=2 --runs_per_test=20
+            --local_test_jobs=2 --runs_per_test=100
       - *delete_old_disk_cache_step
       - *detect_crashes_step
       - *create_archive_step
