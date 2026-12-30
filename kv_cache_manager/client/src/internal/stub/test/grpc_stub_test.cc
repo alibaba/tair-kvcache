@@ -1245,6 +1245,30 @@ ClientErrorCode Finish(GrpcStub &stub) {
 ClientErrorCode Remove(GrpcStub &stub) { return stub.RemoveCache("test", "instance", {1}, {}, {}); }
 } // namespace
 
+TEST(GrpcStubFailoverTest, ExpiredLocalBudgetNeverCountsAgainstThePeer) {
+    FailoverService a, b;
+    GrpcStub stub(1, 500, {a.address, b.address});
+    ASSERT_EQ(ER_OK, stub.AddConnection(a.address, 500));
+    ASSERT_EQ(ER_OK, Register(stub));
+
+    // Force the budget to be exhausted before dispatch, without relying on wall-clock sleeps.
+    stub.call_timeout_ = 0;
+    const auto original = stub.GetStub();
+    EXPECT_EQ(ER_INVALID_GRPCSTATUS, Start(stub));
+    EXPECT_EQ(ER_INVALID_GRPCSTATUS, Read(stub));
+    EXPECT_EQ(ER_INVALID_GRPCSTATUS, Finish(stub));
+    EXPECT_EQ(original.round, stub.GetStub().round);
+    EXPECT_EQ(original.generation, stub.GetStub().generation);
+    EXPECT_EQ(GrpcStub::RouteState::Ready, stub.state_.load());
+    EXPECT_EQ(1, a.calls);
+    EXPECT_EQ(0, b.calls);
+    EXPECT_EQ(0, a.probes);
+    stub.call_timeout_ = 500;
+    EXPECT_EQ(ER_OK, Read(stub));
+    EXPECT_EQ(2, a.calls);
+    EXPECT_EQ(0, b.calls);
+}
+
 TEST(GrpcStubFailoverTest, MissingInstanceOnLiveFormerLeaderMovesOnlySubsequentCalls) {
     for (const char *leader : {"elsewhere", ""}) {
         for (auto request : {Read, Start}) {
