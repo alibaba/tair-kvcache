@@ -6,6 +6,7 @@ PIP_EXTRA_ARGS = [
     "--cache-dir=~/.cache/pip",
     "--index-url=https://mirrors.aliyun.com/pypi/simple/",
     "--verbose",
+    "--log=/tmp/bazel-pip-timings.log",
 ]
 
 def pip_deps(requirements_lock = Label("//open_source/deps:requirements_lock_cpu.txt"), extra_pip_args = PIP_EXTRA_ARGS):
