@@ -454,4 +454,4 @@ Cache GC 跳过带完整 KVMeta schema marker 的 instance，固定 block 分配
 
 ## 5. 修改功能前的提示
 
-修改某个模块前，先对照第 3 节的依赖关系图与第 4 节的运行时流程，确认它的上游（谁依赖它、会被它影响）和下游（它依赖谁、受谁约束），不要遗漏被依赖方带来的约束；同时先查阅目标模块目录下的 `DECISIONS.md`（全局索引与收录原则见 [docs/README.md](../README.md#模块决策与已知边界)），仅当本次改动引入新的反直觉约束、刻意容忍的已知边界，或解决了 `[PLANNED]` 项时同步更新。尤其注意 3.2 的两条反向边、`CacheLocation` 的生命周期与状态流转约束，以及改动 `protocol` proto 时需遵循 [proto 修改指南](../develop/proto_modification_guide.md)。涉及元数据面行为时，同时检查 C++ `MetaClient`、Python `KvCacheManagerClient`/`manager_client` 与 Java `client_java` 的语义一致性；涉及 EventReport 时，先确认 reporter lifecycle、snapshot generation 与 Leader-only 约束。
+修改某个模块前，先对照第 3 节的依赖关系图与第 4 节的运行时流程，确认它的上游（谁依赖它、会被它影响）和下游（它依赖谁、受谁约束），不要遗漏被依赖方带来的约束；同时先查阅目标模块目录下的 `DECISIONS.md`（全局索引与准入原则见 [docs/README.md](../README.md#模块决策与已知边界)），仅当本次改动满足准入原则（引入反直觉约束、刻意容忍的已知边界或专票计划项，或解决了既有 `[PLANNED]` 项）时同步更新。尤其注意 3.2 的两条反向边、`CacheLocation` 的生命周期与状态流转约束，以及改动 `protocol` proto 时需遵循 [proto 修改指南](../develop/proto_modification_guide.md)。涉及元数据面行为时，同时检查 C++ `MetaClient`、Python `KvCacheManagerClient`/`manager_client` 与 Java `client_java` 的语义一致性；涉及 EventReport 时，先确认 reporter lifecycle、snapshot generation 与 Leader-only 约束。

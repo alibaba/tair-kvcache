@@ -1,6 +1,6 @@
 # manager 模块设计决策与已知边界
 
-本文件只记录 `src/master/manager/` 中仅凭读代码容易改错、改回已被否决方案或评审误判的反直觉取舍（`[DECISION]`）、刻意容忍的边界（`[ACCEPTED]`）与计划专票修复的问题（`[PLANNED]`）；常规功能设计见 `docs/design/`。全局索引与收录原则见 [docs/README.md](../../../docs/README.md#模块决策与已知边界)。
+本文件只记录 `src/master/manager/` 中仅凭读代码容易改错、改回已被否决方案或评审误判的反直觉取舍（`[DECISION]`）、刻意容忍的边界（`[ACCEPTED]`）与计划专票修复的问题（`[PLANNED]`）；常规功能设计见 `docs/design/`。全局索引与准入原则见 [docs/README.md](../../../docs/README.md#模块决策与已知边界)。
 
 ---
 
