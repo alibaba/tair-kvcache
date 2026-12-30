@@ -19,6 +19,7 @@ on:
           - ubuntu-24.04-arm
           - ubuntu-latest
           - aliyun-ecs-x64
+          - aliyun-ecs-arm64
         default: ubuntu-latest
       rebuildDiskCache:
         description: "Rebuild disk cache"
@@ -215,17 +216,26 @@ jobs:
           overwrite: true
 
   test-aliyun:
-    if: ${{ (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') == 'aliyun-ecs-x64' }}
+    if: ${{ inputs.runs-on == 'aliyun-ecs-x64' || inputs.runs-on == 'aliyun-ecs-arm64' }}
     strategy: *test_strategy
     name: ${{ matrix.name }}
-    runs-on: aliyun-ecs-x64
+    runs-on: ${{ inputs.runs-on }}
     services:
       valkey: *valkey_service
     container:
-      image: ghcr.io/alibaba/tair-kvcache-kvcm-dev:2026_09_15_04_41_9b2e152
+      image: ${{ inputs.runs-on == 'aliyun-ecs-arm64' && 'ghcr.io/alibaba/tair-kvcache-kvcm-dev@sha256:82c14c82a498bdff7d25ca3c4d2f8455d5d83a4db1b2160ad851f7f9a6386b04' || 'ghcr.io/alibaba/tair-kvcache-kvcm-dev@sha256:541ec5d06b5b97cedd45ca2b9da3f9846b86eb0b0f6cfc52f36dcf51eb22ae32' }}
       options: --privileged
     steps:
       - *checkout_step
+      - name: Check Python development dependencies
+        run: |
+          set -eu
+          python3.11 -m pip check
+          python3.11 -c 'import packaging, redis, requests; assert packaging.__version__ == "26.3"; print(packaging.__version__)'
+          pre-commit --version
+          virtualenv --version
+          virtualenv --no-download /tmp/verify-python
+          /tmp/verify-python/bin/python --version
       - *setup_bazel_step
       - *clean_disk_cache_step
       - *setup_coredump_step
@@ -237,7 +247,7 @@ jobs:
       - *upload_artifact_step
 
   validate-runner-selection:
-    if: ${{ (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') != 'ubuntu-latest' && (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') != 'ubuntu-24.04-arm' && (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') != 'aliyun-ecs-x64' }}
+    if: ${{ (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') != 'ubuntu-latest' && (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') != 'ubuntu-24.04-arm' && (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') != 'aliyun-ecs-x64' && inputs.runs-on != 'aliyun-ecs-arm64' }}
     name: validate_runner_selection
     runs-on: ubuntu-latest
     steps:
