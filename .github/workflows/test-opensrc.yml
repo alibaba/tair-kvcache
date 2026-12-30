@@ -71,6 +71,12 @@ jobs:
           df -h
       - &checkout_step
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - &restore_pip_cache_step
+        id: pip_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: &pip_cache_path ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('open_source/deps/requirements_lock_cpu.txt') }}
       - &setup_bazel_step
         uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86 # 0.19.0
         with:
@@ -113,6 +119,13 @@ jobs:
           redis_test_targets="$(bazelisk query 'attr(tags, "manual", attr(tags, "redis", tests(//src/master/... + //kv_cache_manager/... + //integration_test/...)))' --output=label --repo_env=PYTHON_BIN_PATH=/usr/bin/python3)"
           test -n "${redis_test_targets}"
           bazelisk test ${{ matrix.test_target }} ${redis_test_targets} ${{ matrix.test_args }} --config=ci_fast --cache_test_results=no --test_output=errors
+      # Both jobs use the same Python dependencies. Only one needs to save them.
+      - &save_pip_cache_step
+        if: ${{ github.event_name != 'pull_request' && matrix.name == 'normal_test' && steps.pip_cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *pip_cache_path
+          key: ${{ steps.pip_cache.outputs.cache-primary-key }}
       - &delete_old_disk_cache_step
         name: delete_old_disk_cache
         if: ${{ inputs.rebuildDiskCache || false }}
@@ -226,11 +239,13 @@ jobs:
       options: --privileged
     steps:
       - *checkout_step
+      - *restore_pip_cache_step
       - *setup_bazel_step
       - *clean_disk_cache_step
       - *setup_coredump_step
       - *configure_valkey_step
       - *bazel_test_step
+      - *save_pip_cache_step
       - *delete_old_disk_cache_step
       - *detect_crashes_step
       - *create_archive_step
