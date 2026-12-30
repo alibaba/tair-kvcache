@@ -29,19 +29,25 @@
 
 #define CHECK_GRPC_STATUS_BASE(grpc_status, ...)                                                                       \
     if (!grpc_status.ok()) {                                                                                           \
+        if (grpc_status.error_code() == grpc::StatusCode::UNAVAILABLE) {                                               \
+            UpdateRoute(route, RouteEvent::Switch, "unavailable");                                                     \
+        } else if (grpc_status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED) {                                  \
+            UpdateRoute(route, RouteEvent::Timeout, "deadline");                                                       \
+        }                                                                                                              \
         PREFIX_LOG(WARN, "grpc error [%s], code [%d]", grpc_status.error_message().c_str(), grpc_status.error_code()); \
         return BASE_RETURN(ER_INVALID_GRPCSTATUS, __VA_ARGS__);                                                        \
     }
 #define CHECK_GRPC_STATUS(grpc_status) CHECK_GRPC_STATUS_BASE(grpc_status)
 #define CHECK_GRPC_STATUS_WITH_TYPE(grpc_status) CHECK_GRPC_STATUS_BASE(grpc_status, {})
 
-#define CHECK_COMMON_HEADER_BASE(response, ...)                                                                        \
+#define CHECK_COMMON_HEADER_BASE(response, leader_only, ...)                                                           \
     if (!response.has_header() || !response.header().has_status()) {                                                   \
         PREFIX_LOG(WARN, "common response invalid");                                                                   \
         return BASE_RETURN(ER_SERVICE_NO_STATUS, __VA_ARGS__);                                                         \
     }                                                                                                                  \
-    if (response.header().status().code() != proto::meta::ErrorCode::OK) {                                             \
-        const auto &status = response.header().status();                                                               \
+    const auto &status = response.header().status();                                                                   \
+    Observe(route, status.code(), leader_only);                                                                        \
+    if (status.code() != proto::meta::ErrorCode::OK) {                                                                 \
         ClientErrorCode client_ec = ToClientError(status.code());                                                      \
         PREFIX_LOG(WARN,                                                                                               \
                    "request_id [%s], service_err[%d], msg[%s], client_err [%d]",                                       \
@@ -51,11 +57,12 @@
                    client_ec);                                                                                         \
         return BASE_RETURN(client_ec, __VA_ARGS__);                                                                    \
     }
-#define CHECK_COMMON_HEADER(response) CHECK_COMMON_HEADER_BASE(response)
-#define CHECK_COMMON_HEADER_WITH_TYPE(response) CHECK_COMMON_HEADER_BASE(response, {})
+#define CHECK_COMMON_HEADER(response) CHECK_COMMON_HEADER_BASE(response, true)
+#define CHECK_COMMON_HEADER_WITH_TYPE(response) CHECK_COMMON_HEADER_BASE(response, false, {})
 
 #define GET_AND_CHECK_STUB_BASE(...)                                                                                   \
-    GetStub();                                                                                                         \
+    const auto route = GetStub();                                                                                      \
+    const auto &stub = route.stub;                                                                                     \
     if (stub == nullptr) {                                                                                             \
         PREFIX_LOG(ERROR, "no valid stub");                                                                            \
         return BASE_RETURN(ER_INVALID_STUB, __VA_ARGS__);                                                              \
@@ -64,7 +71,6 @@
 #define GET_AND_CHECK_STUB_WITH_TYPE() GET_AND_CHECK_STUB_BASE({})
 
 namespace {
-
 kv_cache_manager::ClientErrorCode ToClientError(kv_cache_manager::proto::meta::ErrorCode service_error);
 
 kv_cache_manager::Locations GenLocations(
@@ -139,6 +145,7 @@ kv_cache_manager::ClientErrorCode ToClientError(kv_cache_manager::proto::meta::E
                   {proto::meta::DUPLICATE_ENTITY, ER_SERVICE_DUPLICATE_ENTITY},
                   {proto::meta::INSTANCE_NOT_EXIST, ER_SERVICE_INSTANCE_NOT_EXIST},
                   {proto::meta::SERVER_NOT_LEADER, ER_SERVICE_NOT_LEADER},
+                  {proto::meta::SERVICE_NOT_READY, ER_SERVICE_NOT_READY},
                   {proto::meta::SERVICE_BUSY, ER_SERVICE_BUSY}};
     if (auto iter = error_map.find(service_error); iter != error_map.end()) {
         return iter->second;
@@ -163,16 +170,24 @@ const static std::string kGrpcNoRetryPolicyFormat = R"(
         ]
     })";
 
+// Only explicitly read-only methods may be replayed after a lost reply.
 const static std::string kGrpcRetryPolicyFormat = R"(
 {
-    "methodConfig":
-    [
+    "methodConfig": [
         {
-            "name":
-            [
-                {
-                    "service": "kv_cache_manager.proto.meta.MetaService"
-                }
+            "name": [{"service":"kv_cache_manager.proto.meta.MetaService"}],
+            "waitForReady": true,
+            "timeout": "%.3fs"
+        },
+        {
+            "name": [
+                {"service":"kv_cache_manager.proto.meta.MetaService","method":"GetInstanceInfo"},
+                {"service":"kv_cache_manager.proto.meta.MetaService","method":"GetCacheMeta"},
+                {"service":"kv_cache_manager.proto.meta.MetaService","method":"GetCacheLocation"},
+                {"service":"kv_cache_manager.proto.meta.MetaService","method":"GetCacheLocationLen"},
+                {"service":"kv_cache_manager.proto.meta.MetaService","method":"GetCacheLocationsByBackend"},
+                {"service":"kv_cache_manager.proto.meta.MetaService","method":"GetClusterInfo"},
+                {"service":"kv_cache_manager.proto.meta.MetaService","method":"GetHostCacheState"}
             ],
             "waitForReady": true,
             "timeout": "%.3fs",
@@ -195,18 +210,16 @@ const static std::string kGrpcRetryPolicyFormat = R"(
 
 namespace kv_cache_manager {
 
-GrpcStub::GrpcStub(uint32_t retry_time, uint32_t call_timeout)
-    : retry_time_(std::max(retry_time, static_cast<uint32_t>(1)))
-    , call_timeout_(std::max(call_timeout, static_cast<uint32_t>(1))) {}
-
-ClientErrorCode GrpcStub::AddConnection(const std::string &address, uint32_t connection_timeout) {
-    grpc::ChannelArguments args;
-    args.SetInt(GRPC_ARG_MAX_SEND_MESSAGE_LENGTH, -1);
-    args.SetInt(GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH, -1);
-    args.SetInt(GRPC_ARG_MAX_CONCURRENT_STREAMS, 10000);
-    args.SetInt(GRPC_ARG_KEEPALIVE_TIME_MS, 10000);
-    args.SetInt(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 10000);
-    args.SetInt(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS, 1);
+GrpcStub::GrpcStub(uint32_t retry_time, uint32_t call_timeout, std::vector<std::string> addresses)
+    : addresses_(std::move(addresses))
+    , retry_time_(std::max(retry_time, static_cast<uint32_t>(1)))
+    , call_timeout_(std::max(call_timeout, static_cast<uint32_t>(1))) {
+    args_.SetInt(GRPC_ARG_MAX_SEND_MESSAGE_LENGTH, -1);
+    args_.SetInt(GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH, -1);
+    args_.SetInt(GRPC_ARG_MAX_CONCURRENT_STREAMS, 10000);
+    args_.SetInt(GRPC_ARG_KEEPALIVE_TIME_MS, 10000);
+    args_.SetInt(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 10000);
+    args_.SetInt(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS, 1);
     std::array<char, 8192> buffer;
     float timeout = call_timeout_ / 1000.0f;
     int n = 0;
@@ -217,6 +230,7 @@ ClientErrorCode GrpcStub::AddConnection(const std::string &address, uint32_t con
                           buffer.size(),
                           kGrpcRetryPolicyFormat.c_str(),
                           timeout,
+                          timeout,
                           retry_time_,
                           initial_backoff,
                           max_backoff);
@@ -225,12 +239,15 @@ ClientErrorCode GrpcStub::AddConnection(const std::string &address, uint32_t con
     }
     std::string policy_str(buffer.data(), n);
     KVCM_LOG_INFO("grpc channel policy [%s]", policy_str.c_str());
-    args.SetServiceConfigJSON(policy_str);
+    args_.SetServiceConfigJSON(policy_str);
+}
+
+ClientErrorCode GrpcStub::AddConnection(const std::string &address, uint32_t connection_timeout) {
     uint32_t one_cnt_timeout = std::max(static_cast<uint32_t>(10), connection_timeout / retry_time_);
     uint32_t next_cnt_time = one_cnt_timeout;
     std::shared_ptr<grpc::Channel> channel;
     for (int i = 0; i < retry_time_; ++i) {
-        channel = grpc::CreateCustomChannel(address, grpc::InsecureChannelCredentials(), args);
+        channel = grpc::CreateCustomChannel(address, grpc::InsecureChannelCredentials(), args_);
         if (channel->WaitForConnected(
                 gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC), gpr_time_from_millis(next_cnt_time, GPR_TIMESPAN)))) {
             break;
@@ -241,11 +258,18 @@ ClientErrorCode GrpcStub::AddConnection(const std::string &address, uint32_t con
     }
     if (channel && channel->GetState(false) == GRPC_CHANNEL_READY) {
         KVCM_LOG_INFO("create connection to [%s] success", address.c_str());
-        auto stub = std::make_shared<proto::meta::MetaService::Stub>(channel);
-        {
-            std::scoped_lock write_guard(stubs_mutex_);
-            stubs_.push_back(stub);
-        }
+        // Keep the configured order, starting at the address that connected.
+        const auto selected = std::find(addresses_.begin(), addresses_.end(), address);
+        const bool multi = selected != addresses_.end() && addresses_.size() > 1;
+        std::vector<std::shared_ptr<RpcStub>> stubs(multi ? addresses_.size() : 1);
+        const size_t active = multi ? selected - addresses_.begin() : 0;
+        stubs[active] = proto::meta::MetaService::NewStub(channel);
+        std::scoped_lock write_guard(stubs_mutex_);
+        stubs_.swap(stubs);
+        ++generation_;
+        active_ = active;
+        next_probe_ = {};
+        state_ = RouteState::Ready;
         return ER_OK;
     }
     return ER_CONNECT_FAIL;
@@ -253,6 +277,7 @@ ClientErrorCode GrpcStub::AddConnection(const std::string &address, uint32_t con
 
 void GrpcStub::RemoveAllConnections() {
     std::scoped_lock write_guard(stubs_mutex_);
+    ++generation_;
     stubs_.clear();
 }
 
@@ -264,7 +289,7 @@ std::pair<ClientErrorCode, std::string> GrpcStub::RegisterInstance(const std::st
                                                                    const ModelDeployment &model_deployment,
                                                                    const LocationSpecGroups &location_spec_groups,
                                                                    QueryType default_query_type) {
-    auto stub = GET_AND_CHECK_STUB_WITH_TYPE();
+    GET_AND_CHECK_STUB_WITH_TYPE();
     proto::meta::RegisterInstanceRequest request;
     SetCommonInfo(request, trace_id, instance_id);
     request.set_instance_group(instance_group);
@@ -287,21 +312,21 @@ std::pair<ClientErrorCode, std::string> GrpcStub::RegisterInstance(const std::st
     proto::meta::RegisterInstanceResponse response;
     auto grpc_status = stub->RegisterInstance(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
-    CHECK_COMMON_HEADER_WITH_TYPE(response);
+    CHECK_COMMON_HEADER_BASE(response, true, {});
     KVCM_LOG_DEBUG("register instance success, storage_config: %s", response.storage_configs().c_str());
     return {ER_OK, response.storage_configs()};
 }
 
 std::pair<ClientErrorCode, InstanceInfo> GrpcStub::GetInstanceInfo(const std::string &trace_id,
                                                                    const std::string &instance_id) {
-    auto stub = GET_AND_CHECK_STUB_WITH_TYPE();
+    GET_AND_CHECK_STUB_WITH_TYPE();
     proto::meta::GetInstanceInfoRequest request;
     SetCommonInfo(request, trace_id, instance_id);
     grpc::ClientContext context;
     proto::meta::GetInstanceInfoResponse response;
     auto grpc_status = stub->GetInstanceInfo(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
-    CHECK_COMMON_HEADER_WITH_TYPE(response);
+    CHECK_COMMON_HEADER_BASE(response, true, {});
     InstanceInfo instance_info;
     ProtoConvert::InstanceInfoFromProto(&response.instance_info(), instance_info);
     KVCM_LOG_DEBUG("get instance info success, instance_info: %s", instance_info.ToString().c_str());
@@ -314,7 +339,7 @@ std::pair<ClientErrorCode, Metas> GrpcStub::GetCacheMeta(const std::string &trac
                                                          const TokenIdsVector &tokens,
                                                          const BlockMask &block_mask,
                                                          int32_t detail_level) {
-    auto stub = GET_AND_CHECK_STUB_WITH_TYPE();
+    GET_AND_CHECK_STUB_WITH_TYPE();
     proto::meta::GetCacheMetaRequest request;
     SetKeysAndTokens(request, trace_id, instance_id, keys, tokens);
     ProtoConvert::BlockMaskToProto(block_mask, request.mutable_block_mask());
@@ -346,7 +371,7 @@ std::pair<ClientErrorCode, Locations> GrpcStub::GetCacheLocation(const std::stri
     if (cache_key_metas) {
         cache_key_metas->clear();
     }
-    auto stub = GET_AND_CHECK_STUB_WITH_TYPE();
+    GET_AND_CHECK_STUB_WITH_TYPE();
     proto::meta::GetCacheLocationRequest request;
     request.set_query_type(static_cast<proto::meta::QueryType>(query_type));
     request.set_sw_size(sw_size);
@@ -373,7 +398,7 @@ std::pair<ClientErrorCode, int64_t> GrpcStub::GetCacheLocationLen(const std::str
                                                                   const KeyVector &keys,
                                                                   const TokenIdsVector &tokens,
                                                                   int32_t sw_size) {
-    auto stub = GET_AND_CHECK_STUB_WITH_TYPE();
+    GET_AND_CHECK_STUB_WITH_TYPE();
     proto::meta::GetCacheLocationLenRequest request;
     request.set_query_type(static_cast<proto::meta::QueryType>(query_type));
     request.set_sw_size(sw_size);
@@ -418,7 +443,7 @@ GrpcStub::StartWriteCache(const std::string &trace_id,
             return {ER_INVALID_PARAMS, {}};
         }
     }
-    auto stub = GET_AND_CHECK_STUB_WITH_TYPE();
+    GET_AND_CHECK_STUB_WITH_TYPE();
     proto::meta::StartWriteCacheRequest request;
     SetKeysAndTokens(request, trace_id, instance_id, keys, tokens);
     // 添加location_spec_group_names参数
@@ -445,7 +470,7 @@ GrpcStub::StartWriteCache(const std::string &trace_id,
     proto::meta::StartWriteCacheResponse response;
     auto grpc_status = stub->StartWriteCache(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
-    CHECK_COMMON_HEADER_WITH_TYPE(response);
+    CHECK_COMMON_HEADER_BASE(response, true, {});
     std::string write_session_id = response.write_session_id();
     BlockMask block_mask;
     ProtoConvert::BlockMaskFromProto(&response.block_mask(), block_mask);
@@ -462,7 +487,7 @@ ClientErrorCode GrpcStub::FinishWriteCache(const std::string &trace_id,
                                            const std::string write_session_id,
                                            const BlockMask &success_block,
                                            const Locations &locations) {
-    auto stub = GET_AND_CHECK_STUB();
+    GET_AND_CHECK_STUB();
     proto::meta::FinishWriteCacheRequest request;
     SetCommonInfo(request, trace_id, instance_id);
     request.set_write_session_id(write_session_id);
@@ -493,7 +518,7 @@ ClientErrorCode GrpcStub::RemoveCache(const std::string &trace_id,
                                       const KeyVector &keys,
                                       const TokenIdsVector &tokens,
                                       const BlockMask &block_mask) {
-    auto stub = GET_AND_CHECK_STUB();
+    GET_AND_CHECK_STUB();
     proto::meta::RemoveCacheRequest request;
     SetKeysAndTokens(request, trace_id, instance_id, keys, tokens);
     ProtoConvert::BlockMaskToProto(block_mask, request.mutable_block_mask());
@@ -519,7 +544,7 @@ GrpcStub::GetCacheLocationsByBackend(const std::string &trace_id,
     if (cache_key_metas) {
         cache_key_metas->clear();
     }
-    auto stub = GET_AND_CHECK_STUB_WITH_TYPE();
+    GET_AND_CHECK_STUB_WITH_TYPE();
     proto::meta::GetCacheLocationsByBackendRequest request;
     SetKeysAndTokens(request, trace_id, instance_id, keys, tokens);
     request.set_query_type(proto::meta::QT_BATCH_GET);
@@ -582,7 +607,7 @@ GrpcStub::GetHostCacheState(const std::string &trace_id,
     if (top_k_host_count < 0) {
         return {ER_INVALID_PARAMS, {}};
     }
-    auto stub = GET_AND_CHECK_STUB_WITH_TYPE();
+    GET_AND_CHECK_STUB_WITH_TYPE();
     proto::meta::GetHostCacheStateRequest request;
     SetCommonInfo(request, trace_id, instance_id);
     request.set_query_type(static_cast<proto::meta::QueryType>(query_type));
@@ -600,7 +625,7 @@ GrpcStub::GetHostCacheState(const std::string &trace_id,
     proto::meta::GetHostCacheStateResponse response;
     auto grpc_status = stub->GetHostCacheState(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
-    CHECK_COMMON_HEADER_WITH_TYPE(response);
+    CHECK_COMMON_HEADER_BASE(response, true, {});
     HostCacheState result;
     result.reserve(response.hosts_size());
     for (const auto &host : response.hosts()) {
@@ -616,7 +641,7 @@ bool GrpcStub::TrimCache() {
 
 std::pair<ClientErrorCode, ClusterInfo> GrpcStub::GetClusterInfo(const std::string &trace_id,
                                                                  const std::string &instance_id) {
-    auto stub = GET_AND_CHECK_STUB_WITH_TYPE();
+    GET_AND_CHECK_STUB_WITH_TYPE();
     proto::meta::GetClusterInfoRequest request;
     SetCommonInfo(request, trace_id, instance_id);
     grpc::ClientContext context;
@@ -640,13 +665,105 @@ std::pair<ClientErrorCode, ClusterInfo> GrpcStub::GetClusterInfo(const std::stri
     return {ER_OK, info};
 }
 
-std::shared_ptr<proto::meta::MetaService::Stub> GrpcStub::GetStub() const {
+GrpcStub::Route GrpcStub::GetStub() const {
     std::shared_lock read_guard(stubs_mutex_);
-    if (stubs_.empty()) {
-        return nullptr;
+    const auto deadline = stubs_.size() > 1
+                              ? std::chrono::system_clock::now() + std::chrono::milliseconds(call_timeout_)
+                              : std::chrono::system_clock::time_point{};
+    return {stubs_.empty() ? nullptr : stubs_[active_], generation_, round_, deadline};
+}
+
+void GrpcStub::Observe(const Route &route, proto::meta::ErrorCode code, bool leader_only) {
+    if (code == proto::meta::SERVER_NOT_LEADER || code == proto::meta::SERVICE_NOT_READY) {
+        UpdateRoute(route, RouteEvent::Switch, code == proto::meta::SERVER_NOT_LEADER ? "not_leader" : "not_ready");
+        return;
     }
-    size_t current_stub = (next_stub_++) % stubs_.size();
-    return stubs_[current_stub];
+    // Any response breaks a timeout streak. Only a leader-only RPC confirms a candidate.
+    const bool leader = leader_only && code == proto::meta::OK;
+    const auto state = state_.load();
+    if (state == RouteState::TimedOut || (leader && state == RouteState::Candidate)) {
+        UpdateRoute(route, leader ? RouteEvent::Leader : RouteEvent::Response, "leader_rpc");
+    }
+    if (code == proto::meta::INSTANCE_NOT_EXIST && addresses_.size() > 1) {
+        CheckMissingInstance(route);
+    }
+}
+
+// A demoted server can reject an unknown instance before checking leadership.
+// Probe that same peer only on this ambiguity, outside the lock and within the original call budget.
+void GrpcStub::CheckMissingInstance(const Route &route) {
+    {
+        std::scoped_lock lock(stubs_mutex_);
+        const auto now = std::chrono::steady_clock::now();
+        if (generation_ != route.generation) {
+            return;
+        }
+        if (now < next_probe_ || std::chrono::system_clock::now() >= route.deadline) {
+            return;
+        }
+        next_probe_ = now + std::chrono::milliseconds(100);
+    }
+    grpc::ClientContext context;
+    context.set_deadline(route.deadline);
+    proto::meta::GetClusterInfoRequest request;
+    proto::meta::GetClusterInfoResponse response;
+    auto status = route.stub->GetClusterInfo(&context, request, &response);
+    if (!status.ok() || !response.header().has_status()) {
+        return;
+    }
+    const auto code = response.header().status().code();
+    // A demoted peer isolated from coordination can report itself but no current leader.
+    if (code == proto::meta::OK && !response.self_node_id().empty()) {
+        const bool leader = response.self_node_id() == response.leader_node_id();
+        UpdateRoute(route, leader ? RouteEvent::Leader : RouteEvent::Switch, "instance_missing");
+    } else if (code == proto::meta::SERVER_NOT_LEADER || code == proto::meta::SERVICE_NOT_READY) {
+        UpdateRoute(route, RouteEvent::Switch, "no_ready_leader");
+    }
+}
+
+// Only subsequent calls change route. A failed write may already have taken effect.
+// The generation also fences late failures after an A -> B -> A cycle.
+void GrpcStub::UpdateRoute(const Route &route, RouteEvent event, const char *reason) {
+    std::scoped_lock write_guard(stubs_mutex_);
+    if (route.generation != generation_ || stubs_.size() < 2) {
+        return;
+    }
+    // Only calls started after the first timeout can confirm a second one.
+    // A reply from the same endpoint generation breaks the streak even if
+    // its request started before the timeout.
+    if (event == RouteEvent::Timeout && route.round != round_) {
+        return;
+    }
+    ++round_;
+    const auto state = state_.load();
+    if (event == RouteEvent::Switch || (event == RouteEvent::Timeout && state != RouteState::Ready)) {
+        const auto previous = active_;
+        const auto next = (active_ + 1) % stubs_.size();
+        // Build each standby channel only on first use. Reuse it across subsequent elections.
+        if (!stubs_[next]) {
+            auto channel = grpc::CreateCustomChannel(addresses_[next], grpc::InsecureChannelCredentials(), args_);
+            stubs_[next] = proto::meta::MetaService::NewStub(channel);
+        }
+        active_ = next;
+        ++generation_;
+        next_probe_ = {};
+        state_ = RouteState::Candidate;
+        KVCM_INTERVAL_LOG_WARN(16,
+                               "metadata route %s -> %s reason=%s generation=%lu candidate",
+                               addresses_[previous].c_str(),
+                               addresses_[active_].c_str(),
+                               reason,
+                               generation_);
+    } else if (event == RouteEvent::Leader || state != RouteState::Candidate) {
+        state_ = event == RouteEvent::Timeout ? RouteState::TimedOut : RouteState::Ready;
+        if (state == RouteState::Candidate) {
+            KVCM_INTERVAL_LOG_INFO(16,
+                                   "metadata route %s reason=%s generation=%lu confirmed",
+                                   addresses_[active_].c_str(),
+                                   reason,
+                                   generation_);
+        }
+    }
 }
 
 } // namespace kv_cache_manager
