@@ -63,6 +63,10 @@ public:
                 res.status = 503;
                 return;
             }
+            if (!read_detail.empty()) {
+                res.set_content(read_detail, "application/json");
+                return;
+            }
             auto it = rows.find(id);
             res.set_content(it == rows.end() ? "" : Jsonizable::ToJsonString(it->second), "application/json");
         });
@@ -165,6 +169,7 @@ public:
     std::atomic<int> posts{0};
     std::atomic<bool> fail_read{false};
     bool enforce_cas = true;
+    std::string read_detail;
     std::map<std::string, Fields> rows;
 };
 
@@ -999,6 +1004,48 @@ TEST_F(NacosBackendTest, RejectsUnconditionalServer) {
     EXPECT_FALSE(CoordinationBackendFactory::CreateAndInitCoordinationBackend(uri));
     NacosConfigClient client;
     EXPECT_EQ(EC_CONFIG_ERROR, client.Init(StandardUri(uri.substr(0, uri.find("&cluster_name="))), "other"));
+}
+
+TEST_F(NacosBackendTest, ReadOnlyClientSkipsProbeAndRejectsWrites) {
+    const StandardUri endpoint(uri);
+    NacosConfigClient reader(NacosConfigClient::Mode::ReadOnly);
+    ASSERT_EQ(EC_OK, reader.Init(endpoint, "shared"));
+    EXPECT_EQ(0, reads);
+    EXPECT_EQ("shared-id.2fx", reader.DataId("id/x"));
+    NacosConfigClient::Record row;
+    EXPECT_EQ(EC_NOENT, reader.Read("id/x", row));
+    EXPECT_EQ(EC_CONFIG_ERROR, reader.CompareExchange("id/x", "", "value"));
+    EXPECT_EQ(0, posts);
+
+    NacosConfigClient writer;
+    ASSERT_EQ(EC_OK, writer.Init(endpoint, "shared"));
+    ASSERT_EQ(EC_OK, writer.CompareExchange("id/x", "", "value"));
+    ASSERT_EQ(EC_OK, reader.Read("id/x", row));
+    EXPECT_EQ("value", row.content);
+    EXPECT_FALSE(row.version.empty());
+}
+
+TEST_F(NacosBackendTest, ReadReturnsOptionalModifyTime) {
+    NacosConfigClient reader(NacosConfigClient::Mode::ReadOnly);
+    ASSERT_EQ(EC_OK, reader.Init(StandardUri(uri), "shared"));
+    NacosConfigClient::Record row;
+    auto check = [&](const std::string &extra, int64_t expected) {
+        {
+            std::lock_guard guard(mutex);
+            read_detail = R"({"dataId":"shared-key","group":"test","content":"value",)"
+                          R"("md5":"0123456789abcdef0123456789abcdef")" +
+                          extra + "}";
+        }
+        ASSERT_EQ(EC_OK, reader.Read("key", row));
+        EXPECT_EQ("value", row.content);
+        EXPECT_EQ("0123456789abcdef0123456789abcdef", row.version);
+        EXPECT_EQ(expected, row.modify_time_ms);
+    };
+    check(R"(,"modifyTime":1700000000123)", 1700000000123LL);
+    check("", 0);
+    check(R"(,"modifyTime":-1)", 0);
+    check(R"(,"modifyTime":1.5)", 0);
+    check(R"(,"modifyTime":"123")", 0);
 }
 
 TEST_F(NacosBackendTest, VersionsAndIsolation) {

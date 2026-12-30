@@ -18,6 +18,22 @@ public:
     void TearDown() override {}
 };
 
+TEST_F(LoggerTest, ShouldBuildAccessLogUsesAccessLoggerLevel) {
+    ScopedEnv env_console("KVCM_LOG_TO_CONSOLE", "0");
+    LoggerBroker::DestroyLogger();
+    EXPECT_TRUE(LoggerBroker::ShouldBuildAccessLog());
+    ASSERT_TRUE(LoggerBroker::InitLogger("", false));
+    LoggerBroker::SetLogLevel(Logger::LEVEL_WARN);
+    EXPECT_FALSE(LoggerBroker::ShouldBuildAccessLog());
+    LoggerBroker::access_logger_->SetLogLevel(Logger::LEVEL_INFO);
+    EXPECT_TRUE(LoggerBroker::ShouldBuildAccessLog());
+    LoggerBroker::access_logger_->SetLogLevel(Logger::LEVEL_DEBUG);
+    EXPECT_TRUE(LoggerBroker::ShouldBuildAccessLog());
+    LoggerBroker::access_logger_->SetLogLevel(Logger::LEVEL_ERROR);
+    EXPECT_TRUE(LoggerBroker::ShouldBuildAccessLog());
+    LoggerBroker::DestroyLogger();
+}
+
 TEST_F(LoggerTest, TestSimple) {
     {
         LoggerBroker::InitLogger("");

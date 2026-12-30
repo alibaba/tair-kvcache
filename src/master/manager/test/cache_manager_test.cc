@@ -4280,7 +4280,7 @@ TEST_F(CacheManagerTest, TestGetCacheLocationBatchGet) {
         const auto &cache_locations_view = cache_locations.cache_locations_view();
         ASSERT_EQ(4, cache_locations_view.size());
         for (auto &cache_location : cache_locations_view) {
-            ASSERT_EQ(4u, cache_location.SpecCount());
+            ASSERT_EQ(0u, cache_location.SpecCount());
         }
     }
     {
@@ -4302,13 +4302,11 @@ TEST_F(CacheManagerTest, TestGetCacheLocationBatchGet) {
         ASSERT_EQ(EC_OK, ec);
         const auto &cache_locations_view = cache_locations.cache_locations_view();
         ASSERT_EQ(4, cache_locations_view.size());
-        for (const CacheLocationView &location : cache_locations_view) {
-            ASSERT_EQ(4u, location.SpecCount());
-        }
         for (size_t i = 0; i < 3; i++) {
+            ASSERT_EQ(4u, cache_locations_view[i].SpecCount());
             expectNonEmptySpec(cache_locations_view[i]);
         }
-        expectEmptySpec(cache_locations_view[3]);
+        ASSERT_EQ(0u, cache_locations_view[3].SpecCount());
     }
     {
         BlockMask block_mask = static_cast<size_t>(0);
@@ -4323,14 +4321,12 @@ TEST_F(CacheManagerTest, TestGetCacheLocationBatchGet) {
         ASSERT_EQ(EC_OK, ec);
         const auto &cache_locations_view = cache_locations.cache_locations_view();
         ASSERT_EQ(4, cache_locations_view.size());
-        for (const CacheLocationView &location : cache_locations_view) {
-            ASSERT_EQ(4u, location.SpecCount());
-        }
         for (size_t i = 0; i < 2; i++) {
+            ASSERT_EQ(4u, cache_locations_view[i].SpecCount());
             expectNonEmptySpec(cache_locations_view[i]);
         }
         for (size_t i = 2; i < 4; i++) {
-            expectEmptySpec(cache_locations_view[i]);
+            ASSERT_EQ(0u, cache_locations_view[i].SpecCount());
         }
     }
 }

@@ -429,6 +429,12 @@ void Logger::Log(uint32_t level, const char *file, int line, const char *func, c
     }
 }
 
+bool Logger::ShouldLogOrFlush(uint32_t level) const {
+    const auto configured = impl_->logger_->getLevel();
+    // The string overload of Log flushes even filtered messages at ERROR or below.
+    return level <= configured || configured <= alog::LOG_LEVEL_ERROR;
+}
+
 void Logger::Log(uint32_t level, const std::string &msg) {
     impl_->logger_->logBinaryMessage(level, msg);
     if (impl_->logger_->getLevel() <= alog::LOG_LEVEL_ERROR) {

@@ -704,11 +704,7 @@ TEST_F(GrpcStubTest, TestGetCacheLocationBatchGet) {
         auto [success, locations] = stub_->GetCacheLocation(
             "trace3", "instance1", QueryType::QT_BATCH_GET, {1, 2, 3, 4}, {}, static_cast<size_t>(0), 0, {});
         ASSERT_EQ(ER_OK, success);
-        ASSERT_EQ(Locations({{{"tp0", ""}, {"tp1", ""}},
-                             {{"tp0", ""}, {"tp1", ""}},
-                             {{"tp0", ""}, {"tp1", ""}},
-                             {{"tp0", ""}, {"tp1", ""}}}),
-                  locations);
+        ASSERT_EQ(Locations(4), locations);
     }
     {
         BlockMask success_block = BlockMaskVector({true, true, true, false});
@@ -718,11 +714,7 @@ TEST_F(GrpcStubTest, TestGetCacheLocationBatchGet) {
         auto [success, locations] = stub_->GetCacheLocation(
             "trace5", "instance1", QueryType::QT_BATCH_GET, {0, 1, 22, 3, 4}, {}, static_cast<size_t>(0), 0, {});
         ASSERT_EQ(ER_OK, success);
-        Locations expected_batch = {{{"tp0", ""}, {"tp1", ""}},
-                                    target_locations[0],
-                                    {{"tp0", ""}, {"tp1", ""}},
-                                    target_locations[2],
-                                    {{"tp0", ""}, {"tp1", ""}}};
+        Locations expected_batch = {{}, target_locations[0], {}, target_locations[2], {}};
         ExpectLocationsEq(expected_batch, locations);
         ASSERT_FALSE(HasFailure());
     }

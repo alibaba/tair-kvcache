@@ -2534,10 +2534,18 @@ ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
     KeyVector prune_keys;
     std::vector<std::vector<std::string>> prune_loc_ids_vec;
     std::vector<std::vector<std::string>> prune_loc_values_vec;
+    // Misses need a position but no distinct state. Share only within this batch.
+    CacheLocationConstPtr miss;
+    auto append_miss = [&] {
+        if (!miss) {
+            miss = std::make_shared<const CacheLocation>();
+        }
+        out_locations.push_back(miss);
+    };
     CacheLocationVector scratch;
     for (size_t i = 0; i < keys.size(); ++i) {
         if (errors[i] == ErrorCode::EC_NOENT) {
-            out_locations.push_back(std::make_shared<CacheLocation>());
+            append_miss();
             continue;
         }
         if (errors[i] != ErrorCode::EC_OK) {
@@ -2547,7 +2555,7 @@ ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
 
         const CacheLocationValueView candidates = locations[i];
         if (candidates.empty()) {
-            out_locations.push_back(std::make_shared<CacheLocation>());
+            append_miss();
             continue;
         }
         std::vector<std::string> prune_loc_ids;
@@ -2585,7 +2593,7 @@ ErrorCode MetaSearcher::BatchGetBestLocation(RequestContext *request_context,
             if (out_source_candidates != nullptr) {
                 (*out_source_candidates)[i].clear();
             }
-            out_locations.push_back(std::make_shared<CacheLocation>());
+            append_miss();
             continue;
         }
         out_locations.push_back(std::move(merged));
