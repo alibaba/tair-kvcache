@@ -32,6 +32,7 @@
 #include "src/master/config/trigger_strategy.h"
 #include "src/master/data_storage/data_storage_backend.h"
 #include "src/master/data_storage/data_storage_manager.h"
+#include "src/master/data_storage/event_report_backend.h"
 #include "src/master/manager/cache_manager.h"
 #include "src/master/manager/cache_manager_metrics_recorder.h"
 #include "src/master/manager/cache_reclaimer.h"
@@ -537,6 +538,45 @@ protected:
 
     std::shared_ptr<MetaIndexer> Indexer(const std::string &instance_id) {
         return cache_manager_->meta_indexer_manager()->GetMetaIndexer(KvMetaManager::InternalInstanceId(instance_id));
+    }
+
+    void CheckFixedBlockApis(const std::string &id, ErrorCode expected) {
+        using QueryType = CacheManager::QueryType;
+        const KeyVector keys{KvMetaManager::InternalKey("object")};
+        const auto batch = QueryType::QT_BATCH_GET;
+        const auto prefix = QueryType::QT_PREFIX_MATCH;
+        const std::vector<BackendSelector> selectors = {
+            {DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL, LocationSelectStrategy::LSS_WEIGHTED_RANDOM}};
+        EXPECT_EQ(expected, cache_manager_->GetCacheLocation(&context_, id, batch, keys, {}, {}, 0, {}).first);
+        EXPECT_EQ(
+            expected,
+            cache_manager_->GetCacheLocationsByBackend(&context_, id, batch, keys, {}, {}, 0, {}, selectors).first);
+        EXPECT_EQ(expected, cache_manager_->GetCacheLocationLen(&context_, id, prefix, keys, {}, 0).first);
+        EXPECT_EQ(expected, cache_manager_->GetCacheMeta(&context_, id, keys, {}, {}, 0).first);
+        EXPECT_EQ(expected, cache_manager_->GetCacheMetaDetail(&context_, id, keys, {}, {}, 0).first);
+        EXPECT_EQ(expected, cache_manager_->GetHostCacheState(&context_, id, prefix, keys).first);
+
+        const auto migration = cache_manager_->MigrateCache(
+            &context_, context_.trace_id(), id, kStorageName, "nfs_01", true, false, keys, 0);
+        EXPECT_EQ(expected, migration.ec);
+
+        proto::meta::ReportEventRequest request;
+        request.set_instance_id(id);
+        request.set_host_ip_port("127.0.0.1:9000");
+        request.set_storage_type(proto::meta::ST_EVENT_REPORT_L2);
+        proto::meta::ReportEventResponse empty_response;
+        EXPECT_EQ(expected, cache_manager_->ReportEvent(&context_, &request, &empty_response));
+        auto *event = request.add_events();
+        event->set_event_type(proto::meta::EVENT_NODE_REGISTER);
+        event->mutable_node_register()->add_mediums("mem");
+        proto::meta::ReportEventResponse response;
+        EXPECT_EQ(expected, cache_manager_->ReportEvent(&context_, &request, &response));
+        const auto &status = response.header().status();
+        if (expected == EC_BADARGS) {
+            EXPECT_EQ("KVMeta instances require the KVMeta API", migration.message);
+            EXPECT_EQ(proto::meta::INVALID_ARGUMENT, status.code());
+            EXPECT_EQ("KVMeta instances require the KVMeta API", status.message());
+        }
     }
 
     void CheckDelayedLocalHit(bool replace) {
@@ -1422,6 +1462,7 @@ TEST_F(KvMetaManagerTest, FixedBlockApisCannotMutateTheObjectNamespace) {
     Commit(kDefaultInstance, "object", 31);
     const auto internal_id = KvMetaManager::InternalInstanceId(kDefaultInstance);
     EXPECT_EQ(EC_BADARGS, cache_manager_->StartWriteCache(&context_, internal_id, {123}, {}, {}, 30).first);
+    CheckFixedBlockApis(internal_id, EC_BADARGS);
     EXPECT_EQ(31u, Indexer(kDefaultInstance)->GetStorageUsage());
     EXPECT_EQ(0u, pace_backend_->delete_count());
     // Legacy random location IDs must not poison object recovery/readiness.
@@ -1430,6 +1471,28 @@ TEST_F(KvMetaManagerTest, FixedBlockApisCannotMutateTheObjectNamespace) {
     ASSERT_EQ(EC_OK, ec);
     ASSERT_EQ(1u, values.size());
     EXPECT_TRUE(values[0].found);
+    EXPECT_EQ(31u, values[0].location.value_size);
+}
+
+TEST_F(KvMetaManagerTest, FixedBlockApisAllowOrdinaryInstanceWithKvMetaPrefix) {
+    auto backend = std::make_shared<EventReportBackend>(metrics_registry_);
+    StorageConfig config(
+        DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2, "events", std::make_shared<EventReportStorageSpec>());
+    ASSERT_EQ(EC_OK, backend->Open(config, context_.trace_id()));
+    registry_manager_->data_storage_manager()->storage_map_["events"] = backend;
+
+    const auto [ec, group] = registry_manager_->GetInstanceGroup(&context_, "default");
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_TRUE(group);
+    InstanceGroup ordinary(*group);
+    ordinary.set_name("ordinary");
+    ordinary.set_event_report_storage_candidates({"events"});
+    ASSERT_EQ(EC_OK, registry_manager_->CreateInstanceGroup(&context_, ordinary));
+    const auto id = KvMetaManager::InternalInstanceId("ordinary");
+    const auto registration = cache_manager_->RegisterInstance(
+        &context_, "ordinary", id, 16, {LocationSpecInfo("block", 16)}, {}, {}, CacheManager::QueryType::QT_BATCH_GET);
+    ASSERT_EQ(EC_OK, registration.first);
+    CheckFixedBlockApis(id, EC_OK);
 }
 
 TEST_F(KvMetaManagerTest, MemoryPrimaryCannotAdmitWritesOrReportRecoveryReady) {

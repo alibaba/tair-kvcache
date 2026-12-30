@@ -117,6 +117,8 @@ CacheManager::InstanceRemovalGuard::~InstanceRemovalGuard() {
 
 namespace {
 
+constexpr char kKvMetaApiRequired[] = "KVMeta instances require the KVMeta API";
+
 std::string_view GetBatchSpecUri(const CacheLocation *location,
                                  size_t i,
                                  std::string &scratch,
@@ -3016,6 +3018,11 @@ CacheManager::MigrateCacheResult CacheManager::MigrateCache(RequestContext *requ
     if (migration_manager_ == nullptr || meta_indexer_manager_ == nullptr) {
         result.ec = EC_ERROR;
         result.message = "migration manager not available";
+        return result;
+    }
+    if (const auto ec = CheckFixedBlockInstance(request_context, instance_id); ec != EC_OK) {
+        result.ec = ec;
+        result.message = kKvMetaApiRequired;
         return result;
     }
     // instance 存在性前置（保持错误优先级：instance → target storage → migration strategy）。
@@ -6145,8 +6152,16 @@ ErrorCode CacheManager::ReportEvent(RequestContext *request_context,
     DataStorageType storage_type = DataStorageType::DATA_STORAGE_TYPE_UNKNOWN;
     const ErrorCode validation_ec =
         ValidateReportEventRequest(request_context->trace_id(), *request, status, storage_type);
-    if (validation_ec != EC_OK || request->events_size() == 0) {
+    if (validation_ec != EC_OK) {
         return validation_ec;
+    }
+    if (const auto ec = CheckFixedBlockInstance(request_context, request->instance_id()); ec != EC_OK) {
+        status.set_code(ToPbError<proto::meta::ErrorCode>(ec));
+        status.set_message(kKvMetaApiRequired);
+        return ec;
+    }
+    if (request->events_size() == 0) {
+        return EC_OK;
     }
     ReportEventProcessor processor(*this, *request_context, *request, *response, status, storage_type);
     return processor.Run();
@@ -6361,7 +6376,7 @@ ErrorCode CacheManager::CheckFixedBlockInstance(RequestContext *request_context,
         instance = registry_manager_->GetRemovingInstanceInfo(instance_id);
     }
     if (instance && IsKvMetaInstance(*instance)) {
-        request_context->error_tracer()->AddErrorMsg("KVMeta instances require the KVMeta API");
+        request_context->error_tracer()->AddErrorMsg(kKvMetaApiRequired);
         return EC_BADARGS;
     }
     return EC_OK;
@@ -6387,6 +6402,9 @@ CacheManager::CheckInputAndGetMetaSearcher(RequestContext *request_context,
             return {EC_BADARGS, nullptr};
         }
         return {EC_OK, std::shared_ptr<MetaSearcher>(new MetaSearcher(*replica, instance_id))};
+    }
+    if (const auto ec = CheckFixedBlockInstance(request_context, instance_id); ec != EC_OK) {
+        return {ec, nullptr};
     }
     auto meta_searcher = meta_searcher_manager_->GetMetaSearcher(instance_id);
     if (!meta_searcher) {
@@ -7513,6 +7531,9 @@ CacheManager::GetHostCacheState(RequestContext *request_context,
     const std::string &trace_id = request_context->trace_id();
     auto *service_metrics_collector = dynamic_cast<ServiceMetricsCollector *>(request_context->metrics_collector());
 
+    if (const auto ec = CheckFixedBlockInstance(request_context, instance_id); ec != EC_OK) {
+        return {ec, {}};
+    }
     for (const auto type : backend_types) {
         if (type != DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL &&
             type != DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2) {
