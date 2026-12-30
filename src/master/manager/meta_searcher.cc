@@ -183,20 +183,21 @@ bool IsExpectedForceDeleteError(ErrorCode batch_ec,
     return true;
 }
 
-void RestoreLocationDeleteResults(const LocationDeleteBatch &batch,
-                                  const LocationIdsPerKey &input_ids,
-                                  ErrorCode batch_ec,
-                                  const std::vector<std::vector<ErrorCode>> &results,
-                                  std::vector<std::vector<ErrorCode>> &out_results) {
-    if (results.empty() && !batch.targets.empty()) {
+ErrorCode RestoreLocationDeleteResults(const LocationDeleteBatch &batch,
+                                       const LocationIdsPerKey &input_ids,
+                                       ErrorCode batch_ec,
+                                       const std::vector<std::vector<ErrorCode>> &results,
+                                       std::vector<std::vector<ErrorCode>> &out_results) {
+    // Admission can reject the entire batch before allocating any rows.
+    if (batch_ec != EC_OK && results.empty() && !batch.targets.empty()) {
         out_results.clear();
-        return;
+        return batch_ec;
     }
-    const ErrorCode fallback_ec = batch_ec != ErrorCode::EC_OK ? batch_ec : ErrorCode::EC_ERROR;
     out_results.resize(input_ids.size());
     for (size_t i = 0; i < input_ids.size(); ++i) {
-        out_results[i].assign(input_ids[i].size(), fallback_ec);
+        out_results[i].assign(input_ids[i].size(), EC_ERROR);
     }
+    size_t restored = 0;
     for (const auto &target : batch.targets) {
         if (target.input_key_index >= out_results.size() ||
             target.input_location_index >= out_results[target.input_key_index].size()) {
@@ -205,8 +206,13 @@ void RestoreLocationDeleteResults(const LocationDeleteBatch &batch,
         if (target.key_index < results.size() && target.location_index < results[target.key_index].size()) {
             out_results[target.input_key_index][target.input_location_index] =
                 results[target.key_index][target.location_index];
+            ++restored;
         }
     }
+    if (batch_ec != EC_OK || restored == batch.targets.size()) {
+        return batch_ec;
+    }
+    return restored == 0 ? EC_ERROR : EC_PARTIAL_OK;
 }
 
 struct StorageUsageChange {
@@ -5124,8 +5130,7 @@ ErrorCode MetaSearcher::BatchCADLocationStatus(RequestContext *request_context,
         }
         std::vector<std::vector<ErrorCode>> results;
         const auto ec = BatchCADLocationStatus(request_context, batch.keys, unique_tasks, results);
-        RestoreLocationDeleteResults(batch, location_ids_per_key, ec, results, out_batch_results);
-        return ec;
+        return RestoreLocationDeleteResults(batch, location_ids_per_key, ec, results, out_batch_results);
     }
 
     // Per-key CAD modifier: each slot is gated by a status match. Matching
@@ -5289,8 +5294,7 @@ ErrorCode MetaSearcher::BatchDeleteLocations(RequestContext *request_context,
                                                   force_delete_on_noent,
                                                   check_expected_locations ? &unique_locations : nullptr,
                                                   allow_whole_key_delete);
-        RestoreLocationDeleteResults(batch, location_ids_per_key, ec, results, out_per_location_ec);
-        return ec;
+        return RestoreLocationDeleteResults(batch, location_ids_per_key, ec, results, out_per_location_ec);
     }
 
     std::vector<std::vector<std::pair<DataStorageType, std::uint64_t>>> locs_sz(keys.size());
