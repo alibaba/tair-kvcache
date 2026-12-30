@@ -30,7 +30,7 @@ concurrency:
 jobs:
   test-github:
     if: ${{ (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') == 'ubuntu-latest' || (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') == 'ubuntu-24.04-arm' }}
-    strategy: &test_strategy
+    strategy:
       fail-fast: false
       matrix:
         include:
@@ -103,7 +103,7 @@ jobs:
           valkey-cli -h valkey --pass "${primary_auth_token}" --no-auth-warning ACL SETUSER default ">${secondary_auth_token}"
           test "$(valkey-cli -h valkey --pass "${primary_auth_token}" --no-auth-warning ping)" = "PONG"
           test "$(valkey-cli -h valkey --pass "${secondary_auth_token}" --no-auth-warning ping)" = "PONG"
-      - &bazel_test_step
+      -
         name: bazel_test
         run: |
           set -x
@@ -206,7 +206,7 @@ jobs:
           if [ -f bazel-out.tar ]; then
             gzip -f bazel-out.tar
           fi
-      - &upload_artifact_step
+      -
         uses: actions/upload-artifact@v6
         if: failure()
         with:
@@ -216,13 +216,22 @@ jobs:
 
   test-aliyun:
     if: ${{ (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') == 'aliyun-ecs-x64' }}
-    strategy: *test_strategy
-    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: asan_test
+            version: baseline
+            image: ghcr.io/alibaba/tair-kvcache-kvcm-dev:2026_09_15_04_41_9b2e152
+          - name: asan_test
+            version: candidate
+            image: ghcr.io/alibaba/tair-kvcache-kvcm-dev@sha256:541ec5d06b5b97cedd45ca2b9da3f9846b86eb0b0f6cfc52f36dcf51eb22ae32
+    name: restart_lease_${{ matrix.version }}
     runs-on: aliyun-ecs-x64
     services:
       valkey: *valkey_service
     container:
-      image: ghcr.io/alibaba/tair-kvcache-kvcm-dev:2026_09_15_04_41_9b2e152
+      image: ${{ matrix.image }}
       options: --privileged
     steps:
       - *checkout_step
@@ -230,11 +239,23 @@ jobs:
       - *clean_disk_cache_step
       - *setup_coredump_step
       - *configure_valkey_step
-      - *bazel_test_step
+      - name: Repeat the lease recovery check under ASan
+        run: |
+          set -eu
+          bazelisk test //integration_test/meta_replication:server_restart_lease_test \
+            --config=debug --config=asan --test_env=KVCM_TEST_REDIS_HOST=valkey \
+            --config=ci_fast --cache_test_results=no --test_output=errors \
+            --test_arg=ServerRestartLeaseTest.test_different_boot_id_falls_back_to_lease_expiry \
+            --local_test_jobs=2 --runs_per_test=20
       - *delete_old_disk_cache_step
       - *detect_crashes_step
       - *create_archive_step
-      - *upload_artifact_step
+      - name: Upload logs for this image
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: restart-${{ matrix.version }}.tar.gz
+          path: ./bazel-out.tar.gz
 
   validate-runner-selection:
     if: ${{ (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') != 'ubuntu-latest' && (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') != 'ubuntu-24.04-arm' && (inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest') != 'aliyun-ecs-x64' }}
