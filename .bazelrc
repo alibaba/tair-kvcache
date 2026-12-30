@@ -117,7 +117,7 @@ build:release --strip=never
 build:ci_fast --force_pic
 build:ci_fast --per_file_copt=external/mooncake/.*@-g0
 build:ci_fast --per_file_copt=external/mooncake/.*@-O1
-test:ci_fast --per_file_copt=external/rocksdb/.*@-g0
+test:ci_fast --modify_execution_info=CppLink=+no-cache
 
 # asan
 build:asan --copt -fsanitize=address

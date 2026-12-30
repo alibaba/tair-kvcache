@@ -112,6 +112,7 @@ jobs:
           # Wildcard target patterns exclude manual tests, so pass matching labels explicitly.
           redis_test_targets="$(bazelisk query 'attr(tags, "manual", attr(tags, "redis", tests(//src/master/... + //kv_cache_manager/... + //integration_test/...)))' --output=label --repo_env=PYTHON_BIN_PATH=/usr/bin/python3)"
           test -n "${redis_test_targets}"
+          printf '%s\n' "${redis_test_targets}" > "$RUNNER_TEMP/redis-targets"
           bazelisk test ${{ matrix.test_target }} ${redis_test_targets} ${{ matrix.test_args }} --config=ci_fast --cache_test_results=no --test_output=errors
       - &delete_old_disk_cache_step
         name: delete_old_disk_cache
@@ -241,6 +242,16 @@ jobs:
           du -sh "$cache" bazel-bin/external/rocksdb/_objs/rocksdb
           bytes=$(tar --posix -czf - -P "$cache" | wc -c)
           echo "CACHE_MEASUREMENT gzip_bytes=$bytes"
+      - name: Compare builds from the same cache before and after saving links
+        shell: bash
+        run: |
+          redis_test_targets=$(cat "$RUNNER_TEMP/redis-targets")
+          # Only test:ci_fast excludes links. The first build populates them for the second.
+          for state in without_links with_links; do
+            echo "CACHE_MEASUREMENT build=$state"
+            bazelisk clean
+            bazelisk build ${{ matrix.test_target }} ${redis_test_targets} ${{ matrix.test_args }} --config=ci_fast
+          done
       - *detect_crashes_step
       - *create_archive_step
       - *upload_artifact_step
