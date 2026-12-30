@@ -519,6 +519,17 @@ TEST_F(NacosBackendTest, PromotionQuarantinesPendingDeleteAndPreservesRetirement
     RegistryManager::GroupCatalog groups;
     std::vector<std::string> retired;
     EXPECT_EQ(EC_MISMATCH, standby.ReadPersistentInstanceCatalog(instances, groups, nullptr, &retired));
+    RegistryManager::InstanceCatalog deleting;
+    ASSERT_EQ(EC_OK, survivor.ReadPersistentInstanceCatalog(instances, groups, nullptr, &retired, &deleting));
+    ASSERT_EQ(1u, deleting.size());
+    ASSERT_TRUE(deleting.count("old"));
+    EXPECT_FALSE(instances.count("old"));
+    EXPECT_TRUE(instances.count("live"));
+    EXPECT_TRUE(survivor.GetInstanceInfo(&context, "old"));
+    survivor.TrackReplicaDeletes(deleting);
+    EXPECT_FALSE(survivor.GetInstanceInfo(&context, "old"));
+    EXPECT_TRUE(survivor.GetRemovingInstanceInfo("old"));
+    ASSERT_EQ(EC_OK, survivor.ReadPersistentInstanceCatalog(instances, groups, nullptr, &retired));
     ASSERT_EQ(EC_OK, standby.ActivateReplica(term, nullptr, &retired));
     EXPECT_TRUE(retired.empty());
     EXPECT_FALSE(standby.GetInstanceInfo(&context, "old"));

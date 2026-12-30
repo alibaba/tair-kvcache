@@ -44,9 +44,10 @@ public:
     void ConfirmInitialOrigin(const MetadataReplicationOrigin &origin) noexcept;
     using RecoveryProgress = MetadataRecoveryProgress;
     ErrorCode ReadLocalOrigin(const std::string &instance_id, MetadataReplicationOrigin &out) noexcept;
-    // Called after freezing incoming sessions. Keep all indexes and counters, but install new cursors.
+    // Keep pending removals out of the new streams, with their original indexes intact for takeover.
     ErrorCode RebindHotReplica(const std::vector<MetadataReplicationOrigin> &origins,
-                               const std::vector<std::string> &retired = {}) noexcept;
+                               const std::vector<std::string> &retired = {},
+                               const std::vector<std::string> &deleting = {}) noexcept;
     // After freezing the receiver, remove retired instances now and close their stores off the promotion path.
     void DiscardRetired(const std::vector<std::string> &ids);
     bool IsRetiring(const std::string &id) const;
@@ -83,9 +84,11 @@ public:
     std::pair<std::vector<uint64_t>, std::vector<uint64_t>> GetProgress(const std::string &instance_id) const;
     MetadataBackupStatus GetBackupStatus(const std::string &instance_id) const;
     std::map<std::string, MetaRocksBackend::StorageStats> GetRocksStorageStats() const;
-    ErrorCode GetHotOrigins(std::vector<MetadataReplicationOrigin> &out) const;
+    ErrorCode GetHotOrigins(std::vector<MetadataReplicationOrigin> &out, bool include_deleting = false) const;
     void DisableRetiredReads(const std::vector<std::string> &retired);
-    ErrorCode TakeHotRuntime(const std::string &instance_id, MetadataStoreRuntime &out) noexcept;
+    ErrorCode TakeHotRuntime(const std::string &instance_id,
+                             MetadataStoreRuntime &out,
+                             bool for_removal = false) noexcept;
     // Missing keys keep their slots. With a prefix filter, the first key
     // without a match ends the lookup. Loss of the replica invalidates the query.
     ErrorCode ReadLocations(const std::string &instance_id,

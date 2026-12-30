@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -30,6 +31,7 @@ class CoordinationBackend;
 class LeaderElector;
 class NodeEndpointInfo;
 class RegistryManager;
+class InstanceInfo;
 class StartupConfig;
 class CacheManager;
 class EventManager;
@@ -153,7 +155,8 @@ private:
     bool ResolveParkedReplica(bool complete);
     bool RebindMetadataReplica(const std::vector<MetadataReplicationOrigin> &copies,
                                const CoordinationBackend::ReplicaReady &ready,
-                               const std::vector<std::string> &retired = {});
+                               const std::vector<std::string> &retired = {},
+                               const std::map<std::string, std::shared_ptr<const InstanceInfo>> &deleting = {});
     bool MatchesReplicaFallback(const std::vector<MetadataReplicationOrigin> &origins,
                                 const CoordinationBackend::ReplicaReady &ready,
                                 const AdoptedReplica *adopted = nullptr) const;

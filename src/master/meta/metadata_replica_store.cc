@@ -8,6 +8,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <thread>
 
@@ -192,10 +193,11 @@ struct MetadataReplicaStore::Impl {
             uri.GetParamAs("replica_queue_wait_ms", replica_queue_wait_ms);
         }
     }
-    std::shared_ptr<Instance> Find(const std::string &id) const {
+    std::shared_ptr<Instance> Find(const std::string &id, bool for_removal = false) const {
         std::lock_guard lock(mutex);
-        const auto it = instances.find(id);
-        return stopped || it == instances.end() ? nullptr : it->second;
+        const auto &copies = for_removal && deleting.count(id) ? deleting : instances;
+        const auto it = copies.find(id);
+        return stopped || it == copies.end() ? nullptr : it->second;
     }
     std::optional<ErrorCode> CheckOpen(const MetadataReplicationOrigin &origin) const {
         std::shared_ptr<Instance> instance;
@@ -204,7 +206,7 @@ struct MetadataReplicaStore::Impl {
             if (stopped) {
                 return EC_ERROR;
             }
-            if (retiring.count(origin.instance_id)) {
+            if (retiring.count(origin.instance_id) || deleting.count(origin.instance_id)) {
                 return EC_MISMATCH;
             }
             const auto found = instances.find(origin.instance_id);
@@ -212,8 +214,9 @@ struct MetadataReplicaStore::Impl {
                 if (!parked.empty()) {
                     return EC_MISMATCH;
                 }
-                return instances.size() >= options.max_instances ? std::optional<ErrorCode>(EC_OUT_OF_LIMIT)
-                                                                 : std::nullopt;
+                return instances.size() + deleting.size() >= options.max_instances
+                           ? std::optional<ErrorCode>(EC_OUT_OF_LIMIT)
+                           : std::nullopt;
             }
             instance = found->second;
         }
@@ -243,12 +246,27 @@ struct MetadataReplicaStore::Impl {
             local = std::move(instance.local);
         }
     }
+
+    // Called with mutex held. An earlier rebind may already have isolated this copy.
+    bool RetireCopy(Instances &active, const std::string &id) {
+        auto &copies = deleting.count(id) ? deleting : active;
+        auto entry = copies.find(id);
+        if (entry == copies.end()) {
+            return false;
+        }
+        entry->second->admission_closed.store(true);
+        retiring.insert(copies.extract(entry));
+        return true;
+    }
     // Called with open_mutex held. Fence new work before joining any ongoing baseline load.
     void ResetInstances() {
         Instances retired;
         {
             std::lock_guard lock(mutex);
             retired.swap(instances);
+            if (parked.empty()) {
+                retired.merge(deleting);
+            }
         }
         for (const auto &[id, instance] : retired) {
             instance->admission_closed.store(true);
@@ -319,6 +337,8 @@ struct MetadataReplicaStore::Impl {
     bool stopped = false;
     Instances instances;
     Instances parked;
+    // Unlike retiring, these stores still contain the evidence needed to finish RemoveInstance.
+    Instances deleting;
     Instances retiring;
     std::condition_variable cleanup_ready;
     std::thread cleanup;
@@ -425,9 +445,12 @@ ErrorCode MetadataReplicaStore::ReadLocalOrigin(const std::string &instance_id,
 }
 
 ErrorCode MetadataReplicaStore::RebindHotReplica(const std::vector<MetadataReplicationOrigin> &origins,
-                                                 const std::vector<std::string> &retired) noexcept {
+                                                 const std::vector<std::string> &retired,
+                                                 const std::vector<std::string> &deleting) noexcept {
     try {
-        if (origins.empty()) {
+        const std::set<std::string> pending(deleting.begin(), deleting.end());
+        const std::set<std::string> removed(retired.begin(), retired.end());
+        if (origins.empty() || pending.size() != deleting.size() || removed.size() != retired.size()) {
             return EC_BADARGS;
         }
         std::lock_guard opening(impl_->open_mutex);
@@ -462,8 +485,9 @@ ErrorCode MetadataReplicaStore::RebindHotReplica(const std::vector<MetadataRepli
             locks.emplace_back(old->lifecycle);
             const auto &a = old->origin;
             if (!old->local || old->failed.load() || old->recovering.load() || old->admission_closed.load() ||
-                old->taken || origin.leader_epoch <= a.leader_epoch || origin.history_id == a.history_id ||
-                a.local_copy_id != origin.local_copy_id || a.group_id != origin.group_id ||
+                old->taken || old->reads_retired.load() || origin.leader_epoch <= a.leader_epoch ||
+                origin.history_id == a.history_id || a.local_copy_id != origin.local_copy_id ||
+                a.group_id != origin.group_id ||
                 a.baseline_id != origin.baseline_id || a.lane_count != origin.lane_count ||
                 a.hash_version != origin.hash_version ||
                 a.registration_fingerprint != origin.registration_fingerprint) {
@@ -483,13 +507,18 @@ ErrorCode MetadataReplicaStore::RebindHotReplica(const std::vector<MetadataRepli
             if (impl_->stopped) {
                 return EC_MISMATCH;
             }
-            for (const auto &[id, instance] : impl_->instances) {
-                if (!replacements.count(id) &&
-                    (std::find(retired.begin(), retired.end(), id) == retired.end() || impl_->retiring.count(id))) {
+            for (const auto &id : pending) {
+                const auto old = impl_->instances.find(id);
+                if (old == impl_->instances.end() || !old->second->reads_retired.load()) {
                     return EC_MISMATCH;
                 }
             }
-            if (impl_->instances.size() > replacements.size() && !impl_->cleanup.joinable()) {
+            for (const auto &[id, instance] : impl_->instances) {
+                if (replacements.count(id) + removed.count(id) + pending.count(id) != 1) {
+                    return EC_MISMATCH;
+                }
+            }
+            if (!retired.empty() && !impl_->cleanup.joinable()) {
                 impl_->cleanup = std::thread(&Impl::DrainRetired, impl_.get());
             }
         }
@@ -509,10 +538,11 @@ ErrorCode MetadataReplicaStore::RebindHotReplica(const std::vector<MetadataRepli
             replacements.at(old->origin.instance_id)->local = std::move(old->local);
         }
         impl_->instances.swap(replacements);
+        for (const auto &id : pending) {
+            impl_->deleting.insert(replacements.extract(id));
+        }
         for (const auto &id : retired) {
-            if (auto old = replacements.find(id); old != replacements.end() && !impl_->instances.count(id)) {
-                old->second->admission_closed.store(true);
-                impl_->retiring.insert(replacements.extract(old));
+            if (impl_->RetireCopy(replacements, id)) {
                 impl_->cleanup_ready.notify_one();
             }
         }
@@ -527,15 +557,11 @@ void MetadataReplicaStore::DiscardRetired(const std::vector<std::string> &ids) {
         std::lock_guard opening(impl_->open_mutex);
         std::lock_guard lock(impl_->mutex);
         for (const auto &id : ids) {
-            auto entry = impl_->instances.find(id);
             if (!impl_->cleanup.joinable()) {
                 impl_->cleanup = std::thread(&Impl::DrainRetired, impl_.get());
             }
-            if (entry == impl_->instances.end()) {
+            if (!impl_->RetireCopy(impl_->instances, id)) {
                 impl_->retiring.try_emplace(id, nullptr);
-            } else {
-                entry->second->admission_closed.store(true);
-                impl_->retiring.insert(impl_->instances.extract(entry));
             }
         }
     }
@@ -544,7 +570,7 @@ void MetadataReplicaStore::DiscardRetired(const std::vector<std::string> &ids) {
 
 bool MetadataReplicaStore::IsRetiring(const std::string &id) const {
     std::lock_guard lock(impl_->mutex);
-    return impl_->retiring.count(id) != 0;
+    return impl_->retiring.count(id) || impl_->deleting.count(id);
 }
 
 bool MetadataReplicaStore::ParkForRecovery() noexcept {
@@ -698,7 +724,7 @@ ErrorCode MetadataReplicaStore::BeginRecovery(const MetadataReplicationOrigin &o
         if (impl_->stopped) {
             return EC_ERROR;
         }
-        if (impl_->instances.size() >= impl_->options.max_instances) {
+        if (impl_->instances.size() + impl_->deleting.size() >= impl_->options.max_instances) {
             return EC_OUT_OF_LIMIT;
         }
         return impl_->instances.emplace(origin.instance_id, std::move(instance)).second ? EC_OK : EC_EXIST;
@@ -1330,7 +1356,8 @@ std::map<std::string, MetaRocksBackend::StorageStats> MetadataReplicaStore::GetR
     return result;
 }
 
-ErrorCode MetadataReplicaStore::GetHotOrigins(std::vector<MetadataReplicationOrigin> &out) const {
+ErrorCode MetadataReplicaStore::GetHotOrigins(std::vector<MetadataReplicationOrigin> &out,
+                                              bool include_deleting) const {
     out.clear();
     std::vector<std::shared_ptr<Impl::Instance>> instances;
     {
@@ -1340,6 +1367,11 @@ ErrorCode MetadataReplicaStore::GetHotOrigins(std::vector<MetadataReplicationOri
         }
         for (const auto &[id, instance] : impl_->instances) {
             instances.push_back(instance);
+        }
+        if (include_deleting) {
+            for (const auto &[id, instance] : impl_->deleting) {
+                instances.push_back(instance);
+            }
         }
     }
     for (const auto &instance : instances) {
@@ -1354,16 +1386,19 @@ ErrorCode MetadataReplicaStore::GetHotOrigins(std::vector<MetadataReplicationOri
     return out.empty() ? EC_NOENT : EC_OK;
 }
 
-ErrorCode MetadataReplicaStore::TakeHotRuntime(const std::string &instance_id, MetadataStoreRuntime &out) noexcept {
+ErrorCode MetadataReplicaStore::TakeHotRuntime(const std::string &instance_id,
+                                               MetadataStoreRuntime &out,
+                                               bool for_removal) noexcept {
     try {
         if (out.local || out.rocks) {
             return EC_BADARGS;
         }
-        const auto instance = impl_->Find(instance_id);
+        const auto instance = impl_->Find(instance_id, for_removal);
         if (!instance) {
             return EC_NOENT;
         }
-        if (HasParkedReplica() || instance->recovering.load() || instance->admission_closed.exchange(true)) {
+        if (HasParkedReplica() || instance->recovering.load() || (!for_removal && instance->reads_retired.load()) ||
+            instance->admission_closed.exchange(true)) {
             return EC_MISMATCH;
         }
         std::unique_lock lifecycle(instance->lifecycle);
@@ -1397,6 +1432,10 @@ ErrorCode MetadataReplicaStore::TakeHotRuntime(const std::string &instance_id, M
         runtime.local = std::move(instance->local);
         runtime.rocks = std::move(instance->rocks);
         instance->taken = true;
+        if (for_removal) {
+            std::lock_guard lock(impl_->mutex);
+            impl_->deleting.erase(instance_id);
+        }
         out = std::move(runtime);
         return EC_OK;
     } catch (...) {
@@ -1476,6 +1515,7 @@ void MetadataReplicaStore::Stop() noexcept {
         std::lock_guard lock(impl_->mutex);
         impl_->stopped = true;
         retired.swap(impl_->instances);
+        retired.merge(impl_->deleting);
         parked.swap(impl_->parked);
         cleanup = std::move(impl_->cleanup);
     }

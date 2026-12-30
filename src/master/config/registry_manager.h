@@ -65,13 +65,15 @@ public:
     ErrorCode FinishReplicaRetirements(LeaseTerm lease, const std::vector<std::string> &retired);
     using InstanceCatalog = std::map<std::string, std::shared_ptr<const InstanceInfo>>;
     using GroupCatalog = std::map<std::string, std::shared_ptr<const InstanceGroup>>;
+    void TrackReplicaDeletes(const InstanceCatalog &deleting);
     // Validate the complete snapshot before resizing any live group budgets.
     ErrorCode RefreshReplicaGroupCapacities(const GroupCatalog &groups);
     // Read current persisted configuration without changing loaded objects or running storage lifecycle.
     ErrorCode ReadPersistentInstanceCatalog(InstanceCatalog &instances,
                                             GroupCatalog &groups,
                                             std::map<std::string, StorageConfig> *storages = nullptr,
-                                            std::vector<std::string> *retired = nullptr) const;
+                                            std::vector<std::string> *retired = nullptr,
+                                            InstanceCatalog *deleting = nullptr) const;
     ErrorCode DoCleanup();
 
 public:

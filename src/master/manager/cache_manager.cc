@@ -6663,7 +6663,7 @@ ErrorCode CacheManager::AdoptHotReplica(MetadataReplicaStore &store,
         return EC_EXIST;
     }
     std::vector<MetadataReplicationOrigin> current;
-    ec = store.GetHotOrigins(current);
+    ec = store.GetHotOrigins(current, /*include_deleting=*/true);
     std::vector<MetadataReplicationOrigin> deleting;
     if (nacos_replica_registry_) {
         for (auto it = current.begin(); it != current.end();) {
@@ -6750,7 +6750,7 @@ ErrorCode CacheManager::AdoptHotReplica(MetadataReplicaStore &store,
         pending_hot_runtimes_.push_back(std::make_unique<MetadataStoreRuntime>());
         auto &runtime = *pending_hot_runtimes_.back();
         auto index = std::make_shared<MetaIndexer>(pending);
-        ec = store.TakeHotRuntime(copy.instance_id, runtime);
+        ec = store.TakeHotRuntime(copy.instance_id, runtime, /*for_removal=*/true);
         if (ec == EC_OK) {
             ec = index->InitFromHotRuntime(group->cache_config()->meta_indexer_config(), runtime);
         }

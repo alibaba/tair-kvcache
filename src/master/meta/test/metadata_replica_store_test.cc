@@ -617,6 +617,87 @@ TEST_F(MetadataReplicaStoreTest, AppliesHotMemoryAndDurablyPersistsSourcePositio
     EXPECT_EQ("second", properties[0].at("BP#value"));
 }
 
+TEST_F(MetadataReplicaStoreTest, RebindQuarantinesPendingRemovalUntilTheNextTakeover) {
+    auto options = Options();
+    options.max_instances = 2;
+    MetadataReplicaStore store(options);
+    origin.registration_fingerprint = "schema";
+    origin.local_copy_id = "copy";
+    auto old = origin;
+    old.instance_id = "old";
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    ASSERT_EQ(EC_OK, store.OpenInstance(old));
+    ASSERT_EQ(EC_OK, store.ApplyBatch("old", 0, 1, {Upsert(7, "evidence")}));
+    auto next = origin;
+    next.source_id = "B";
+    next.leader_epoch = 2;
+    next.history_id = "new";
+    next.instance_generation = "new:instance";
+    EXPECT_EQ(EC_MISMATCH, store.RebindHotReplica({next}, {}, {"old"}));
+    store.DisableRetiredReads({"old"});
+    CompactLocationsPerKey locations;
+    std::vector<ErrorCode> errors;
+    EXPECT_EQ(EC_INSTANCE_NOT_EXIST, store.ReadLocations("old", {7}, locations, errors));
+    MetadataStoreRuntime evidence;
+    EXPECT_EQ(EC_MISMATCH, store.TakeHotRuntime("old", evidence));
+    EXPECT_EQ(EC_MISMATCH, store.RebindHotReplica({next}, {"old"}, {"old"}));
+    EXPECT_EQ(EC_BADARGS, store.RebindHotReplica({next}, {}, {"old", "old"}));
+    EXPECT_EQ(EC_MISMATCH, store.RebindHotReplica({next}, {"instance"}, {"old"}));
+    ASSERT_EQ(EC_OK, store.RebindHotReplica({next}, {}, {"old"}));
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, store.ReadLocations("old", {7}, locations, errors));
+    EXPECT_TRUE(store.IsRetiring("old"));
+    EXPECT_EQ(EC_MISMATCH, store.OpenInstance(old));
+    EXPECT_EQ(EC_MISMATCH, store.BeginRecovery(old, {0}, "attempt"));
+    auto extra = origin;
+    extra.instance_id = "extra";
+    EXPECT_EQ(EC_OUT_OF_LIMIT, store.OpenInstance(extra));
+    EXPECT_EQ(EC_OUT_OF_LIMIT, store.BeginRecovery(extra, {0}, "attempt"));
+    EXPECT_TRUE(store.GetProgress("old").first.empty());
+    EXPECT_NE(EC_OK, store.ApplyBatch("old", 0, 2, {Upsert(7, "late")}));
+    std::vector<MetadataReplicationOrigin> hot;
+    ASSERT_EQ(EC_OK, store.GetHotOrigins(hot));
+    ASSERT_EQ(1u, hot.size());
+    EXPECT_EQ("instance", hot.front().instance_id);
+    ASSERT_TRUE(store.ParkForRecovery());
+    ASSERT_TRUE(store.RestoreParkedReplica());
+    ASSERT_EQ(EC_OK, store.GetHotOrigins(hot, true));
+    EXPECT_EQ(2u, hot.size());
+    EXPECT_EQ(EC_NOENT, store.TakeHotRuntime("old", evidence));
+    ASSERT_EQ(EC_OK, store.TakeHotRuntime("old", evidence, true));
+    EXPECT_EQ(1u, evidence.key_count);
+    EXPECT_EQ((std::vector<uint64_t>{1}), evidence.memory_progress);
+    EXPECT_EQ(old.history_id, evidence.origin.history_id);
+    EXPECT_FALSE(store.IsRetiring("old"));
+    MetadataStoreRuntime live;
+    ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", live));
+    EXPECT_EQ(next.history_id, live.origin.history_id);
+}
+
+TEST_F(MetadataReplicaStoreTest, ConfirmedRetirementClearsQuarantinedCopyFromDisk) {
+    MetadataReplicaStore store(Options());
+    origin.registration_fingerprint = "schema";
+    origin.local_copy_id = "copy";
+    auto live = origin;
+    live.instance_id = "live";
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    ASSERT_EQ(EC_OK, store.OpenInstance(live));
+    store.ConfirmInitialOrigin(origin);
+    ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 1, {Upsert(7, "evidence")}));
+    ASSERT_TRUE(WaitDurable(store, {1}));
+    live.source_id = "B";
+    live.leader_epoch = 2;
+    live.history_id = "new";
+    live.instance_generation = "new:live";
+    store.DisableRetiredReads({"instance"});
+    ASSERT_EQ(EC_OK, store.RebindHotReplica({live}, {}, {"instance"}));
+    store.DiscardRetired({"instance"});
+    MetadataStoreRuntime denied;
+    EXPECT_EQ(EC_NOENT, store.TakeHotRuntime("instance", denied, true));
+    store.Stop();
+    MetadataReplicationOrigin disk;
+    EXPECT_EQ(EC_NOENT, store.ReadLocalOrigin("instance", disk));
+}
+
 TEST_F(MetadataReplicaStoreTest, RebindKeepsTheHotIndexButResetsMemoryAndDiskSequences) {
     MetadataReplicaStore store(Options());
     origin.registration_fingerprint = "schema";

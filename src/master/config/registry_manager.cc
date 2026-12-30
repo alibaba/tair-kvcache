@@ -1324,6 +1324,13 @@ ErrorCode RegistryManager::PreflightReplicaStorage(const StartupConfig &seed) co
     return ValidateGroupStorages(seed.instance_group(), error, prepared.backend) ? EC_OK : EC_BADARGS;
 }
 
+static bool MatchesReplicaDelete(const InstanceInfo &active, const InstanceInfo &intent) {
+    auto expected = active;
+    expected.set_state(InstanceInfo::State::kDeleting);
+    expected.set_idle_removal_id(intent.idle_removal_id());
+    return expected.ToJsonString() == intent.ToJsonString();
+}
+
 ErrorCode RegistryManager::ActivateReplica(LeaseTerm lease,
                                            const StartupConfig *seed,
                                            std::vector<std::string> *retired,
@@ -1380,10 +1387,7 @@ ErrorCode RegistryManager::ActivateReplica(LeaseTerm lease,
                 return EC_MISMATCH;
             }
             if (active != instance_infos_.end()) {
-                auto expected = *active->second;
-                expected.set_state(InstanceInfo::State::kDeleting);
-                expected.set_idle_removal_id(info->idle_removal_id());
-                if (expected.ToJsonString() != info->ToJsonString()) {
+                if (!MatchesReplicaDelete(*active->second, *info)) {
                     return EC_MISMATCH;
                 }
                 info->set_cache_budget(active->second->cache_budget());
@@ -1448,10 +1452,20 @@ void RegistryManager::DrainReplicaRetirement(LeaseTerm lease,
     }
 }
 
+void RegistryManager::TrackReplicaDeletes(const InstanceCatalog &deleting) {
+    std::unique_lock lock(mutex_);
+    for (const auto &[id, intent] : deleting) {
+        if (instance_infos_.erase(id)) {
+            removing_instance_infos_.emplace(id, RemovingInstanceEntry{std::make_shared<InstanceInfo>(*intent)});
+        }
+    }
+}
+
 void RegistryManager::DiscardRetired(const std::vector<std::string> &retired) {
     std::unique_lock lock(mutex_);
     for (const auto &id : retired) {
         instance_infos_.erase(id);
+        removing_instance_infos_.erase(id);
     }
 }
 
@@ -1470,9 +1484,13 @@ ErrorCode RegistryManager::FinishReplicaRetirements(LeaseTerm lease, const std::
 ErrorCode RegistryManager::ReadPersistentInstanceCatalog(InstanceCatalog &instances,
                                                          GroupCatalog &groups,
                                                          std::map<std::string, StorageConfig> *storages,
-                                                         std::vector<std::string> *retired) const {
+                                                         std::vector<std::string> *retired,
+                                                         InstanceCatalog *deleting) const {
     instances.clear();
     groups.clear();
+    if (deleting) {
+        deleting->clear();
+    }
     if (retired) {
         retired->clear();
     }
@@ -1483,7 +1501,7 @@ ErrorCode RegistryManager::ReadPersistentInstanceCatalog(InstanceCatalog &instan
     RegistryStorageBackend::Snapshot snapshot;
     const auto ec = ReadReplicaSnapshot(snapshot);
     RETURN_IF_EC_NOT_OK(ec);
-    InstanceCatalog fresh_instances;
+    InstanceCatalog fresh_instances, fresh_deleting;
     GroupCatalog fresh_groups;
     std::map<std::string, StorageConfig> fresh_storages;
     for (const auto &[id, json] : snapshot.groups) {
@@ -1500,10 +1518,22 @@ ErrorCode RegistryManager::ReadPersistentInstanceCatalog(InstanceCatalog &instan
             return EC_MISMATCH;
         }
         if (instance->state() == InstanceInfo::State::kDeleting) {
-            const auto pending = removing_instance_infos_.find(id);
-            if (!dynamic_cast<RegistryNacosBackend *>(storage_.get()) || pending == removing_instance_infos_.end() ||
-                pending->second.retired || pending->second.info->ToJsonString() != instance->ToJsonString()) {
+            if (!dynamic_cast<RegistryNacosBackend *>(storage_.get()) || IsKvMetaInstance(*instance)) {
                 return EC_MISMATCH;
+            }
+            const auto active = instance_infos_.find(id);
+            const auto pending = removing_instance_infos_.find(id);
+            if (deleting && active != instance_infos_.end()) {
+                if (!MatchesReplicaDelete(*active->second, *instance)) {
+                    return EC_MISMATCH;
+                }
+                instance->set_cache_budget(active->second->cache_budget());
+            } else if (pending == removing_instance_infos_.end() || pending->second.retired ||
+                       pending->second.info->ToJsonString() != instance->ToJsonString()) {
+                return EC_MISMATCH;
+            }
+            if (deleting) {
+                fresh_deleting.emplace(id, std::move(instance));
             }
             continue;
         }
@@ -1520,6 +1550,9 @@ ErrorCode RegistryManager::ReadPersistentInstanceCatalog(InstanceCatalog &instan
     }
     instances.swap(fresh_instances);
     groups.swap(fresh_groups);
+    if (deleting) {
+        deleting->swap(fresh_deleting);
+    }
     if (storages) {
         storages->swap(fresh_storages);
     }

@@ -142,15 +142,19 @@ bool Server::PauseMetadataCampaignForRecovery() {
 }
 
 bool Server::RefreshRecoveryRegistry() {
-    RegistryManager::InstanceCatalog persisted;
+    RegistryManager::InstanceCatalog persisted, deleting;
     RegistryManager::GroupCatalog groups;
     std::map<std::string, StorageConfig> storages;
     std::vector<std::string> retired;
-    if (registry_manager_->ReadPersistentInstanceCatalog(persisted, groups, &storages, &retired) != EC_OK) {
+    if (registry_manager_->ReadPersistentInstanceCatalog(persisted, groups, &storages, &retired, &deleting) != EC_OK) {
         return false;
     }
-    if (!retired.empty()) {
-        metadata_replica_store_->DisableRetiredReads(retired);
+    auto excluded = retired;
+    for (const auto &[id, intent] : deleting) {
+        excluded.push_back(id);
+    }
+    if (!excluded.empty()) {
+        metadata_replica_store_->DisableRetiredReads(excluded);
     }
     RequestContext context("metadata-recovery-catalog");
     const auto [group_ec, local_groups] = registry_manager_->ListInstanceGroup(&context);
@@ -171,12 +175,21 @@ bool Server::RefreshRecoveryRegistry() {
         return false;
     }
     bool changed = capacity != EC_OK || local_storages.size() != storages.size();
-    // A standby that started during deletion tracks the instance outside the serving catalog.
-    // Reload it once the registry confirms that the deletion has completed.
-    for (const auto &id : retired) {
-        changed = changed || registry_manager_->GetRemovingInstanceInfo(id) != nullptr;
+    std::vector<std::string> completed;
+    for (const auto &info : registry_manager_->ListRemovingInstanceInfos()) {
+        const auto &id = info->instance_id();
+        if (std::find(retired.begin(), retired.end(), id) != retired.end()) {
+            completed.push_back(id);
+        } else if (!deleting.count(id)) {
+            // Without a terminal marker, reload the catalog without erasing local evidence.
+            changed = true;
+        }
     }
-    bool has_retired_copy = false;
+    if (!completed.empty()) {
+        metadata_replica_store_->DiscardRetired(completed);
+        registry_manager_->DiscardRetired(completed);
+    }
+    bool has_removed_copy = false;
     size_t instance_count = 0;
     for (const auto &group : local_groups) {
         const auto [ec, instances] = registry_manager_->ListInstanceInfo(&context, group->name());
@@ -184,8 +197,8 @@ bool Server::RefreshRecoveryRegistry() {
             return false;
         }
         for (const auto &instance : instances) {
-            if (std::find(retired.begin(), retired.end(), instance->instance_id()) != retired.end()) {
-                has_retired_copy = true;
+            if (std::find(excluded.begin(), excluded.end(), instance->instance_id()) != excluded.end()) {
+                has_removed_copy = true;
                 continue;
             }
             ++instance_count;
@@ -198,14 +211,14 @@ bool Server::RefreshRecoveryRegistry() {
         const auto found = storages.find(storage.global_unique_name());
         changed = changed || found == storages.end() || found->second.ToJsonString() != storage.ToJsonString();
     }
-    if (!changed && has_retired_copy) {
-        // Leave the current source's stream set intact. A new source can drop the
-        // retired streams while rebinding the surviving instances in one generation.
+    if (!changed && has_removed_copy) {
+        // Keep the current source's streams intact until the next source drops the removed instances.
         std::vector<MetadataReplicationOrigin> hot;
         if (metadata_replica_store_->GetHotOrigins(hot) == EC_OK) {
             if (std::none_of(hot.begin(), hot.end(), [&](const auto &copy) {
-                    return std::find(retired.begin(), retired.end(), copy.instance_id) != retired.end();
+                    return std::find(excluded.begin(), excluded.end(), copy.instance_id) != excluded.end();
                 })) {
+                registry_manager_->TrackReplicaDeletes(deleting);
                 registry_manager_->DiscardRetired(retired);
                 return true;
             }
@@ -228,7 +241,7 @@ bool Server::RefreshRecoveryRegistry() {
                         // Let TryRecoverMetadata park this copy until its replacement is registered.
                         return true;
                     }
-                    RebindMetadataReplica(hot, ready, retired);
+                    RebindMetadataReplica(hot, ready, retired, deleting);
                     return false;
                 }
                 // A gap may still allow a takeover without a primary. With a live source,
@@ -236,7 +249,7 @@ bool Server::RefreshRecoveryRegistry() {
             }
         }
     }
-    if (changed || has_retired_copy) {
+    if (changed || has_removed_copy) {
         if (!PauseMetadataCampaignForRecovery()) {
             return false;
         }
@@ -259,7 +272,8 @@ void Server::RefreshMetadataRecovery() {
 
 bool Server::RebindMetadataReplica(const std::vector<MetadataReplicationOrigin> &copies,
                                    const CoordinationBackend::ReplicaReady &ready,
-                                   const std::vector<std::string> &retired) {
+                                   const std::vector<std::string> &retired,
+                                   const RegistryManager::InstanceCatalog &deleting) {
     const auto separator = ready.payload.find('\n');
     if (separator == std::string::npos || separator == 0 ||
         ready.payload.substr(separator + 1) != config_.MetaReplicationBaselineId() ||
@@ -268,10 +282,15 @@ bool Server::RebindMetadataReplica(const std::vector<MetadataReplicationOrigin> 
         return false;
     }
     auto replacement = copies;
-    const auto is_retired = [&](const auto &origin) {
+    std::vector<std::string> pending;
+    const auto removed = [&](const auto &origin) {
+        if (deleting.count(origin.instance_id)) {
+            pending.push_back(origin.instance_id);
+            return true;
+        }
         return std::find(retired.begin(), retired.end(), origin.instance_id) != retired.end();
     };
-    replacement.erase(std::remove_if(replacement.begin(), replacement.end(), is_retired), replacement.end());
+    replacement.erase(std::remove_if(replacement.begin(), replacement.end(), removed), replacement.end());
     if (replacement.empty()) {
         return false;
     }
@@ -304,9 +323,10 @@ bool Server::RebindMetadataReplica(const std::vector<MetadataReplicationOrigin> 
             std::atomic_store(&inherited_replica_,
                               std::make_shared<const InheritedReplica>(InheritedReplica{source, member, applied}));
         }
-        if (metadata_replica_store_->RebindHotReplica(replacement, retired) != EC_OK) {
+        if (metadata_replica_store_->RebindHotReplica(replacement, retired, pending) != EC_OK) {
             return false;
         }
+        registry_manager_->TrackReplicaDeletes(deleting);
         registry_manager_->DiscardRetired(retired);
         return true;
     });
