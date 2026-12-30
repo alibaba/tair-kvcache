@@ -115,6 +115,10 @@ kvcm.meta_recovery.enabled=true
 
 每条修改只编码一次，所有目标共享有界窗口，各自确认内存进度。正常退窗取仍有效的消费者中最慢的进度。超过窗口容量的副本单独重建；主机一次准备一个恢复会话，其他健康备机继续接收变更。按 `peer_slot` 区分各备机的复制指标。
 
+当 `worker_count` 等于备机数时，主机对每台备机最多并发执行一个发送任务。若实例有多个复制通道，且写入高峰期间个别备机持续落后，可为并行发送预留额外线程。例如一主五备、`async_queue_count=4` 时，可以从 `kvcm.meta_replication.worker_count=7` 开始压测。额外两个名额由各备机共享，同一通道仍按顺序发送。
+
+观察主机上各 `peer_slot` 的 `memory_lag_records` 和 `state`，同时检查 `buffered_records`、`buffered_bytes` 距离两项窗口上限还有多少余量。同一实例的窗口用量会出现在多个备机的指标中，统计时只计一次。如果短时积压耗尽窗口，缺少变更的备机会暂停读服务，直至重新获得读资格。若积压持续增长，增大窗口只能推迟溢出，还需排查发送能力、网络和备机的应用速度。
+
 **首次创建复制组**时，若注册表已预置 Storage、InstanceGroup 和 Instance，节点直接加载这些配置，忽略本地启动文件。若注册表为空，各节点需通过 `kvcm.registry_storage.uri` 指向同一个注册表，并使用相同的 `kvcm.startup_config`。将下面的 `bootstrap_instance` 配置添加到文件中，与 `storage_config`、`instance_group` 同级。
 
 ```json
