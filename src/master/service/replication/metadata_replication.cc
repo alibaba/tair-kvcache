@@ -433,12 +433,30 @@ struct MetadataReplicationController::Impl {
 
     template <typename Call>
     bool Rpc(const Task &task, Call call, uint64_t sent_last = 0) {
+        const auto deadline = std::chrono::system_clock::now() + std::chrono::milliseconds(options.rpc_timeout_ms);
+        const auto status = RpcOnce(task, call, sent_last, deadline);
+        // A busy receiver can reject an ApplyBatch before dispatch. Replay the same sequence once
+        // without resetting every lane. A persistent refusal takes the normal reconnect path.
+        if (task.kind != TaskKind::kApply || status.error_code() != grpc::StatusCode::RESOURCE_EXHAUSTED) {
+            return status.ok();
+        }
+        constexpr auto delay = std::chrono::milliseconds(1);
+        if (std::chrono::system_clock::now() + delay >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(delay);
+        return std::chrono::system_clock::now() < deadline && RpcOnce(task, call, sent_last, deadline).ok();
+    }
+
+    template <typename Call>
+    grpc::Status
+    RpcOnce(const Task &task, Call &call, uint64_t sent_last, std::chrono::system_clock::time_point deadline) {
         grpc::ClientContext context;
-        context.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(options.rpc_timeout_ms));
+        context.set_deadline(deadline);
         {
             std::lock_guard lock(shared->mutex);
             if (!Current(task)) {
-                return false;
+                return grpc::Status::CANCELLED;
             }
             if (task.kind == TaskKind::kApply && task.stream->peer) {
                 auto &lane = task.stream->lanes[task.lane];
@@ -458,7 +476,7 @@ struct MetadataReplicationController::Impl {
             throw;
         }
         forget_call();
-        return status.ok();
+        return status;
     }
 
     template <typename Response>
@@ -685,7 +703,10 @@ struct MetadataReplicationController::Impl {
         const uint64_t sent_last = request.first_sequence() + request.mutations_size() - 1;
         const bool ok = Rpc(
             task,
-            [&](grpc::ClientContext &context) { return task.stub->ApplyBatch(&context, request, &response); },
+            [&](grpc::ClientContext &context) {
+                response.Clear();
+                return task.stub->ApplyBatch(&context, request, &response);
+            },
             sent_last);
         std::lock_guard lock(shared->mutex);
         if (!Current(task)) {

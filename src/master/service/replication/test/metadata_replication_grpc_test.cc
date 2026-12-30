@@ -131,6 +131,7 @@ public:
         }
         response->set_session_id("fanout-session");
         response->set_replica_process_id("fanout-peer");
+        ++opens;
         FillProgress(*response);
         return grpc::Status::OK;
     }
@@ -144,7 +145,9 @@ public:
         }
         const auto lane = request->lane_id();
         ++lane_calls[lane];
-        ++applies;
+        if (++applies <= exhausted_attempts.load()) {
+            return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "no available worker");
+        }
         if (block_) {
             while (gate_.wait_for(5ms) != std::future_status::ready) {
                 if (context->IsCancelled()) {
@@ -178,6 +181,8 @@ public:
 
     std::array<std::atomic<uint64_t>, 2> memory{};
     std::array<std::atomic<unsigned>, 2> lane_calls{};
+    std::atomic<unsigned> opens{0};
+    std::atomic<unsigned> exhausted_attempts{0};
     std::atomic<unsigned> applies{0};
     std::atomic<unsigned> cancelled{0};
     std::atomic<unsigned> invalidations{0};
@@ -527,6 +532,29 @@ TEST_F(MetadataReplicationGRpcTest, TwoMemberTopologyReplicatesToTheOnlyStandbyB
         return memory.size() == origin_.lane_count && memory[HashKey(7) % origin_.lane_count] == 1 &&
                buffer_->Stats().buffered_records == 0;
     }));
+}
+
+TEST_F(MetadataReplicationGRpcTest, TransientExhaustionRetriesOnlyTheRejectedBatch) {
+    FanoutPeer transient(false), persistent(false);
+    transient.exhausted_attempts = 1;
+    persistent.exhausted_attempts = 2;
+    int first_port = 0, second_port = 0;
+    const auto first_server = transient.Listen(first_port);
+    const auto second_server = persistent.Listen(second_port);
+    ASSERT_NE(nullptr, first_server);
+    ASSERT_NE(nullptr, second_server);
+    ASSERT_NO_FATAL_FAILURE(StartFanoutSender(first_port, second_port, 2));
+
+    const KeyType key = 7;
+    const auto lane = HashKey(key) % origin_.lane_count;
+    buffer_->OnMutations(origin_.instance_id, {{MetadataMutationKind::kPut, key, {{"BP#value", "value"}}}});
+    ASSERT_TRUE(WaitUntil([&] { return transient.memory[lane] == 1 && persistent.memory[lane] == 1; }));
+    ASSERT_TRUE(WaitUntil([&] { return buffer_->Stats().buffered_records == 0; }));
+    EXPECT_EQ(2, transient.applies.load());
+    EXPECT_EQ(1, transient.opens.load());
+    EXPECT_EQ(3, persistent.applies.load());
+    EXPECT_EQ(2, persistent.opens.load());
+    sender_->Stop();
 }
 
 TEST_F(MetadataReplicationGRpcTest, SpareWorkerSendsIndependentLanesWithoutStarvingAnotherPeer) {
