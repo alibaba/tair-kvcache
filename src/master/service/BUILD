@@ -1,4 +1,4 @@
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//bazel:layer_service_visibility"])
 
 label_flag(
     name = "process_extension_impl",
@@ -150,6 +150,11 @@ cc_library(
     name = "service_request_executor",
     srcs = ["service_request_executor.cc"],
     hdrs = ["service_request_executor.h"],
+    # In-process gRPC stub test starts a local server executor.
+    visibility = [
+        "//kv_cache_manager/client/src/internal/stub/test:__pkg__",
+        "//bazel:layer_service_visibility",
+    ],
     deps = ["//src/master/common"],
 )
 
@@ -260,6 +265,11 @@ cc_library(
 
 cc_library(
     name = "grpc_wrapper",
+    # Shared gRPC dependency wrapper also used by service/replication.
+    visibility = [
+        "//bazel:layer_service_visibility",
+        "//src/master/service/replication:__subpackages__",
+    ],
     deps = select({
         "client_only_header": [
             "@grpc//:grpc++_public_hdrs",
@@ -277,6 +287,11 @@ cc_library(
     ],
     hdrs = [
         "meta_service_metrics_base.h",
+    ],
+    # Legacy test-only dependency from CacheManagerTest.
+    visibility = [
+        "//bazel:layer_service_visibility",
+        "//src/master/manager/test:__pkg__",
     ],
     deps = [
         "//src/master/config",

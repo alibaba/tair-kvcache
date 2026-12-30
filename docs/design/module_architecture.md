@@ -245,6 +245,14 @@ flowchart TD
 
 图例：实线箭头表示“依赖 / 调用”；虚线箭头表示需要特别注意的反向边或弱耦合。
 
+### 3.5 Bazel 分层可见性约束
+
+上述依赖边界由 `bazel/BUILD` 中的 `layer_*_visibility` `package_group` 在 Bazel 分析阶段直接强制执行（采用 `"public"` + 仓库内负向包声明，保持对外部扩展仓库的兼容；放在零 `load()` 的 `bazel/BUILD` 以避免给纯 C++ 包引入加载期外部仓依赖）。除第 3.2 节说明的反向边外，其余既有历史跨层依赖均在所属 `BUILD` 的具体 target 上以带注释的窄范围 `visibility` 显式登记。维护约定：
+
+- **在已有模块下新增子包 `BUILD`**：仅模块内部使用时设为 `default_visibility = ["//src/master/<module>:__subpackages__"]`；需暴露给上层或外部扩展仓时设为 `["//bazel:layer_<module>_visibility"]`，不要设为 `//visibility:public`。
+- **在 `src/master/` 下新增顶层模块**：在 `bazel/BUILD` 补充对应的 `layer_<new>_visibility`，并将 `-//src/master/<new>/...` 加入不允许该模块依赖的上层 `package_group`。
+- **新增跨层例外**：仅在具体 target 上声明窄范围 `visibility` 并附注释说明，不放大整个包的可见性。
+
 ---
 
 ## 4. 关键运行时流程（控制流 + 数据流）

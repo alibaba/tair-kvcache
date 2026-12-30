@@ -1,4 +1,7 @@
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = [
+    "//bazel:layer_service_visibility",
+    "//src/master/service/replication:__subpackages__",
+])
 
 cc_library(
     name = "metadata_replication",

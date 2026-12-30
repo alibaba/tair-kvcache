@@ -1,4 +1,4 @@
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//bazel:layer_event_visibility"])
 
 cc_library(
     name = "binary_event_writer",

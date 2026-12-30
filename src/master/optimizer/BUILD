@@ -1,4 +1,4 @@
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//bazel:layer_optimizer_visibility"])
 
 label_flag(
     name = "metrics_extension",
@@ -130,7 +130,7 @@ cc_library(
         "//src/master/metrics:metrics_registry",
         "//src/master/metrics:prometheus_exporter",
         "//src/master/protocol/protobuf:service_cc_proto",
-        "//src/master/service/http_service",
+        "//src/master/service/http_service:coro_http_service",
     ],
 )
 
