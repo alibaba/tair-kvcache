@@ -1,5 +1,7 @@
 #include "kv_cache_manager/client/src/meta_client_impl.h"
 
+#include <unordered_set>
+
 #include "kv_cache_manager/client/src/internal/config/client_config.h"
 #include "kv_cache_manager/client/src/internal/stub/grpc_stub.h"
 #include "kv_cache_manager/client/src/internal/util/debug_string_util.h"
@@ -34,65 +36,62 @@ MetaClientImpl::MetaClientImpl() {}
 MetaClientImpl::~MetaClientImpl() { Shutdown(); }
 
 ClientErrorCode MetaClientImpl::Init(const std::string &client_config, const InitParams &init_params) {
-    {
-        std::scoped_lock write_guard(config_mutex_);
-        // double checkout
-        if (client_config_ != nullptr) {
-            KVCM_LOG_INFO("client has been inited by others");
-            return ER_OK;
-        }
-        if (!(init_params.role_type & RoleType::SCHEDULER)) {
-            KVCM_LOG_INFO("not support role type [%s] on meta client, skip init",
-                          RoleTypeToString(init_params.role_type).c_str());
-            return ER_SKIPINIT;
-        }
-        client_config_ = std::make_unique<ClientConfig>();
-        if (!client_config_->FromJsonString(client_config)) {
-            KVCM_LOG_ERROR("config error! [%s]", client_config.c_str());
-            client_config_.reset();
-            return ER_INVALID_CLIENT_CONFIG;
-        }
-        auto ec = IsValid(client_config_);
-        if (ec != ER_OK) {
-            KVCM_LOG_ERROR("check client config [%s] on scheduler failed", client_config.c_str());
-            client_config_.reset();
-            return ec;
-        }
-        const auto &channel_config = client_config_->meta_channel_config();
-        if (!stub_) {
-            stub_ = std::make_unique<GrpcStub>(channel_config.retry_time(), channel_config.call_timeout());
+    std::scoped_lock write_guard(config_mutex_);
+    if (client_config_ != nullptr) {
+        KVCM_LOG_INFO("client has been inited by others");
+        return ER_OK;
+    }
+    if (!(init_params.role_type & RoleType::SCHEDULER)) {
+        KVCM_LOG_INFO("not support role type [%s] on meta client, skip init",
+                      RoleTypeToString(init_params.role_type).c_str());
+        return ER_SKIPINIT;
+    }
+    client_config_ = std::make_unique<ClientConfig>();
+    if (!client_config_->FromJsonString(client_config)) {
+        KVCM_LOG_ERROR("config error! [%s]", client_config.c_str());
+        client_config_.reset();
+        return ER_INVALID_CLIENT_CONFIG;
+    }
+    auto ec = IsValid(client_config_);
+    if (ec != ER_OK) {
+        KVCM_LOG_ERROR("check client config [%s] on scheduler failed", client_config.c_str());
+        client_config_.reset();
+        return ec;
+    }
+    const auto &channel_config = client_config_->meta_channel_config();
+    std::unordered_set<std::string> seen;
+    std::vector<std::string> addresses;
+    for (const auto &address : client_config_->addresses()) {
+        if (seen.insert(address).second) {
+            addresses.push_back(address);
         }
     }
-    // 主从模式
-    if (client_config_->addresses().size() > 1) {
+    if (!stub_) {
+        stub_ = std::make_unique<GrpcStub>(channel_config.retry_time(), channel_config.call_timeout(), addresses);
+    }
+    if (addresses.size() > 1) {
         KVCM_LOG_INFO("has multi server address, need find leader");
     }
-    ClientErrorCode ec = ER_OK;
-    {
-        std::scoped_lock write_guard(config_mutex_);
-        for (const auto &address : client_config_->addresses()) {
-            ec = Connect(address);
-            if (ec == ER_OK) {
-                KVCM_LOG_INFO("client init with address [%s] success", address.c_str());
-                break;
-            }
-            if (ec == ER_SERVICE_NOT_LEADER) {
-                // 当前节点不是Leader，断开当前连接，寻找下一个可用节点
-                KVCM_LOG_INFO("address [%s] not leader, try next", address.c_str());
-            } else {
-                KVCM_LOG_ERROR("client init with address [%s] failed", address.c_str());
-                client_config_.reset();
-                stub_.reset();
-                return ec;
-            }
+    ClientErrorCode failure = ER_OK;
+    for (const auto &address : addresses) {
+        ec = Connect(address);
+        if (ec == ER_OK) {
+            KVCM_LOG_INFO("client init with address [%s] success", address.c_str());
+            return ER_OK;
+        }
+        KVCM_LOG_WARN("client init with address [%s] failed, error [%d]", address.c_str(), ec);
+        if (ec != ER_CONNECT_FAIL && ec != ER_SERVICE_NOT_LEADER && ec != ER_SERVICE_NOT_READY) {
+            failure = ec;
+            break;
+        }
+        if (failure != ER_CONNECT_FAIL) {
+            failure = ec;
         }
     }
-    if (ec != ER_OK) {
-        KVCM_LOG_ERROR("meta client init fail, last errorcode [%d]", ec);
-    } else {
-        KVCM_LOG_INFO("meta client init success");
-    }
-    return ec;
+    KVCM_LOG_ERROR("meta client init failed, errorcode [%d]", failure);
+    client_config_.reset();
+    stub_.reset();
+    return failure;
 }
 
 void MetaClientImpl::Shutdown() {}
@@ -271,8 +270,8 @@ ClientErrorCode MetaClientImpl::Connect(const std::string &address) {
     if (reg_ec == ER_OK) {
         storage_config_ = storage_config;
     }
-    if (reg_ec == ER_SERVICE_NOT_LEADER) {
-        KVCM_LOG_INFO("address %s is not leader, remove all connections", address.c_str());
+    if (reg_ec == ER_SERVICE_NOT_LEADER || reg_ec == ER_SERVICE_NOT_READY) {
+        KVCM_LOG_INFO("address %s is not a ready leader, remove all connections", address.c_str());
         stub_->RemoveAllConnections();
     }
     KVCM_LOG_INFO("register instance_group [%s] instance [%s] result is [%s]",
