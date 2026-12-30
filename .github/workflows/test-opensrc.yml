@@ -25,7 +25,7 @@ on:
         type: boolean
         default: false
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest' }}
+  group: wheel-timing-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ inputs.runs-on || vars.TEST_OPEN_SRC_RUNS_ON || 'ubuntu-latest' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test-github:
@@ -100,56 +100,44 @@ jobs:
           test "$(valkey-cli -h valkey --pass "${primary_auth_token}" --no-auth-warning ping)" = "PONG"
           test "$(valkey-cli -h valkey --pass "${secondary_auth_token}" --no-auth-warning ping)" = "PONG"
       - &bazel_test_step
-        name: Compare public Python indexes with independent cold pip caches
+        name: Compare transfer times for one locked wheel
         shell: bash
         run: |
-          redis_test_targets="$(bazelisk query 'attr(tags, "manual", attr(tags, "redis", tests(//src/master/... + //kv_cache_manager/... + //integration_test/...)))' --output=label --repo_env=PYTHON_BIN_PATH=/usr/bin/python3)"
-          test -n "$redis_test_targets"
-          deps=open_source/deps
-          cp "$deps/pip.bzl" "$RUNNER_TEMP/pip.bzl"
-          cp "$deps/requirements_lock_cpu.txt" "$RUNNER_TEMP/lock"
-          for source in pypi tuna aliyun; do
-            case "$source" in
-              pypi) url=https://pypi.org/simple/ ;;
-              tuna) url=https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple/ ;;
-              aliyun) url=https://mirrors.aliyun.com/pypi/simple/ ;;
-            esac
-            echo "INDEX $source"
-            work="$RUNNER_TEMP/$source"
-            mkdir "$work"
-            sed "s|https://mirrors.aliyun.com/pypi/simple/|$url|g; s|~/.cache/pip|$work/cache|; /\"--verbose\",/a\\    \"--log=$work/pip.log\"," "$RUNNER_TEMP/pip.bzl" > "$deps/pip.bzl"
-            sed "s|^--index-url .*|--index-url $url|" "$RUNNER_TEMP/lock" > "$deps/requirements_lock_cpu.txt"
-            rc=0
-            timeout -k 30 420 bazelisk --batch --output_base="$work/base" build ${{ matrix.test_target }} ${redis_test_targets} ${{ matrix.test_args }} --config=ci_fast --nobuild --experimental_profile_additional_tasks=starlark_repository_fn --profile="$work/profile.json.gz" > "$work/build.log" 2>&1 || rc=$?
-            echo "RESULT $source exit=$rc"
-            python3 - "$work" <<'PY'
-          import gzip, json, pathlib, re, sys
-          d = pathlib.Path(sys.argv[1])
-          log = (d / "build.log").read_text(errors="replace")
-          for line in log.splitlines():
-              if line.startswith(("INFO: Analyzed", "INFO: Elapsed time")):
-                  print(line)
-          if (d / "profile.json.gz").is_file():
-              events = json.load(gzip.open(d / "profile.json.gz"))["traceEvents"]
-              for event in sorted(events, key=lambda e: -e.get("dur", 0)):
-                  name = event.get("name", "")
-                  if name == "runAnalysisPhase" or re.fullmatch(r"//external:pip_cpu_[\w.-]+", name):
-                      print("TIMING", name, round(event["dur"]/1e6, 3))
-          if (d / "pip.log").is_file():
-              pip = (d / "pip.log").read_text(errors="replace")
-              for line in pip.splitlines():
-                  request = re.search(r'https://([\w.-]+):443 "GET ([^ ]+) HTTP/[\d.]+" (\d+) (\d+|None)', line)
-                  if request and re.search(r"(pydantic[-_]core|grpcio)(/|-\d)", request[2]):
-                      pkg = "grpcio" if "grpcio" in request[2] else "pydantic-core"
-                      print("GET", line[11:23], request[1], pkg, "wheel" if ".whl" in request[2] else "index", request[3], request[4])
-                  action = re.search(r"(Downloading|Saved) (?:\S*/)?(pydantic_core|grpcio)-[\w.]+-\S+\.whl", line)
-                  if action:
-                      print("PIP", line[11:23], action[2], action[1])
-              for category in ("No matching distribution", "Read timed out", "SSLError", "Connection refused", "Retrying", "403 Forbidden", "404 Not Found", "THESE PACKAGES DO NOT MATCH"):
-                  if category in pip:
-                      print("DIAGNOSTIC", category, pip.count(category))
+          python3 - <<'PY'
+          import hashlib, pathlib, re, subprocess, tempfile
+          from urllib.parse import urlsplit
+          package = "80/50/540cd3aeefc041beb111125c4bff779831a2111fc6b15a9138cda277d32c/pydantic_core-2.46.4-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+          expected = "f9fa868638bf362d3d138ea55829cefb3d5f4b0d7f142234382a15e2485dbec4"
+          lock = pathlib.Path("open_source/deps/requirements_lock_cpu.txt").read_text()
+          assert "--hash=sha256:" + expected in lock
+
+          def measure(name, root):
+              with tempfile.TemporaryDirectory() as temp:
+                  path = pathlib.Path(temp) / "wheel"
+                  result = subprocess.run([
+                      "curl", "-q", "-fs", "--connect-timeout", "6", "--max-time", "155",
+                      "--output", str(path), "--write-out",
+                      "%{http_code} %{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total} %{size_download}",
+                      root + "/" + package,
+                  ], capture_output=True, text=True)
+                  ok = (result.returncode == 0 and hashlib.sha256(path.read_bytes()).hexdigest() == expected)
+                  print("TRANSFER", name, result.returncode, result.stdout, "verified", ok, flush=True)
+
+          # Compare the base image's packaged mirror with public endpoints.
+          mirrors = set()
+          for file in pathlib.Path("/etc/yum.repos.d").glob("*.repo.bak"):
+              for url in re.findall(r"^baseurl\s*=\s*(https?://\S+)", file.read_text(), re.M):
+                  origin = urlsplit(url)
+                  if origin.hostname and origin.hostname.endswith(".aliyuncs.com") and origin.hostname.startswith("mirrors."):
+                      mirrors.add(origin.hostname)
+          if len(mirrors) == 1:
+              measure("image-default", "http://" + mirrors.pop() + "/pypi/packages")
+          else:
+              print("No unique image default")
+          measure("aliyun", "https://mirrors.aliyun.com/pypi/packages")
+          measure("tuna", "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages")
+          measure("pypi", "https://files.pythonhosted.org/packages")
           PY
-          done
       - &delete_old_disk_cache_step
         name: delete_old_disk_cache
         if: ${{ inputs.rebuildDiskCache && github.ref == 'refs/heads/main' }}
