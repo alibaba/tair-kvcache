@@ -445,6 +445,7 @@ private:
     };
 
     struct ExistingKeyMetaRefresh;
+    struct PartWriteAdmission;
     ErrorCode FilterWriteCache(RequestContext *request_context,
                                const std::string &instance_id,
                                MetaSearcher *meta_searcher,
@@ -457,7 +458,8 @@ private:
                                std::vector<std::string> &new_keys_tiered_targets,
                                std::optional<DataStorageType> target_storage_type = std::nullopt,
                                const std::vector<DataStorageType> &excluded_storage_types = {},
-                               ExistingKeyMetaRefresh *refresh = nullptr);
+                               ExistingKeyMetaRefresh *refresh = nullptr,
+                               PartWriteAdmission *admission = nullptr);
     ErrorCode FilterWriteCacheWithMinReplica(RequestContext *request_context,
                                              const std::string &instance_id,
                                              MetaSearcher *meta_searcher,
@@ -470,7 +472,8 @@ private:
                                              std::vector<std::string> &new_keys_tiered_targets,
                                              std::optional<DataStorageType> target_storage_type = std::nullopt,
                                              const std::vector<DataStorageType> &excluded_storage_types = {},
-                                             ExistingKeyMetaRefresh *refresh = nullptr);
+                                             ExistingKeyMetaRefresh *refresh = nullptr,
+                                             PartWriteAdmission *admission = nullptr);
     ErrorCode GenWriteLocation(RequestContext *request_context,
                                const std::string &instance_id,
                                const CacheManager::KeyVector &keys,

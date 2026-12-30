@@ -194,7 +194,7 @@ public:
         id_is_interned_ = is_interned;
     }
     void set_spec_size(size_t spec_size) {
-        spec_size_overflow_ = spec_size > kMaxStoredSpecSize;
+        flags_.spec_size_overflow = spec_size > kMaxStoredSpecSize;
         const uint64_t stored = std::min(spec_size, static_cast<size_t>(kMaxStoredSpecSize));
         packed_sizes_ = (packed_sizes_ & kValidatedTotalSizeMask) | (stored << kSpecSizeShift);
     }
@@ -282,9 +282,11 @@ public:
     [[nodiscard]] CacheLocationStatus status() const { return status_; }
     [[nodiscard]] DataStorageType type() const { return type_; }
     [[nodiscard]] size_t spec_size() const {
-        return spec_size_overflow_ ? SpecCount() : packed_sizes_ >> kSpecSizeShift;
+        return flags_.spec_size_overflow ? SpecCount() : packed_sizes_ >> kSpecSizeShift;
     }
     [[nodiscard]] int64_t create_time() const { return create_time_; }
+    // Admission charge only. Never expose a placeholder checksum to a reader.
+    void ReservePartChecksum() { flags_.reserve_part_checksum = true; }
     [[nodiscard]] size_t EstimateMemUsage() const {
         size_t usage =
             sizeof(CacheLocation) + sizeof(void *) * 2 + (spec_storage_ ? spec_storage_->EstimateMemUsage() : 0);
@@ -292,6 +294,12 @@ public:
             const ExtendedKeyMeta::Payload &payload = *extended_key_meta_.value;
             usage += sizeof(payload) + EstimateStringPayloadCharge(payload.key_meta) +
                      payload.spec_checksums.EstimateMemUsage();
+        }
+        if (flags_.reserve_part_checksum && status_ == CLS_WRITING && !HasSpecChecksum(0)) {
+            usage += ReservedPartChecksumCharge();
+            if (!extended_key_meta_.value) {
+                usage += sizeof(ExtendedKeyMeta::Payload);
+            }
         }
         if (id_) {
             usage += id_is_interned_ ? id_->size()
@@ -307,6 +315,7 @@ public:
     }
 
 private:
+    static size_t ReservedPartChecksumCharge();
     void WriteCacheKeyMeta(rapidjson::Writer<rapidjson::StringBuffer> &writer) const;
     bool ParseCacheKeyMeta(const rapidjson::Value &value);
 
@@ -374,7 +383,10 @@ private:
     CacheLocationStatus status_ = CacheLocationStatus::CLS_NEW;
     DataStorageType type_ = DataStorageType::DATA_STORAGE_TYPE_UNKNOWN;
     bool id_is_interned_ = false;
-    bool spec_size_overflow_ = false;
+    struct {
+        bool spec_size_overflow : 1;
+        bool reserve_part_checksum : 1;
+    } flags_{};
     char inline_key_meta_ = '\0';
 };
 
