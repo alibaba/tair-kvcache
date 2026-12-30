@@ -74,9 +74,9 @@ jobs:
       - &setup_bazel_step
         uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86 # 0.19.0
         with:
-          disk-cache: ${{ runner.os }}-${{ github.workflow }}-${{ matrix.name }}
+          disk-cache: measure-${{ github.run_id }}-${{ matrix.name }}
           repository-cache: true
-          cache-save: ${{ inputs.rebuildDiskCache || false }}
+          cache-save: false
       - &clean_disk_cache_step
         name: clean_disk_cache
         if: ${{ inputs.rebuildDiskCache || false }}
@@ -115,7 +115,7 @@ jobs:
           bazelisk test ${{ matrix.test_target }} ${redis_test_targets} ${{ matrix.test_args }} --config=ci_fast --cache_test_results=no --test_output=errors
       - &delete_old_disk_cache_step
         name: delete_old_disk_cache
-        if: ${{ inputs.rebuildDiskCache || false }}
+        if: ${{ inputs.rebuildDiskCache && github.ref == 'refs/heads/main' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -232,6 +232,15 @@ jobs:
       - *configure_valkey_step
       - *bazel_test_step
       - *delete_old_disk_cache_step
+      - name: Measure the compressed Bazel disk cache without uploading it
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cache="$HOME/.cache/bazel-disk"
+          test -d "$cache/cas"
+          du -sh "$cache" bazel-bin/external/rocksdb/_objs/rocksdb
+          bytes=$(tar --posix -czf - -P "$cache" | wc -c)
+          echo "CACHE_MEASUREMENT gzip_bytes=$bytes"
       - *detect_crashes_step
       - *create_archive_step
       - *upload_artifact_step
