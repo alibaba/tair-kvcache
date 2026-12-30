@@ -7368,7 +7368,7 @@ CacheManager::GetHostCacheStateQueryCallbacks(const std::string &instance_id) co
         for (const std::string &candidate_name : instance_group->event_report_storage_candidates()) {
             std::shared_ptr<EventReportBackend> event_backend =
                 std::dynamic_pointer_cast<EventReportBackend>(storage_manager->GetDataStorageBackend(candidate_name));
-            if (!event_backend) {
+            if (!event_backend || !event_backend->Available()) {
                 continue;
             }
             const size_t type_index = ToIndex(event_backend->GetStorageType());
