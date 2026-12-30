@@ -214,6 +214,36 @@ Stub::LocationSpecInfoMap GrpcStubTest::createLocationSpecInfos(int32_t spec_siz
     return results;
 }
 
+TEST(GrpcStubDeadlineTest, UsesIntegerMillisecondsWithAndWithoutRetries) {
+    for (uint32_t retries : {1u, 3u}) {
+        SCOPED_TRACE(retries);
+        for (uint32_t ms : {1u, 8u, 9u, 30u, 80u, 100u, 1030u}) {
+            SCOPED_TRACE(ms);
+            GrpcStub stub(retries, ms);
+            const auto duration = gpr_time_from_millis(ms, GPR_TIMESPAN);
+            const auto earliest = gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC), duration);
+            const auto route = stub.GetStub();
+            const auto latest = gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC), duration);
+            EXPECT_EQ(GPR_CLOCK_MONOTONIC, route.deadline.clock_type);
+            EXPECT_GE(gpr_time_cmp(route.deadline, earliest), 0);
+            EXPECT_LE(gpr_time_cmp(route.deadline, latest), 0);
+
+            const auto args = stub.args_.c_channel_args();
+            std::string policy;
+            for (size_t i = 0; i < args.num_args; ++i) {
+                if (std::string(args.args[i].key) == GRPC_ARG_SERVICE_CONFIG) {
+                    ASSERT_EQ(GRPC_ARG_STRING, args.args[i].type);
+                    policy = args.args[i].value.string;
+                }
+            }
+            EXPECT_EQ(std::string::npos, policy.find(R"("timeout")"));
+            EXPECT_NE(std::string::npos, policy.find("waitForReady"));
+            EXPECT_EQ(retries > 1, policy.find("retryPolicy") != std::string::npos);
+            EXPECT_EQ(std::string::npos, policy.find(R"("initialBackoff": "0.000s")"));
+        }
+    }
+}
+
 TEST_F(GrpcStubTest, TestBadAddress) {
     // Keep an ephemeral loopback port reserved without listening on it. This
     // guarantees connection refusal without racing another process for port_ + 1.

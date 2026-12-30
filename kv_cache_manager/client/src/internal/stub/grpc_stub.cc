@@ -153,7 +153,7 @@ kv_cache_manager::ClientErrorCode ToClientError(kv_cache_manager::proto::meta::E
     return ER_SERVICE_INTERNAL_ERROR;
 }
 
-const static std::string kGrpcNoRetryPolicyFormat = R"(
+const static std::string kGrpcNoRetryPolicy = R"(
     {
         "methodConfig":
         [
@@ -164,8 +164,7 @@ const static std::string kGrpcNoRetryPolicyFormat = R"(
                         "service": "kv_cache_manager.proto.meta.MetaService"
                     }
                 ],
-                "waitForReady": true,
-                "timeout": "%.3fs"
+                "waitForReady": true
             }
         ]
     })";
@@ -176,8 +175,7 @@ const static std::string kGrpcRetryPolicyFormat = R"(
     "methodConfig": [
         {
             "name": [{"service":"kv_cache_manager.proto.meta.MetaService"}],
-            "waitForReady": true,
-            "timeout": "%.3fs"
+            "waitForReady": true
         },
         {
             "name": [
@@ -190,7 +188,6 @@ const static std::string kGrpcRetryPolicyFormat = R"(
                 {"service":"kv_cache_manager.proto.meta.MetaService","method":"GetHostCacheState"}
             ],
             "waitForReady": true,
-            "timeout": "%.3fs",
             "retryPolicy":
             {
                 "maxAttempts": %u,
@@ -220,24 +217,19 @@ GrpcStub::GrpcStub(uint32_t retry_time, uint32_t call_timeout, std::vector<std::
     args_.SetInt(GRPC_ARG_KEEPALIVE_TIME_MS, 10000);
     args_.SetInt(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 10000);
     args_.SetInt(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS, 1);
-    std::array<char, 8192> buffer;
-    float timeout = call_timeout_ / 1000.0f;
-    int n = 0;
+    std::string policy_str = kGrpcNoRetryPolicy;
     if (retry_time_ > 1) {
-        float initial_backoff = timeout / (retry_time_ + 1);
-        float max_backoff = initial_backoff * 2;
-        n = std::snprintf(buffer.data(),
-                          buffer.size(),
-                          kGrpcRetryPolicyFormat.c_str(),
-                          timeout,
-                          timeout,
-                          retry_time_,
-                          initial_backoff,
-                          max_backoff);
-    } else {
-        n = std::snprintf(buffer.data(), buffer.size(), kGrpcNoRetryPolicyFormat.c_str(), timeout);
+        const float timeout = call_timeout_ / 1000.0f;
+        const float initial_backoff = std::max(timeout / (retry_time_ + 1.0f), 0.001f);
+        std::array<char, 8192> buffer;
+        const int n = std::snprintf(buffer.data(),
+                                    buffer.size(),
+                                    kGrpcRetryPolicyFormat.c_str(),
+                                    retry_time_,
+                                    initial_backoff,
+                                    initial_backoff * 2);
+        policy_str.assign(buffer.data(), n);
     }
-    std::string policy_str(buffer.data(), n);
     KVCM_LOG_INFO("grpc channel policy [%s]", policy_str.c_str());
     args_.SetServiceConfigJSON(policy_str);
 }
@@ -309,6 +301,7 @@ std::pair<ClientErrorCode, std::string> GrpcStub::RegisterInstance(const std::st
     });
     ProtoConvert::LocationSpecGroupsToProto(kvcm_group_vec, request.mutable_location_spec_groups());
     grpc::ClientContext context;
+    context.set_deadline(route.deadline);
     proto::meta::RegisterInstanceResponse response;
     auto grpc_status = stub->RegisterInstance(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
@@ -323,6 +316,7 @@ std::pair<ClientErrorCode, InstanceInfo> GrpcStub::GetInstanceInfo(const std::st
     proto::meta::GetInstanceInfoRequest request;
     SetCommonInfo(request, trace_id, instance_id);
     grpc::ClientContext context;
+    context.set_deadline(route.deadline);
     proto::meta::GetInstanceInfoResponse response;
     auto grpc_status = stub->GetInstanceInfo(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
@@ -345,6 +339,7 @@ std::pair<ClientErrorCode, Metas> GrpcStub::GetCacheMeta(const std::string &trac
     ProtoConvert::BlockMaskToProto(block_mask, request.mutable_block_mask());
     request.set_detail_level(detail_level);
     grpc::ClientContext context;
+    context.set_deadline(route.deadline);
     proto::meta::GetCacheMetaResponse response;
     auto grpc_status = stub->GetCacheMeta(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
@@ -383,6 +378,7 @@ std::pair<ClientErrorCode, Locations> GrpcStub::GetCacheLocation(const std::stri
 
     ProtoConvert::BlockMaskToProto(block_mask, request.mutable_block_mask());
     grpc::ClientContext context;
+    context.set_deadline(route.deadline);
     proto::meta::GetCacheLocationResponse response;
     auto grpc_status = stub->GetCacheLocation(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
@@ -404,6 +400,7 @@ std::pair<ClientErrorCode, int64_t> GrpcStub::GetCacheLocationLen(const std::str
     request.set_sw_size(sw_size);
     SetKeysAndTokens(request, trace_id, instance_id, keys, tokens);
     grpc::ClientContext context;
+    context.set_deadline(route.deadline);
     proto::meta::GetCacheLocationLenResponse response;
     auto grpc_status = stub->GetCacheLocationLen(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
@@ -467,6 +464,7 @@ GrpcStub::StartWriteCache(const std::string &trace_id,
         request.add_cache_key_metas(meta);
     }
     grpc::ClientContext context;
+    context.set_deadline(route.deadline);
     proto::meta::StartWriteCacheResponse response;
     auto grpc_status = stub->StartWriteCache(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
@@ -502,6 +500,7 @@ ClientErrorCode GrpcStub::FinishWriteCache(const std::string &trace_id,
     }
     ProtoConvert::BlockMaskToProto(success_block, request.mutable_success_blocks());
     grpc::ClientContext context;
+    context.set_deadline(route.deadline);
     proto::meta::CommonResponse response;
     auto grpc_status = stub->FinishWriteCache(&context, request, &response);
     CHECK_GRPC_STATUS(grpc_status);
@@ -523,6 +522,7 @@ ClientErrorCode GrpcStub::RemoveCache(const std::string &trace_id,
     SetKeysAndTokens(request, trace_id, instance_id, keys, tokens);
     ProtoConvert::BlockMaskToProto(block_mask, request.mutable_block_mask());
     grpc::ClientContext context;
+    context.set_deadline(route.deadline);
     proto::meta::CommonResponse response;
     auto grpc_status = stub->RemoveCache(&context, request, &response);
     CHECK_GRPC_STATUS(grpc_status);
@@ -556,6 +556,7 @@ GrpcStub::GetCacheLocationsByBackend(const std::string &trace_id,
     selector->set_backend_type(static_cast<proto::meta::StorageType>(backend_type));
     selector->set_strategy(static_cast<proto::meta::LocationSelectStrategy>(strategy));
     grpc::ClientContext context;
+    context.set_deadline(route.deadline);
     proto::meta::GetCacheLocationsByBackendResponse response;
     auto grpc_status = stub->GetCacheLocationsByBackend(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
@@ -622,6 +623,7 @@ GrpcStub::GetHostCacheState(const std::string &trace_id,
         request.add_backend_types(static_cast<proto::meta::StorageType>(type));
     }
     grpc::ClientContext context;
+    context.set_deadline(route.deadline);
     proto::meta::GetHostCacheStateResponse response;
     auto grpc_status = stub->GetHostCacheState(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
@@ -645,6 +647,7 @@ std::pair<ClientErrorCode, ClusterInfo> GrpcStub::GetClusterInfo(const std::stri
     proto::meta::GetClusterInfoRequest request;
     SetCommonInfo(request, trace_id, instance_id);
     grpc::ClientContext context;
+    context.set_deadline(route.deadline);
     proto::meta::GetClusterInfoResponse response;
     auto grpc_status = stub->GetClusterInfo(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
@@ -667,9 +670,9 @@ std::pair<ClientErrorCode, ClusterInfo> GrpcStub::GetClusterInfo(const std::stri
 
 GrpcStub::Route GrpcStub::GetStub() const {
     std::shared_lock read_guard(stubs_mutex_);
-    const auto deadline = stubs_.size() > 1
-                              ? std::chrono::system_clock::now() + std::chrono::milliseconds(call_timeout_)
-                              : std::chrono::system_clock::time_point{};
+    // gRPC 1.19 parses the "030" in a service-config timeout of 0.030s as octal (24 ms).
+    // Use one monotonic deadline for the call, its retries and any discovery probe.
+    const auto deadline = gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC), gpr_time_from_millis(call_timeout_, GPR_TIMESPAN));
     return {stubs_.empty() ? nullptr : stubs_[active_], generation_, round_, deadline};
 }
 
@@ -698,7 +701,7 @@ void GrpcStub::CheckMissingInstance(const Route &route) {
         if (generation_ != route.generation) {
             return;
         }
-        if (now < next_probe_ || std::chrono::system_clock::now() >= route.deadline) {
+        if (now < next_probe_ || gpr_time_cmp(gpr_now(GPR_CLOCK_MONOTONIC), route.deadline) >= 0) {
             return;
         }
         next_probe_ = now + std::chrono::milliseconds(100);
