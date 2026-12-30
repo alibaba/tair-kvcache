@@ -1,4 +1,4 @@
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//src/master:layer_data_storage_visibility"])
 
 config_setting(
     name = "enable_mooncake",

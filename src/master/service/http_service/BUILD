@@ -1,5 +1,5 @@
 # HTTP services can be reused by separately built process extensions.
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//src/master:layer_service_visibility"])
 
 cc_library(
     name = "http_service",
@@ -8,6 +8,11 @@ cc_library(
         "coro_http_service.cc",
         "debug_service_http.cc",
         "meta_service_http.cc",
+    ],
+    # Online optimizer HTTP server reuses the coroutine HTTP service wrapper.
+    visibility = [
+        "//src/master:layer_service_visibility",
+        "//src/master/optimizer:__pkg__",
     ],
     hdrs = [
         "admin_service_http.h",

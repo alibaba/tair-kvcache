@@ -1,4 +1,4 @@
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//src/master:layer_optimizer_visibility"])
 
 py_test(
     name = "OptimizerClientTest",

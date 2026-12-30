@@ -1,4 +1,4 @@
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//src/master:layer_service_visibility"])
 
 config_setting(
     name = "client_only_header",
@@ -16,6 +16,11 @@ cc_library(
         "proto_message_json_util.h",
     ],
     include_prefix = "service/util",
+    # Legacy test-only dependency from instance_group_test.
+    visibility = [
+        "//src/master:layer_service_visibility",
+        "//src/master/config/test:__pkg__",
+    ],
     deps = [
         ":grpc_wrapper",
         "//src/master/common",
@@ -49,6 +54,12 @@ cc_library(
     name = "manager_message_proto_util",
     srcs = ["manager_message_proto_util.cc"],
     hdrs = ["manager_message_proto_util.h"],
+    # Documented client stub proto conversion helper + config test usage.
+    visibility = [
+        "//kv_cache_manager/client/src/internal/stub:__pkg__",
+        "//src/master:layer_service_visibility",
+        "//src/master/config/test:__pkg__",
+    ],
     deps = [
         ":grpc_wrapper",
         "//src/master/common",
@@ -75,6 +86,11 @@ cc_library(
     name = "service_call_guard",
     srcs = ["service_call_guard.cc"],
     hdrs = ["service_call_guard.h"],
+    # Legacy test-only dependency from LocalMetricsReporterTest.
+    visibility = [
+        "//src/master:layer_service_visibility",
+        "//src/master/metrics/test:__pkg__",
+    ],
     deps = [
         ":access_log_writer",
         "//src/master/manager:cache_manager",
@@ -96,6 +112,11 @@ cc_library(
     name = "common",
     srcs = ["common.cc"],
     hdrs = ["common.h"],
+    # Reused by online optimizer gRPC/event subscriber targets.
+    visibility = [
+        "//src/master:layer_service_visibility",
+        "//src/master/optimizer:__pkg__",
+    ],
     deps = [
         "//src/master/metrics:metrics_collector",
     ],

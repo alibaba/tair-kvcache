@@ -1,4 +1,4 @@
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//src/master:layer_metrics_visibility"])
 
 label_flag(
     name = "reporter_extension",
@@ -12,6 +12,11 @@ cc_library(
     ],
     hdrs = [
         "metrics_registry.h",
+    ],
+    # In-process gRPC stub test constructs a local MetricsRegistry.
+    visibility = [
+        "//kv_cache_manager/client/src/internal/stub/test:__pkg__",
+        "//src/master:layer_metrics_visibility",
     ],
 )
 
@@ -29,6 +34,11 @@ cc_library(
     ],
     hdrs = [
         "metrics_collector.h",
+    ],
+    # Documented reverse edge: common:request_context records per-request metrics.
+    visibility = [
+        "//src/master:layer_metrics_visibility",
+        "//src/master/common:__pkg__",
     ],
     deps = [
         ":metrics_registry",
@@ -110,6 +120,11 @@ cc_library(
     ],
     hdrs = [
         "metrics_reporter_factory.h",
+    ],
+    # In-process gRPC stub test constructs a local reporter via factory.
+    visibility = [
+        "//kv_cache_manager/client/src/internal/stub/test:__pkg__",
+        "//src/master:layer_metrics_visibility",
     ],
     deps = [
         ":metrics_registry",

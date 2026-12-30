@@ -1,4 +1,4 @@
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//src/master:layer_service_visibility"])
 
 cc_library(
     name = "grpc_server_options",
@@ -21,6 +21,11 @@ cc_library(
         "debug_service_grpc.cc",
         "kv_meta_service_grpc.cc",
         "meta_service_grpc.cc",
+    ],
+    # In-process gRPC stub test starts a local gRPC service instance.
+    visibility = [
+        "//kv_cache_manager/client/src/internal/stub/test:__pkg__",
+        "//src/master:layer_service_visibility",
     ],
     hdrs = [
         "admin_service_grpc.h",

@@ -1,4 +1,4 @@
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//src/master:layer_config_visibility"])
 
 cc_library(
     name = "lease",

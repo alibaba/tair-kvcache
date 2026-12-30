@@ -1,4 +1,4 @@
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//src/master:layer_manager_visibility"])
 
 cc_library(
     name = "primary_epoch_guard",
@@ -32,6 +32,13 @@ cc_library(
     ],
     hdrs = [
         "cache_manager.h",
+    ],
+    # Documented reverse edge from metrics:metrics_reporter + in-process client stub test.
+    visibility = [
+        "//kv_cache_manager/client/src/internal/stub/test:__pkg__",
+        "//src/master:layer_manager_visibility",
+        "//src/master/metrics:__pkg__",
+        "//src/master/metrics/test:__pkg__",
     ],
     deps = [
         ":cache_garbage_collector",
@@ -122,6 +129,11 @@ cc_library(
     ],
     hdrs = [
         "cache_location_view.h",
+    ],
+    # Legacy test-only dependency from TtlEvictionPolicyTest.
+    visibility = [
+        "//src/master:layer_manager_visibility",
+        "//src/master/optimizer/test:__pkg__",
     ],
     deps = [
         "//src/master/meta:cache_location",

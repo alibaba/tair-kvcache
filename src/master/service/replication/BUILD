@@ -1,4 +1,4 @@
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//src/master:layer_service_visibility"])
 
 cc_library(
     name = "metadata_replication",
