@@ -1,12 +1,16 @@
 #include "kv_cache_manager/client/src/internal/stub/grpc_stub.h"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <grpcpp/grpcpp.h>
+#include <iomanip>
+#include <locale>
+#include <mutex>
+#include <sstream>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "kv_cache_manager/client/src/internal/util/debug_string_util.h"
 #include "kv_cache_manager/common/logger.h"
@@ -54,14 +58,15 @@
 #define CHECK_COMMON_HEADER(response) CHECK_COMMON_HEADER_BASE(response)
 #define CHECK_COMMON_HEADER_WITH_TYPE(response) CHECK_COMMON_HEADER_BASE(response, {})
 
-#define GET_AND_CHECK_STUB_BASE(...)                                                                                   \
-    GetStub();                                                                                                         \
+#define GET_AND_CHECK_STUB_BASE(getter, ...)                                                                           \
+    getter();                                                                                                          \
     if (stub == nullptr) {                                                                                             \
         PREFIX_LOG(ERROR, "no valid stub");                                                                            \
         return BASE_RETURN(ER_INVALID_STUB, __VA_ARGS__);                                                              \
     }
-#define GET_AND_CHECK_STUB() GET_AND_CHECK_STUB_BASE()
-#define GET_AND_CHECK_STUB_WITH_TYPE() GET_AND_CHECK_STUB_BASE({})
+#define GET_AND_CHECK_STUB() GET_AND_CHECK_STUB_BASE(GetStub)
+#define GET_AND_CHECK_STUB_WITH_TYPE() GET_AND_CHECK_STUB_BASE(GetStub, {})
+#define GET_AND_CHECK_MATCH_STUB_WITH_TYPE() GET_AND_CHECK_STUB_BASE(GetMatchStub, {})
 
 namespace {
 
@@ -146,60 +151,26 @@ kv_cache_manager::ClientErrorCode ToClientError(kv_cache_manager::proto::meta::E
     return ER_SERVICE_INTERNAL_ERROR;
 }
 
-const static std::string kGrpcNoRetryPolicyFormat = R"(
-    {
-        "methodConfig":
-        [
-            {
-                "name":
-                [
-                    {
-                        "service": "kv_cache_manager.proto.meta.MetaService"
-                    }
-                ],
-                "waitForReady": true,
-                "timeout": "%.3fs"
-            }
-        ]
-    })";
-
-const static std::string kGrpcRetryPolicyFormat = R"(
-{
-    "methodConfig":
-    [
-        {
-            "name":
-            [
-                {
-                    "service": "kv_cache_manager.proto.meta.MetaService"
-                }
-            ],
-            "waitForReady": true,
-            "timeout": "%.3fs",
-            "retryPolicy":
-            {
-                "maxAttempts": %u,
-                "initialBackoff": "%.3fs",
-                "maxBackoff": "%.3fs",
-                "backoffMultiplier": 1.2,
-                "retryableStatusCodes":
-                [
-                    "UNAVAILABLE"
-                ]
-            }
-        }
-    ]
-})";
+constexpr char kMatchMethods[] = R"([
+    {"service":"kv_cache_manager.proto.meta.MetaService","method":"GetCacheLocation"},
+    {"service":"kv_cache_manager.proto.meta.MetaService","method":"GetCacheLocationLen"},
+    {"service":"kv_cache_manager.proto.meta.MetaService","method":"GetCacheLocationsByBackend"},
+    {"service":"kv_cache_manager.proto.meta.MetaService","method":"GetHostCacheState"}
+])";
+constexpr char kAllMethods[] = R"([{"service":"kv_cache_manager.proto.meta.MetaService"}])";
 
 } // namespace
 
 namespace kv_cache_manager {
 
-GrpcStub::GrpcStub(uint32_t retry_time, uint32_t call_timeout)
-    : retry_time_(std::max(retry_time, static_cast<uint32_t>(1)))
-    , call_timeout_(std::max(call_timeout, static_cast<uint32_t>(1))) {}
+GrpcStub::GrpcStub(uint32_t retry_time, uint32_t call_timeout) : GrpcStub(retry_time, call_timeout, call_timeout) {}
 
-ClientErrorCode GrpcStub::AddConnection(const std::string &address, uint32_t connection_timeout) {
+GrpcStub::GrpcStub(uint32_t retry_time, uint32_t match_call_timeout, uint32_t default_call_timeout)
+    : retry_time_(std::max(retry_time, static_cast<uint32_t>(1)))
+    , match_call_timeout_(match_call_timeout > 0 ? match_call_timeout : kDefaultCallTimeoutMs)
+    , default_call_timeout_(default_call_timeout > 0 ? default_call_timeout : kDefaultCallTimeoutMs) {}
+
+grpc::ChannelArguments GrpcStub::BuildChannelArguments(bool use_local_subchannel_pool) const {
     grpc::ChannelArguments args;
     args.SetInt(GRPC_ARG_MAX_SEND_MESSAGE_LENGTH, -1);
     args.SetInt(GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH, -1);
@@ -207,25 +178,40 @@ ClientErrorCode GrpcStub::AddConnection(const std::string &address, uint32_t con
     args.SetInt(GRPC_ARG_KEEPALIVE_TIME_MS, 10000);
     args.SetInt(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 10000);
     args.SetInt(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS, 1);
-    std::array<char, 8192> buffer;
-    float timeout = call_timeout_ / 1000.0f;
-    int n = 0;
-    if (retry_time_ > 1) {
-        float initial_backoff = timeout / (retry_time_ + 1);
-        float max_backoff = initial_backoff * 2;
-        n = std::snprintf(buffer.data(),
-                          buffer.size(),
-                          kGrpcRetryPolicyFormat.c_str(),
-                          timeout,
-                          retry_time_,
-                          initial_backoff,
-                          max_backoff);
-    } else {
-        n = std::snprintf(buffer.data(), buffer.size(), kGrpcNoRetryPolicyFormat.c_str(), timeout);
+    if (use_local_subchannel_pool) {
+        args.SetInt(GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL, 1);
     }
-    std::string policy_str(buffer.data(), n);
+
+    // Both pools use the same method policy so a Match RPC keeps its deadline on fallback.
+    std::ostringstream policy;
+    policy.imbue(std::locale::classic());
+    policy << std::fixed << std::setprecision(3) << R"({"methodConfig":[)";
+    auto append_method_config = [&](const char *names, uint32_t timeout_ms) {
+        const float timeout = timeout_ms / 1000.0f;
+        policy << R"({"name":)" << names << R"(,"waitForReady":true,"timeout":")" << timeout << "s\"";
+        if (retry_time_ > 1) {
+            const float initial_backoff = std::max(timeout / (retry_time_ + 1.0f), 0.001f);
+            const float max_backoff = initial_backoff * 2;
+            policy << R"(,"retryPolicy":{"maxAttempts":)" << retry_time_ << R"(,"initialBackoff":")" << initial_backoff
+                   << R"(s","maxBackoff":")" << max_backoff
+                   << R"(s","backoffMultiplier":1.2,"retryableStatusCodes":["UNAVAILABLE"]})";
+        }
+        policy << "}";
+    };
+    if (match_call_timeout_ != default_call_timeout_) {
+        append_method_config(kMatchMethods, match_call_timeout_);
+        policy << ",";
+    }
+    append_method_config(kAllMethods, default_call_timeout_);
+    policy << "]}";
+    const auto policy_str = policy.str();
     KVCM_LOG_INFO("grpc channel policy [%s]", policy_str.c_str());
     args.SetServiceConfigJSON(policy_str);
+    return args;
+}
+
+ClientErrorCode GrpcStub::AddConnection(const std::string &address, uint32_t connection_timeout) {
+    auto args = BuildChannelArguments(/*use_local_subchannel_pool=*/false);
     uint32_t one_cnt_timeout = std::max(static_cast<uint32_t>(10), connection_timeout / retry_time_);
     uint32_t next_cnt_time = one_cnt_timeout;
     std::shared_ptr<grpc::Channel> channel;
@@ -244,16 +230,78 @@ ClientErrorCode GrpcStub::AddConnection(const std::string &address, uint32_t con
         auto stub = std::make_shared<proto::meta::MetaService::Stub>(channel);
         {
             std::scoped_lock write_guard(stubs_mutex_);
-            stubs_.push_back(stub);
+            default_pool_.entries.push_back({channel, stub});
         }
         return ER_OK;
     }
     return ER_CONNECT_FAIL;
 }
 
+void GrpcStub::ExpandConnections(const std::string &address,
+                                 uint32_t connection_timeout,
+                                 uint32_t match_connection_num,
+                                 uint32_t extra_default_connection_num) {
+    if (match_connection_num == 0 && extra_default_connection_num == 0) {
+        return;
+    }
+    auto args = BuildChannelArguments(/*use_local_subchannel_pool=*/true);
+    auto start_connections = [&](uint32_t count) {
+        std::vector<StubEntry> entries;
+        entries.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            auto channel = grpc::CreateCustomChannel(address, grpc::InsecureChannelCredentials(), args);
+            if (!channel) {
+                KVCM_LOG_WARN("failed to create extra channel to [%s]", address.c_str());
+                continue;
+            }
+            channel->GetState(true);
+            entries.push_back({channel, std::make_shared<proto::meta::MetaService::Stub>(channel)});
+        }
+        return entries;
+    };
+    auto match_entries = start_connections(match_connection_num);
+    auto extra_default_entries = start_connections(extra_default_connection_num);
+
+    // Start all handshakes before waiting, with one deadline for both pools.
+    const uint32_t wait_ms = std::max(connection_timeout, static_cast<uint32_t>(10));
+    const gpr_timespec deadline =
+        gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC), gpr_time_from_millis(wait_ms, GPR_TIMESPAN));
+    auto wait_for_connections = [&](const std::vector<StubEntry> &entries) {
+        size_t ready = 0;
+        for (const auto &entry : entries) {
+            if (entry.channel->WaitForConnected(deadline)) {
+                ++ready;
+            } else {
+                KVCM_LOG_WARN("extra channel to [%s] not ready, keeping it for reconnect", address.c_str());
+            }
+        }
+        return ready;
+    };
+    const size_t match_ready = wait_for_connections(match_entries);
+    const size_t default_ready = wait_for_connections(extra_default_entries);
+    {
+        std::scoped_lock write_guard(stubs_mutex_);
+        for (auto &entry : match_entries) {
+            match_pool_.entries.push_back(std::move(entry));
+        }
+        for (auto &entry : extra_default_entries) {
+            default_pool_.entries.push_back(std::move(entry));
+        }
+    }
+    KVCM_LOG_INFO("expanded connections to [%s], match added [%zu] ready [%zu], default added [%zu] ready [%zu]",
+                  address.c_str(),
+                  match_entries.size(),
+                  match_ready,
+                  extra_default_entries.size(),
+                  default_ready);
+}
+
 void GrpcStub::RemoveAllConnections() {
     std::scoped_lock write_guard(stubs_mutex_);
-    stubs_.clear();
+    default_pool_.entries.clear();
+    match_pool_.entries.clear();
+    default_pool_.next_index.store(0, std::memory_order_relaxed);
+    match_pool_.next_index.store(0, std::memory_order_relaxed);
 }
 
 std::pair<ClientErrorCode, std::string> GrpcStub::RegisterInstance(const std::string &trace_id,
@@ -346,7 +394,7 @@ std::pair<ClientErrorCode, Locations> GrpcStub::GetCacheLocation(const std::stri
     if (cache_key_metas) {
         cache_key_metas->clear();
     }
-    auto stub = GET_AND_CHECK_STUB_WITH_TYPE();
+    auto stub = GET_AND_CHECK_MATCH_STUB_WITH_TYPE();
     proto::meta::GetCacheLocationRequest request;
     request.set_query_type(static_cast<proto::meta::QueryType>(query_type));
     request.set_sw_size(sw_size);
@@ -373,7 +421,7 @@ std::pair<ClientErrorCode, int64_t> GrpcStub::GetCacheLocationLen(const std::str
                                                                   const KeyVector &keys,
                                                                   const TokenIdsVector &tokens,
                                                                   int32_t sw_size) {
-    auto stub = GET_AND_CHECK_STUB_WITH_TYPE();
+    auto stub = GET_AND_CHECK_MATCH_STUB_WITH_TYPE();
     proto::meta::GetCacheLocationLenRequest request;
     request.set_query_type(static_cast<proto::meta::QueryType>(query_type));
     request.set_sw_size(sw_size);
@@ -519,7 +567,7 @@ GrpcStub::GetCacheLocationsByBackend(const std::string &trace_id,
     if (cache_key_metas) {
         cache_key_metas->clear();
     }
-    auto stub = GET_AND_CHECK_STUB_WITH_TYPE();
+    auto stub = GET_AND_CHECK_MATCH_STUB_WITH_TYPE();
     proto::meta::GetCacheLocationsByBackendRequest request;
     SetKeysAndTokens(request, trace_id, instance_id, keys, tokens);
     request.set_query_type(proto::meta::QT_BATCH_GET);
@@ -582,7 +630,7 @@ GrpcStub::GetHostCacheState(const std::string &trace_id,
     if (top_k_host_count < 0) {
         return {ER_INVALID_PARAMS, {}};
     }
-    auto stub = GET_AND_CHECK_STUB_WITH_TYPE();
+    auto stub = GET_AND_CHECK_MATCH_STUB_WITH_TYPE();
     proto::meta::GetHostCacheStateRequest request;
     SetCommonInfo(request, trace_id, instance_id);
     request.set_query_type(static_cast<proto::meta::QueryType>(query_type));
@@ -640,13 +688,56 @@ std::pair<ClientErrorCode, ClusterInfo> GrpcStub::GetClusterInfo(const std::stri
     return {ER_OK, info};
 }
 
-std::shared_ptr<proto::meta::MetaService::Stub> GrpcStub::GetStub() const {
-    std::shared_lock read_guard(stubs_mutex_);
-    if (stubs_.empty()) {
+std::shared_ptr<proto::meta::MetaService::Stub> GrpcStub::FindReadyInPoolLocked(const StubPool &pool,
+                                                                                size_t &start_out) const {
+    const size_t n = pool.entries.size();
+    if (n == 0) {
         return nullptr;
     }
-    size_t current_stub = (next_stub_++) % stubs_.size();
-    return stubs_[current_stub];
+    start_out = pool.next_index.fetch_add(1, std::memory_order_relaxed) % n;
+    for (size_t i = 0; i < n; ++i) {
+        const auto &entry = pool.entries[(start_out + i) % n];
+        const auto state = entry.channel->GetState(false);
+        if (state == GRPC_CHANNEL_READY) {
+            return entry.stub;
+        }
+        if (state == GRPC_CHANNEL_IDLE) {
+            entry.channel->GetState(true);
+        }
+    }
+    return nullptr;
+}
+
+std::shared_ptr<proto::meta::MetaService::Stub> GrpcStub::GetStub() const {
+    std::shared_lock read_guard(stubs_mutex_);
+    const size_t n = default_pool_.entries.size();
+    if (n == 0) {
+        return nullptr;
+    }
+    if (n == 1) {
+        return default_pool_.entries[0].stub;
+    }
+    size_t start = 0;
+    if (auto stub = FindReadyInPoolLocked(default_pool_, start)) {
+        return stub;
+    }
+    return default_pool_.entries[start].stub;
+}
+
+std::shared_ptr<proto::meta::MetaService::Stub> GrpcStub::GetMatchStub() const {
+    std::shared_lock read_guard(stubs_mutex_);
+    size_t match_start = 0;
+    if (auto stub = FindReadyInPoolLocked(match_pool_, match_start)) {
+        return stub;
+    }
+    size_t default_start = 0;
+    if (auto stub = FindReadyInPoolLocked(default_pool_, default_start)) {
+        return stub;
+    }
+    if (!match_pool_.entries.empty()) {
+        return match_pool_.entries[match_start].stub;
+    }
+    return default_pool_.entries.empty() ? nullptr : default_pool_.entries[default_start].stub;
 }
 
 } // namespace kv_cache_manager

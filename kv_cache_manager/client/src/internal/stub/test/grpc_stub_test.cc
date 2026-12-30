@@ -1,8 +1,11 @@
+#include <algorithm>
 #include <atomic>
 #include <future>
 #include <grpcpp/grpcpp.h>
 #include <memory>
+#include <mutex>
 #include <netinet/in.h>
+#include <set>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
@@ -1278,4 +1281,133 @@ TEST(GrpcStubMetadataProtocolTest, SendsReplicaBackendAndHostArgumentsAndKeepsMi
     ASSERT_EQ(service.host.medium_size(), 1);
     EXPECT_EQ(service.host.medium(0), "hbm");
     server->Shutdown();
+}
+
+struct PoolTestService final : proto::meta::MetaService::Service {
+    PoolTestService() {
+        grpc::ServerBuilder builder;
+        int port = 0;
+        builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+        builder.RegisterService(this);
+        server = builder.BuildAndStart();
+        address = "127.0.0.1:" + std::to_string(port);
+    }
+    std::string address;
+    std::mutex mutex;
+    std::vector<std::string> match_peers, default_peers;
+    std::unique_ptr<grpc::Server> server;
+
+#define RECORD_RPC(method, response_type, calls)                                                                       \
+    grpc::Status method(grpc::ServerContext *ctx, const proto::meta::method##Request *req,                             \
+                        proto::meta::response_type *response) override {                                               \
+        std::unique_lock lock(mutex);                                                                                  \
+        calls.push_back(ctx->peer());                                                                                  \
+        lock.unlock();                                                                                                 \
+        if (req->trace_id() == "slow") {                                                                               \
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));                                               \
+        }                                                                                                              \
+        response->mutable_header()->mutable_status()->set_code(proto::meta::OK);                                       \
+        return grpc::Status::OK;                                                                                       \
+    }
+    RECORD_RPC(GetCacheLocation, GetCacheLocationResponse, match_peers)
+    RECORD_RPC(GetCacheLocationLen, GetCacheLocationLenResponse, match_peers)
+    RECORD_RPC(GetCacheLocationsByBackend, GetCacheLocationsByBackendResponse, match_peers)
+    RECORD_RPC(GetHostCacheState, GetHostCacheStateResponse, match_peers)
+    RECORD_RPC(RegisterInstance, RegisterInstanceResponse, default_peers)
+    RECORD_RPC(GetInstanceInfo, GetInstanceInfoResponse, default_peers)
+    RECORD_RPC(GetCacheMeta, GetCacheMetaResponse, default_peers)
+    RECORD_RPC(StartWriteCache, StartWriteCacheResponse, default_peers)
+    RECORD_RPC(FinishWriteCache, CommonResponse, default_peers)
+    RECORD_RPC(RemoveCache, CommonResponse, default_peers)
+    RECORD_RPC(GetClusterInfo, GetClusterInfoResponse, default_peers)
+#undef RECORD_RPC
+};
+
+static void CallMatchMethods(GrpcStub &stub, const std::string &trace_id, ClientErrorCode expected) {
+    const auto query = QueryType::QT_PREFIX_MATCH;
+    EXPECT_EQ(expected, stub.GetCacheLocation(trace_id, "i", query, {}, {}, {}, 0, {}).first);
+    EXPECT_EQ(expected, stub.GetCacheLocationLen(trace_id, "i", query, {}, {}, 0).first);
+    EXPECT_EQ(expected, stub.GetCacheLocationsByBackend(trace_id, "i", {}, {}, {}, {}, StorageType::ST_NFS, {}).first);
+    EXPECT_EQ(expected, stub.GetHostCacheState(trace_id, "i", query, {}, {}, 1, {}).first);
+}
+
+TEST(GrpcStubPoolTest, PoolRoutingAndGlobalSubchannel) {
+    PoolTestService service;
+    GrpcStub stub, second;
+    for (auto *client : {&stub, &second}) {
+        ASSERT_EQ(ER_OK, client->AddConnection(service.address, 1000));
+        ASSERT_EQ(ER_OK, client->GetClusterInfo("initial", "i").first);
+    }
+    stub.ExpandConnections(service.address, 1000, 2, 1);
+    for (int round = 0; round < 2; ++round) {
+        CallMatchMethods(stub, "match", ER_OK);
+        EXPECT_EQ(ER_OK, stub.RegisterInstance("default", "group", "i", 16, {}, {}, {}).first);
+        EXPECT_EQ(ER_OK, stub.GetInstanceInfo("default", "i").first);
+        EXPECT_EQ(ER_OK, stub.GetCacheMeta("default", "i", {}, {}, {}, 0).first);
+        EXPECT_EQ(ER_OK, stub.StartWriteCache("default", "i", {}, {}, {}, 60).first);
+        EXPECT_EQ(ER_OK, stub.FinishWriteCache("default", "i", "session", {}, {}));
+        EXPECT_EQ(ER_OK, stub.RemoveCache("default", "i", {}, {}, {}));
+        EXPECT_EQ(ER_OK, stub.GetClusterInfo("default", "i").first);
+    }
+    service.server->Shutdown();
+    const auto &match = service.match_peers;
+    const auto &defaults = service.default_peers;
+    ASSERT_EQ(8u, match.size());
+    ASSERT_EQ(16u, defaults.size());
+    EXPECT_EQ(defaults[0], defaults[1]);
+    EXPECT_EQ(defaults[0], defaults[2]);
+    EXPECT_EQ(4u, (std::set<std::string>{match[0], match[1], defaults[2], defaults[3]}).size());
+    EXPECT_TRUE(std::equal(match.begin() + 2, match.end(), match.begin()));
+    EXPECT_TRUE(std::equal(defaults.begin() + 4, defaults.end(), defaults.begin() + 2));
+}
+
+TEST(GrpcStubPoolTest, MethodDeadlinesOnSplitAndSharedConnections) {
+    for (bool split : {false, true}) {
+        SCOPED_TRACE(split);
+        PoolTestService service;
+        GrpcStub stub(3, 200, 3000);
+        ASSERT_EQ(ER_OK, stub.AddConnection(service.address, 1000));
+        stub.ExpandConnections(service.address, 1000, split ? 1 : 0, 0);
+        CallMatchMethods(stub, "slow", ER_INVALID_GRPCSTATUS);
+        EXPECT_EQ(ER_OK, stub.StartWriteCache("slow", "i", {}, {}, {}, 60).first);
+        service.server->Shutdown();
+        const auto &peers = service.match_peers;
+        ASSERT_EQ(4u, peers.size());
+        ASSERT_EQ(1u, service.default_peers.size());
+        EXPECT_EQ(split ? 0 : 4, std::count(peers.begin(), peers.end(), service.default_peers.front()));
+    }
+
+    PoolTestService service;
+    GrpcStub short_timeout(5, 2, 3000), zero_timeout(3, 0);
+    ASSERT_EQ(ER_OK, short_timeout.AddConnection(service.address, 1000));
+    CallMatchMethods(short_timeout, "slow", ER_INVALID_GRPCSTATUS);
+    EXPECT_EQ(100u, zero_timeout.default_call_timeout_);
+    EXPECT_EQ(100u, zero_timeout.match_call_timeout_);
+}
+
+TEST(GrpcStubPoolTest, DisconnectedPoolFallbackAndIsolation) {
+    PoolTestService primary, first, backup;
+    ASSERT_TRUE(first.server && backup.server);
+    GrpcStub stub(1, 200, 1000);
+    ASSERT_EQ(ER_OK, stub.AddConnection(primary.address, 1000));
+    stub.ExpandConnections(first.address, 1000, 1, 0);
+    const auto deadline = [] { return std::chrono::system_clock::now() + std::chrono::seconds(5); };
+    ASSERT_EQ(GRPC_CHANNEL_READY, stub.match_pool_.entries.at(0).channel->GetState(false));
+    first.server->Shutdown();
+    ASSERT_TRUE(stub.match_pool_.entries.front().channel->WaitForStateChange(GRPC_CHANNEL_READY, deadline()));
+    CallMatchMethods(stub, "slow", ER_INVALID_GRPCSTATUS);
+
+    stub.ExpandConnections(backup.address, 1000, 1, 0);
+    CallMatchMethods(stub, "match", ER_OK);
+    primary.server->Shutdown();
+    EXPECT_EQ(4u, primary.match_peers.size());
+    ASSERT_TRUE(stub.default_pool_.entries.front().channel->WaitForStateChange(GRPC_CHANNEL_READY, deadline()));
+    CallMatchMethods(stub, "still-ready", ER_OK);
+    EXPECT_EQ(ER_INVALID_GRPCSTATUS, stub.StartWriteCache("default", "i", {}, {}, {}, 60).first);
+    backup.server->Shutdown();
+    EXPECT_EQ(8u, backup.match_peers.size());
+    EXPECT_TRUE(backup.default_peers.empty());
+    stub.RemoveAllConnections();
+    EXPECT_EQ(nullptr, stub.GetStub());
+    EXPECT_EQ(nullptr, stub.GetMatchStub());
 }

@@ -41,8 +41,9 @@ bool ClientConfig::operator==(const ClientConfig &other) const {
 
     return block_size_ == other.block_size_ && instance_group_ == other.instance_group_ &&
            instance_id_ == other.instance_id_ && location_spec_infos_ == other.location_spec_infos_ &&
-           addresses_ == other.addresses_ && sdk_configs_equal && model_deployment_ == other.model_deployment_ &&
-           location_spec_groups_ == other.location_spec_groups_ && default_query_type_ == other.default_query_type_;
+           addresses_ == other.addresses_ && meta_channel_config_ == other.meta_channel_config_ && sdk_configs_equal &&
+           model_deployment_ == other.model_deployment_ && location_spec_groups_ == other.location_spec_groups_ &&
+           default_query_type_ == other.default_query_type_;
 }
 
 bool ClientConfig::Check() const {

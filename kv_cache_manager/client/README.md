@@ -32,6 +32,28 @@ auto result = meta_client->StartWrite(trace_id, keys, tokens, spec_groups, 30, 0
 
 新增或变更虚接口必须重新产出匹配的头文件和动态库，不能将新头文件覆盖到旧 RPM。
 
+## C++ MetaClient 的 match / default 连接池与 RPC 超时
+
+`meta_channel_config` 默认采用 `1+0`（`default_connection_num=1`、`match_connection_num=0`），所有 RPC 共用 1 条 TCP 连接。设置 `match_connection_num >= 1` 即可启用独立的 `match` 池。超时按 RPC 方法生效，共用连接时也可以单独设置 Match 超时。
+
+| 字段 | 默认值 | 生效规则 |
+| --- | --- | --- |
+| `default_connection_num` | 1 | `default` 池总连接数，含首连，整数 0～32，0 按 1 处理 |
+| `match_connection_num` | 0 | 整数 0～32，0 表示 Match RPC 共用 `default` 池，1～32 表示 `match` 池的独立连接数 |
+| `call_timeout` | 100 | 写入、控制等 RPC 的默认超时（ms），0 按 100 ms 处理 |
+| `match_call_timeout` | 0 | 4 个 Match RPC 的超时，整数 0～3600000 ms，缺省或为 0 时继承 `call_timeout` 的生效值 |
+
+- `GetCacheLocation`、`GetCacheLocationLen`、`GetCacheLocationsByBackend`、`GetHostCacheState` 优先用 `match` 池的 READY 连接。没有可用连接时可借用 `default` 池的 READY 连接，仍用 Match 超时。
+- `StartWriteCache`、`FinishWriteCache`、`RemoveCache`、`RegisterInstance`、`GetInstanceInfo`、`GetClusterInfo`、`GetCacheMeta` 只走 `default` 池，直接用 `call_timeout`。
+
+上游保留 `call_timeout` 可兼容只识别共用超时的老客户端。调短 Match 超时前，先核对上游是否合并统计各类 RPC 错误，评估 Match 超时增多会不会提前触发客户端重建。
+
+多连接须直连节点或使用仅转发到 Leader 的网关或 VIP。首连沿用 gRPC 全局连接池，注册成功后才为每条新增连接建独立通道。例如，配置为 `1+1` 时，每个 `MetaClient` 额外建立 1 条 Match 专用 TCP 连接。同一进程内 N 个同配置客户端连接同一节点时，共享 1 条首连，合计 `1+N` 条 TCP 连接。
+
+首连最多尝试 `r = max(retry_time, 1)` 次，第 i 次等待 `i × max(10, connection_timeout / r)` ms（i 从 1 开始，整数除法）。扩连并行发起，共享一次 `max(10, connection_timeout)` ms 的等待预算。超时的连接仍入池，由 gRPC 重连，不影响注册结果。
+
+分池的隔离范围到服务端完成队列（CQ）解码为止，后续业务仍共用 FIFO。排查 Match 延迟时结合 `service.request_queue_wait_seconds` 查看服务端排队时间。
+
 ## C++ memory registration
 
 `TransferClient::Create` accepts a `SharedMemoryRegistration` for one host
