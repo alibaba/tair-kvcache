@@ -9,7 +9,7 @@
 
 修改功能前先确认当前模块的上下游约束，避免遗漏关联模块。完整职责说明、运行时数据流/控制流、以及各模块的关联性检查清单见 **[模块架构与关联关系](docs/design/module_architecture.md)**。
 
-服务端核心依赖链（单向下降）：`service → manager → meta → config → data_storage → common`。该单向约束已由 Bazel visibility（`//src/master:layer_*_visibility`）与 `bazelisk test //src/master:layer_deps_test` 强制校验，请勿通过将目标改回 `//visibility:public` 绕过。
+服务端核心依赖链（单向下降）：`service → manager → meta → config → data_storage → common`。该单向约束通过 Bazel visibility（`//src/master:layer_*_visibility`）在构建分析阶段强制校验，请勿通过将目标改回 `//visibility:public` 绕过。
 
 ```mermaid
 flowchart TD

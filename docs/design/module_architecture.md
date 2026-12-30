@@ -132,9 +132,7 @@ client 通过 `InitParams.role_type` 区分角色：**SCHEDULER**（调度节点
 service → manager → meta → config → data_storage → common
 ```
 
-该单向约束在 Bazel 构建层由两部分共同保证：
-1. `//src/master:BUILD` 定义的 `layer_*_visibility` `package_group` 在分析阶段直接阻断下层/侧枝模块向上反向依赖（对外部扩展仓库仍保持 `"public"` 兼容）；
-2. `bazelisk test //src/master:layer_deps_test` 通过 Starlark aspect 校验配置后依赖图及 visibility 声明，防止以 `//visibility:public` 绕过分层约束。
+该单向约束由 `//src/master:BUILD` 中的 `layer_*_visibility` `package_group` 在 Bazel 分析阶段直接强制执行（对外部扩展仓库仍保持 `"public"` 兼容）。请勿随意把受约束模块或目标改回 `//visibility:public` 绕过检查。
 
 - `common`、`protocol` 是最底层的通用模块，被各层广泛依赖；`event` 的 optimizer 发布链路直接使用 `protocol` 定义的 `TraceQueryRequest`。
 - `metrics`、`event` 是通用支撑模块，被 `manager` 与 `service` 复用。
