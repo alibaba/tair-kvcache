@@ -60,18 +60,6 @@ bool MatchesDeleteExpectation(const DeleteReservation *reservation,
     return location.Equals(*expected, ignore_status);
 }
 
-template <typename ResultType, typename... Args>
-void HandleErrorPromise(const std::shared_ptr<std::promise<ResultType>> &promise,
-                        ErrorCode error_code,
-                        const std::string &err_msg_format,
-                        Args &&...args) {
-    std::string error_message = StringUtil::FormatString(err_msg_format, std::forward<Args>(args)...);
-    promise->set_value(ResultType{
-        .status = error_code,
-        .error_message = std::move(error_message),
-    });
-}
-
 const char *EventReportCleanupReasonName(EventReportBackend::MaintenanceCleanupReason reason) {
     switch (reason) {
     case EventReportBackend::MaintenanceCleanupReason::kStaleSnapshot:
@@ -88,8 +76,15 @@ const char *EventReportCleanupReasonName(EventReportBackend::MaintenanceCleanupR
 struct SchedulePlanExecutor::PromiseCompletion {
     explicit PromiseCompletion(std::shared_ptr<std::promise<PlanExecuteResult>> promise,
                                std::shared_ptr<std::atomic<bool>> ready = nullptr,
-                               std::shared_ptr<DeleteReservation> reservation = {})
-        : promise_(std::move(promise)), ready_(std::move(ready)), reservation_(std::move(reservation)) {}
+                               std::shared_ptr<DeleteReservation> reservation = {},
+                               std::function<void()> on_ready = {})
+        : promise_(std::move(promise))
+        , ready_(std::move(ready))
+        , reservation_(std::move(reservation))
+        , on_ready_(std::move(on_ready)) {}
+
+    PromiseCompletion(std::shared_ptr<std::promise<PlanExecuteResult>> promise, std::function<void()> on_ready)
+        : PromiseCompletion(std::move(promise), nullptr, {}, std::move(on_ready)) {}
 
     PromiseCompletion(const PromiseCompletion &) = delete;
     PromiseCompletion &operator=(const PromiseCompletion &) = delete;
@@ -97,11 +92,8 @@ struct SchedulePlanExecutor::PromiseCompletion {
     PromiseCompletion &operator=(PromiseCompletion &&) = delete;
 
     ~PromiseCompletion() {
-        // Release the promise first so any dropped/broken completion publishes
-        // broken_promise to the future before signaling polling callers.
-        promise_.reset();
-        if (ready_) {
-            ready_->store(true, std::memory_order_release);
+        if (!completed_.load(std::memory_order_acquire)) {
+            SignalReady();
         }
     }
 
@@ -126,9 +118,7 @@ struct SchedulePlanExecutor::PromiseCompletion {
         } catch (...) {
             KVCM_LOG_ERROR("complete schedule plan executor promise failed with unknown exception");
         }
-        if (ready_) {
-            ready_->store(true, std::memory_order_release);
-        }
+        SignalReady();
     }
 
     void Complete(ErrorCode error_code, const std::string &error_message) noexcept {
@@ -139,9 +129,28 @@ struct SchedulePlanExecutor::PromiseCompletion {
     bool skipped = false;
 
 private:
+    void SignalReady() noexcept {
+        // Copy hands over the sole promise owner. If no result was set, destroy
+        // the promise before notifying so get() observes broken_promise.
+        promise_.reset();
+        if (ready_) {
+            ready_->store(true, std::memory_order_release);
+        }
+        if (auto callback = std::move(on_ready_)) {
+            try {
+                callback();
+            } catch (const std::exception &e) {
+                KVCM_LOG_ERROR("schedule plan executor readiness callback failed: %s", e.what());
+            } catch (...) {
+                KVCM_LOG_ERROR("schedule plan executor readiness callback failed with unknown exception");
+            }
+        }
+    }
+
     std::shared_ptr<std::promise<PlanExecuteResult>> promise_;
     std::shared_ptr<std::atomic<bool>> ready_;
     std::shared_ptr<DeleteReservation> reservation_;
+    std::function<void()> on_ready_;
     std::atomic<bool> completed_{false};
 };
 
@@ -2176,22 +2185,17 @@ bool SchedulePlanExecutor::SubmitGenerationScopedTask(ScheduleTaskClass task_cla
     return SubmitRaw(std::move(task), delay, std::move(cancel_task), task_class, generation);
 }
 
-void SchedulePlanExecutor::DoCopyTask(const std::shared_ptr<std::promise<PlanExecuteResult>> &promise,
-                                      const CacheLocationCopyRequest &task) {
-    PlanExecuteResult result;
-    result.status = ErrorCode::EC_OK;
+PlanExecuteResult SchedulePlanExecutor::DoCopyTask(const CacheLocationCopyRequest &task) {
+    PlanExecuteResult result{EC_OK, ""};
 
     if (task.src_uris.size() != task.dst_uris.size()) {
-        HandleErrorPromise(promise,
-                           ErrorCode::EC_BADARGS,
-                           "src_uris size %zu != dst_uris size %zu",
-                           task.src_uris.size(),
-                           task.dst_uris.size());
-        return;
+        return MakeErrorResult(EC_BADARGS,
+                               StringUtil::FormatString("src_uris size %zu != dst_uris size %zu",
+                                                        task.src_uris.size(),
+                                                        task.dst_uris.size()));
     }
     if (task.src_uris.empty()) {
-        promise->set_value(result);
-        return;
+        return result;
     }
 
     auto request_context = std::make_shared<RequestContext>("location_copy_task_trace");
@@ -2201,19 +2205,21 @@ void SchedulePlanExecutor::DoCopyTask(const std::shared_ptr<std::promise<PlanExe
     // 后端必须为每个输入 URI 返回一个结果（接口 postcondition）。短返回意味着部分 spec 的
     // 复制状态不可知——整体判为失败,防止 MigrationManager promote 不完整的目标 location。
     if (copy_results.size() != task.src_uris.size()) {
-        HandleErrorPromise(promise,
-                           ErrorCode::EC_ERROR,
-                           "Copy returned %zu results, expected %zu (storage: %s, block_key: %ld)",
-                           copy_results.size(),
-                           task.src_uris.size(),
-                           task.exec_storage_name.c_str(),
-                           task.block_key);
-        return;
+        return PlanExecuteResult{.status = EC_ERROR,
+                                 .error_message = "Copy returned an invalid result count",
+                                 .terminal = false,
+                                 .safe_to_reuse_dst = false};
     }
 
     for (size_t i = 0; i < copy_results.size(); ++i) {
         if (copy_results[i] != ErrorCode::EC_OK) {
             result.status = ErrorCode::EC_PARTIAL_OK;
+            if (result.error_message.empty()) {
+                result.error_message = StringUtil::FormatString("copy_failed:%d", copy_results[i]);
+            }
+            // ErrorCode alone is not a proof that a remote writer drained.
+            result.terminal = false;
+            result.safe_to_reuse_dst = false;
             KVCM_LOG_WARN("Failed to copy kvcache via storage %s, block_key: %ld, src: %s, dst: %s, ec: %d",
                           task.exec_storage_name.c_str(),
                           task.block_key,
@@ -2226,7 +2232,7 @@ void SchedulePlanExecutor::DoCopyTask(const std::shared_ptr<std::promise<PlanExe
                    task.instance_id.c_str(),
                    task.block_key,
                    result.status);
-    promise->set_value(result);
+    return result;
 }
 
 std::future<PlanExecuteResult> SchedulePlanExecutor::Submit(const CacheLocationCopyRequest &task) {
@@ -2236,25 +2242,133 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::Submit(const CacheLocationC
                    task.src_uris.size());
 
     auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
-    std::future<PlanExecuteResult> future = promise->get_future();
+    auto future = promise->get_future();
+    auto completion = std::make_shared<PromiseCompletion>(std::move(promise), task.on_ready);
 
     if (stop_) {
-        HandleErrorPromise(promise, ErrorCode::EC_ERROR, "SchedulePlanExecutor stopped.");
+        completion->Complete(EC_ERROR, "SchedulePlanExecutor stopped.");
         return future;
     }
 
     // copy 任务是 URI 级（URI 已由 MigrationManager 解析/预分配），无需 meta 解析，直接异步执行。
-    auto execute_task = [this, promise, task]() { DoCopyTask(promise, task); };
-    auto cancel_task = [promise]() {
-        HandleErrorPromise(promise, ErrorCode::EC_ERROR, "SchedulePlanExecutor stopped before copy task execution.");
+    auto copy_task = task;
+    copy_task.on_ready = {};
+    auto execute_task = [this, completion, task = std::move(copy_task)]() {
+        completion->Complete(DoCopyTask(task));
     };
-    bool submit_result =
-        this->SubmitRaw(execute_task, task.delay, cancel_task, ScheduleTaskClass::kMigrationContinuation);
-    if (!submit_result) {
-        HandleErrorPromise(promise, ErrorCode::EC_ERROR, "submit copy task failed");
-        return future;
+    auto cancel_task = [completion]() {
+        completion->Complete(EC_ERROR, "SchedulePlanExecutor stopped before copy task execution.");
+    };
+    if (!SubmitRaw(std::move(execute_task), task.delay, std::move(cancel_task), ScheduleTaskClass::kMigrationContinuation)) {
+        completion->Complete(EC_ERROR, "submit copy task failed");
     }
     return future;
+}
+
+std::vector<std::future<PlanExecuteResult>> SchedulePlanExecutor::SubmitCopyBatch(
+    const std::vector<CacheLocationCopyRequest> &tasks, size_t max_uris, uint64_t max_bytes) {
+    std::vector<std::future<PlanExecuteResult>> futures(tasks.size());
+    if (tasks.size() <= 1 || max_uris == 0 || max_bytes == 0) {
+        for (size_t i = 0; i < tasks.size(); ++i)
+            futures[i] = Submit(tasks[i]);
+        return futures;
+    }
+    struct Member {
+        size_t begin;
+        size_t count;
+        int64_t block_key;
+        std::shared_ptr<PromiseCompletion> completion;
+    };
+    for (size_t i = 0; i < tasks.size();) {
+        const auto &first = tasks[i];
+        if (first.src_uris.empty() || first.src_uris.size() != first.dst_uris.size() ||
+            first.src_uris.size() > max_uris || first.total_bytes == 0 || first.total_bytes > max_bytes) {
+            futures[i] = Submit(first);
+            ++i;
+            continue;
+        }
+        CacheLocationCopyRequest batch = first;
+        std::vector<Member> members;
+        uint64_t bytes = 0;
+        batch.src_uris.clear();
+        batch.dst_uris.clear();
+        batch.on_ready = {};
+        for (; i < tasks.size(); ++i) {
+            const auto &task = tasks[i];
+            if (task.instance_id != first.instance_id || task.exec_storage_name != first.exec_storage_name ||
+                task.delay != first.delay || task.src_uris.empty() || task.total_bytes == 0 ||
+                task.src_uris.size() != task.dst_uris.size() ||
+                task.src_uris.size() > max_uris - batch.src_uris.size() || task.total_bytes > max_bytes - bytes)
+                break;
+            auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
+            futures[i] = promise->get_future();
+            auto completion = std::make_shared<PromiseCompletion>(std::move(promise), task.on_ready);
+            members.push_back({batch.src_uris.size(), task.src_uris.size(), task.block_key, std::move(completion)});
+            batch.src_uris.insert(batch.src_uris.end(), task.src_uris.begin(), task.src_uris.end());
+            batch.dst_uris.insert(batch.dst_uris.end(), task.dst_uris.begin(), task.dst_uris.end());
+            bytes += task.total_bytes;
+        }
+        auto cancel = [members]() {
+            for (const auto &member : members) {
+                member.completion->Complete(EC_ERROR, "Copy batch stopped before execution");
+            }
+        };
+        auto execute = [this, batch, members, bytes]() {
+            // Preserve unconfirmed outcomes rather than manufacturing drain
+            // evidence. Cleanup still uses the backend allocation-lifetime guard.
+            // A failed neighbour must not erase a successful member's result.
+            std::vector<ErrorCode> results;
+            try {
+                RequestContext context("location_copy_batch");
+                results =
+                    data_storage_manager_->Copy(&context, batch.exec_storage_name, batch.src_uris, batch.dst_uris);
+            } catch (...) {
+                results.clear();
+            }
+            const bool cardinality_ok = results.size() == batch.src_uris.size();
+            for (const auto &member : members) {
+                PlanExecuteResult result{EC_OK, ""};
+                if (!cardinality_ok) {
+                    result.status = EC_ERROR;
+                    result.error_message = "Copy batch result cardinality mismatch";
+                } else {
+                    for (size_t j = member.begin; j < member.begin + member.count; ++j) {
+                        if (results[j] != EC_OK) {
+                            result.status = EC_PARTIAL_OK;
+                            if (result.error_message.empty()) {
+                                result.error_message = StringUtil::FormatString("copy_failed:%d", results[j]);
+                            }
+                            KVCM_LOG_WARN(
+                                "Copy batch item failed: instance %s storage %s block_key %ld URI index %zu "
+                                "src %s dst %s ec %d",
+                                batch.instance_id.c_str(),
+                                batch.exec_storage_name.c_str(),
+                                member.block_key,
+                                j,
+                                batch.src_uris[j].ToUriString().c_str(),
+                                batch.dst_uris[j].ToUriString().c_str(),
+                                results[j]);
+                        }
+                    }
+                }
+                if (result.status != EC_OK) {
+                    result.terminal = false;
+                    result.safe_to_reuse_dst = false;
+                    if (result.error_message.empty())
+                        result.error_message = "Copy batch member outcome unconfirmed";
+                }
+                member.completion->Complete(std::move(result));
+            }
+            KVCM_LOG_DEBUG("Copy batch completed: locations %zu, URI pairs %zu, bytes %lu",
+                           members.size(),
+                           batch.src_uris.size(),
+                           bytes);
+        };
+        if (stop_ || !SubmitRaw(std::move(execute), first.delay, cancel, ScheduleTaskClass::kMigrationContinuation)) {
+            cancel();
+        }
+    }
+    return futures;
 }
 
 AsyncCopyExecuteSubmitResult SchedulePlanExecutor::SubmitAsyncCopy(const CacheLocationCopyRequest &task,
@@ -2263,7 +2377,7 @@ AsyncCopyExecuteSubmitResult SchedulePlanExecutor::SubmitAsyncCopy(const CacheLo
     AsyncCopyExecuteSubmitResult result;
     auto promise = std::make_shared<std::promise<PlanExecuteResult>>();
     result.future = promise->get_future();
-    auto completion = std::make_shared<PromiseCompletion>(promise);
+    auto completion = std::make_shared<PromiseCompletion>(std::move(promise), task.on_ready);
     if (stop_) {
         result.submit_result.status = EC_ERROR;
         result.submit_result.operation_id = operation_id;
@@ -2279,15 +2393,8 @@ AsyncCopyExecuteSubmitResult SchedulePlanExecutor::SubmitAsyncCopy(const CacheLo
         return result;
     }
 
-    auto request_context = std::make_shared<RequestContext>("location_async_copy_submit");
-    result.submit_result = data_storage_manager_->CopyAsync(
-        request_context.get(),
-        task.exec_storage_name,
-        task.src_uris,
-        task.dst_uris,
-        operation_id,
-        options,
-        [completion, expected_items = task.src_uris.size()](AsyncCopyBatchResult batch_result) mutable {
+    auto finish = [completion, expected_items = task.src_uris.size()](AsyncCopyBatchResult batch_result) {
+        try {
             PlanExecuteResult plan_result;
             plan_result.status = batch_result.status;
             plan_result.error_message = std::move(batch_result.detail);
@@ -2317,7 +2424,21 @@ AsyncCopyExecuteSubmitResult SchedulePlanExecutor::SubmitAsyncCopy(const CacheLo
                 plan_result.status = EC_ERROR;
             }
             completion->Complete(std::move(plan_result));
-        });
+        } catch (...) {
+            completion->Complete(PlanExecuteResult{
+                .status = EC_ERROR, .error_message = {}, .terminal = false, .safe_to_reuse_dst = false});
+        }
+    };
+    try {
+        RequestContext request_context("location_async_copy_submit");
+        result.submit_result = data_storage_manager_->CopyAsync(
+            &request_context, task.exec_storage_name, task.src_uris, task.dst_uris,
+            operation_id, options, std::move(finish));
+    } catch (const std::exception &e) {
+        result.submit_result = {EC_ERROR, false, true, operation_id, e.what()};
+    } catch (...) {
+        result.submit_result = {EC_ERROR, false, true, operation_id, "async Copy submission exception"};
+    }
 
     if (!result.submit_result.accepted) {
         PlanExecuteResult rejected;

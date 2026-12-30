@@ -277,17 +277,20 @@ retirement as `replica_target_retire_pending`.
 
 ## Admission retries and window
 
-Busy-block (`EC_EXIST`) and concurrency-limit (`EC_OUT_OF_LIMIT`) rejections retain
-source tasks and retry without another business read, with a 100 ms backoff. Queue
-capacity includes submitting tasks so new reads cannot displace retries. Clearing
-the drain queue invalidates outstanding batches by generation. Accepted replicas
+A worker reserves replica slots before taking tasks from the ready queue. At capacity,
+it waits for a free slot or shutdown. A busy block (`EC_EXIST`) is retried independently
+of other tasks, without another read. The first delay is 100 ms; the delay doubles to a
+limit of one second. Each task gets at most five retries. The queue limit includes
+submitting and delayed tasks. Clearing the drain queue invalidates outstanding work by
+generation. Accepted replicas
 keep their source mark; asynchronous terminal failures and cancellation release it, and
 so does a completion whose swap is fully resolved — proven in the authoritative view and
 converged in the hot view, with the tombstone retired.
 
 `kvcm.replication.min_remaining_ms` defaults to 10000 (10 seconds). It is read at
-construction, not dynamically reloaded. The replica concurrency upper bound is 64;
-actual concurrency also depends on the shared migration worker budget. Existing
+construction, not dynamically reloaded. Replica concurrency defaults to 16 and
+accepts values from 1 to 256. Copy execution also depends on the shared migration
+worker budget. Existing
 environment overrides take precedence over defaults. Dedup remains keyed by
 instance, block and real source location ID, and carries the admission generation so old
 work cannot clear a newer generation's marks. The mark is released when a completed replica
@@ -297,5 +300,4 @@ holds whether some or all specs were moved, because in both cases the source sto
 old addresses. Source create time remains a copy completion validity check, not an extra
 trigger dedup dimension.
 
-`replica_deferred` records the first retry with source specs and the reason
-`block_busy` or `concurrency_limit`.
+`replica_deferred` records the first retry with source specs and the reason `block_busy`.
