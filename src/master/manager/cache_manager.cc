@@ -448,6 +448,10 @@ IsSpecNameInSpecGroup(const std::string &trace_id,
                       std::string_view spec_name,
                       std::string_view group_name,
                       const std::vector<kv_cache_manager::LocationSpecGroup> &location_spec_groups) {
+    // An empty group name requests all specs for this block.
+    if (group_name.empty()) {
+        return {EC_OK, true};
+    }
     // we have sorted location_spec_groups before
     auto it_group = std::lower_bound(location_spec_groups.begin(),
                                      location_spec_groups.end(),
@@ -456,7 +460,7 @@ IsSpecNameInSpecGroup(const std::string &trace_id,
                                          return location_spec_group.name() < group_name;
                                      });
     if (it_group == location_spec_groups.end() || it_group->name() != group_name) {
-        PREFIX_LOG(WARN, "not find group [%s]", group_name.data());
+        PREFIX_LOG(WARN, "not find group [%.*s]", static_cast<int>(group_name.size()), group_name.data());
         return {EC_ERROR, false};
     }
     const auto &group = *it_group;
@@ -466,7 +470,12 @@ IsSpecNameInSpecGroup(const std::string &trace_id,
         spec_name,
         [](const std::string &src_spec_name, std::string_view dst_spec_name) { return src_spec_name < dst_spec_name; });
     if (it_spec_name == group.spec_names().end() || *it_spec_name != spec_name) {
-        PREFIX_LOG(DEBUG, "not find spec_name [%s] in group [%s]", spec_name.data(), group_name.data());
+        PREFIX_LOG(DEBUG,
+                   "not find spec_name [%.*s] in group [%.*s]",
+                   static_cast<int>(spec_name.size()),
+                   spec_name.data(),
+                   static_cast<int>(group_name.size()),
+                   group_name.data());
         return {EC_OK, false};
     }
     return {EC_OK, true};
@@ -3131,7 +3140,8 @@ ErrorCode CacheManager::CheckLocationSpecGroupNames(RequestContext *request_cont
                    "location_spec_group_names size not match, expect[%zu], real[%zu]",
                    key_count,
                    location_spec_group_names.size());
-        return EC_ERROR;
+        request_context->error_tracer()->AddErrorMsg("location_spec_group_names must match the number of blocks");
+        return EC_BADARGS;
     }
     auto instance_info = registry_manager_->GetInstanceInfo(request_context, instance_id);
     if (!instance_info) {
