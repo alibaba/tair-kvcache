@@ -164,6 +164,7 @@ cc_test(
     ],
     copts = ["-fno-access-control"],
     data = [],
+    linkstatic = True,
     deps = [
         "//src/master/common:unittest",
         "//src/master/config:instance_info",
