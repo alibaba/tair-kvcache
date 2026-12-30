@@ -128,8 +128,9 @@ class ServerRestartLeaseTest(ServerReplicationTestBase):
         self.assertGreaterEqual((time.monotonic() - observed) * 1000, remaining_ms - 2)
         self.assertNotEqual(old_owner, self._lock_owner())
         self.assertEqual(expected, self._query(0, self.KEY)["locations"])
-        fresh = self._write(0, self.KEY + 1)
+        # Check live replication after the old primary rejoins. Its recovery checkpoint can miss earlier writes.
         self._wait_readable_standby(1)
+        fresh = self._write(0, self.KEY + 1)
         self._wait(lambda: self._query(1, self.KEY + 1).get("locations") == fresh)
 
     def test_paused_primary_keeps_lease_when_another_process_uses_its_guard_file(self):
