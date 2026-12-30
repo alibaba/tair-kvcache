@@ -116,8 +116,11 @@ private:
         uint64_t generation;
         uint64_t round;
         gpr_timespec deadline;
+        bool Expired() const { return gpr_time_cmp(gpr_now(GPR_CLOCK_MONOTONIC), deadline) >= 0; }
     };
     Route GetStub() const;
+    template <auto Method, typename Request, typename Response>
+    grpc::Status Invoke(const Route &route, const Request &request, Response *response);
     void Observe(const Route &route, proto::meta::ErrorCode code, bool leader_only);
     void CheckMissingInstance(const Route &route);
     void UpdateRoute(const Route &route, RouteEvent event, const char *reason);
