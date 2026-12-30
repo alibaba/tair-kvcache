@@ -132,7 +132,10 @@ client 通过 `InitParams.role_type` 区分角色：**SCHEDULER**（调度节点
 service → manager → meta → config → data_storage → common
 ```
 
-该单向约束由 `//src/master:BUILD` 中的 `layer_*_visibility` `package_group` 在 Bazel 分析阶段直接强制执行（对外部扩展仓库仍保持 `"public"` 兼容）。请勿随意把受约束模块或目标改回 `//visibility:public` 绕过检查。
+该单向约束由 `src/master/BUILD` 中的 `layer_*_visibility` `package_group` 在 Bazel 分析阶段直接强制执行（采用 `"public"` + 仓库内负向包声明，保持对外部扩展仓库的兼容）。维护约定：
+- **在已有模块下新增子包 `BUILD`**：仅模块内部使用时设为 `default_visibility = ["//src/master/<module>:__subpackages__"]`；需暴露给上层或外部扩展仓时设为 `["//src/master:layer_<module>_visibility"]`，不要设为 `//visibility:public`。
+- **在 `src/master/` 下新增顶层模块**：在 `src/master/BUILD` 补充对应的 `layer_<new>_visibility`，并将 `-//src/master/<new>/...` 加入不允许该模块依赖的上层 `package_group`。
+- **新增跨层例外**：仅在具体 target 上声明窄范围 `visibility` 并附注释说明，不放大整个包的可见性。
 
 - `common`、`protocol` 是最底层的通用模块，被各层广泛依赖；`event` 的 optimizer 发布链路直接使用 `protocol` 定义的 `TraceQueryRequest`。
 - `metrics`、`event` 是通用支撑模块，被 `manager` 与 `service` 复用。
