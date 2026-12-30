@@ -52,20 +52,23 @@
 
 ### 模块决策与已知边界
 
-面向研发与评审，沉淀各模块紧贴代码的关键设计选择、刻意容忍的边界及计划专票修复的已知问题。本表只做模块级路由索引，具体条目以各模块 `DECISIONS.md` 为唯一来源。
+面向研发与评审，记录各模块紧贴代码的**高信号边界与暗坑**，避免后续改动误改、重造已被否决的方案，或在评审时误报。本表只做模块级路由索引，具体条目以各模块 `DECISIONS.md` 为唯一来源。
 
 | 模块 | 文档 | 涵盖主题 |
 |---|---|---|
-| `manager` | [src/master/manager/DECISIONS.md](../src/master/manager/DECISIONS.md) | `WriteLocationManager` 锁分片、后台 GC 与残留 `DELETING` 清理、Group LRU 与异步回收、异步迁移、静默空实例回收、写路径边界 |
-| `meta` | [src/master/meta/DECISIONS.md](../src/master/meta/DECISIONS.md) | `memory_primary` 异步备份、主备复制与故障恢复、元数据内存紧凑化与分段锁 |
-| `data_storage` | [src/master/data_storage/DECISIONS.md](../src/master/data_storage/DECISIONS.md) | 自动配额能力、后端能力 opt-in 契约、分配唯一物理路径与 `.retired` 回收、`EventReportBackend` 可见性与热路径边界 |
+| `manager` | [src/master/manager/DECISIONS.md](../src/master/manager/DECISIONS.md) | `WriteLocationManager` 分片取舍、残留 `DELETING`/Group LRU/写路径/空实例回收/`KvMetaManager` 已知边界 |
+| `meta` | [src/master/meta/DECISIONS.md](../src/master/meta/DECISIONS.md) | `memory_primary` 边界与 `Sync`/空壳 hash/异步计数取舍、内存紧凑化锁序与暂不实施项 |
+| `data_storage` | [src/master/data_storage/DECISIONS.md](../src/master/data_storage/DECISIONS.md) | 唯一分配路径与 `.retired` 约束、自动配额现状、`EventReportBackend` 可见性与热路径边界 |
 
-维护约定：
-- 统一使用三类标签：`[DECISION]`（已确认的设计选择与否决方案，改动前须核对前提）、`[ACCEPTED]`（刻意容忍的已知边界，勿在无关 PR 中顺手防御性改写，也不作为新回归拦截）、`[PLANNED]`（计划专票修复的已知问题，勿夹带进无关 PR，修复后直接删除条目）。
-- 每条控制在 3–5 行，只写结论、关键不变量/边界和重评条件；完整背景与验证数据链回 `docs/design/*.md`，不复制长文。
-- 跨模块决策归属主责模块的 `DECISIONS.md`，关联模块最多用一行链接引用；系统级方向性硬约束继续维护在 [AGENTS.md](../AGENTS.md#约束)。
-- 新模块按需创建 `DECISIONS.md`，首次创建时在本表补一行；在已有文件中增删条目无需修改本表。
-- 仅记录与本仓库代码直接相关的设计选择与边界，不包含特定环境、私有部署或外部扩展实现细节。
+收录原则与维护约定：
+- **核心门槛**：只收“不写下来，后续开发者或 Agent 仅凭读代码很可能会改错、改回已被否决的方案，或在评审时误判”的条目。
+- **不收录**：普通功能方案介绍与架构摘要（归属 `docs/design/*.md`）、读代码或接口注释即可看清的常规设计、已在 [AGENTS.md](../AGENTS.md#约束) 声明的系统级约束、通用工程实践及历史变更流水。
+- **三类标签**：
+  - `[DECISION]`：极克制收录，仅限反直觉不变量、隐蔽锁序或已实测否决的“看起来更优雅”的替代方案。
+  - `[ACCEPTED]`：刻意容忍的已知边界或弱一致窗口，勿在无关 PR 中防御性改写，也不作为新回归拦截。
+  - `[PLANNED]`：计划专票修复的已知问题，勿夹带进无关 PR；修复合入后立即删除条目。
+- **控制规模**：每条 3–5 行，完整推演链回 `docs/design/*.md`；单模块建议保持在 10 条以内，新增前先清理已修复、前提已变或已由代码/单测/构建硬约束兜住的旧条目。
+- **归属与更新**：跨模块条目只落主责模块，关联模块最多一行链接；新模块按需创建并在本表补一行，已有文件增删条目无需改本表；仅记录与本仓库代码直接相关的内容，不包含特定环境、私有部署或外部扩展实现细节。
 
 ### 模块文档
 - [优化器文档](optimizer.md) - 缓存优化策略和算法说明

@@ -1,33 +1,15 @@
 # manager 模块设计决策与已知边界
 
-本文件沉淀 `src/master/manager/` 的关键设计选择（`[DECISION]`）、刻意容忍的边界（`[ACCEPTED]`）及计划专票修复的问题（`[PLANNED]`）。全局索引与维护约定见 [docs/README.md](../../../docs/README.md#模块决策与已知边界)。
+本文件只记录 `src/master/manager/` 中仅凭读代码容易改错、改回已被否决方案或评审误判的反直觉取舍（`[DECISION]`）、刻意容忍的边界（`[ACCEPTED]`）与计划专票修复的问题（`[PLANNED]`）；常规功能设计见 `docs/design/`。全局索引与收录原则见 [docs/README.md](../../../docs/README.md#模块决策与已知边界)。
 
 ---
 
-## `[DECISION]` WriteLocationManager 采用双层独立分片，不引入跨模块路由耦合
+## `[DECISION]` WriteLocationManager 采用双层独立分片，已实测否决单层全片扫描与分组加锁
 
-- **结论**：使用独立 `SessionShard`（默认 128）与 `LocationShard`（默认 512）分片保护写会话和 `location_id` 倒排索引，保持 `HasLocationId()` 严格 $O(1)$；按 `LocationShard` 分组批量加锁与单层全片扫描均已实测否决。
+- **结论**：使用独立 `SessionShard`（默认 128）与 `LocationShard`（默认 512）分片保护写会话和 `location_id` 倒排索引，保持 `HasLocationId()` 严格 $O(1)$；按 `LocationShard` 分组批量加锁与单层全片扫描均已实测否决，勿在无新压测证据下重构为单层同片。
 - **不变量**：`Put` 必须先递增 `LocationShard` 再写 `SessionShard`，移除顺序相反，保证 `HasLocationId` 零假阴性且两层锁永不嵌套；`ExpireSize()` 为无锁近似值，仅用于观测指标。
 - **重评条件**：单机写入持续达到数百万至千万级 `location/s` 且火焰图确认 `Add/RemoveToLocationIndex` 缓存行争用进入 Top 热点时，优先按 `location_id` 路由前缀同片对齐方案演进。
 - **详见**：[WriteLocationManager 锁分片设计与方案权衡](../../../docs/design/write_location_manager_sharding.md#4-备选架构方案对比与后续演进参考)
-
-## `[DECISION]` 后台扫描 GC 复用无副作用维护扫描，不建增量索引或通用 Rule Engine
-
-- **结论**：`CacheGarbageCollector` 以低频游标巡检 maintenance view，在同一扫描批次中依次完成长期 `CLS_WRITING`、普通 `CLS_SERVING`（批量 `MightExist()` 明确 missing）与 `EventReport` 三态判定，复用 `SchedulePlanExecutor::SubmitAsync` 的精确值条件删除；不维护 WRITING ZSET/TTL 索引，不提前抽象通用动态规则引擎。
-- **边界**：双层缓存模式只扫描内存视图，已从内存淘汰的冷元数据不保证被 GC 发现；Leader 降级时 GC 必须在 metadata cleanup 前完成 `Join()`。
-- **详见**：[后台扫描 GC](../../../docs/design/cache_garbage_collector.md#13-v1-取舍)、[EventReport 主动回收纳入后台扫描 GC](../../../docs/design/event_report_background_gc.md#22-v1-非目标)
-
-## `[DECISION]` 异步迁移 Copy 不持久化任务状态，也不通过持久化 pin 阻止源逐出
-
-- **结论**：`MigrationManager` 仅在进程内维护并发/字节准入、活跃 Copy 目标 reservation 与完成回调；`MIGRATION_COPY_ASYNC_REQUIRED` 遇到不支持异步的后端直接拒绝、不回退同步；只有整批满足 `terminal && safe_to_reuse_dst && outcome == kSuccess` 才可发布目标为 `CLS_SERVING`，超时或结果未知绝不能当作成功。
-- **边界**：切主或进程重启会放弃在途迁移任务；源/目标物理分配的生命周期安全依赖支持 `SupportsAsyncCopy()` 的后端保证 Copy 与 Delete 互斥。
-- **详见**：[异步迁移 Copy 设计](../../../docs/design/async_copyga.md#1-目标与设计取舍)
-
-## `[DECISION]` 自适应回收与三路删除流控统一由 SchedulePlanExecutor 协调
-
-- **结论**：水位驱逐、主动 GC 和运维 `TrimCache` 共享 `SchedulePlanExecutor` 的目标存储额度与退避重试机制；外部 `RemoveCache`、实例注销清理和写/迁移回滚继续走普通删除入口。仅对声明 `SupportsAdaptiveReclaim()` 的后端启用动态基准容量、反压衰减与 `kBusy`/`kRouteUnavailable` 重试。
-- **边界**：未声明自适应能力的后端直接走普通 `Delete()`，不占用重试内存预算与动态窗口。
-- **详见**：[自适应回收与反压退避设计](../../../docs/design/free_busy_backpressure.md#1-目标与范围)
 
 ## `[ACCEPTED]` 残留 CLS_DELETING 清理仅放行幂等删除后端，且不改写现有写会话/直接删除状态机
 

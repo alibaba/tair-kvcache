@@ -1,19 +1,13 @@
 # data_storage 模块设计决策与已知边界
 
-本文件沉淀 `src/master/data_storage/` 的关键设计选择（`[DECISION]`）、刻意容忍的边界（`[ACCEPTED]`）及计划专票修复的问题（`[PLANNED]`）。全局索引与维护约定见 [docs/README.md](../../../docs/README.md#模块决策与已知边界)。
+本文件只记录 `src/master/data_storage/` 中仅凭读代码容易改错、改回已被否决方案或评审误判的反直觉取舍（`[DECISION]`）、刻意容忍的边界（`[ACCEPTED]`）与计划专票修复的问题（`[PLANNED]`）；常规接口契约见 `data_storage_backend.h` 与 `docs/design/`。全局索引与收录原则见 [docs/README.md](../../../docs/README.md#模块决策与已知边界)。
 
 ---
 
-## `[DECISION]` 高级存储能力统一采用显式 opt-in 契约，默认保守失败封闭
+## `[DECISION]` 内置文件与对象后端每次分配必须生成唯一物理路径/Key，多块文件通过 .retired 追踪回收
 
-- **结论**：`DataStorageBackend` 对自动配额（`SupportsStorageCapacity`）、自适应回收（`SupportsAdaptiveReclaim`/`GetReclaimCapacity`）、幂等删除（`SupportsIdempotentDelete`）、异步 Copy（`SupportsAsyncCopy`）与只读降级（`InReadOnlyMode`）均默认返回 `false`，由具体后端按需显式声明，避免调用方对不支持这些语义的后端误做危险假设。
-- **不变量**：`MightExist()`、`GetStorageCapacity()`、`GetReclaimCapacity()` 均为低延迟只读缓存观测接口，禁止在调用线程执行阻塞网络/磁盘 I/O 或在异步回调中持有入参视图；无法保证低延迟时 `MightExist()` 保守返回 `true`（防误删），而排空截止时间查询在不确定时保守返回 `0`（防误触发迁移）。
-- **详见**：[data_storage_backend.h](data_storage_backend.h)
-
-## `[DECISION]` 内置文件与对象后端每次分配生成唯一物理路径/Key，多块文件通过 .retired 追踪回收
-
-- **结论**：`HF3FS`、`NFS`（`AllocateStorageFiles`/`RetireStorageFiles`）与 `Mooncake`（`MakeObjectKey`）在每次分配时生成唯一物理文件名/对象 key，避免延迟删除或并发补写复用旧物理地址导致误删新数据；多块共享同一文件时在同目录写 `.retired` 标记，全部块回收后再删数据文件。
-- **边界**：切勿将分配命名改回仅按逻辑 `block_key` 确定性生成；若共享挂载不支持文件锁、按偏移读写与数据同步，或客户端可能在部分块回收后才创建文件，应配置 `key_count_per_file=1`；旧版缺少分配标识的 URI 仍可读取但需另行清理。
+- **结论**：`HF3FS`、`NFS`（`AllocateStorageFiles`/`RetireStorageFiles`）与 `Mooncake`（`MakeObjectKey`）每次分配附加唯一物理文件名/对象 key，防止延迟删除或并发补写复用旧物理地址导致误删新数据；多块共享同一文件时在同目录写 `.retired` 标记，全部块回收后再删数据文件。
+- **禁止改写与边界**：切勿为了“去重”或“路径可读”将分配命名改回仅按逻辑 `block_key` 确定性生成；若共享挂载不支持文件锁、按偏移读写与数据同步，或客户端可能在部分块回收后才创建文件，应配置 `key_count_per_file=1`；旧版缺少分配标识的 URI 仍可读取但需另行清理。
 - **详见**：[file_allocation.h](file_allocation.h)、[mooncake_backend.cc](mooncake_backend.cc)、[元数据异步复制](../../../docs/design/metadata_replication.md#4-异常处理)
 
 ## `[ACCEPTED]` EventReportBackend 优先保证缓存可用性，不提供原子 snapshot 视图或 version 持久化
