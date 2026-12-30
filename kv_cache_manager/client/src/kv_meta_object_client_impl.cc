@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <exception>
 #include <sys/stat.h>
 #include <thread>
 #include <unordered_set>
@@ -127,57 +126,34 @@ ClientErrorCode KvMetaObjectClientImpl::FinishSession(const std::string &trace_i
         return outcome;
     }
     try {
-        return FinishWriteWithRetry(trace_id, session_id, count, outcome, lease_deadline, deferred);
-    } catch (const std::exception &e) {
-        KVCM_LOG_ERROR("KVMeta FinishWrite outcome unknown, trace [%s], original result [%d]: %s",
-                       trace_id.c_str(),
-                       static_cast<int>(outcome),
-                       e.what());
-    } catch (...) {
-        KVCM_LOG_ERROR("KVMeta FinishWrite outcome unknown, trace [%s], original result [%d]: unknown exception",
-                       trace_id.c_str(),
-                       static_cast<int>(outcome));
-    }
-    return ER_INVALID_GRPCSTATUS;
-}
-
-ClientErrorCode KvMetaObjectClientImpl::FinishWriteWithRetry(const std::string &trace_id,
-                                                             const std::string &session_id,
-                                                             std::size_t count,
-                                                             ClientErrorCode outcome,
-                                                             Clock::time_point lease_deadline,
-                                                             bool deferred) {
-    const std::vector<bool> mask(count, outcome == ER_OK);
-    ClientErrorCode ec = ER_SDK_TIMEOUT;
-    for (int delay_ms = 1;; delay_ms *= 2) {
-        if (deferred) {
-            // Bound even a call dispatched just before Close starts its budget.
-            const auto deadline = std::min({lease_deadline, Clock::now() + kRollbackBudget, RollbackDeadline()});
-            if (Clock::now() >= deadline) {
-                break;
+        const std::vector<bool> mask(count, outcome == ER_OK);
+        ClientErrorCode ec = ER_SDK_TIMEOUT;
+        for (int delay_ms = 1;; delay_ms *= 2) {
+            if (deferred) {
+                // Bound even a call dispatched just before Close starts its budget.
+                const auto deadline = std::min({lease_deadline, Clock::now() + kRollbackBudget, RollbackDeadline()});
+                if (Clock::now() >= deadline) break;
+                ec = metadata_client_->FinishWriteWithDeadline(trace_id, session_id, mask, deadline);
+            } else {
+                ec = metadata_client_->FinishWrite(trace_id, session_id, mask);
             }
-            ec = metadata_client_->FinishWriteWithDeadline(trace_id, session_id, mask, deadline);
-        } else {
-            ec = metadata_client_->FinishWrite(trace_id, session_id, mask);
+            if (ec != ER_SERVICE_BUSY || delay_ms > 32) break;
+            const auto retry_at = Clock::now() + std::chrono::milliseconds(delay_ms);
+            if (retry_at >= lease_deadline || (deferred && retry_at >= RollbackDeadline())) break;
+            std::this_thread::sleep_until(retry_at);
+            if (Clock::now() >= lease_deadline) break;
         }
-        if (ec != ER_SERVICE_BUSY || delay_ms > 32) {
-            break;
+        if (ec != ER_OK && outcome != ER_OK) {
+            KVCM_LOG_WARN("KVMeta object rollback failed, original error [%d], rollback error [%d]",
+                          static_cast<int>(outcome),
+                          static_cast<int>(ec));
         }
-        const auto retry_at = Clock::now() + std::chrono::milliseconds(delay_ms);
-        if (retry_at >= lease_deadline || (deferred && retry_at >= RollbackDeadline())) {
-            break;
-        }
-        std::this_thread::sleep_until(retry_at);
-        if (Clock::now() >= lease_deadline) {
-            break;
-        }
+        return ec == ER_OK ? outcome : ec;
+    } catch (...) {
+        KVCM_LOG_WARN("KVMeta object FinishWrite threw, outcome unknown, original result [%d]",
+                      static_cast<int>(outcome));
+        return ER_INVALID_GRPCSTATUS;
     }
-    if (ec != ER_OK && outcome != ER_OK) {
-        KVCM_LOG_WARN("KVMeta object rollback failed, original error [%d], rollback error [%d]",
-                      static_cast<int>(outcome),
-                      static_cast<int>(ec));
-    }
-    return ec == ER_OK ? outcome : ec;
 }
 
 std::uint32_t GetKvMetaObjectClientApiVersion() noexcept { return kKvMetaObjectClientApiVersion; }
@@ -324,7 +300,7 @@ ClientErrorCode KvMetaObjectClientImpl::SaveObjectsImpl(const std::string &trace
         start_ec = result.first;
         start_result = std::move(result.second);
     } catch (...) {
-        KVCM_LOG_ERROR("KVMeta object StartWrite threw, write-session outcome unknown, trace [%s]", trace_id.c_str());
+        KVCM_LOG_WARN("KVMeta object StartWrite threw; write-session outcome is unknown");
         return ER_INVALID_GRPCSTATUS;
     }
     if (start_ec != ER_OK) {
@@ -372,14 +348,8 @@ ClientErrorCode KvMetaObjectClientImpl::SaveObjectsImpl(const std::string &trace
         auto result = transfer_client_->SaveWithDrain(requested_uris, missing_sizes, missing_buffers, late_drain);
         save_ec = result.first;
         actual_uris = std::move(result.second);
-    } catch (const std::exception &e) {
-        KVCM_LOG_ERROR("KVMeta object save failed, leaving cleanup to session expiry, trace [%s]: %s",
-                       trace_id.c_str(),
-                       e.what());
-        return ER_SDKWRITE_ERROR;
     } catch (...) {
-        KVCM_LOG_ERROR("KVMeta object save failed, leaving cleanup to session expiry, trace [%s]: unknown exception",
-                       trace_id.c_str());
+        KVCM_LOG_WARN("KVMeta object data-plane save threw; leaving cleanup to session expiry");
         return ER_SDKWRITE_ERROR;
     }
     if (save_ec != ER_OK) {
@@ -399,8 +369,7 @@ ClientErrorCode KvMetaObjectClientImpl::SaveObjectsImpl(const std::string &trace
                     DeferRollback({trace_id, start_result.write_session_id, start_result.locations.size(),
                                    save_ec, lease_deadline, std::move(late_drain)});
                 } catch (...) {
-                    KVCM_LOG_ERROR("Cannot queue delayed rollback, leaving allocation isolated, trace [%s]",
-                                   trace_id.c_str());
+                    KVCM_LOG_WARN("Cannot queue delayed rollback, leaving remote allocation isolated");
                 }
             }
             return save_ec;
@@ -628,7 +597,7 @@ void KvMetaObjectClientImpl::RollbackLoop() noexcept {
             try {
                 drained = it->drained();
             } catch (...) {
-                KVCM_LOG_ERROR("Write drain probe failed, leaving allocation isolated, trace [%s]", it->trace.c_str());
+                KVCM_LOG_WARN("Write drain probe failed, leaving allocation isolated");
                 it = pending.erase(it);
                 continue;
             }

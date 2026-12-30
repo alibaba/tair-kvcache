@@ -390,15 +390,15 @@ public:
         DataStorageDeleteResult result;
         result.items.resize(uris.size());
         std::lock_guard<std::mutex> lock(reclaim_mutex);
-        if (reclaimed.empty() && !uris.empty()) {
-            result.items.back() = {DataStorageDeleteOutcome::kBusy, EC_ERROR, nullptr};
-        }
         reclaimed.push_back(uris);
-        if (throw_on_first_reclaim) {
-            if (reclaimed.size() == 1 && !uris.empty()) {
-                released_uri = uris.front().ToUriString();
+        if (reclaimed.size() == 1 && !uris.empty()) {
+            if (throw_on_first_reclaim) {
+                // The first allocation was freed, but the caller received no per-item results.
                 throw std::runtime_error("injected expiry failure after first release");
             }
+            result.items.back() = {DataStorageDeleteOutcome::kBusy, EC_ERROR, nullptr};
+        } else if (throw_on_first_reclaim && !reclaimed.front().empty()) {
+            const auto released_uri = reclaimed.front().front().ToUriString();
             for (std::size_t i = 0; i < uris.size(); ++i) {
                 if (uris[i].ToUriString() == released_uri) {
                     result.items[i].error = EC_NOENT;
@@ -409,7 +409,6 @@ public:
     }
     bool allow_expired_reclaim = false;
     bool throw_on_first_reclaim = false;
-    std::string released_uri;
     std::mutex reclaim_mutex;
     std::vector<std::vector<DataStorageUri>> reclaimed;
     std::vector<ErrorCode> Lock(const std::vector<DataStorageUri> &uris) override {

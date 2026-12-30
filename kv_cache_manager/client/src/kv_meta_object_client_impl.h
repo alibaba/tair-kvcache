@@ -107,8 +107,6 @@ private:
     Clock::time_point RollbackDeadline();
     ClientErrorCode FinishSession(const std::string &trace, const std::string &session, std::size_t count,
                                   ClientErrorCode outcome, Clock::time_point lease_deadline, bool deferred = false);
-    ClientErrorCode FinishWriteWithRetry(const std::string &trace, const std::string &session, std::size_t count,
-                                         ClientErrorCode outcome, Clock::time_point lease_deadline, bool deferred);
     void DeferRollback(PendingRollback request);
     void RollbackLoop() noexcept;
 
