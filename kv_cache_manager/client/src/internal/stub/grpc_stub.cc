@@ -182,14 +182,15 @@ grpc::ChannelArguments GrpcStub::BuildChannelArguments(bool use_local_subchannel
         args.SetInt(GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL, 1);
     }
 
-    // Both pools use the same method policy so a Match RPC keeps its deadline on fallback.
+    // Keep retries and waitForReady on the channel. A service-config timeout can
+    // shorten the explicit deadline: gRPC 1.19 reads the "030" in 0.030s as octal.
     std::ostringstream policy;
     policy.imbue(std::locale::classic());
     policy << std::fixed << std::setprecision(3) << R"({"methodConfig":[)";
     auto append_method_config = [&](const char *names, uint32_t timeout_ms) {
-        const float timeout = timeout_ms / 1000.0f;
-        policy << R"({"name":)" << names << R"(,"waitForReady":true,"timeout":")" << timeout << "s\"";
+        policy << R"({"name":)" << names << R"(,"waitForReady":true)";
         if (retry_time_ > 1) {
+            const float timeout = timeout_ms / 1000.0f;
             const float initial_backoff = std::max(timeout / (retry_time_ + 1.0f), 0.001f);
             const float max_backoff = initial_backoff * 2;
             policy << R"(,"retryPolicy":{"maxAttempts":)" << retry_time_ << R"(,"initialBackoff":")" << initial_backoff
@@ -208,6 +209,10 @@ grpc::ChannelArguments GrpcStub::BuildChannelArguments(bool use_local_subchannel
     KVCM_LOG_INFO("grpc channel policy [%s]", policy_str.c_str());
     args.SetServiceConfigJSON(policy_str);
     return args;
+}
+
+void GrpcStub::SetCallDeadline(grpc::ClientContext &context, uint32_t timeout_ms) {
+    context.set_deadline(gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC), gpr_time_from_millis(timeout_ms, GPR_TIMESPAN)));
 }
 
 ClientErrorCode GrpcStub::AddConnection(const std::string &address, uint32_t connection_timeout) {
@@ -332,6 +337,7 @@ std::pair<ClientErrorCode, std::string> GrpcStub::RegisterInstance(const std::st
     });
     ProtoConvert::LocationSpecGroupsToProto(kvcm_group_vec, request.mutable_location_spec_groups());
     grpc::ClientContext context;
+    SetCallDeadline(context, default_call_timeout_);
     proto::meta::RegisterInstanceResponse response;
     auto grpc_status = stub->RegisterInstance(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
@@ -346,6 +352,7 @@ std::pair<ClientErrorCode, InstanceInfo> GrpcStub::GetInstanceInfo(const std::st
     proto::meta::GetInstanceInfoRequest request;
     SetCommonInfo(request, trace_id, instance_id);
     grpc::ClientContext context;
+    SetCallDeadline(context, default_call_timeout_);
     proto::meta::GetInstanceInfoResponse response;
     auto grpc_status = stub->GetInstanceInfo(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
@@ -368,6 +375,7 @@ std::pair<ClientErrorCode, Metas> GrpcStub::GetCacheMeta(const std::string &trac
     ProtoConvert::BlockMaskToProto(block_mask, request.mutable_block_mask());
     request.set_detail_level(detail_level);
     grpc::ClientContext context;
+    SetCallDeadline(context, default_call_timeout_);
     proto::meta::GetCacheMetaResponse response;
     auto grpc_status = stub->GetCacheMeta(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
@@ -406,6 +414,7 @@ std::pair<ClientErrorCode, Locations> GrpcStub::GetCacheLocation(const std::stri
 
     ProtoConvert::BlockMaskToProto(block_mask, request.mutable_block_mask());
     grpc::ClientContext context;
+    SetCallDeadline(context, match_call_timeout_);
     proto::meta::GetCacheLocationResponse response;
     auto grpc_status = stub->GetCacheLocation(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
@@ -427,6 +436,7 @@ std::pair<ClientErrorCode, int64_t> GrpcStub::GetCacheLocationLen(const std::str
     request.set_sw_size(sw_size);
     SetKeysAndTokens(request, trace_id, instance_id, keys, tokens);
     grpc::ClientContext context;
+    SetCallDeadline(context, match_call_timeout_);
     proto::meta::GetCacheLocationLenResponse response;
     auto grpc_status = stub->GetCacheLocationLen(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
@@ -494,6 +504,7 @@ GrpcStub::StartWriteCache(const std::string &trace_id,
         request.add_cache_key_metas(meta);
     }
     grpc::ClientContext context;
+    SetCallDeadline(context, default_call_timeout_);
     proto::meta::StartWriteCacheResponse response;
     auto grpc_status = stub->StartWriteCache(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
@@ -529,6 +540,7 @@ ClientErrorCode GrpcStub::FinishWriteCache(const std::string &trace_id,
     }
     ProtoConvert::BlockMaskToProto(success_block, request.mutable_success_blocks());
     grpc::ClientContext context;
+    SetCallDeadline(context, default_call_timeout_);
     proto::meta::CommonResponse response;
     auto grpc_status = stub->FinishWriteCache(&context, request, &response);
     CHECK_GRPC_STATUS(grpc_status);
@@ -550,6 +562,7 @@ ClientErrorCode GrpcStub::RemoveCache(const std::string &trace_id,
     SetKeysAndTokens(request, trace_id, instance_id, keys, tokens);
     ProtoConvert::BlockMaskToProto(block_mask, request.mutable_block_mask());
     grpc::ClientContext context;
+    SetCallDeadline(context, default_call_timeout_);
     proto::meta::CommonResponse response;
     auto grpc_status = stub->RemoveCache(&context, request, &response);
     CHECK_GRPC_STATUS(grpc_status);
@@ -583,6 +596,7 @@ GrpcStub::GetCacheLocationsByBackend(const std::string &trace_id,
     selector->set_backend_type(static_cast<proto::meta::StorageType>(backend_type));
     selector->set_strategy(static_cast<proto::meta::LocationSelectStrategy>(strategy));
     grpc::ClientContext context;
+    SetCallDeadline(context, match_call_timeout_);
     proto::meta::GetCacheLocationsByBackendResponse response;
     auto grpc_status = stub->GetCacheLocationsByBackend(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
@@ -649,6 +663,7 @@ GrpcStub::GetHostCacheState(const std::string &trace_id,
         request.add_backend_types(static_cast<proto::meta::StorageType>(type));
     }
     grpc::ClientContext context;
+    SetCallDeadline(context, match_call_timeout_);
     proto::meta::GetHostCacheStateResponse response;
     auto grpc_status = stub->GetHostCacheState(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
@@ -672,6 +687,7 @@ std::pair<ClientErrorCode, ClusterInfo> GrpcStub::GetClusterInfo(const std::stri
     proto::meta::GetClusterInfoRequest request;
     SetCommonInfo(request, trace_id, instance_id);
     grpc::ClientContext context;
+    SetCallDeadline(context, default_call_timeout_);
     proto::meta::GetClusterInfoResponse response;
     auto grpc_status = stub->GetClusterInfo(&context, request, &response);
     CHECK_GRPC_STATUS_WITH_TYPE(grpc_status);
