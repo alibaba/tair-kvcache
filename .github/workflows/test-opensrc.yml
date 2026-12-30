@@ -109,10 +109,16 @@ jobs:
           set -x
           set -e
           ulimit -c unlimited
+          # Fetch the locked wheels from PyPI without changing the checkout or the default mirror.
+          grep -v '^--index-url ' open_source/deps/requirements_lock_cpu.txt > "$RUNNER_TEMP/requirements.txt"
+          python3 -m pip --isolated download --index-url https://pypi.org/simple/ --dest "$RUNNER_TEMP/wheels" \
+            --only-binary=:all: --no-deps --require-hashes -r "$RUNNER_TEMP/requirements.txt"
+          printf '[global]\nno-index = true\nfind-links = %s\n' "$RUNNER_TEMP/wheels" > "$RUNNER_TEMP/pip.conf"
           # Wildcard target patterns exclude manual tests, so pass matching labels explicitly.
           redis_test_targets="$(bazelisk query 'attr(tags, "manual", attr(tags, "redis", tests(//src/master/... + //kv_cache_manager/... + //integration_test/...)))' --output=label --repo_env=PYTHON_BIN_PATH=/usr/bin/python3)"
           test -n "${redis_test_targets}"
-          bazelisk test ${{ matrix.test_target }} ${redis_test_targets} ${{ matrix.test_args }} --config=ci_fast --cache_test_results=no --test_output=errors
+          bazelisk test ${{ matrix.test_target }} ${redis_test_targets} ${{ matrix.test_args }} --config=ci_fast --cache_test_results=no --test_output=errors \
+            --repo_env=PIP_CONFIG_FILE="$RUNNER_TEMP/pip.conf"
       - &delete_old_disk_cache_step
         name: delete_old_disk_cache
         if: ${{ inputs.rebuildDiskCache || false }}
