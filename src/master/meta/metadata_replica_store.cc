@@ -165,6 +165,7 @@ struct MetadataReplicaStore::Impl {
         std::atomic<bool> failed{false};
         std::atomic<bool> admission_closed{false};
         std::atomic<bool> reads_retired{false};
+        bool preserve_disk = false;
         bool taken = false;
         std::string recovery_token;
         std::vector<uint64_t> recovery_start;
@@ -310,6 +311,7 @@ struct MetadataReplicaStore::Impl {
             }
             auto entry = retiring.begin();
             auto instance = std::move(entry->second);
+            const bool clear_disk = !instance || !instance->preserve_disk;
             lock.unlock();
             if (instance) {
                 ReleaseRetired(*instance);
@@ -317,7 +319,7 @@ struct MetadataReplicaStore::Impl {
             }
             // A cold takeover may only have a disk copy. New registrations
             // recheck their own target even if this cleanup failed or crashed.
-            const auto ec = MetaRocksBackend::ClearRetiredInstance(entry->first, replica_config);
+            const auto ec = clear_disk ? MetaRocksBackend::ClearRetiredInstance(entry->first, replica_config) : EC_OK;
             if (ec != EC_OK) {
                 KVCM_LOG_WARN("failed to clear retired replica [%s], ec[%d]", entry->first.c_str(), ec);
             }
@@ -564,6 +566,26 @@ void MetadataReplicaStore::DiscardRetired(const std::vector<std::string> &ids) {
                 impl_->retiring.try_emplace(id, nullptr);
             }
         }
+    }
+    impl_->cleanup_ready.notify_one();
+}
+
+void MetadataReplicaStore::ReleaseMissingDeletes(const std::vector<std::string> &ids) {
+    if (ids.empty()) {
+        return;
+    }
+    std::lock_guard opening(impl_->open_mutex);
+    std::lock_guard lock(impl_->mutex);
+    for (const auto &id : ids) {
+        const auto entry = impl_->deleting.find(id);
+        if (entry == impl_->deleting.end()) {
+            continue;
+        }
+        if (!impl_->cleanup.joinable()) {
+            impl_->cleanup = std::thread(&Impl::DrainRetired, impl_.get());
+        }
+        entry->second->preserve_disk = true;
+        impl_->RetireCopy(impl_->deleting, id);
     }
     impl_->cleanup_ready.notify_one();
 }

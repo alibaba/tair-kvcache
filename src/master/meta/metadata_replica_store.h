@@ -50,6 +50,8 @@ public:
                                const std::vector<std::string> &deleting = {}) noexcept;
     // After freezing the receiver, remove retired instances now and close their stores off the promotion path.
     void DiscardRetired(const std::vector<std::string> &ids);
+    // A complete catalog no longer lists these pending deletes. Without a marker, preserve the disk copies.
+    void ReleaseMissingDeletes(const std::vector<std::string> &ids);
     bool IsRetiring(const std::string &id) const;
     // Called by the recovery worker with the receiver frozen. A reset clears the new attempt only.
     // Restore rolls it back. Discard commits to the new image and releases the parked one.

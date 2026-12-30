@@ -76,6 +76,8 @@ kvcm.meta_recovery.enabled=true
 
 使用隔离的 Nacos 测试实例。测试自行启动真实 Master，使用独立的配置组并保留记录。运行以下目标会模拟主机进程崩溃、暂停、主动交接及多轮故障。测试会校验索引位置和新主写权限，不写入实际缓存数据。
 
+连续接管用例还会暂停一台已隔离待删实例的备机，让它错过退役标记。若完整注册表中已查不到该实例，备机只关闭该实例的内存索引和磁盘句柄，保留磁盘文件。只有观察到退役标记才按退役流程清理磁盘。其余实例使用原热副本接管，测试会检查恢复次数没有增加。
+
 ```sh
 bazel test //integration_test/meta_replication:server_nacos_failover_test \
   --test_env=KVCM_NACOS_ENDPOINT=127.0.0.1:8848 \

@@ -1216,8 +1216,10 @@ bool Server::PromoteMetadataPrimary() {
                 activation.handoff_id = roster.handoff->id;
             }
         }
-        if (registry_manager_->ActivateReplica(term, nullptr, &retired) != EC_OK ||
-            !leader_elector_->AdvancePromotion(epoch)) {
+        std::vector<std::string> missing_deletes;
+        const auto activated = registry_manager_->ActivateReplica(term, nullptr, &retired, false, &missing_deletes);
+        metadata_replica_store_->ReleaseMissingDeletes(missing_deletes);
+        if (activated != EC_OK || !leader_elector_->AdvancePromotion(epoch)) {
             return fail();
         }
         if (!adopted) {

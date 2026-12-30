@@ -56,7 +56,8 @@ public:
     ErrorCode ActivateReplica(LeaseTerm lease,
                               const StartupConfig *seed = nullptr,
                               std::vector<std::string> *retired = nullptr,
-                              bool resume_seed = false);
+                              bool resume_seed = false,
+                              std::vector<std::string> *missing_deletes = nullptr);
     void TrackReplicaRetirements() { track_replica_retirements_ = true; }
     bool CanRetainReplicaHistoryOnRemoval(const std::string &instance_id) const;
     std::vector<std::string> ReplicaRetirements() const;

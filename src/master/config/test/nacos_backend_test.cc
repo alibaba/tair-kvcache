@@ -575,6 +575,32 @@ TEST_F(NacosBackendTest, PromotionQuarantinesPendingDeleteAndPreservesRetirement
     EXPECT_TRUE(snapshot.retired.empty());
 }
 
+TEST_F(NacosBackendTest, OnlyMissingPendingDeletesCanBeReleasedOnPromotion) {
+    RegistryManager primary(uri, std::make_shared<MetricsRegistry>());
+    RegistryManager survivor(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(primary.Init());
+    ASSERT_TRUE(survivor.Init());
+    ASSERT_EQ(EC_OK, primary.DoRecover());
+    RequestContext context("missed-retirement");
+    ASSERT_EQ(EC_OK, primary.CreateInstanceGroup(&context, Group(1)));
+    for (const auto *id : {"old", "live"}) {
+        ASSERT_EQ(EC_OK, primary.RegisterInstance(&context, "group", id, 16, {}, {}, {}, 0));
+    }
+    ASSERT_EQ(EC_OK, primary.BeginRemoveInstance(&context, "old"));
+    ASSERT_EQ(EC_OK, survivor.LoadStandbyRegistry());
+    ASSERT_TRUE(survivor.GetRemovingInstanceInfo("old"));
+    ASSERT_EQ(EC_OK, primary.CompleteRemoveInstance("old"));
+    auto lease = std::make_shared<Lease>([this] { return now.load(); });
+    lease->Grant(2, now + 1000);
+    std::vector<std::string> retired, missing;
+    ASSERT_EQ(EC_OK, survivor.ActivateReplica(LeaseTerm(lease), nullptr, &retired, false, &missing));
+    EXPECT_TRUE(retired.empty());
+    EXPECT_EQ((std::vector<std::string>{"old"}), missing);
+    EXPECT_FALSE(survivor.GetRemovingInstanceInfo("old"));
+    EXPECT_FALSE(survivor.GetInstanceInfo(&context, "old"));
+    EXPECT_TRUE(survivor.GetInstanceInfo(&context, "live"));
+}
+
 TEST_F(NacosBackendTest, ReplicaRetirementWaitsForFencedPromotionAndNeverDeletesAReplacement) {
     RegistryManager primary(uri, std::make_shared<MetricsRegistry>());
     RegistryManager standby(uri, std::make_shared<MetricsRegistry>());

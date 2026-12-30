@@ -388,6 +388,12 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
         self._write(1, self.KEY + 2)
 
     def test_pending_deletion_survives_rebind_and_second_takeover(self):
+        self._check_pending_deletion_after_rebind(finish_on_b=False)
+
+    def test_second_takeover_after_missing_the_retirement_marker(self):
+        self._check_pending_deletion_after_rebind(finish_on_b=True)
+
+    def _check_pending_deletion_after_rebind(self, finish_on_b):
         self._seed_instances()
         initial = self._boot(3)
         removed = self.RETIRED_INSTANCE
@@ -410,12 +416,27 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
         self.assertEqual(initial, self._query(2, self.KEY).get("locations"))
         self._assert_pending_deletion_hidden(2, removed)
         fresh = self._write_replicated(1, self.KEY + 2)
+        self._wait(lambda: "recovery_attempts_total" in self._node_values(2))
+        attempts = self._node_values(2)["recovery_attempts_total"]
 
-        self._crash(1)
+        if finish_on_b:
+            # C last saw the delete intent. Both the terminal marker and B are gone when it resumes.
+            with self._paused(2):
+                self._retry_pending_deletion(1, removed)
+                self._crash(1)
+        else:
+            self._crash(1)
         self._expect_promotion(2, {self.KEY: initial, self.KEY + 2: fresh})
         self.assertEqual(original["owner"], self._ready(2)["owner"])
-        self._assert_pending_deletion_hidden(2, removed)
-        self._retry_pending_deletion(2, removed)
+        self.assertEqual(attempts, self._node_values(2)["recovery_attempts_total"])
+        if finish_on_b:
+            with patch.object(self, "INSTANCE", removed):
+                reply = self._query(2, self.KEY + 1)
+                self.assertEqual("INSTANCE_NOT_EXIST", self._status(reply), reply)
+                self.assertFalse(reply.get("locations"), reply)
+        else:
+            self._assert_pending_deletion_hidden(2, removed)
+            self._retry_pending_deletion(2, removed)
         self._write(2, self.KEY + 3)
 
     def _assert_pending_deletion_hidden(self, node, removed):

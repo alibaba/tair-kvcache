@@ -1334,7 +1334,11 @@ static bool MatchesReplicaDelete(const InstanceInfo &active, const InstanceInfo 
 ErrorCode RegistryManager::ActivateReplica(LeaseTerm lease,
                                            const StartupConfig *seed,
                                            std::vector<std::string> *retired,
-                                           bool resume_seed) {
+                                           bool resume_seed,
+                                           std::vector<std::string> *missing_deletes) {
+    if (missing_deletes) {
+        missing_deletes->clear();
+    }
     if (retired) {
         retired->clear();
     }
@@ -1399,12 +1403,23 @@ ErrorCode RegistryManager::ActivateReplica(LeaseTerm lease,
             }
             deleting.emplace(id, RemovingInstanceEntry{std::move(info)});
         }
-        if ((!deleting.empty() && deleting.size() == snapshot.instances.size()) ||
-            !std::all_of(removing_instance_infos_.begin(), removing_instance_infos_.end(), [&](const auto &entry) {
-                return deleting.count(entry.first) ||
-                       std::find(snapshot.retired.begin(), snapshot.retired.end(), entry.first) != snapshot.retired.end();
-            })) {
+        if (!deleting.empty() && deleting.size() == snapshot.instances.size()) {
             return EC_MISMATCH;
+        }
+        // A standby can miss the entire lifetime of a terminal marker after switching sources.
+        std::vector<std::string> missing;
+        for (const auto &[id, entry] : removing_instance_infos_) {
+            const auto &markers = snapshot.retired;
+            if (deleting.count(id) || std::find(markers.begin(), markers.end(), id) != markers.end()) {
+                continue;
+            }
+            if (!missing_deletes || !retired || snapshot.instances.empty() || snapshot.instances.count(id)) {
+                return EC_MISMATCH;
+            }
+            missing.push_back(id);
+        }
+        if (missing_deletes) {
+            missing_deletes->swap(missing);
         }
         for (const auto &[id, entry] : deleting) {
             instance_infos_.erase(id);

@@ -673,12 +673,16 @@ TEST_F(MetadataReplicaStoreTest, RebindQuarantinesPendingRemovalUntilTheNextTake
     EXPECT_EQ(next.history_id, live.origin.history_id);
 }
 
-TEST_F(MetadataReplicaStoreTest, ConfirmedRetirementClearsQuarantinedCopyFromDisk) {
-    MetadataReplicaStore store(Options());
+TEST_F(MetadataReplicaStoreTest, OnlyConfirmedRetirementClearsQuarantinedCopyFromDisk) {
     origin.registration_fingerprint = "schema";
     origin.local_copy_id = "copy";
     auto live = origin;
     live.instance_id = "live";
+    MetadataReplicaStore store(Options());
+    auto missed = origin;
+    missed.instance_id = "missed";
+    ASSERT_EQ(EC_OK, store.OpenInstance(missed));
+    store.ConfirmInitialOrigin(missed);
     ASSERT_EQ(EC_OK, store.OpenInstance(origin));
     ASSERT_EQ(EC_OK, store.OpenInstance(live));
     store.ConfirmInitialOrigin(origin);
@@ -688,14 +692,23 @@ TEST_F(MetadataReplicaStoreTest, ConfirmedRetirementClearsQuarantinedCopyFromDis
     live.leader_epoch = 2;
     live.history_id = "new";
     live.instance_generation = "new:live";
-    store.DisableRetiredReads({"instance"});
-    ASSERT_EQ(EC_OK, store.RebindHotReplica({live}, {}, {"instance"}));
+    store.DisableRetiredReads({"instance", "missed"});
+    ASSERT_EQ(EC_OK, store.RebindHotReplica({live}, {}, {"instance", "missed"}));
+    store.ReleaseMissingDeletes({"missed", "live"});
+    std::vector<MetadataReplicationOrigin> copies;
+    ASSERT_EQ(EC_OK, store.GetHotOrigins(copies, true));
+    EXPECT_EQ(2u, copies.size());
+    ASSERT_EQ(EC_OK, store.GetHotOrigins(copies));
+    ASSERT_EQ(1u, copies.size());
+    EXPECT_EQ("live", copies.front().instance_id);
     store.DiscardRetired({"instance"});
     MetadataStoreRuntime denied;
     EXPECT_EQ(EC_NOENT, store.TakeHotRuntime("instance", denied, true));
     store.Stop();
     MetadataReplicationOrigin disk;
     EXPECT_EQ(EC_NOENT, store.ReadLocalOrigin("instance", disk));
+    ASSERT_EQ(EC_OK, store.ReadLocalOrigin("missed", disk));
+    EXPECT_EQ(missed.history_id, disk.history_id);
 }
 
 TEST_F(MetadataReplicaStoreTest, RebindKeepsTheHotIndexButResetsMemoryAndDiskSequences) {

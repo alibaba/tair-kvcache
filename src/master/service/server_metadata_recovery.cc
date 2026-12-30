@@ -175,19 +175,22 @@ bool Server::RefreshRecoveryRegistry() {
         return false;
     }
     bool changed = capacity != EC_OK || local_storages.size() != storages.size();
-    std::vector<std::string> completed;
+    std::vector<std::string> completed, missing;
     for (const auto &info : registry_manager_->ListRemovingInstanceInfos()) {
         const auto &id = info->instance_id();
         if (std::find(retired.begin(), retired.end(), id) != retired.end()) {
             completed.push_back(id);
-        } else if (!deleting.count(id)) {
-            // Without a terminal marker, reload the catalog without erasing local evidence.
-            changed = true;
+        } else if (!deleting.count(id) && !persisted.count(id)) {
+            missing.push_back(id);
         }
     }
     if (!completed.empty()) {
         metadata_replica_store_->DiscardRetired(completed);
         registry_manager_->DiscardRetired(completed);
+    }
+    if (!missing.empty()) {
+        metadata_replica_store_->ReleaseMissingDeletes(missing);
+        registry_manager_->DiscardRetired(missing);
     }
     bool has_removed_copy = false;
     size_t instance_count = 0;
