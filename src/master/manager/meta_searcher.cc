@@ -2344,6 +2344,7 @@ ErrorCode MetaSearcher::PrefixMatchBestLocationImpl(RequestContext *request_cont
            HasAnyServingLocation(locations[prefix_limit])) {
         ++prefix_limit;
     }
+    out_locations.reserve(prefix_limit);
     PreclassifyDrainingCandidates(*policy, locations, prefix_limit);
 
     StorageLocationExistResult storage_exist_result;
@@ -2463,6 +2464,19 @@ ErrorCode MetaSearcher::PrefixMatch(RequestContext *request_context,
                                     LocationsPerKey *out_source_candidates) const {
     assert(policy != nullptr);
     SPAN_TRACER(request_context);
+    const auto *mask = std::get_if<BlockMaskVector>(&input_mask);
+    const bool unmasked = mask ? mask->empty() : std::get<BlockMaskOffset>(input_mask) == 0;
+    if (unmasked && !keys.empty()) {
+        return PrefixMatchBestLocationImpl(request_context,
+                                           keys,
+                                           out_locations,
+                                           policy,
+                                           requested_specs,
+                                           check_loc_data_exist,
+                                           check_storage_locations_exist,
+                                           out_source_candidates);
+    }
+
     KeyVector query_keys;
     // 被 mask 的 key 不进查询，impl 的下标因此与原始 keys 错位；旁路出参必须按
     // 原始 keys 对齐，这里同步记下「查询下标 -> 原始下标」的映射。

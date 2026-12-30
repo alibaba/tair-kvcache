@@ -1613,43 +1613,29 @@ ErrorCode CacheManager::PerformCacheLocationQuery(RequestContext *request_contex
                                                   const TokenIdsVector &tokens,
                                                   const BlockMask &block_mask,
                                                   int32_t sw_size,
-                                                  KeyVector &query_keys,
+                                                  KeyVector &generated_keys,
                                                   CacheLocationVector &cache_locations,
                                                   const std::vector<std::string> &requested_specs,
                                                   LocationsPerKey *out_source_candidates) const {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
-    ErrorCode ec = EC_ERROR;
-    if (!keys.empty()) {
-        KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, manager, request_key_count, keys.size());
-        ec = GetCacheLocationByQueryType(meta_searcher,
-                                         request_context,
-                                         instance_id,
-                                         query_type,
-                                         keys,
-                                         block_mask,
-                                         sw_size,
-                                         cache_locations,
-                                         requested_specs,
-                                         out_source_candidates);
-    } else {
-        auto [ec_temp, block_size] = GetBlockSize(request_context, instance_id);
-        RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec_temp, "get block_size failed");
-        auto gen_keys = GenKeyVector(tokens, block_size);
-        KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, manager, request_key_count, gen_keys.size());
-        query_keys = gen_keys;
-        ec = GetCacheLocationByQueryType(meta_searcher,
-                                         request_context,
-                                         instance_id,
-                                         query_type,
-                                         gen_keys,
-                                         block_mask,
-                                         sw_size,
-                                         cache_locations,
-                                         requested_specs,
-                                         out_source_candidates);
+    if (keys.empty()) {
+        auto [ec, block_size] = GetBlockSize(request_context, instance_id);
+        RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "get block_size failed");
+        generated_keys = GenKeyVector(tokens, block_size);
     }
-    return ec;
+    const auto &effective_keys = keys.empty() ? generated_keys : keys;
+    KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, manager, request_key_count, effective_keys.size());
+    return GetCacheLocationByQueryType(meta_searcher,
+                                       request_context,
+                                       instance_id,
+                                       query_type,
+                                       effective_keys,
+                                       block_mask,
+                                       sw_size,
+                                       cache_locations,
+                                       requested_specs,
+                                       out_source_candidates);
 }
 
 std::pair<ErrorCode, CacheLocationViewVecWrapper>
@@ -1674,7 +1660,7 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
                            ? KVCM_METRICS_COLLECTOR_CHRONO_SCOPE(service_metrics_collector, ManagerBatchGet)
                            : KVCM_METRICS_COLLECTOR_CHRONO_SCOPE(service_metrics_collector, ManagerPrefixMatch);
     CacheLocationVector cache_locations;
-    KeyVector query_keys = keys;
+    KeyVector generated_keys;
     // 副本复制旁路：收集真正参与合并的真实候选，按原始 query_keys 逐项对齐。仅当触发器
     // 运行中且确有 storage 排空时才收集，否则传 nullptr，查询链路完全跳过（零开销）。
     LocationsPerKey source_candidates;
@@ -1688,7 +1674,7 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
         tokens,
         block_mask,
         sw_size,
-        query_keys,
+        generated_keys,
         cache_locations,
         location_spec_names,
         !replica && replication_trigger_ && replication_trigger_->WantSourceCandidates() ? &source_candidates : nullptr);
@@ -1705,6 +1691,7 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
         KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, manager, prefix_match_len, match_len);
     }
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, CacheLocationViewVecWrapper, "get cache location failed");
+    const auto &query_keys = keys.empty() ? generated_keys : keys;
     // accumulate hit/query block counters for hit-rate monitoring (only on success)
     if (service_metrics_collector) {
         size_t query_count = query_keys.size();
@@ -2025,7 +2012,7 @@ std::pair<ErrorCode, int64_t> CacheManager::GetCacheLocationLen(RequestContext *
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, EC_ERROR, int64_t, "unknown query type");
     }
     CacheLocationVector cache_locations;
-    KeyVector query_keys = keys;
+    KeyVector generated_keys;
     ec = PerformCacheLocationQuery(request_context,
                                    service_metrics_collector,
                                    meta_searcher.get(),
@@ -2035,7 +2022,7 @@ std::pair<ErrorCode, int64_t> CacheManager::GetCacheLocationLen(RequestContext *
                                    tokens,
                                    BlockMask(),
                                    sw_size,
-                                   query_keys,
+                                   generated_keys,
                                    cache_locations);
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, int64_t, "get cache location length failed");
     int64_t cache_location_len = 0;
@@ -2071,6 +2058,7 @@ std::pair<ErrorCode, int64_t> CacheManager::GetCacheLocationLen(RequestContext *
         auto cache_get_event = std::make_shared<CacheGetEvent>(instance_id);
         cache_get_event->SetEventTriggerTime();
         cache_get_event->set_trace_id(request_context->trace_id());
+        const auto &query_keys = keys.empty() ? generated_keys : keys;
         cache_get_event->SetAddtionalArgs(QueryTypeToString(query_type), query_keys, tokens, BlockMask(), sw_size, {});
         event_manager_->Publish(cache_get_event);
     }
@@ -2203,46 +2191,28 @@ CacheManager::StartWriteCache(RequestContext *request_context,
     std::vector<std::string_view> new_location_spec_group_names;
     std::vector<std::string> new_keys_tiered_targets;
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, ManagerFilterWriteCache);
-    KeyVector query_keys = keys;
-
-    ExistingKeyMetaRefresh refresh{cache_key_metas, refresh_existing_key_meta, {}};
-    auto *refresh_if_requested = refresh.target.empty() ? nullptr : &refresh;
-    ErrorCode filter_ec;
-    if (!keys.empty()) {
-        KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, manager, request_key_count, keys.size());
-        filter_ec = FilterWriteCache(request_context,
-                                     instance_id,
-                                     meta_searcher.get(),
-                                     keys,
-                                     new_keys,
-                                     location_spec_group_names,
-                                     new_location_spec_group_names,
-                                     block_mask,
-                                     min_replica_count,
-                                     new_keys_tiered_targets,
-                                     target_storage_type,
-                                     excluded_storage_types,
-                                     refresh_if_requested);
-    } else {
+    KeyVector generated_keys;
+    if (keys.empty()) {
         auto [ec_temp, block_size] = GetBlockSize(request_context, instance_id);
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec_temp, StartWriteCacheInfo, "start write cache failed");
-        auto gen_keys = GenKeyVector(tokens, block_size);
-        query_keys = gen_keys;
-        KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, manager, request_key_count, gen_keys.size());
-        filter_ec = FilterWriteCache(request_context,
-                                     instance_id,
-                                     meta_searcher.get(),
-                                     gen_keys,
-                                     new_keys,
-                                     location_spec_group_names,
-                                     new_location_spec_group_names,
-                                     block_mask,
-                                     min_replica_count,
-                                     new_keys_tiered_targets,
-                                     target_storage_type,
-                                     excluded_storage_types,
-                                     refresh_if_requested);
+        generated_keys = GenKeyVector(tokens, block_size);
     }
+    const auto &query_keys = keys.empty() ? generated_keys : keys;
+    KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, manager, request_key_count, query_keys.size());
+    ExistingKeyMetaRefresh refresh{cache_key_metas, refresh_existing_key_meta, {}};
+    const auto filter_ec = FilterWriteCache(request_context,
+                                           instance_id,
+                                           meta_searcher.get(),
+                                           query_keys,
+                                           new_keys,
+                                           location_spec_group_names,
+                                           new_location_spec_group_names,
+                                           block_mask,
+                                           min_replica_count,
+                                           new_keys_tiered_targets,
+                                           target_storage_type,
+                                           excluded_storage_types,
+                                           refresh.target.empty() ? nullptr : &refresh);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, ManagerFilterWriteCache);
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, filter_ec, StartWriteCacheInfo, "filter write cache failed");
 
@@ -2378,11 +2348,11 @@ CacheManager::StartWriteCache(RequestContext *request_context,
             static_cast<void>(ec);
         });
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, PutWriteLocationManager);
-    auto start_write_event = std::make_shared<StartWriteCacheEvent>(instance_id);
-    start_write_event->SetEventTriggerTime();
-    start_write_event->SetAddtionalArgs(
-        write_session_id, query_keys, tokens, block_mask, location_spec_group_names, write_timeout_seconds);
     if (event_manager_) {
+        auto start_write_event = std::make_shared<StartWriteCacheEvent>(instance_id);
+        start_write_event->SetEventTriggerTime();
+        start_write_event->SetAddtionalArgs(
+            write_session_id, query_keys, tokens, block_mask, location_spec_group_names, write_timeout_seconds);
         event_manager_->Publish(start_write_event);
     }
     return {EC_OK,

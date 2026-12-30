@@ -582,7 +582,7 @@ private:
                                         const TokenIdsVector &tokens,
                                         const BlockMask &block_mask,
                                         int32_t sw_size,
-                                        KeyVector &query_keys,
+                                        KeyVector &generated_keys,
                                         CacheLocationVector &cache_locations,
                                         const std::vector<std::string> &requested_specs = {},
                                         LocationsPerKey *out_source_candidates = nullptr) const;

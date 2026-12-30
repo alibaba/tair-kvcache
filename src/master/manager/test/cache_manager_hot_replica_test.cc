@@ -158,6 +158,15 @@ TEST_F(CacheManagerHotReplicaTest, StandbyQueriesUseOnlyReplicatedLocationsAndTh
         manager->GetCacheLocationLen(&context, id, Query::QT_BATCH_GET, {}, tokens, 0, &store);
     EXPECT_EQ(EC_OK, token_ec);
     EXPECT_EQ(1, token_hits);
+    auto [generated_ec, generated] =
+        manager->GetCacheLocation(&context, id, Query::QT_PREFIX_MATCH, {}, tokens, BlockMask{}, 0, {}, &store);
+    ASSERT_EQ(EC_OK, generated_ec);
+    ASSERT_EQ(1u, generated.cache_locations_view().size());
+    EXPECT_EQ("nfs://test/block", generated.cache_locations_view().front().SpecUriString(0));
+    auto [explicit_ec, explicit_hits] =
+        manager->GetCacheLocationLen(&context, id, Query::QT_PREFIX_MATCH, {7, 7, 8}, tokens, 0, &store);
+    EXPECT_EQ(EC_OK, explicit_ec);
+    EXPECT_EQ(2, explicit_hits);
     auto [window_ec, window] =
         manager->GetCacheLocationLen(&context, id, Query::QT_REVERSE_ROLL_SW_MATCH, {8, 7, 7}, {}, 2, &store);
     EXPECT_EQ(EC_OK, window_ec);
