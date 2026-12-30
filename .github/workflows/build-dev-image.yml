@@ -31,7 +31,7 @@ jobs:
 
       - name: Build server package
         env:
-          BUILD_IMAGE: ghcr.io/alibaba/tair-kvcache-kvcm-dev:test-packaging-918eeca0f776
+          BUILD_IMAGE: ghcr.io/alibaba/tair-kvcache-kvcm-dev@sha256:3f4ba0238d1e9e3bdf613e377514f358c70f076607c7a2d6dd3fb3c257c4e12b
         run: |
           docker run --rm --privileged \
             -v "${GITHUB_WORKSPACE}:/workspace" \
