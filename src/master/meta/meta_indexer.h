@@ -54,6 +54,7 @@ public:
         ErrorCode ec = EC_OK;
         // [i][j] is the ec of keys[i]'s j-th selected location.
         std::vector<std::vector<ErrorCode>> per_location_error_codes;
+        DeleteAdmissionFailures admission_failures;
         explicit LocationResult(ErrorCode error_code) : ec(error_code) {}
         explicit LocationResult(const LocationIdsPerKey &location_ids) : ec(EC_OK) {
             per_location_error_codes.resize(location_ids.size());
@@ -297,6 +298,8 @@ private:
     ErrorCode ConfigureHotRuntime(const std::string &instance_id,
                                   const std::shared_ptr<MetaIndexerConfig> &config) noexcept;
     class ScopedBatchLock;
+    struct DeleteWatch;
+    void InvalidateDeleteWatches(int32_t shard, KeyType key) noexcept;
     class MutationAdmission;
 
     Result ReadModifyWriteBlockImpl(RequestContext *request_context,
@@ -393,10 +396,9 @@ private:
     std::string initial_config_json_;
     std::vector<double> initial_histogram_boundaries_;
     std::vector<std::unique_ptr<std::mutex>> mutex_shards_;
-    // Protected by the corresponding shard mutex, not a global atomic. Fence
-    // optimistic delete admission against every intervening mutation attempt,
-    // including a persistent enqueue whose hot-view update subsequently fails.
-    std::vector<uint64_t> mutex_shard_versions_;
+    // One list head per shard. Nodes belong to in-flight pre-reads only.
+    // All links and flags are protected by the corresponding shard mutex.
+    std::vector<DeleteWatch *> delete_watches_;
     // Replication sources track whole mutations, including all batches and capture.
     // Independent keys use separate counters to reduce cache-line contention.
     static constexpr uint32_t kMutationPaused = uint32_t{1} << 31;

@@ -190,6 +190,65 @@ DEFINE_METRICS_NAME_FOR_SCHEDULE_PLAN_EXECUTOR(executing_task_count);
 DEFINE_METRICS_NAME_FOR_SCHEDULE_PLAN_EXECUTOR(waiting_migration_task_count);
 DEFINE_METRICS_NAME_FOR_SCHEDULE_PLAN_EXECUTOR(executing_migration_task_count);
 
+SchedulePlanExecutor::RemoveCacheMetrics::RemoveCacheMetrics(MetricsRegistry &registry) {
+    const auto requests = [&](const char *reason) {
+        return registry.GetCounter("delete_admission.failed_requests", {{"reason", reason}});
+    };
+    const auto validation = [&](const char *reason) {
+        return ValidationCounters{registry.GetCounter("delete_admission.failed_keys", {{"reason", reason}}),
+                                  requests(reason)};
+    };
+    key_conflict = validation("key_conflict");
+    target_mismatch = validation("target_mismatch");
+    pre_sync = validation("pre_sync");
+    primary_read = validation("primary_read");
+    busy = requests("busy");
+    owner_changed = requests("owner_changed");
+    missing_instance = requests("missing_instance");
+    conflict = requests("conflict");
+    partial = requests("partial");
+    final_sync = requests("final_sync");
+    other = requests("other");
+}
+
+Counter *SchedulePlanExecutor::RemoveCacheMetrics::RecordKeys(const DeleteAdmissionFailures &failures,
+                                                              size_t key_count) {
+    // Attribute a whole request to a validation failure only when every
+    // selected key failed for that reason. Partial batches keep their status.
+    Counter *whole_batch = nullptr;
+    const auto record = [&](ValidationCounters &counters, size_t count) {
+        if (count) {
+            counters.keys += count;
+            if (count == key_count) {
+                whole_batch = &counters.requests;
+            }
+        }
+    };
+    record(key_conflict, failures.key_conflict);
+    record(target_mismatch, failures.target_mismatch);
+    record(pre_sync, failures.pre_sync);
+    record(primary_read, failures.primary_read);
+    return whole_batch;
+}
+
+Counter &SchedulePlanExecutor::RemoveCacheMetrics::RequestFailure(ErrorCode ec) {
+    switch (ec) {
+    case EC_OUT_OF_LIMIT:
+        return busy;
+    case EC_SERVICE_NOT_LEADER:
+        return owner_changed;
+    case EC_NOENT:
+    case EC_INSTANCE_NOT_EXIST:
+        return missing_instance;
+    case EC_EXIST:
+        return conflict;
+    case EC_PARTIAL_OK:
+        return partial;
+    default:
+        return other;
+    }
+}
+
 SchedulePlanExecutor::SchedulePlanExecutor(unsigned int thread_count,
                                            const std::shared_ptr<MetaIndexerManager> &meta_manager,
                                            const std::shared_ptr<DataStorageManager> &storage_manager,
@@ -200,6 +259,7 @@ SchedulePlanExecutor::SchedulePlanExecutor(unsigned int thread_count,
     , meta_manager_(meta_manager)
     , data_storage_manager_(storage_manager)
     , metrics_registry_(metrics_registry)
+    , remove_cache_metrics_(*metrics_registry)
     , stop_(false) {
     REGISTER_METRICS_FOR_SCHEDULE_PLAN_EXECUTOR(waiting_task_count);
     REGISTER_METRICS_FOR_SCHEDULE_PLAN_EXECUTOR(executing_task_count);
@@ -1044,6 +1104,12 @@ bool SchedulePlanExecutor::SubmitRaw(std::function<void()> task,
 }
 
 void SchedulePlanExecutor::SubmitRemoveCache(CacheMetaDelRequest task, RemoveCacheCallback done) {
+    // Count one terminal admission failure, including rejections that never
+    // reach SubmitMetaDelete. Neither physical completion nor retries are RPCs.
+    const auto reject = [&](ErrorCode ec) {
+        ++remove_cache_metrics_.RequestFailure(ec);
+        done(ec, {});
+    };
     // Pin the original owner before handing the request to a worker. A queued
     // request must never acquire an indexer from a replacement instance.
     EpochScope epoch(*this);
@@ -1053,15 +1119,19 @@ void SchedulePlanExecutor::SubmitRemoveCache(CacheMetaDelRequest task, RemoveCac
         indexer = meta_manager_->GetMetaIndexer(task.instance_id);
     } catch (...) {
         KVCM_LOG_ERROR("RemoveCache indexer lookup threw, instance[%s]", task.instance_id.c_str());
-        return done(EC_ERROR, {});
+        return reject(EC_ERROR);
     }
     if (!TaskEpochIsCurrent() || !Deletes().Accepting(generation)) {
-        return done(EC_SERVICE_NOT_LEADER, {});
+        return reject(EC_SERVICE_NOT_LEADER);
     }
     if (!indexer) {
-        return done(EC_NOENT, {});
+        return reject(EC_NOENT);
     }
     auto finish = [this, done = std::move(done)](ErrorCode ec, std::future<PlanExecuteResult> result) {
+        // A valid future means SubmitMetaDelete has already reported admission.
+        if (!result.valid()) {
+            ++remove_cache_metrics_.RequestFailure(ec);
+        }
         pending_remove_cache_.fetch_sub(1, std::memory_order_relaxed);
         done(ec, std::move(result));
     };
@@ -1186,9 +1256,11 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
         *admission_ec = EC_OK;
     }
     auto completion = std::make_shared<PromiseCompletion>(promise);
+    Counter *specific_failure = nullptr;
     const auto fail_admission = [&](ErrorCode ec, const char *format, auto &&...args) {
         if (admission_ec) {
             *admission_ec = ec;
+            ++(specific_failure ? *specific_failure : remove_cache_metrics_.RequestFailure(ec));
         }
         completion->Complete(ec, StringUtil::FormatString(format, std::forward<decltype(args)>(args)...));
         return std::move(future);
@@ -1247,7 +1319,10 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
                 return fail_admission(EC_ERROR, "Cannot persist deletion before physical release");
             }
             storage_not_ready = storage_not_ready || ShouldDeferDelete(*loc_kv.second, deferred_by_storage, true);
-            cas_tasks.push_back({loc_kv.first, loc_kv.second->status(), CLS_DELETING});
+            // A stable ID and status can refer to a replacement URI by the
+            // time CAS runs. Keep the original immutable target through release.
+            cas_tasks.push_back(
+                {loc_kv.first, loc_kv.second->status(), CLS_DELETING, {}, reject_fenced ? loc_kv.second : nullptr});
         }
         if (cas_tasks.empty()) {
             continue;
@@ -1297,8 +1372,13 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
     }
     std::vector<std::vector<ErrorCode>> cas_results;
     const auto delete_check = reject_fenced ? LocationDeleteCheck::kAdmission : LocationDeleteCheck::kNone;
+    DeleteAdmissionFailures failures;
     ErrorCode update_ec = meta_searcher.BatchCASLocationStatus(
-        request_context.get(), batch_cas_block_keys, batch_cas_tasks, cas_results, false, delete_check);
+        request_context.get(), batch_cas_block_keys, batch_cas_tasks, cas_results, false, delete_check, &failures);
+    Counter *validation_failure = nullptr;
+    if (admission_ec && update_ec != EC_OK) {
+        validation_failure = remove_cache_metrics_.RecordKeys(failures, batch_cas_block_keys.size());
+    }
     // A concurrent delete can win after both callers read SERVING. A skipped
     // CAS may leave the batch status OK even though the winner has not synced.
     // Still sync and schedule the slots we did win in a mixed batch.
@@ -1314,7 +1394,13 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
 
     std::string error_message;
     CacheLocationDelRequest actual_task{task.instance_id, {}, {}, task.delay};
-    if (!FillActualTask(batch_cas_block_keys, batch_cas_tasks, cas_results, actual_task, error_message)) {
+    if (!FillActualTask(batch_cas_block_keys,
+                        batch_cas_tasks,
+                        cas_results,
+                        actual_task,
+                        error_message,
+                        {},
+                        /*carry_expected_locations=*/reject_fenced)) {
         return fail_admission(EC_ERROR, "FillActualTask error: %s", error_message.c_str());
     }
     actual_task.generation = generation;
@@ -1324,6 +1410,7 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
     }
     if (actual_task.block_keys.empty()) {
         if (update_ec != EC_OK) {
+            specific_failure = validation_failure;
             return fail_admission(
                 update_ec, "Failed to admit location delete metadata update, instance[%s]", task.instance_id.c_str());
         }
@@ -1334,6 +1421,7 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
     // Keep the successful CAS leases through the barrier and ownership check.
     // The online RPC runs this entire admission on a scheduler worker.
     if (!indexer->Sync(actual_task.block_keys)) {
+        specific_failure = &remove_cache_metrics_.final_sync;
         return fail_admission(
             EC_ERROR, "Sync failed or timed out for location delete, instance[%s]", task.instance_id.c_str());
     }
@@ -1365,6 +1453,9 @@ std::future<PlanExecuteResult> SchedulePlanExecutor::SubmitMetaDelete(const Cach
     }
     if (admission_ec) {
         *admission_ec = update_ec;
+        if (update_ec != EC_OK) {
+            ++remove_cache_metrics_.RequestFailure(update_ec);
+        }
     }
     return future;
 }

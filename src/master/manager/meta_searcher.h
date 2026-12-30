@@ -517,7 +517,8 @@ public:
                                      const std::vector<std::vector<LocationCASTask>> &batch_tasks,
                                      std::vector<std::vector<ErrorCode>> &out_batch_results,
                                      bool fill_missing_cache = false,
-                                     LocationDeleteCheck delete_check = LocationDeleteCheck::kNone);
+                                     LocationDeleteCheck delete_check = LocationDeleteCheck::kNone,
+                                     DeleteAdmissionFailures *admission_failures = nullptr);
     struct LocationCADTask {
         std::string location_id;
         CacheLocationStatus expect_status;

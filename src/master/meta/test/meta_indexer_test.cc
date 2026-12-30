@@ -613,6 +613,20 @@ public:
         ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), keys_, locations, properties).ec);
     }
 
+    KeyType SameShardPeer() const {
+        KeyType other = keys_[1] + 1;
+        while (meta_indexer_->GetMutexShardIndex(other) != meta_indexer_->GetMutexShardIndex(keys_[0])) {
+            ++other;
+        }
+        return other;
+    }
+
+    void PutOriginal(KeyType key) {
+        CacheLocationMapVector locations{{{"live", original_}}};
+        PropertyMapVector properties(1);
+        ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {key}, locations, properties).ec);
+    }
+
     // Probe from another thread: try_lock on a mutex owned by this thread
     // would be undefined. No sleeps or wall-clock performance thresholds.
     bool ShardsAreUnlocked() {
@@ -697,49 +711,70 @@ TEST_F(CachedDeleteAdmissionTest, PendingSwapMustStillMatchHotViewAfterDrain) {
     const auto result = Admit({keys_[0]});
     EXPECT_EQ(EC_ERROR, result.ec);
     EXPECT_EQ(std::vector<ErrorCode>{EC_MISMATCH}, result.per_location_error_codes[0]);
+    EXPECT_EQ(1u, result.admission_failures.target_mismatch);
+    EXPECT_EQ(0u, result.admission_failures.key_conflict);
     EXPECT_EQ(CLS_SERVING, HotValue(keys_[0])->status());
     EXPECT_TRUE(persistent_->pending.empty());
 }
 
-TEST_F(CachedDeleteAdmissionTest, WriteDuringSyncInvalidatesOnlyItsShardEvenWhenValueIsUnchanged) {
+TEST_F(CachedDeleteAdmissionTest, WriteDuringSyncInvalidatesOnlyItsKeyEvenWhenValueIsUnchanged) {
+    const auto peer = SameShardPeer();
+    PutOriginal(peer);
     persistent_->on_sync = [this] {
-        const bool unlocked = ShardsAreUnlocked();
-        EXPECT_TRUE(unlocked);
-        if (unlocked) {
-            CacheLocationMapVector locations{{{"live", original_}}};
-            PropertyMapVector properties(1);
-            EXPECT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {keys_[0]}, locations, properties).ec);
-        }
+        ASSERT_TRUE(ShardsAreUnlocked());
+        PutOriginal(keys_[0]);
     };
-    const auto result = Admit(keys_);
+    const auto result = Admit({keys_[1], peer, keys_[0]});
     EXPECT_EQ(EC_PARTIAL_OK, result.ec);
-    EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_MISMATCH}, {EC_OK}}), result.per_location_error_codes);
-    EXPECT_EQ(1, modifier_calls_);
+    EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK}, {EC_OK}, {EC_MISMATCH}}), result.per_location_error_codes);
+    EXPECT_EQ(1u, result.admission_failures.key_conflict);
+    EXPECT_EQ(0u, result.admission_failures.target_mismatch);
+    EXPECT_EQ(2, modifier_calls_);
     EXPECT_EQ(CLS_SERVING, HotValue(keys_[0])->status());
+    EXPECT_EQ(CLS_DELETING, HotValue(peer)->status());
     EXPECT_EQ(CLS_DELETING, HotValue(keys_[1])->status());
 }
 
-TEST_F(CachedDeleteAdmissionTest, SameShardWriteToAnotherKeyRequiresFreshAdmission) {
-    KeyType other = keys_[1] + 1;
-    while (meta_indexer_->GetMutexShardIndex(other) != meta_indexer_->GetMutexShardIndex(keys_[0])) {
-        ++other;
-    }
+TEST_F(CachedDeleteAdmissionTest, SameShardWriteToAnotherKeyDoesNotRequireRetry) {
+    const auto other = SameShardPeer();
     persistent_->on_sync = [this, other] {
         ASSERT_TRUE(ShardsAreUnlocked());
-        CacheLocationMapVector locations{{{"live", original_}}};
-        PropertyMapVector properties(1);
-        ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {other}, locations, properties).ec);
+        PutOriginal(other);
     };
     const auto result = Admit({keys_[0]});
-    EXPECT_EQ(EC_ERROR, result.ec);
-    EXPECT_EQ(std::vector<ErrorCode>{EC_MISMATCH}, result.per_location_error_codes[0]);
-    EXPECT_EQ(0, modifier_calls_);
-    EXPECT_EQ(CLS_SERVING, HotValue(keys_[0])->status());
-    persistent_->on_sync = [this] { persistent_->Drain(); };
-    EXPECT_EQ(EC_OK, Admit({keys_[0]}).ec);
+    EXPECT_EQ(EC_OK, result.ec);
+    EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, result.per_location_error_codes[0]);
+    EXPECT_EQ(0u, result.admission_failures.key_conflict);
+    EXPECT_EQ(1, persistent_->sync_calls);
+    EXPECT_EQ(1, persistent_->maintenance_read_calls);
     EXPECT_EQ(1, modifier_calls_);
     EXPECT_EQ(CLS_DELETING, HotValue(keys_[0])->status());
     EXPECT_EQ(CLS_SERVING, HotValue(other)->status());
+}
+
+TEST_F(CachedDeleteAdmissionTest, SameKeyWriteInvalidatesBothOverlappingAdmissions) {
+    // Hold the first snapshot open until the second observes the same write.
+    persistent_->on_sync = [this] {
+        ASSERT_TRUE(ShardsAreUnlocked());
+        if (persistent_->sync_calls == 1) {
+            const auto inner = Admit({keys_[0]});
+            EXPECT_EQ(EC_ERROR, inner.ec);
+            EXPECT_EQ(1u, inner.admission_failures.key_conflict);
+        } else {
+            PutOriginal(keys_[0]);
+        }
+    };
+    const auto outer = Admit({keys_[0]});
+    EXPECT_EQ(EC_ERROR, outer.ec);
+    EXPECT_EQ(1u, outer.admission_failures.key_conflict);
+    EXPECT_EQ(2, persistent_->sync_calls);
+    EXPECT_EQ(0, modifier_calls_);
+    EXPECT_TRUE(persistent_->pending.empty());
+    EXPECT_EQ(CLS_SERVING, HotValue(keys_[0])->status());
+
+    persistent_->on_sync = nullptr;
+    EXPECT_EQ(EC_OK, Admit({keys_[0]}).ec);
+    EXPECT_EQ(1, modifier_calls_);
 }
 
 TEST_F(CachedDeleteAdmissionTest, AcceptedWriteWithFailedHotUpdateInvalidatesPrimarySnapshot) {
@@ -772,6 +807,7 @@ TEST_F(CachedDeleteAdmissionTest, AcceptedWriteWithFailedHotUpdateInvalidatesPri
     const auto result = Admit({keys_[0]});
     EXPECT_EQ(EC_ERROR, result.ec);
     EXPECT_EQ(std::vector<ErrorCode>{EC_MISMATCH}, result.per_location_error_codes[0]);
+    EXPECT_EQ(1u, result.admission_failures.key_conflict);
     EXPECT_EQ(0, modifier_calls_);
     EXPECT_EQ(1u, persistent_->pending.size());
     EXPECT_TRUE(HotValue(keys_[0])->Equals(*original_));
@@ -782,9 +818,14 @@ TEST_F(CachedDeleteAdmissionTest, SyncTimeoutDoesNotReadOrModifyLocations) {
     const auto result = Admit(keys_);
     EXPECT_EQ(EC_ERROR, result.ec);
     EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_TIMEOUT}, {EC_TIMEOUT}}), result.per_location_error_codes);
+    EXPECT_EQ(2u, result.admission_failures.pre_sync);
+    EXPECT_EQ(0u, result.admission_failures.primary_read);
     EXPECT_EQ(0, persistent_->maintenance_read_calls);
     EXPECT_EQ(0, modifier_calls_);
     EXPECT_TRUE(persistent_->pending.empty());
+    persistent_->sync_ok = true;
+    PutOriginal(keys_[0]);
+    EXPECT_EQ(EC_OK, Admit(keys_).ec);
 }
 
 TEST_F(CachedDeleteAdmissionTest, InvalidPrimaryReadCannotAdmitDelete) {
@@ -793,6 +834,8 @@ TEST_F(CachedDeleteAdmissionTest, InvalidPrimaryReadCannotAdmitDelete) {
         persistent_->read_error = EC_ERROR;
         const auto result = Admit(keys_);
         EXPECT_EQ(EC_ERROR, result.ec);
+        EXPECT_EQ(2u, result.admission_failures.primary_read);
+        EXPECT_EQ(0u, result.admission_failures.target_mismatch);
         EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{malformed ? EC_MISMATCH : EC_ERROR},
                                                        {malformed ? EC_MISMATCH : EC_ERROR}}),
                   result.per_location_error_codes);

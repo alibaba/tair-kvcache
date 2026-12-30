@@ -326,6 +326,20 @@ private:
     std::shared_ptr<DataStorageManager> data_storage_manager_;
     CopyFenceSnapshotReader copy_fence_snapshot_reader_;
     std::shared_ptr<MetricsRegistry> metrics_registry_;
+    // Scheduler contexts do not carry the RPC collector. Pre-bind the small
+    // set of counters and publish key totals once per admission, outside RMW.
+    struct RemoveCacheMetrics {
+        explicit RemoveCacheMetrics(MetricsRegistry &registry);
+        Counter *RecordKeys(const DeleteAdmissionFailures &failures, size_t key_count);
+        Counter &RequestFailure(ErrorCode ec);
+
+        struct ValidationCounters {
+            Counter keys;
+            Counter requests;
+        };
+        ValidationCounters key_conflict, target_mismatch, pre_sync, primary_read;
+        Counter busy, owner_changed, missing_instance, conflict, partial, final_sync, other;
+    } remove_cache_metrics_;
     std::vector<std::thread> workers_;
     std::atomic<std::size_t> pending_remove_cache_{0};
     std::atomic<bool> stop_;
