@@ -140,7 +140,7 @@ void WriteLocationManager::SessionIdMap::Clear() {
     }
 }
 
-void WriteLocationManager::SessionIdMap::Put(ExpireUnitPtr unit) {
+bool WriteLocationManager::SessionIdMap::Put(ExpireUnitPtr unit, OnDuplicate on_duplicate) {
     // Register location IDs before publishing the session so any consumer that
     // takes the session is guaranteed to see refcount >= 1, and HasLocationId
     // conservatively protects in-flight writes.
@@ -148,9 +148,14 @@ void WriteLocationManager::SessionIdMap::Put(ExpireUnitPtr unit) {
     auto &shard = session_shards_[SessionShardIndex(unit->write_session_id)];
     ExpireUnitPtr replaced;
     {
-        std::lock_guard<std::mutex> lock(shard.mux);
+        std::unique_lock lock(shard.mux);
         auto [session, inserted] = shard.session_id_map_impl.try_emplace(unit->write_session_id);
         if (!inserted) {
+            if (on_duplicate == OnDuplicate::REJECT) {
+                lock.unlock();
+                RemoveFromLocationIndex(unit->write_location_info.location_ids);
+                return false;
+            }
             auto old = shard.unit_map.find(session->second);
             assert(old != shard.unit_map.end());
             replaced = std::move(old->second);
@@ -167,6 +172,7 @@ void WriteLocationManager::SessionIdMap::Put(ExpireUnitPtr unit) {
     if (replaced) {
         RemoveFromLocationIndex(replaced->write_location_info.location_ids);
     }
+    return true;
 }
 
 WriteLocationManager::TakeResult
@@ -398,26 +404,44 @@ void WriteLocationManager::Put(const std::string &write_session_id,
                                std::unordered_set<std::string> &&location_spec_names,
                                int64_t write_timeout_seconds,
                                CallBack callback) {
+    WriteLocationInfo info{
+        std::move(instance_id), std::move(keys), std::move(location_ids), std::move(location_spec_names)};
+    PutImpl(write_session_id, info, write_timeout_seconds, std::move(callback), OnDuplicate::REPLACE);
+}
+
+bool WriteLocationManager::TryPut(const std::string &write_session_id,
+                                  WriteLocationInfo &info,
+                                  int64_t write_timeout_seconds,
+                                  CallBack callback) {
+    return PutImpl(write_session_id, info, write_timeout_seconds, std::move(callback), OnDuplicate::REJECT);
+}
+
+bool WriteLocationManager::PutImpl(const std::string &write_session_id,
+                                   WriteLocationInfo &info,
+                                   int64_t write_timeout_seconds,
+                                   CallBack callback,
+                                   OnDuplicate on_duplicate) {
     KVCM_LOG_DEBUG("Putting session %s with %zu keys and %zu location_ids, timeout: %ld seconds",
                    write_session_id.c_str(),
-                   keys.size(),
-                   location_ids.size(),
+                   info.keys.size(),
+                   info.location_ids.size(),
                    write_timeout_seconds);
 
     ExpireUnitPtr unit_ptr = std::make_shared<ExpireUnit>();
     unit_ptr->write_session_id = write_session_id;
     unit_ptr->expire_point = TimestampUtil::GetSteadyTimeUs() + write_timeout_seconds * 1000 * 1000;
     unit_ptr->callback = std::move(callback);
-    unit_ptr->write_location_info.instance_id = std::move(instance_id);
-    unit_ptr->write_location_info.keys = std::move(keys);
-    unit_ptr->write_location_info.location_ids = std::move(location_ids);
-    unit_ptr->write_location_info.location_spec_names = std::move(location_spec_names);
-    session_id_map_.Put(unit_ptr);
+    unit_ptr->write_location_info = std::move(info);
+    if (!session_id_map_.Put(unit_ptr, on_duplicate)) {
+        info = std::move(unit_ptr->write_location_info);
+        return false;
+    }
     if (AdvanceWakeup(unit_ptr->expire_point)) {
         // Synchronize with the transition from checking the predicate to waiting.
         std::lock_guard lock(stop_mutex_);
         stop_cond_.notify_one();
     }
+    return true;
 }
 
 bool WriteLocationManager::GetAndDelete(const std::string &write_session_id, WriteLocationInfo &location_info) {

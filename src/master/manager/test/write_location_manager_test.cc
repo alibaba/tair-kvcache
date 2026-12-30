@@ -156,6 +156,33 @@ TEST_F(WriteLocationManagerTest, DuplicateSessionReplacesDeadlineAndLocationRefe
     EXPECT_TRUE(manager_.session_id_map_.IsLocationIndexEmpty());
 }
 
+TEST_F(WriteLocationManagerTest, TryPutCollisionPreservesTimeoutAndAllowsRetry) {
+    WriteLocationManager::WriteLocationInfo first{"instance", {1, 2}, {"old", "shared"}, {"tp0"}};
+    WriteLocationManager::WriteLocationInfo second{"instance", {3, 4}, {"new", "shared"}, {"tp1"}};
+    WriteLocationInfoPtr expired;
+    ASSERT_TRUE(manager_.TryPut("id", first, 0, [&](WriteLocationInfoPtr info) { expired = std::move(info); }));
+    ASSERT_FALSE(manager_.TryPut("id", second, 60, [](WriteLocationInfoPtr) { FAIL(); }));
+    EXPECT_EQ(nullptr, expired);
+    EXPECT_EQ(1u, manager_.ExpireSize());
+    EXPECT_TRUE(manager_.HasLocationId("old"));
+    EXPECT_FALSE(manager_.HasLocationId("new"));
+
+    ASSERT_TRUE(manager_.TryPut("retry", second, 60, [](WriteLocationInfoPtr) { FAIL(); }));
+    manager_.session_id_map_.DropByExpirePoint(TimestampUtil::GetSteadyTimeUs());
+    ASSERT_NE(nullptr, expired);
+    EXPECT_EQ((std::vector<int64_t>{1, 2}), expired->keys);
+    EXPECT_EQ((std::vector<std::string>{"old", "shared"}), expired->location_ids);
+    EXPECT_FALSE(manager_.HasLocationId("old"));
+    EXPECT_TRUE(manager_.HasLocationId("shared"));
+
+    WriteLocationManager::WriteLocationInfo info;
+    ASSERT_EQ(WriteLocationManager::TakeResult::SUCCESS,
+              manager_.GetAndDeleteForFinish("retry", "instance", BlockMaskOffset{2}, 2, {"tp1"}, info));
+    EXPECT_EQ((std::vector<int64_t>{3, 4}), info.keys);
+    EXPECT_EQ((std::vector<std::string>{"new", "shared"}), info.location_ids);
+    EXPECT_TRUE(manager_.session_id_map_.IsLocationIndexEmpty());
+}
+
 TEST_F(WriteLocationManagerTest, HandoffRetainsExpiredSessionAndDrainsInFlightCallback) {
     using namespace std::chrono_literals;
     auto entered = std::make_shared<std::promise<void>>();
