@@ -50,24 +50,24 @@
 - [部署指南](deploy/README.md) - 部署说明
 - [配置指南](configuration.md) - 详细的项目配置说明和参数解释
 
-### 模块决策与已知边界
+### 模块决策与已知问题
 
-面向研发与评审，记录各模块紧贴代码的**高信号边界与暗坑**，避免后续改动误改、重造已被否决的方案，或在评审时误报。本表只做目录级路由索引，具体条目以对应目录的 `DECISIONS.md` 为唯一来源。
+记录各模块中不易直接从代码看出的设计约束、已知且暂不修复的限制，以及计划后续修复的已知问题，供开发与评审参考。本表只作为目录索引，具体内容以对应目录的 `DECISIONS.md` 为准。
 
 | 模块 | 文档 | 涵盖主题 |
 |---|---|---|
-| `manager` | [src/master/manager/DECISIONS.md](../src/master/manager/DECISIONS.md) | `WriteLocationManager` 分片取舍、残留 `DELETING`/Group LRU/写路径/空实例回收/`KvMetaManager` 已知边界 |
-| `meta` | [src/master/meta/DECISIONS.md](../src/master/meta/DECISIONS.md) | `memory_primary` 边界与 `Sync`/空壳 hash/异步计数取舍、内存紧凑化锁序与暂不实施项 |
-| `data_storage` | [src/master/data_storage/DECISIONS.md](../src/master/data_storage/DECISIONS.md) | 唯一分配路径与 `.retired` 约束、自动配额现状、`EventReportBackend` 可见性与热路径边界 |
+| `manager` | [src/master/manager/DECISIONS.md](../src/master/manager/DECISIONS.md) | `WriteLocationManager` 分片方案、残留 `DELETING` 清理、Group LRU、写路径、空实例回收、`KvMetaManager` 删除行为 |
+| `meta` | [src/master/meta/DECISIONS.md](../src/master/meta/DECISIONS.md) | `memory_primary` 阶段行为与 `Sync`/空壳 hash/异步计数、元数据内存紧凑化锁顺序与暂不实施项 |
+| `data_storage` | [src/master/data_storage/DECISIONS.md](../src/master/data_storage/DECISIONS.md) | 唯一分配路径与 `.retired` 清理、自动配额现状、`EventReportBackend` 可见性与热路径开销 |
 
-准入原则与维护约定：
-- **何时新增（满足以下任一条件才写，宁缺毋滥）**：
-  1. **防误改/防返工（`[DECISION]`，极克制）**：涉及反直觉不变量、隐蔽锁序，或已实测否决了“看起来更优雅”的替代方案——不写下来仅凭读代码很容易改错或改回旧方案。
-  2. **防误报/防顺手乱修（`[ACCEPTED]`）**：本次变更明确留下了刻意容忍的边界、弱一致窗口或暂不处理的取舍——不写下来容易在评审中被当成新 Bug，或在无关 PR 中被防御性改写。
-  3. **专票债务边界（`[PLANNED]`）**：已确认要修、但明确留给后续专项 PR 处理的已知问题——避免无关 PR 顺手夹带，修复合入后立即删除。
-- **不应写入**：普通功能方案介绍与架构摘要（归属 `docs/design/*.md`）、读代码或接口注释即可看清的常规设计、已在 [AGENTS.md](../AGENTS.md#约束) 声明的系统级约束、通用工程实践及历史变更流水。
-- **写法与清理**：每条控制在 3–5 行（只写结论、关键前提/边界与重评或删除条件，完整背景链回 `docs/design/*.md`）；每次维护该模块或新增条目时，顺手清理已修复、前提已变或已由代码/单测/构建硬约束兜住的旧条目。
-- **归属与拆分**：跨模块条目只落主责模块，关联模块最多一行链接；不限于顶层模块，单个 `DECISIONS.md` 随演进变长时可按子目录继续拆分（如 `<module>/<subdir>/DECISIONS.md`）以保持单文件精简；新目录首次创建 `DECISIONS.md` 时在本表补一行，已有文件增删条目无需改本表；仅记录与本仓库代码直接相关的内容，不包含特定环境、私有部署或外部扩展实现细节。
+编写与维护要求：
+- **哪些内容需要写入**（仅满足以下条件之一时新增）：
+  1. `[DECISION]` **关键设计约束**：仅凭读代码容易误改的约束，如隐蔽的锁顺序、重要不变量，或经过验证并已否决的替代方案。
+  2. `[ACCEPTED]` **已知且暂不修复的限制**：当前决定接受的限制、弱一致性窗口或方案取舍，避免在无关 PR 中被误判为新缺陷或被意外改动。
+  3. `[PLANNED]` **计划后续修复的已知问题**：已确认需要修复、但留待后续单独 PR 处理的问题；修复合入后应及时删除对应条目。
+- **哪些内容不要写入**：常规功能设计与架构说明（应放在 `docs/design/*.md`）、通过阅读代码或接口注释即可看清的设计、已在 [AGENTS.md](../AGENTS.md#约束) 说明的系统级约束、通用工程规范以及变更流水记录。
+- **篇幅与维护**：每条保持简明（约 3–5 行），只写结论、前提或限制，以及后续需要重新评估的条件，详细背景链回 `docs/design/*.md`。维护模块或新增条目时，同步删除已修复、已失效，或已由单元测试、代码检查或构建规则直接保证的旧条目。
+- **归属与拆分**：跨模块条目记录在主要负责模块的 `DECISIONS.md` 中，其他相关模块最多保留一行链接。不限于顶层模块，单个文件变长后可按子目录继续拆分（如 `<module>/<subdir>/DECISIONS.md`），并在上表补充索引；在已有文件中增删条目无需修改本表。只记录与本仓库代码直接相关的内容，不包含特定环境、私有部署或外部扩展实现细节。
 
 ### 模块文档
 - [优化器文档](optimizer.md) - 缓存优化策略和算法说明
