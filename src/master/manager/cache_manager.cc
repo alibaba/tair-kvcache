@@ -448,10 +448,6 @@ IsSpecNameInSpecGroup(const std::string &trace_id,
                       std::string_view spec_name,
                       std::string_view group_name,
                       const std::vector<kv_cache_manager::LocationSpecGroup> &location_spec_groups) {
-    // An empty group name requests all specs for this block.
-    if (group_name.empty()) {
-        return {EC_OK, true};
-    }
     // we have sorted location_spec_groups before
     auto it_group = std::lower_bound(location_spec_groups.begin(),
                                      location_spec_groups.end(),
@@ -460,6 +456,10 @@ IsSpecNameInSpecGroup(const std::string &trace_id,
                                          return location_spec_group.name() < group_name;
                                      });
     if (it_group == location_spec_groups.end() || it_group->name() != group_name) {
+        // An explicitly registered empty name takes precedence over the all-specs fallback.
+        if (group_name.empty()) {
+            return {EC_OK, true};
+        }
         PREFIX_LOG(WARN, "not find group [%.*s]", static_cast<int>(group_name.size()), group_name.data());
         return {EC_ERROR, false};
     }

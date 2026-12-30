@@ -3913,6 +3913,32 @@ TEST_F(CacheManagerTest, TestStartWriteCacheWithEmptyAndNamedSpecGroups) {
     }
 }
 
+TEST_F(CacheManagerTest, TestStartWriteCacheHonorsRegisteredEmptySpecGroupName) {
+    const std::string instance_id = "registered_empty_group";
+    const auto result = cache_manager_->RegisterInstance(request_context_.get(),
+                                                         "default",
+                                                         instance_id,
+                                                         64,
+                                                         {{"attn", 512}, {"state", 1024}},
+                                                         createModelDeployment(),
+                                                         {{"", {"attn"}}},
+                                                         CacheManager::QueryType::QT_UNSPECIFIED);
+    ASSERT_EQ(EC_OK, result.first);
+
+    auto [ec, info] = cache_manager_->StartWriteCache(request_context_.get(), instance_id, {1}, {}, {""}, 1000);
+    ASSERT_EQ(EC_OK, ec);
+    const auto &locations = info.locations().cache_locations_view();
+    ASSERT_EQ(1u, locations.size());
+    ASSERT_EQ(1u, locations[0].SpecCount());
+    EXPECT_EQ("attn", locations[0].SpecName(0));
+
+    auto [all_ec, all_info] = cache_manager_->StartWriteCache(request_context_.get(), instance_id, {2}, {}, {}, 1000);
+    ASSERT_EQ(EC_OK, all_ec);
+    const auto &all_locations = all_info.locations().cache_locations_view();
+    ASSERT_EQ(1u, all_locations.size());
+    EXPECT_EQ(2u, all_locations[0].SpecCount());
+}
+
 TEST_F(CacheManagerTest, TestStartWriteCacheWithLocationSpecGroup) {
     auto expected = std::pair<ErrorCode, std::string>(EC_OK, default_storage_configs);
     std::vector<LocationSpecInfo> location_spec_infos = {
