@@ -1,6 +1,6 @@
-# Build and formatting tools. Match python_configure.bzl's packaging fallback.
+# Build and formatting tools.
 autopep8==2.3.2
-packaging==25.0
+packaging==26.3
 
 # Python connector quality gates; hook activation remains opt-in.
 pre-commit==4.6.2
