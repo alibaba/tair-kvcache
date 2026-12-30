@@ -743,6 +743,10 @@ Registry JSON 的 `storage_spec.allocate_concurrency` 与 Admin API 的
 总量的较大值，显式分层分别计算 DRAM 和 SSD。Group 总额度 `quota.capacity=-1`
 关闭总字节限制，各类型额度仍生效。
 
+当多个分区共享 TairMempool 时，宿主可以在选主前通过 `Server::SetPartCount` 指定分区数。
+自动额度按上述规则计算后，再按分区数整除。每个分区的主备共用一份额度。
+默认分区数为 1。固定额度、Group 总额度和其他存储类型的额度保持不变。
+
 计算时只计入已注册的关联存储。某个类型没有已注册的关联后端，或其中任一后端尚未取得容量时，
 该类型暂停新分配，并跳过按该类型额度触发的回收。
 取得容量后，刷新失败的后端保留最近的有效值。Admin Get/List 的 `runtime_quota`

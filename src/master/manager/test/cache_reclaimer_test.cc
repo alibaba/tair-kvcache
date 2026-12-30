@@ -2479,6 +2479,10 @@ TEST_F(CacheReclaimerTest, UnknownAutoQuotaSkipsEvictionAndLastKnownQuotaEnforce
     water = check();
     EXPECT_TRUE(water->GetWaterLevelExceedByType(type));
     EXPECT_FALSE(water->GetGroupBytesWaterLevelExceed());
+    dram_backend->snapshot.capacity = 5000;
+    EXPECT_FALSE(check()->GetWaterLevelExceedByType(type));
+    dsm_->SetPartCount(2);
+    EXPECT_TRUE(check()->GetWaterLevelExceedByType(type));
     dram_backend->snapshot.capacity = 0;
     water = check();
     EXPECT_TRUE(water->GetWaterLevelExceedByType(type));

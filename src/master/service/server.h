@@ -175,6 +175,7 @@ protected:
     virtual void StopElection();
     virtual void ConfigureIngress(MetaServiceGRpc &) {}
     virtual void ConfigureIngress(MetaServiceHttp &, AdminServiceHttp &) {}
+    void SetPartCount(uint32_t count);
     bool OnBecomeLeader();
     bool Stopping() const { return stop_.load(); }
     const std::string kLeaderLockKey = "_TAIR_KVCM_LEADER_KEY";

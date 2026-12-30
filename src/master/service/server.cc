@@ -20,6 +20,7 @@
 #include "src/master/config/leader_elector.h"
 #include "src/master/config/node_endpoint_info.h"
 #include "src/master/config/registry_manager.h"
+#include "src/master/data_storage/data_storage_manager.h"
 #include "src/master/event/event_manager.h"
 #include "src/master/event/event_publishers_config.h"
 #include "src/master/event/log_event_publisher.h"
@@ -213,6 +214,8 @@ bool Server::Init(const ServerConfig &config) {
     KVCM_LOG_INFO("server init success.");
     return true;
 }
+
+void Server::SetPartCount(uint32_t count) { registry_manager_->data_storage_manager()->SetPartCount(count); }
 
 bool Server::OnBecomeLeader() {
     if (metadata_replication_) {

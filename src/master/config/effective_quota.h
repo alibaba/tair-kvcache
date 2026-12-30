@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <set>
 #include <string>
@@ -30,7 +31,8 @@ struct EffectiveGroupQuota {
 
 std::set<std::string> GetQuotaStorageNames(const InstanceGroup &group);
 EffectiveGroupQuota ResolveEffectiveQuota(const InstanceGroup &group,
-                                          const std::map<std::string, StorageCapacitySnapshot> &snapshots);
+                                          const std::map<std::string, StorageCapacitySnapshot> &snapshots,
+                                          uint32_t part_count = 1);
 EffectiveGroupQuota ResolveEffectiveQuota(const InstanceGroup &group, const DataStorageManager *storage_manager);
 double QuotaUsageRatio(uint64_t usage, int64_t capacity);
 

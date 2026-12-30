@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -46,6 +47,8 @@ public:
     }
     std::vector<StorageConfig> ListStorageConfig();
     std::map<std::string, StorageCapacitySnapshot> GetCapacitySnapshots(const std::set<std::string> &names) const;
+    void SetPartCount(uint32_t count) { part_count_ = count; }
+    uint32_t GetPartCount() const { return part_count_.load(); }
 
     ErrorCode EnableStorage(const std::string &name);
     ErrorCode DisableStorage(const std::string &name);
@@ -147,6 +150,8 @@ private:
     ErrorCode SetEnabled(const std::string &name, bool enabled);
 
 private:
+    // Assigned before election. Metrics may already be reading capacity snapshots.
+    std::atomic<uint32_t> part_count_{1};
     mutable std::shared_mutex rw_lock_;
     // stroage unique name -> storage_backend
     std::map<std::string, std::shared_ptr<DataStorageBackend>, std::less<>> storage_map_;

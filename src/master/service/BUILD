@@ -83,6 +83,7 @@ cc_library(
         "//src/master/config",
         "//src/master/config:coordination_backend",
         "//src/master/config:leader_elector_base",
+        "//src/master/data_storage",
         "//src/master/event:event_publisher",
         "//src/master/event:event_publishers_config",
         "//src/master/event:optimizer_event_publisher",

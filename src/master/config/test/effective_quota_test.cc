@@ -41,6 +41,33 @@ TEST_F(EffectiveQuotaTest, MixedMediaExampleAndMonitoring) {
     EXPECT_DOUBLE_EQ(0.5, QuotaUsageRatio(80000, quota.types.at(kSsd).capacity));
 }
 
+TEST_F(EffectiveQuotaTest, PartitionsShareAutoQuotaAfterCapacityAggregation) {
+    auto group = Group({Auto(kDram, 0.5), Auto(kSsd)});
+    group.set_storage_candidates({"a", "b", "ssd"});
+    const std::map<std::string, StorageCapacitySnapshot> snapshots{
+        {"a", Capacity(kDram, 101)}, {"b", Capacity(kDram, 103)}, {"ssd", Capacity(kSsd, 40)}};
+    EXPECT_EQ(102, ResolveEffectiveQuota(group, snapshots).types.at(kDram).capacity);
+
+    const auto quota = ResolveEffectiveQuota(group, snapshots, 4);
+    EXPECT_EQ(204, quota.types.at(kDram).backend_capacity);
+    EXPECT_EQ(25, quota.types.at(kDram).capacity);
+    EXPECT_EQ(10, quota.types.at(kSsd).capacity);
+    EXPECT_EQ(35, quota.reference_capacity);
+    EXPECT_EQ(25, quota.ForAdmission().quota_config().front().capacity());
+    EXPECT_EQ(25, quota.ForReclaim().quota_config().front().capacity());
+}
+
+TEST_F(EffectiveQuotaTest, PartitionsPreserveFixedLimitsAndOtherBackends) {
+    constexpr auto nfs = DataStorageType::DATA_STORAGE_TYPE_NFS;
+    auto group = Group();
+    group.set_storage_candidates({"nfs"});
+    group.set_quota(InstanceGroupQuota(500, {QuotaConfig(200, kDram), Auto(nfs)}));
+    const auto quota = ResolveEffectiveQuota(group, {{"nfs", Capacity(nfs, 300)}}, 4);
+    EXPECT_EQ(500, quota.ForAdmission().capacity());
+    EXPECT_EQ(200, quota.types.at(kDram).capacity);
+    EXPECT_EQ(300, quota.types.at(nfs).capacity);
+}
+
 TEST_F(EffectiveQuotaTest, ExplicitAutoIncludesMigrationOnlyTarget) {
     auto group = Group({Auto(kDram), Auto(kSsd)});
     group.set_storage_candidates({"dram", "dram"});

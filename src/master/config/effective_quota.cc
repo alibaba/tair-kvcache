@@ -59,12 +59,14 @@ EffectiveGroupQuota ResolveEffectiveQuota(const InstanceGroup &group, const Data
     if (!needs_capacity || !storage_manager) {
         return ResolveEffectiveQuota(group, std::map<std::string, StorageCapacitySnapshot>{});
     }
-    return ResolveEffectiveQuota(group, storage_manager->GetCapacitySnapshots(GetQuotaStorageNames(group)));
+    return ResolveEffectiveQuota(
+        group, storage_manager->GetCapacitySnapshots(GetQuotaStorageNames(group)), storage_manager->GetPartCount());
 }
 
 namespace {
 EffectiveTypeQuota ResolveTypeQuota(const QuotaConfig &config, const std::set<std::string> &names,
-                                    const std::map<std::string, StorageCapacitySnapshot> &snapshots) {
+                                    const std::map<std::string, StorageCapacitySnapshot> &snapshots,
+                                    uint32_t part_count) {
     EffectiveTypeQuota value;
     value.config = config;
     if (!config.automatic()) {
@@ -95,6 +97,9 @@ EffectiveTypeQuota ResolveTypeQuota(const QuotaConfig &config, const std::set<st
     if (matched) {
         value.backend_capacity = total;
         value.capacity = ScaleCapacity(total, config.ratio());
+        if (part_count > 1 && IsTairMempoolStorageType(config.storage_spec())) {
+            value.capacity /= part_count;
+        }
         value.refresh_success = refreshed;
         value.last_success_time_s = oldest;
     }
@@ -103,14 +108,15 @@ EffectiveTypeQuota ResolveTypeQuota(const QuotaConfig &config, const std::set<st
 } // namespace
 
 EffectiveGroupQuota ResolveEffectiveQuota(const InstanceGroup &group,
-                                          const std::map<std::string, StorageCapacitySnapshot> &snapshots) {
+                                          const std::map<std::string, StorageCapacitySnapshot> &snapshots,
+                                          uint32_t part_count) {
     EffectiveGroupQuota result;
     result.configured_capacity = group.quota().capacity();
     const auto &configs = group.quota().quota_config();
     const auto names = snapshots.empty() ? std::set<std::string>{} : GetQuotaStorageNames(group);
     int64_t reference = configs.empty() ? -1 : 0;
     for (const auto &config : configs) {
-        auto value = ResolveTypeQuota(config, names, snapshots);
+        auto value = ResolveTypeQuota(config, names, snapshots, part_count);
         if (reference >= 0 && value.capacity >= 0 && value.capacity <= INT64_MAX - reference) {
             reference += value.capacity;
         } else {
