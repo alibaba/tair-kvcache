@@ -4,6 +4,7 @@
 提交前检查和 commit message 格式见 [docs/develop/commit_requirements.md](docs/develop/commit_requirements.md)。
 参与 PR 协作时的可评审性、表达、标题和双语正文要求见 [docs/develop/pull_request_guidelines.md](docs/develop/pull_request_guidelines.md)。
 性能指南见 [docs/develop/performance_guidelines.md](docs/develop/performance_guidelines.md)。
+各模块的关键设计选择、已知边界与计划修复项见对应模块目录下的 `DECISIONS.md`（全局索引与维护约定见 [docs/README.md](docs/README.md#模块决策与已知边界)）；修改或评审具体模块前请先查阅。
 
 ## 模块关系（缩略图）
 

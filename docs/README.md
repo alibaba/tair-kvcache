@@ -50,6 +50,23 @@
 - [部署指南](deploy/README.md) - 部署说明
 - [配置指南](configuration.md) - 详细的项目配置说明和参数解释
 
+### 模块决策与已知边界
+
+面向研发与评审，沉淀各模块紧贴代码的关键设计选择、刻意容忍的边界及计划专票修复的已知问题。本表只做模块级路由索引，具体条目以各模块 `DECISIONS.md` 为唯一来源。
+
+| 模块 | 文档 | 涵盖主题 |
+|---|---|---|
+| `manager` | [src/master/manager/DECISIONS.md](../src/master/manager/DECISIONS.md) | `WriteLocationManager` 锁分片、后台 GC 与残留 `DELETING` 清理、Group LRU 与异步回收、异步迁移、静默空实例回收、写路径边界 |
+| `meta` | [src/master/meta/DECISIONS.md](../src/master/meta/DECISIONS.md) | `memory_primary` 异步备份、主备复制与故障恢复、元数据内存紧凑化与分段锁 |
+| `data_storage` | [src/master/data_storage/DECISIONS.md](../src/master/data_storage/DECISIONS.md) | 自动配额能力、后端能力 opt-in 契约、分配唯一物理路径与 `.retired` 回收、`EventReportBackend` 可见性与热路径边界 |
+
+维护约定：
+- 统一使用三类标签：`[DECISION]`（已确认的设计选择与否决方案，改动前须核对前提）、`[ACCEPTED]`（刻意容忍的已知边界，勿在无关 PR 中顺手防御性改写，也不作为新回归拦截）、`[PLANNED]`（计划专票修复的已知问题，勿夹带进无关 PR，修复后直接删除条目）。
+- 每条控制在 3–5 行，只写结论、关键不变量/边界和重评条件；完整背景与验证数据链回 `docs/design/*.md`，不复制长文。
+- 跨模块决策归属主责模块的 `DECISIONS.md`，关联模块最多用一行链接引用；系统级方向性硬约束继续维护在 [AGENTS.md](../AGENTS.md#约束)。
+- 新模块按需创建 `DECISIONS.md`，首次创建时在本表补一行；在已有文件中增删条目无需修改本表。
+- 仅记录与本仓库代码直接相关的设计选择与边界，不包含特定环境、私有部署或外部扩展实现细节。
+
 ### 模块文档
 - [优化器文档](optimizer.md) - 缓存优化策略和算法说明
 - Prometheus Metrics
