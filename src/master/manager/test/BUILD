@@ -171,6 +171,7 @@ cc_test(
         "//src/master/meta",
         "//src/master/meta:cache_location",
         "//src/master/meta:meta_local_backend",
+        "@cpp_stub",
     ],
 )
 
