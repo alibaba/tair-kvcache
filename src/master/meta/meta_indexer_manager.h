@@ -99,6 +99,7 @@ protected:
                                       const std::shared_ptr<MetaIndexerConfig> &config);
 
 private:
+    static std::string LegacyRegistrationFingerprint(const InstanceInfo &instance, const MetaIndexerConfig &config);
     std::shared_ptr<MetaIndexer> GetMetaIndexerUnsafe(const std::string &instance_id) const;
     std::shared_ptr<std::mutex> GetInstanceMutex(const std::string &instance_id) const;
 

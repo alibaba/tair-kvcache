@@ -194,6 +194,67 @@ TEST_F(MetadataHotReplicationTest, ReplacingSourceRetiresTheOldWindowAndStartsAt
     EXPECT_EQ("third-source", batch.records[0]->mutation.Fields().at("BP#value"));
 }
 
+TEST_F(MetadataHotReplicationTest, PromotedSourceKeepsLegacyFingerprintForSurvivingPeersInTheSameBaseline) {
+    const auto normalized = origin.registration_fingerprint;
+    origin.registration_fingerprint = MetaIndexerManager::LegacyRegistrationFingerprint(*instance, *config);
+    ASSERT_NE(normalized, origin.registration_fingerprint);
+    ASSERT_TRUE(MetaIndexerManager::MatchesRegistration(*instance, *config, origin.registration_fingerprint));
+    origin.local_copy_id = "copy-B";
+    MetadataReplicaStore promoted({Uri(), 8});
+    MetaIndexerManager manager;
+    ASSERT_TRUE(Adopt(promoted, manager));
+
+    auto old = origin;
+    old.local_copy_id = "copy-C";
+    const auto peer_uri = "rocksdb://" + root + "/peer?capacity=32&num_shard_bits=0&num_item_mutex_shard_bits=2";
+    MetadataReplicaStore standby({peer_uri, 8});
+    ASSERT_EQ(EC_OK, standby.OpenInstance(old));
+    ASSERT_EQ(EC_OK, standby.ApplyBatch("instance", HashKey(7) % 2, 1, {Mutation(7, "from-A")}));
+
+    base.registration_fingerprint.clear();
+    base.baseline_id = origin.baseline_id;
+    auto buffer = std::make_shared<MetadataReplicationBuffer>();
+    std::vector<MetadataReplicationOrigin> origins;
+    ASSERT_EQ(EC_OK, manager.PrepareHotReplicationSource(base, buffer, origins));
+    ASSERT_EQ(1u, origins.size());
+    EXPECT_EQ(origin.registration_fingerprint, origins.front().registration_fingerprint);
+    origins.front().local_copy_id = old.local_copy_id;
+    ASSERT_EQ(EC_OK, standby.RebindHotReplica(origins));
+    ASSERT_EQ(EC_OK, standby.OpenInstance(origins.front()));
+    ASSERT_EQ(EC_OK, standby.ApplyBatch("instance", HashKey(9) % 2, 1, {Mutation(9, "from-B")}));
+    MetadataStoreRuntime runtime;
+    ASSERT_EQ(EC_OK, standby.TakeHotRuntime("instance", runtime));
+    EXPECT_EQ(2u, runtime.key_count);
+
+    base.baseline_id = "fresh-baseline";
+    base.history_id = "fresh-history";
+    ASSERT_EQ(EC_OK, manager.PrepareHotReplicationSource(base, std::make_shared<MetadataReplicationBuffer>(), origins));
+    ASSERT_EQ(1u, origins.size());
+    EXPECT_EQ(normalized, origins.front().registration_fingerprint);
+}
+
+TEST_F(MetadataHotReplicationTest, UnknownOrStaleLegacyRegistrationCannotConsumeHotRuntime) {
+    origin.registration_fingerprint = MetaIndexerManager::LegacyRegistrationFingerprint(*instance, *config);
+    MetadataReplicaStore store({Uri(), 8});
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    MetadataStoreRuntime runtime;
+    ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", runtime));
+    const auto *local = runtime.local.get();
+    MetaIndexerManager manager;
+    auto storage = config->GetMetaStorageBackendConfig();
+    const auto original = storage->GetStorageUri();
+    auto resized = original;
+    const std::string capacity = "capacity=32";
+    resized.replace(resized.find(capacity), capacity.size(), "capacity=64");
+    storage->SetStorageUri(resized);
+    EXPECT_EQ(EC_MISMATCH, manager.AdoptHotMetaIndexer(config, {}, instance, runtime));
+    storage->SetStorageUri(original);
+    runtime.origin.registration_fingerprint = "unknown";
+    EXPECT_EQ(EC_MISMATCH, manager.AdoptHotMetaIndexer(config, {}, instance, runtime));
+    EXPECT_EQ(local, runtime.local.get());
+    EXPECT_EQ(0u, manager.GetIndexerSize());
+}
+
 TEST_F(MetadataHotReplicationTest, FingerprintChangesWithRegistrationAndIndexerConfiguration) {
     const auto original = MetaIndexerManager::RegistrationFingerprint(*instance, *config);
     auto changed = *instance;

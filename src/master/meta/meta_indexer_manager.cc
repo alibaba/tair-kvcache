@@ -35,11 +35,17 @@ std::string MetaIndexerManager::RegistrationFingerprint(const InstanceInfo &inst
     return Fingerprint(instance, config.ReplicationConfigJson());
 }
 
+std::string MetaIndexerManager::LegacyRegistrationFingerprint(const InstanceInfo &instance,
+                                                              const MetaIndexerConfig &config) {
+    return Fingerprint(instance, config.ToJsonString());
+}
+
 bool MetaIndexerManager::MatchesRegistration(const InstanceInfo &instance,
                                              const MetaIndexerConfig &config,
                                              const std::string &fingerprint) {
     // Old disks include the capacity in their identity. Accept them only on an exact match.
-    return RegistrationFingerprint(instance, config) == fingerprint || Fingerprint(instance, config.ToJsonString()) == fingerprint;
+    return RegistrationFingerprint(instance, config) == fingerprint ||
+           LegacyRegistrationFingerprint(instance, config) == fingerprint;
 }
 
 void MetaIndexerManager::SetRevisitHistogramConfig(std::shared_ptr<MetricsRegistry> registry,
@@ -153,6 +159,15 @@ ErrorCode MetaIndexerManager::AdoptHotMetaIndexer(const std::shared_ptr<MetaInde
     auto indexer = std::make_shared<MetaIndexer>(std::move(instance_info));
     const auto &resolved = boundaries.empty() ? revisit_boundaries_ : boundaries;
     indexer->initial_config_json_ = config->ReplicationConfigJson();
+    const auto &origin = runtime.origin;
+    if (indexer->instance_info_ &&
+        Fingerprint(*indexer->instance_info_, indexer->initial_config_json_) != origin.registration_fingerprint) {
+        if (LegacyRegistrationFingerprint(*indexer->instance_info_, *config) != origin.registration_fingerprint) {
+            return EC_MISMATCH;
+        }
+        indexer->legacy_registration_ = std::make_unique<MetaIndexer::LegacyRegistration>(
+            MetaIndexer::LegacyRegistration{origin.group_id, origin.baseline_id, origin.registration_fingerprint});
+    }
     indexer->initial_histogram_boundaries_ = resolved;
     indexer->SetQueryExecutor(query_executor_);
     std::shared_ptr<RevisitIntervalHistogram> histogram;
@@ -390,7 +405,10 @@ ErrorCode MetaIndexerManager::PrepareHotReplicationSource(const MetadataReplicat
         auto origin = base;
         origin.instance_id = id;
         origin.instance_generation = base.history_id + ":" + id;
-        if (indexer->instance_info_) {
+        const auto &legacy = indexer->legacy_registration_;
+        if (legacy && legacy->group_id == base.group_id && legacy->baseline_id == base.baseline_id) {
+            origin.registration_fingerprint = legacy->fingerprint;
+        } else if (indexer->instance_info_) {
             origin.registration_fingerprint = Fingerprint(*indexer->instance_info_, indexer->initial_config_json_);
         }
         const auto ec = indexer->backend_manager_->GetReplicationLaneCount(origin.lane_count);
