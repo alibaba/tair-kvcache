@@ -233,6 +233,24 @@ TEST_F(CacheLocationTest, AppendAndReplaceOnlyChangeFirstMatchingChecksum) {
     EXPECT_EQ(sizeof(CacheLocation) + sizeof(void *) * 2, location.EstimateMemUsage());
 }
 
+TEST_F(CacheLocationTest, AllocationSessionSurvivesCopyRefreshAndRecovery) {
+    CacheLocation loc;
+    const auto legacy = loc.ToJsonString();
+    const std::string session("abc\0def", 7);
+    loc.set_allocation_session_id(session);
+    loc.set_cache_key_meta("producer");
+    loc.set_cache_key_meta("");
+    CacheLocation copy(loc);
+    loc.set_allocation_session_id({});
+    EXPECT_EQ(session, copy.allocation_session_id());
+    ASSERT_TRUE(loc.FromJsonString(copy.ToJsonString()));
+    EXPECT_EQ(session, loc.allocation_session_id());
+    ASSERT_TRUE(loc.FromJsonString(legacy));
+    EXPECT_TRUE(loc.allocation_session_id().empty());
+    copy.set_allocation_session_id(std::string(CacheLocation::kMaxAllocationSessionBytes + 1, 'a'));
+    EXPECT_FALSE(loc.FromJsonString(copy.ToJsonString()));
+}
+
 TEST_F(CacheLocationTest, OpaqueKeyMetaSurvivesCopyAndStorageRecovery) {
     CacheLocation loc;
     const auto legacy_json = loc.ToJsonString();

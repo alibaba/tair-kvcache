@@ -357,6 +357,7 @@ CacheLocation CacheLocation::CloneMetadataWithoutSpecs() const {
     copy.packed_sizes_ = packed_sizes_;
     copy.ClearValidatedTotalSize();
     copy.set_cache_key_meta(cache_key_meta());
+    copy.set_allocation_session_id(allocation_session_id());
     copy.set_object_user_data(object_user_data());
     copy.status_ = status_;
     copy.type_ = type_;
@@ -426,6 +427,9 @@ void CacheLocation::ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &wr
     }
     writer.EndArray();
     WriteCacheKeyMeta(writer);
+    if (!allocation_session_id().empty()) {
+        PutString(writer, "allocation_session_id", allocation_session_id());
+    }
     const std::shared_ptr<const KvMetaObjectUserData> user_data = object_user_data();
     if (user_data && user_data->userdata1) {
         writer.Key("userdata1");
@@ -447,7 +451,7 @@ bool CacheLocation::Equals(const CacheLocation &other, bool ignore_status) const
     if (id_ != other.id_ && id() != other.id()) {
         return false;
     }
-    if (cache_key_meta() != other.cache_key_meta()) {
+    if (cache_key_meta() != other.cache_key_meta() || allocation_session_id() != other.allocation_session_id()) {
         return false;
     }
     const std::shared_ptr<const KvMetaObjectUserData> u1 = object_user_data();
@@ -552,6 +556,15 @@ bool CacheLocation::FromRapidValue(const rapidjson::Value &rapid_value) {
     }
     set_object_user_data(user_data.empty() ? nullptr
                                            : std::make_shared<const KvMetaObjectUserData>(std::move(user_data)));
+    const auto session = rapid_value.FindMember("allocation_session_id");
+    if (session == rapid_value.MemberEnd()) {
+        set_allocation_session_id({});
+    } else {
+        if (!session->value.IsString() || session->value.GetStringLength() > kMaxAllocationSessionBytes) {
+            return false;
+        }
+        set_allocation_session_id(std::string(session->value.GetString(), session->value.GetStringLength()));
+    }
     return ParseCacheKeyMeta(rapid_value);
 }
 

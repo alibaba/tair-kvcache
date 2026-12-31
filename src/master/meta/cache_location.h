@@ -150,6 +150,7 @@ PutBlockMask(rapidjson::Writer<rapidjson::StringBuffer> &writer, const std::stri
 class CacheLocation {
 public:
     static constexpr size_t kMaxCacheKeyMetaBytes = 256;
+    static constexpr size_t kMaxAllocationSessionBytes = 1024;
     CacheLocation() = default;
     CacheLocation(const CacheLocation &other) = default;
     CacheLocation &operator=(const CacheLocation &) = default;
@@ -199,6 +200,20 @@ public:
         packed_sizes_ = (packed_sizes_ & kValidatedTotalSizeMask) | (stored << kSpecSizeShift);
     }
     void set_create_time(int64_t create_time) { create_time_ = create_time; }
+    // Keep the original writer across replica creation without increasing the
+    // fixed size of a location that carries no extended metadata.
+    void set_allocation_session_id(const std::string &id) {
+        if (!id.empty()) {
+            extended_key_meta_.Ensure().allocation_session_id = id;
+        } else if (extended_key_meta_.value) {
+            extended_key_meta_.value->allocation_session_id.clear();
+            extended_key_meta_.DropIfEmpty();
+        }
+    }
+    const std::string &allocation_session_id() const {
+        static const std::string empty;
+        return extended_key_meta_.value ? extended_key_meta_.value->allocation_session_id : empty;
+    }
     void set_cache_key_meta(std::string_view value);
     [[nodiscard]] std::string_view cache_key_meta() const {
         if (inline_key_meta_ != '\0') {
@@ -291,6 +306,7 @@ public:
         if (extended_key_meta_.value) {
             const ExtendedKeyMeta::Payload &payload = *extended_key_meta_.value;
             usage += sizeof(payload) + EstimateStringPayloadCharge(payload.key_meta) +
+                     EstimateStringPayloadCharge(payload.allocation_session_id) +
                      payload.spec_checksums.EstimateMemUsage();
         }
         if (id_) {
@@ -326,6 +342,7 @@ private:
     struct ExtendedKeyMeta {
         struct Payload {
             std::string key_meta;
+            std::string allocation_session_id;
             std::shared_ptr<const KvMetaObjectUserData> user_data;
             SpecChecksums spec_checksums;
         };
@@ -337,7 +354,8 @@ private:
             return *value;
         }
         void DropIfEmpty() {
-            if (value && value->key_meta.empty() && !value->user_data && value->spec_checksums.offsets.empty()) {
+            if (value && value->key_meta.empty() && value->allocation_session_id.empty() && !value->user_data &&
+                value->spec_checksums.offsets.empty()) {
                 value.reset();
             }
         }

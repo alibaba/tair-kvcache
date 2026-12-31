@@ -123,7 +123,8 @@ public:
                  int32_t min_replica_count,
                  std::optional<StorageReplicaRequirement> storage_replica_requirement,
                  const std::vector<std::string> &cache_key_metas,
-                 const std::string &refresh_existing_key_meta),
+                 const std::string &refresh_existing_key_meta,
+                 const std::string &session_id),
                 (override));
 
     MOCK_METHOD(ClientErrorCode,
@@ -205,7 +206,10 @@ TEST_F(MetaClientTest, TestStartWriteStorageReplicaRequirement) {
                                 ::testing::Truly([](const std::optional<StorageReplicaRequirement> &requirement) {
                                     return requirement && requirement->storage_type == StorageType::ST_TAIRMEMPOOL &&
                                            requirement->min_location_count == 2;
-                                }), ::testing::IsEmpty(), ::testing::IsEmpty()))
+                                }),
+                                ::testing::IsEmpty(),
+                                ::testing::IsEmpty(),
+                                ::testing::IsEmpty()))
         .WillOnce(::testing::Return(std::make_pair(ER_OK, WriteLocation{})));
     EXPECT_EQ(
         ER_OK,
@@ -226,7 +230,10 @@ TEST_F(MetaClientTest, TestStartWriteStorageReplicaRequirement) {
                                            requirement->excluded_storage_types ==
                                                std::vector<StorageType>{StorageType::ST_EVENT_REPORT_L1P5,
                                                                         StorageType::ST_EVENT_REPORT_L2};
-                                }), ::testing::IsEmpty(), ::testing::IsEmpty()))
+                                }),
+                                ::testing::IsEmpty(),
+                                ::testing::IsEmpty(),
+                                ::testing::IsEmpty()))
         .WillOnce(::testing::Return(std::make_pair(ER_OK, WriteLocation{})));
     EXPECT_EQ(ER_OK,
               client
@@ -252,17 +259,39 @@ TEST_F(MetaClientTest, TestStartWriteMetadataAndStorageReplicaRequirement) {
     EXPECT_CALL(*mock_stub, RegisterInstance(_, _, _, _, _, _, _, _))
         .WillOnce(::testing::Return(std::make_pair(ER_OK, std::string("{}"))));
     ASSERT_EQ(ER_OK, client->Init(client_config_, init_params_));
+    EXPECT_CALL(
+        *mock_stub,
+        StartWriteCache(
+            "plain", "test_instance", _, _, _, 60, 0, _, ::testing::IsEmpty(), ::testing::IsEmpty(), "writer-a"))
+        .WillOnce(::testing::Return(std::make_pair(ER_OK, WriteLocation{})));
+    EXPECT_EQ(ER_OK, client->StartWrite("plain", {42}, {}, {}, 60, 0, std::nullopt, "writer-a").first);
+    EXPECT_CALL(
+        *mock_stub,
+        StartWriteCache("tagged", "test_instance", _, _, _, 60, 0, _, ::testing::ElementsAre("D"), "P", "writer-b"))
+        .WillOnce(::testing::Return(std::make_pair(ER_OK, WriteLocation{})));
+    EXPECT_EQ(ER_OK,
+              client->StartWriteWithMeta("tagged", {42}, {}, {}, 60, 0, {"D"}, std::nullopt, "P", "writer-b").first);
     const std::vector<std::string> metadata{"D"};
     EXPECT_CALL(*mock_stub,
-                StartWriteCache("target-meta", "test_instance", _, _, _, 60, 0,
+                StartWriteCache("target-meta",
+                                "test_instance",
+                                _,
+                                _,
+                                _,
+                                60,
+                                0,
                                 ::testing::Truly([](const std::optional<StorageReplicaRequirement> &requirement) {
                                     return requirement && requirement->storage_type == StorageType::ST_NFS &&
                                            requirement->min_location_count == 1;
-                                }), metadata, ::testing::IsEmpty()))
+                                }),
+                                metadata,
+                                ::testing::IsEmpty(),
+                                ::testing::IsEmpty()))
         .WillOnce(::testing::Return(std::make_pair(ER_OK, WriteLocation{})));
     EXPECT_EQ(ER_OK, client->StartWriteWithMeta("target-meta", {42}, {}, {}, 60, 0, metadata,
                                                StorageReplicaRequirement{StorageType::ST_NFS, 1}).first);
-    EXPECT_CALL(*mock_stub, StartWriteCache("refresh-meta", "test_instance", _, _, _, 60, 0, _, _, "P"))
+    EXPECT_CALL(*mock_stub,
+                StartWriteCache("refresh-meta", "test_instance", _, _, _, 60, 0, _, _, "P", ::testing::IsEmpty()))
         .WillOnce(::testing::Return(std::make_pair(ER_OK, WriteLocation{})));
     EXPECT_EQ(ER_OK, client->StartWriteWithMeta("refresh-meta", {42}, {}, {}, 60, 0, {"P"}, std::nullopt, "P").first);
 }

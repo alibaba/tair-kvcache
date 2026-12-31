@@ -3829,6 +3829,7 @@ ErrorCode CacheManager::GenWriteLocationOnStorage(RequestContext *request_contex
         if (!cache_key_metas.empty()) {
             cache_location->set_cache_key_meta(cache_key_metas[i]);
         }
+        cache_location->set_allocation_session_id(request_context->allocation_session_id());
         cache_location->set_type(storage_type);
         std::vector<LocationSpec> specs;
         specs.reserve(uris.size());
