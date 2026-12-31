@@ -76,7 +76,8 @@ enum [[nodiscard]] ClientErrorCode : int32_t{
     // Internal parallel task was stopped before it started backend I/O.
     // SdkWrapper consumes this state; client APIs must never return it.
     ER_TASK_CANCELLED = 118,
-    // Failure with proof that the batch no longer accesses caller buffers.
+    // Failed transfer, caller may reuse the buffer. For transparent TairMempool
+    // host PUT, late reads are possible: keep the fixed pool mapped and registered.
     ER_SDK_TIMEOUT_BUFFER_SAFE = 119,
     ER_SDK_ERROR_BUFFER_SAFE = 120,
     // Range write failed before submission or after all local and remote
