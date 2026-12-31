@@ -663,6 +663,20 @@ TEST(ServiceExtensionTest, ExtensionTrafficIsGatedUntilAllStartHooksSucceed) {
     ASSERT_TRUE(server.Init(config));
 
     auto start_future = std::async(std::launch::async, [&] { return server.Start(); });
+    // On a fatal assertion, unblock Start() before start_future waits for it.
+    struct StartGate {
+        std::promise<void> gate;
+        bool released = false;
+
+        void Release() {
+            if (!released) {
+                gate.set_value();
+                released = true;
+            }
+        }
+        ~StartGate() { Release(); }
+    } start_gate{std::move(allow_finish)};
+
     ASSERT_EQ(std::future_status::ready, start_entered_future.wait_for(5s));
 
     const int rpc_port = server.GetRpcListeningPort();
@@ -691,7 +705,7 @@ TEST(ServiceExtensionTest, ExtensionTrafficIsGatedUntilAllStartHooksSucceed) {
     EXPECT_EQ(0, grpc_calls.load());
 
     // Release Start(): both transports must open cleanly.
-    allow_finish.set_value();
+    start_gate.Release();
     ASSERT_TRUE(start_future.get());
 
     const auto [grpc_ok, grpc_payload] = grpc_future.get();

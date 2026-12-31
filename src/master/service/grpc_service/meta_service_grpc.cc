@@ -108,12 +108,14 @@ bool MetaServiceGRpc::RegisterMethods(grpc::ServerBuilder &builder, AsyncGrpcDis
         KVCM_LOG_ERROR("Meta gRPC service already registered with a dispatcher");
         return false;
     }
+    if (!RegisterMethodsOnDispatcher(builder, dispatcher)) {
+        return false;
+    }
     using_shared_dispatcher_ = true;
-    return RegisterMethodsOnDispatcher(builder, dispatcher);
+    return true;
 }
 
 bool MetaServiceGRpc::RegisterMethodsOnDispatcher(grpc::ServerBuilder &builder, AsyncGrpcDispatcher &dispatcher) {
-    builder.RegisterService(this);
     const auto queue_full = dispatcher.GetQueueFullCounter("meta");
 #define ADD_METHOD(method, Req, Resp)                                                                                  \
     {                                                                                                                  \
@@ -141,6 +143,7 @@ bool MetaServiceGRpc::RegisterMethodsOnDispatcher(grpc::ServerBuilder &builder, 
     }
     KVCM_META_METHODS(ADD_METHOD)
 #undef ADD_METHOD
+    builder.RegisterService(this);
     return true;
 }
 

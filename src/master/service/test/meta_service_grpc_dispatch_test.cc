@@ -310,6 +310,10 @@ TEST(MetaServiceGrpcRegistrationTest, SharedAndStandaloneDispatchersAreMutuallyE
     grpc::ServerBuilder shared_builder;
     grpc::ServerBuilder standalone_builder;
     AsyncGrpcDispatcher dispatcher(executor, nullptr);
+    ASSERT_FALSE(shared.RegisterMethods(shared_builder, dispatcher));
+    ASSERT_FALSE(shared.using_shared_dispatcher_);
+    shared.ShutdownCompletionQueueAndJoin();
+
     ASSERT_TRUE(dispatcher.Prepare(shared_builder, 1));
     ASSERT_TRUE(shared.RegisterMethods(shared_builder, dispatcher));
     EXPECT_FALSE(shared.RegisterAsyncServices(standalone_builder, 1));

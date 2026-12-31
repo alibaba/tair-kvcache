@@ -31,7 +31,6 @@ void KvMetaServiceGRpc::Init() {
 }
 
 bool KvMetaServiceGRpc::RegisterMethods(grpc::ServerBuilder &builder, AsyncGrpcDispatcher &dispatcher) {
-    builder.RegisterService(this);
     const auto queue_full = dispatcher.GetQueueFullCounter("kv_meta");
     const auto reject = [](const grpc::ServerContext &,
                            const auto &request,
@@ -70,6 +69,7 @@ bool KvMetaServiceGRpc::RegisterMethods(grpc::ServerBuilder &builder, AsyncGrpcD
     ADD_KV_META_METHOD(PutFinish, PutFinishRequest, CommonResponse, Admission::kFinalizer);
     ADD_KV_META_METHOD(Remove, RemoveRequest, CommonResponse, Admission::kRegular);
 #undef ADD_KV_META_METHOD
+    builder.RegisterService(this);
     return true;
 }
 
