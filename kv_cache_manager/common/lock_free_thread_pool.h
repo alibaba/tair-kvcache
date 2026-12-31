@@ -19,6 +19,9 @@ public:
     void stop();
     void waitFinish();
     bool isFull() const;
+    bool tryPost(const std::function<void()> &task) {
+        return pool_->pushTask(task, false, false) == autil::ThreadPool::ERROR_NONE;
+    }
 
     template <typename Function>
     auto async(Function &&function) {

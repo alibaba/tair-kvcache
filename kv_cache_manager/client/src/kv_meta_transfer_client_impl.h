@@ -3,7 +3,9 @@
 #include <memory>
 
 #include "kv_cache_manager/client/include/kv_meta_transfer_client.h"
+#include "kv_cache_manager/client/src/internal/sdk/object_transfer.h"
 #include "kv_cache_manager/data_storage/data_storage_uri.h"
+
 namespace kv_cache_manager {
 
 class ClientConfig;
@@ -32,6 +34,11 @@ public:
     std::pair<ClientErrorCode, UriStrVec> SaveObjects(const UriStrVec &uri_str_vec,
                                                       const std::vector<std::uint64_t> &value_sizes,
                                                       const BlockBuffers &object_buffers) override;
+
+    ClientErrorCode LoadObject(const UriStrVec &uris, const std::vector<uint64_t> &sizes,
+                               const BlockBuffers &buffers, const ObjectTransfer &transfer);
+    std::pair<ClientErrorCode, UriStrVec> SaveObject(const UriStrVec &uris, const std::vector<uint64_t> &sizes,
+                                                     const BlockBuffers &buffers, const ObjectTransfer &transfer);
 
 private:
     friend class KvMetaTransferClient;

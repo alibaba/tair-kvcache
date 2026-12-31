@@ -9,6 +9,7 @@
 
 #include "kv_cache_manager/client/include/kv_meta_object_client.h"
 #include "kv_cache_manager/client/include/kv_meta_transfer_client.h"
+#include "kv_cache_manager/client/src/internal/sdk/object_transfer.h"
 
 namespace kv_cache_manager {
 
@@ -51,13 +52,20 @@ public:
                                                     const std::vector<std::uint64_t> &expected_value_sizes,
                                                     const BlockBuffers &object_buffers) override;
 
+    KvMetaObjectResult SaveObject(const std::string &trace_id, const std::vector<std::string> &keys,
+                                  const std::vector<uint64_t> &sizes, const BlockBuffers &buffers,
+                                  const std::vector<KvMetaObjectUserData> &user_data, const ObjectTransfer &transfer);
+    KvMetaObjectResult LoadObject(const ObjectMeta &meta, const BlockBuffer &buffer,
+                                  const std::string &trace_id, const ObjectTransfer &transfer);
+
 private:
     ClientErrorCode SaveObjectsImpl(const std::string &trace_id,
                                     const std::vector<std::string> &keys,
                                     const std::vector<std::uint64_t> &value_sizes,
                                     const BlockBuffers &object_buffers,
                                     bool &data_transfer_may_be_inflight,
-                                    const std::vector<KvMetaObjectUserData> &user_data);
+                                    const std::vector<KvMetaObjectUserData> &user_data,
+                                    const ObjectTransfer &transfer);
     ClientErrorCode LoadObjectsImpl(const std::string &trace_id,
                                     const std::vector<std::string> &keys,
                                     const std::vector<std::uint64_t> &expected_value_sizes,
@@ -66,7 +74,8 @@ private:
     KvMetaObjectResult LoadPayload(const std::string &trace_id,
                                    const UriStrVec &uris,
                                    const std::vector<std::uint64_t> &sizes,
-                                   const BlockBuffers &buffers);
+                                   const BlockBuffers &buffers,
+                                   const ObjectTransfer &transfer = {});
     class OperationGuard {
     public:
         OperationGuard(KvMetaObjectClientImpl *owner, bool require_transfer);

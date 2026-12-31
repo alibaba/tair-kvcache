@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <limits>
+#include <mutex>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -14,10 +15,23 @@
 
 namespace kv_cache_manager {
 
+// Only tracked KVMeta writes can post a late rollback. A fence can outlive Close.
+struct SdkWrapper::RollbackQueue {
+    std::mutex mutex;
+    LockFreeThreadPool *pool{nullptr};
+};
+
 SdkWrapper::SdkWrapper() : sdk_factory_(SdkFactory::GetInstance()) {}
 
 SdkWrapper::~SdkWrapper() {
     if (wait_task_thread_pool_) {
+        if (rollback_queue_) {
+            {
+                std::lock_guard<std::mutex> lock(rollback_queue_->mutex);
+                rollback_queue_->pool = nullptr;
+            }
+            wait_task_thread_pool_->waitFinish();
+        }
         wait_task_thread_pool_->stop();
         wait_task_thread_pool_.reset();
     }
@@ -82,6 +96,10 @@ ClientErrorCode SdkWrapper::Init(const std::unique_ptr<ClientConfig> &client_con
         return ER_THREADPOOL_ERROR;
     }
 
+    if (wait_for_completion && exact_object_sizes) {
+        rollback_queue_ = std::make_shared<RollbackQueue>();
+        rollback_queue_->pool = wait_task_thread_pool_.get();
+    }
     auto regist_span = init_params.regist_span;
     const auto &location_spec_infos = client_config->location_spec_infos();
     if (location_spec_infos.empty()) {
@@ -163,7 +181,20 @@ ClientErrorCode SdkWrapper::GroupBySdk(const std::vector<DataStorageUri> &remote
     return ER_OK;
 }
 
+ObjectTransferBackend *SdkWrapper::ObjectBackend(const std::vector<SdkGroup> &groups) const {
+    if (!wait_for_completion_ || groups.size() != 1 || groups.front().buffers.size() != 1 ||
+        groups.front().buffers.front().iovs.size() != 1) {
+        return nullptr;
+    }
+    return dynamic_cast<ObjectTransferBackend *>(groups.front().sdk.get());
+}
+
 ClientErrorCode SdkWrapper::Get(const std::vector<DataStorageUri> &remote_uris, const BlockBuffers &local_buffers) {
+    return GetObject(remote_uris, local_buffers, {});
+}
+
+ClientErrorCode SdkWrapper::GetObject(const std::vector<DataStorageUri> &remote_uris, const BlockBuffers &local_buffers,
+                                      const ObjectTransfer &transfer) {
     auto ec = Valid(remote_uris, local_buffers);
     if (ec != ER_OK) {
         return ER_SDK_ERROR_BUFFER_SAFE;
@@ -174,12 +205,19 @@ ClientErrorCode SdkWrapper::Get(const std::vector<DataStorageUri> &remote_uris, 
         return ER_SDK_ERROR_BUFFER_SAFE;
     }
 
+    auto *backend = transfer ? ObjectBackend(groups) : nullptr;
     // Build task vector for parallel dispatch
     std::vector<std::function<ClientErrorCode()>> tasks;
     tasks.reserve(groups.size());
     for (const auto &group : groups) {
         // Capture group by value to prevent use-after-free on timeout
-        tasks.push_back([group]() { return group.sdk->Get(group.uris, group.buffers); });
+        if (backend) {
+            tasks.push_back([group, backend, transfer] {
+                return backend->GetObject(group.uris, group.buffers, transfer.get());
+            });
+        } else {
+            tasks.push_back([group]() { return group.sdk->Get(group.uris, group.buffers); });
+        }
     }
 
     // 静态预算：同一份已在 Init 时注入各后端（SdkBackendConfig::timeout_config），
@@ -191,6 +229,13 @@ ClientErrorCode SdkWrapper::Get(const std::vector<DataStorageUri> &remote_uris, 
 ClientErrorCode SdkWrapper::Put(const std::vector<DataStorageUri> &remote_uris,
                                 const BlockBuffers &local_buffers,
                                 std::shared_ptr<std::vector<DataStorageUri>> actual_remote_uris) {
+    return PutObject(remote_uris, local_buffers, std::move(actual_remote_uris), {});
+}
+
+ClientErrorCode SdkWrapper::PutObject(const std::vector<DataStorageUri> &remote_uris,
+                                      const BlockBuffers &local_buffers,
+                                      std::shared_ptr<std::vector<DataStorageUri>> actual_remote_uris,
+                                      const ObjectTransfer &transfer) {
     auto ec = Valid(remote_uris, local_buffers);
     if (ec != ER_OK) {
         KVCM_LOG_WARN("put failed, remote_uris or local_buffers invalid.");
@@ -203,6 +248,7 @@ ClientErrorCode SdkWrapper::Put(const std::vector<DataStorageUri> &remote_uris,
     }
     actual_remote_uris->resize(remote_uris.size());
 
+    auto *backend = transfer ? ObjectBackend(groups) : nullptr;
     // Build task vector and result containers for parallel dispatch
     std::vector<std::function<ClientErrorCode()>> tasks;
     std::vector<std::shared_ptr<std::vector<DataStorageUri>>> group_results;
@@ -213,14 +259,35 @@ ClientErrorCode SdkWrapper::Put(const std::vector<DataStorageUri> &remote_uris,
         auto group_actual_uris = std::make_shared<std::vector<DataStorageUri>>();
         group_results.push_back(group_actual_uris);
         // Capture group by value to prevent use-after-free on timeout
-        tasks.push_back(
-            [group, group_actual_uris]() { return group.sdk->Put(group.uris, group.buffers, group_actual_uris); });
+        if (backend) {
+            // A rejected/expired task has never reached the data plane.
+            transfer->remote_write_safe = true;
+            tasks.push_back([group, backend, transfer, group_actual_uris] {
+                transfer->remote_write_safe = false;
+                return backend->PutObject(group.uris, group.buffers, group_actual_uris, transfer.get());
+            });
+        } else {
+            tasks.push_back([group, group_actual_uris] {
+                return group.sdk->Put(group.uris, group.buffers, group_actual_uris);
+            });
+        }
     }
 
     // 与 Get 同理：静态预算已在 Init 时注入后端。
     int timeout_ms = wrapper_config_->timeout_config().put_timeout_ms();
     ec = RunWithTimeoutParallel(OpType::PUT, std::move(tasks), timeout_ms);
     if (ec != ER_OK) {
+        if (backend && transfer->fence && rollback_queue_) {
+            transfer->fence->post = [q = rollback_queue_](const std::function<void()> &task) {
+                std::unique_lock<std::mutex> lock(q->mutex, std::try_to_lock);
+                if (!lock) {
+                    return false;
+                }
+                // A fence outliving Close can still settle its buffer, but must
+                // never dereference metadata or submit to a replacement client.
+                return !q->pool || q->pool->tryPost(task);
+            };
+        }
         KVCM_LOG_WARN("put failed, sdk error: %d", static_cast<int>(ec));
         return ec;
     }
@@ -243,7 +310,7 @@ ClientErrorCode SdkWrapper::Put(const std::vector<DataStorageUri> &remote_uris,
     return ER_OK;
 }
 
-ClientErrorCode SdkWrapper::Valid(const std::vector<DataStorageUri> &remote_uris, const BlockBuffers local_buffers) {
+ClientErrorCode SdkWrapper::Valid(const std::vector<DataStorageUri> &remote_uris, const BlockBuffers &local_buffers) {
     if (remote_uris.empty() || local_buffers.empty() || remote_uris.size() != local_buffers.size()) {
         KVCM_LOG_WARN(
             "Check failed, remote_uris or local_buffers invalid, remote_uris size: %zu, local_buffers size: %zu",
@@ -312,7 +379,7 @@ ClientErrorCode SdkWrapper::RunWithTimeoutParallel(OpType op_type,
 
     try {
         for (auto &task : tasks) {
-            auto wrapped = [stop, deadline, task]() -> ClientErrorCode {
+            auto wrapped = [stop, deadline, task = std::move(task)]() -> ClientErrorCode {
                 if (stop->load()) {
                     // No backend I/O was started. drain treats this as a known
                     // terminal state and preserves the original peer error.
@@ -327,7 +394,7 @@ ClientErrorCode SdkWrapper::RunWithTimeoutParallel(OpType op_type,
                 }
                 return task();
             };
-            futures.push_back(wait_task_thread_pool_->async(wrapped));
+            futures.push_back(wait_task_thread_pool_->async(std::move(wrapped)));
         }
 
         // Ordinary KVCache keeps its advisory deadline. KVMeta is already called

@@ -15,6 +15,7 @@
 #include <string>
 #include <sys/mman.h>
 #include <thread>
+#include <utility>
 #include <unistd.h>
 
 #include "kv_cache_manager/client/src/internal/config/client_config.h"
@@ -106,7 +107,7 @@ TEST_F(KvMetaTransferConfigTest, RequiresTheIsolatedValueMarkerAndIdentity) {
     EXPECT_EQ(ER_INVALID_CLIENT_CONFIG, ValidateKvMetaTransferClientConfig(wrong_block, init_params_));
 }
 
-class RecordingSdk final : public SdkInterface {
+class RecordingSdk final : public ObjectTransferBackend {
 public:
     ClientErrorCode Init(const std::shared_ptr<SdkBackendConfig> &config,
                          const std::shared_ptr<StorageConfig> &) override {
@@ -155,6 +156,17 @@ public:
         return result;
     }
 
+    ClientErrorCode GetObject(const std::vector<DataStorageUri> &uris, const BlockBuffers &buffers,
+                              ObjectTransferContext *transfer) override {
+        on_transfer(*transfer);
+        return Get(uris, buffers);
+    }
+    ClientErrorCode PutObject(const std::vector<DataStorageUri> &uris, const BlockBuffers &buffers,
+                              std::shared_ptr<std::vector<DataStorageUri>> actual, ObjectTransferContext *transfer) override {
+        on_transfer(*transfer);
+        return Put(uris, buffers, std::move(actual));
+    }
+    std::function<void(ObjectTransferContext &)> on_transfer;
     void *registered_base{nullptr};
     std::size_t registered_size{0};
     ClientErrorCode load_result = ER_OK;
@@ -438,6 +450,11 @@ public:
         }
         return {ER_OK, std::move(result)};
     }
+    std::pair<ClientErrorCode, KvMetaGetResult>
+    GetWithDeadline(const std::string &trace, const std::vector<std::string> &keys,
+                    std::chrono::steady_clock::time_point) override {
+        return Get(trace, keys);
+    }
     std::pair<ClientErrorCode, KvMetaStartWriteResult> StartWrite(const std::string &trace,
                                                                   const std::vector<std::string> &keys,
                                                                   const std::vector<std::uint64_t> &sizes,
@@ -458,7 +475,11 @@ public:
         sessions[trace] = keys;
         return {ER_OK, std::move(result)};
     }
-    ClientErrorCode FinishWrite(const std::string &, const std::string &session, const std::vector<bool> &) override {
+    std::function<void(const std::string &, const std::vector<bool> &)> on_finish;
+    ClientErrorCode FinishWrite(const std::string &, const std::string &session, const std::vector<bool> &mask) override {
+        if (on_finish) {
+            on_finish(session, mask);
+        }
         std::lock_guard<std::mutex> lock(mutex);
         ++finish_count;
         for (const auto &key : sessions[session]) {
@@ -489,6 +510,190 @@ BlockBuffer RegionBuffer(char *base, std::size_t size) {
     BlockBuffer buffer;
     buffer.iovs.push_back({MemoryType::CPU, base, size, false});
     return buffer;
+}
+
+TEST(KvMetaTransferClientTest, TrackedRollbackRequiresRemoteProofAndPreservesError) {
+    RecordingSdkFactory factory;
+    RecordingSdk *sdk = nullptr;
+    auto transfer = MakeTransferClient(factory, sdk);
+    auto metadata = std::make_unique<ConcurrentMetadata>();
+    std::vector<std::string> finished;
+    metadata->on_finish = [&](const std::string &session, const std::vector<bool> &mask) {
+        EXPECT_EQ(std::vector<bool>({session == "ok"}), mask);
+        finished.push_back(session);
+        if (session == "throw") throw std::runtime_error("rollback");
+    };
+    KvMetaObjectClientImpl client(std::move(metadata), std::move(transfer), 32, 30);
+    char data[8]{};
+    auto save = [&](const std::string &key, const ObjectTransfer &op) {
+        return client.SaveObject(key, {key}, {8}, {RegionBuffer(data, 8)}, {}, op).ec;
+    };
+    sdk->on_transfer = [](auto &op) { EXPECT_FALSE(op.remote_write_safe); };
+    EXPECT_EQ(ER_OK, save("ok", std::make_shared<ObjectTransferContext>()));
+    sdk->save_result = ER_SDK_ERROR_BUFFER_SAFE;
+    EXPECT_EQ(ER_SDK_ERROR_BUFFER_SAFE, save("unknown", std::make_shared<ObjectTransferContext>()));
+    EXPECT_EQ(ER_SDK_ERROR_BUFFER_SAFE, save("legacy", {}));
+    sdk->on_transfer = [](auto &op) { op.remote_write_safe = true; };
+    auto op = std::make_shared<ObjectTransferContext>();
+    EXPECT_EQ(ER_SDK_ERROR_BUFFER_SAFE, save("rejected", op));
+    EXPECT_EQ(ER_INVALID_PARAMS, save("reuse", op));
+    sdk->save_result = ER_SDK_TIMEOUT_BUFFER_SAFE;
+    EXPECT_EQ(ER_SDK_TIMEOUT_BUFFER_SAFE, save("throw", std::make_shared<ObjectTransferContext>()));
+    EXPECT_EQ((std::vector<std::string>{"ok", "rejected", "throw"}), finished);
+}
+
+TEST(KvMetaTransferClientTest, TrackedExpiredQueueRollsBackButStartedTaskCommits) {
+    using namespace std::chrono_literals;
+    RecordingSdkFactory factory;
+    RecordingSdk *sdk = nullptr;
+    auto transfer = MakeTransferClient(factory, sdk, 32, 50, 1);
+    auto metadata = std::make_unique<ConcurrentMetadata>();
+    std::atomic<int> finished{0};
+    metadata->on_finish = [&](const std::string &session, const std::vector<bool> &mask) {
+        EXPECT_EQ(std::vector<bool>({session == "running"}), mask);
+        ++finished;
+    };
+    KvMetaObjectClientImpl client(std::move(metadata), std::move(transfer), 32, 30);
+    std::promise<void> started;
+    sdk->on_transfer = [&](auto &) { started.set_value(); };
+    sdk->delay = 250ms;
+    char data[8]{};
+    auto save = [&](const std::string &key) {
+        return client.SaveObject(key, {key}, {8}, {RegionBuffer(data, 8)}, {},
+                                 std::make_shared<ObjectTransferContext>()).ec;
+    };
+    auto running = std::async(std::launch::async, save, "running");
+    ASSERT_EQ(std::future_status::ready, started.get_future().wait_for(1s));
+    EXPECT_EQ(ER_SDK_TIMEOUT_BUFFER_SAFE, save("expired"));
+    EXPECT_EQ(ER_OK, running.get());
+    EXPECT_EQ(2, finished.load());
+}
+
+TEST(KvMetaTransferClientTest, LateRollbackRetriesOnlyHandoffAndDrainsBeforeClose) {
+    struct Late final : ObjectTransferContext::Fence {
+        int polls{0};
+        int Query() noexcept override {
+            if (++polls == 1) return 0;
+            remote_write_safe = true;
+            return 1;
+        }
+    };
+    RecordingSdkFactory factory;
+    RecordingSdk *sdk = nullptr;
+    auto transfer = MakeTransferClient(factory, sdk);
+    auto metadata = std::make_unique<ConcurrentMetadata>();
+    const auto caller = std::this_thread::get_id();
+    std::atomic<int> calls{0};
+    metadata->on_finish = [&](const std::string &session, const std::vector<bool> &mask) {
+        EXPECT_EQ("late", session);
+        EXPECT_NE(caller, std::this_thread::get_id());
+        EXPECT_EQ(std::vector<bool>({false}), mask);
+        ++calls;
+    };
+    KvMetaObjectClientImpl client(std::move(metadata), std::move(transfer), 32, 30);
+    sdk->on_transfer = [](auto &op) { op.fence = std::make_unique<Late>(); };
+    sdk->save_result = ER_SDK_TIMEOUT;
+    char data[8]{};
+    auto save = [&](const std::string &key) {
+        auto op = std::make_shared<ObjectTransferContext>();
+        auto result = client.SaveObject(key, {key}, {8}, {RegionBuffer(data, 8)}, {}, op);
+        EXPECT_EQ(ER_SDK_TIMEOUT, result.ec);
+        EXPECT_TRUE(result.data_transfer_may_be_inflight);
+        return op;
+    };
+    save("abandoned");
+    auto after_close = save("closed");
+    auto op = save("late");
+    ASSERT_TRUE(op->fence && op->fence->post);
+    auto &late = static_cast<Late &>(*op->fence);
+    auto post = std::move(late.post);
+    late.post = [](const auto &) { return false; };
+    EXPECT_EQ(0, late.Poll());
+    EXPECT_EQ(0, late.Poll());
+    EXPECT_EQ(0, calls.load());
+    late.post = std::move(post);
+    EXPECT_EQ(1, late.Poll());
+    EXPECT_EQ(1, late.Poll());
+    EXPECT_EQ(2, late.polls);
+    client.Close();
+    ASSERT_TRUE(after_close->fence);
+    EXPECT_EQ(0, after_close->fence->Poll());
+    EXPECT_EQ(1, after_close->fence->Poll());
+    EXPECT_EQ(1, calls.load());
+}
+
+TEST(KvMetaTransferClientTest, ExpiredWriteAndLocalOnlyCompletionNeverAbort) {
+    struct Complete final : ObjectTransferContext::Fence {
+        explicit Complete(bool remote) : remote(remote) {}
+        int Query() noexcept override {
+            remote_write_safe = remote;
+            return 1;
+        }
+        bool remote;
+    };
+    for (const bool expired : {false, true}) {
+        RecordingSdkFactory factory;
+        RecordingSdk *sdk = nullptr;
+        auto transfer = MakeTransferClient(factory, sdk);
+        auto metadata = std::make_unique<ConcurrentMetadata>();
+        metadata->on_finish = [](const auto &, const auto &) { ADD_FAILURE() << "unexpected rollback"; };
+        // Model a session whose entire local budget is already exhausted.
+        KvMetaObjectClientImpl client(std::move(metadata), std::move(transfer), 32, expired ? 0 : 30);
+        sdk->on_transfer = [expired](auto &op) { op.fence = std::make_unique<Complete>(expired); };
+        sdk->save_result = ER_SDK_TIMEOUT_BUFFER_SAFE;
+        char data[8]{};
+        auto op = std::make_shared<ObjectTransferContext>();
+        auto result = client.SaveObject("stale", {"key"}, {8}, {RegionBuffer(data, 8)}, {}, op);
+        EXPECT_EQ(ER_SDK_TIMEOUT_BUFFER_SAFE, result.ec);
+        EXPECT_FALSE(result.data_transfer_may_be_inflight);
+        ASSERT_TRUE(op->fence);
+        EXPECT_EQ(1, op->fence->Poll());
+        client.Close();
+    }
+}
+
+TEST(KvMetaTransferClientTest, OnlyTrackedSingleObjectsHandOffTheWorkerFence) {
+    struct Late final : ObjectTransferContext::Fence {
+        int Query() noexcept override { return std::exchange(pending, false) ? 0 : 1; }
+        bool pending = true;
+    };
+    RecordingSdkFactory factory;
+    RecordingSdk *sdk = nullptr;
+    auto transfer = MakeTransferClient(factory, sdk);
+    auto metadata = std::make_unique<ConcurrentMetadata>();
+    auto *meta = metadata.get();
+    KvMetaObjectClientImpl client(std::move(metadata), std::move(transfer), 32, 30);
+    const auto caller = std::this_thread::get_id();
+    sdk->on_transfer = [caller](ObjectTransferContext &operation) {
+        EXPECT_NE(caller, std::this_thread::get_id());
+        EXPECT_FALSE(operation.fence);
+        operation.fence = std::make_unique<Late>();
+    };
+    char data[8]{};
+    auto block = RegionBuffer(data, sizeof(data));
+    auto [ec, hit] = client.GetObjectMeta("8", 500, "read");
+    ASSERT_EQ(ER_OK, ec);
+    ASSERT_TRUE(hit);
+    auto read = std::make_shared<ObjectTransferContext>();
+    BlockBuffer split{{{MemoryType::CPU, data, 4}, {MemoryType::CPU, data + 4, 4}}};
+    EXPECT_EQ(ER_OK, client.LoadObject(*hit, split, "split", read).ec);
+    EXPECT_FALSE(read->fence);
+    sdk->load_result = ER_SDK_TIMEOUT;
+    EXPECT_TRUE(client.LoadObject(*hit, block, "load", read).data_transfer_may_be_inflight);
+    ASSERT_TRUE(read->fence);
+    EXPECT_EQ(0, read->fence->Query());
+
+    auto write = std::make_shared<ObjectTransferContext>();
+    sdk->before_io = [](const auto &) { throw std::runtime_error("after submit"); };
+    auto result = client.SaveObject("save", {"key"}, {8}, {block}, {}, write);
+    EXPECT_EQ(ER_SDKWRITE_ERROR, result.ec);
+    EXPECT_TRUE(result.data_transfer_may_be_inflight);
+    EXPECT_EQ(0, meta->finish_count.load());
+    ASSERT_TRUE(write->fence);
+    write.reset();
+    client.Close();
+    EXPECT_EQ(1, read->fence->Query());
+    EXPECT_EQ(ER_CLIENT_NOT_EXISTS, client.LoadFromMeta(*hit, block, "closed").ec);
 }
 
 TEST(KvMetaTransferClientConcurrencyTest, SingleClientHasMultipleDifferentSizeReadsAndWritesInFlight) {

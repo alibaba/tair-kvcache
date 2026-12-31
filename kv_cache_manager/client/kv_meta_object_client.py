@@ -779,6 +779,21 @@ class KvMetaObjectClient:
         """Own a native exact-object save handle to this registered client."""
         return self._client_snapshot().native_object_api()
 
+    @property
+    def supports_native_object_get(self) -> bool:
+        return (
+            getattr(self._pybind, "KV_META_OBJECT_METADATA_VERSION", None) == 1
+            and getattr(self._pybind, "KV_META_OBJECT_NATIVE_GET_VERSION", None) == 1
+        )
+
+    def native_object_get_api(self):
+        """Keep this capability alive until all native reads and their releases finish."""
+        client = self._client_snapshot()
+        export = getattr(client, "native_object_get_api", None)
+        if not self.supports_native_object_get or not callable(export):
+            raise ImportError("installed kvcm_py_client lacks native object Get")
+        return export()
+
     def get_object_meta(
         self, key: str, timeout_ms: int, *, trace_id: Optional[str] = None
     ):
