@@ -311,27 +311,78 @@ ClientErrorCode MetaClientImpl::GetMetadataStub(MetaClient &client, Stub *&stub,
 
 std::pair<ClientErrorCode, WriteLocation>
 MetaClient::StartWriteWithMeta(const std::string &trace_id,
-                              const std::vector<int64_t> &keys,
-                              const std::vector<int64_t> &tokens,
-                              const std::vector<std::string> &location_spec_group_names,
-                              int64_t write_timeout_seconds,
-                              int32_t min_replica_count,
-                              const std::vector<std::string> &cache_key_metas,
-                              std::optional<StorageReplicaRequirement> storage_replica_requirement) {
-    return StartWriteWithMeta(trace_id, keys, tokens, location_spec_group_names, write_timeout_seconds,
-                             min_replica_count, cache_key_metas, storage_replica_requirement, {});
+                               const std::vector<int64_t> &keys,
+                               const std::vector<int64_t> &tokens,
+                               const std::vector<std::string> &location_spec_group_names,
+                               int64_t write_timeout_seconds,
+                               int32_t min_replica_count,
+                               const std::vector<std::string> &cache_key_metas,
+                               std::optional<StorageReplicaRequirement> storage_replica_requirement) {
+    return StartWriteWithMeta(trace_id,
+                              keys,
+                              tokens,
+                              location_spec_group_names,
+                              write_timeout_seconds,
+                              min_replica_count,
+                              cache_key_metas,
+                              storage_replica_requirement,
+                              {});
 }
 
 std::pair<ClientErrorCode, WriteLocation>
 MetaClient::StartWriteWithMeta(const std::string &trace_id,
-                              const std::vector<int64_t> &keys,
-                              const std::vector<int64_t> &tokens,
-                              const std::vector<std::string> &location_spec_group_names,
-                              int64_t write_timeout_seconds,
-                              int32_t min_replica_count,
-                              const std::vector<std::string> &cache_key_metas,
-                              std::optional<StorageReplicaRequirement> storage_replica_requirement,
-                              const std::string &refresh_existing_key_meta) {
+                               const std::vector<int64_t> &keys,
+                               const std::vector<int64_t> &tokens,
+                               const std::vector<std::string> &location_spec_group_names,
+                               int64_t write_timeout_seconds,
+                               int32_t min_replica_count,
+                               const std::vector<std::string> &cache_key_metas,
+                               std::optional<StorageReplicaRequirement> storage_replica_requirement,
+                               const std::string &refresh_existing_key_meta) {
+    return StartWriteWithMeta(trace_id,
+                              keys,
+                              tokens,
+                              location_spec_group_names,
+                              write_timeout_seconds,
+                              min_replica_count,
+                              cache_key_metas,
+                              storage_replica_requirement,
+                              refresh_existing_key_meta,
+                              {});
+}
+
+std::pair<ClientErrorCode, WriteLocation>
+MetaClient::StartWriteWithSession(const std::string &trace_id,
+                                  const std::vector<int64_t> &keys,
+                                  const std::vector<int64_t> &tokens,
+                                  const std::vector<std::string> &location_spec_group_names,
+                                  int64_t write_timeout_seconds,
+                                  int32_t min_replica_count,
+                                  std::optional<StorageReplicaRequirement> storage_replica_requirement,
+                                  const std::string &session_id) {
+    return StartWriteWithMeta(trace_id,
+                              keys,
+                              tokens,
+                              location_spec_group_names,
+                              write_timeout_seconds,
+                              min_replica_count,
+                              {},
+                              storage_replica_requirement,
+                              {},
+                              session_id);
+}
+
+std::pair<ClientErrorCode, WriteLocation>
+MetaClient::StartWriteWithMeta(const std::string &trace_id,
+                               const std::vector<int64_t> &keys,
+                               const std::vector<int64_t> &tokens,
+                               const std::vector<std::string> &location_spec_group_names,
+                               int64_t write_timeout_seconds,
+                               int32_t min_replica_count,
+                               const std::vector<std::string> &cache_key_metas,
+                               std::optional<StorageReplicaRequirement> storage_replica_requirement,
+                               const std::string &refresh_existing_key_meta,
+                               const std::string &session_id) {
     if (!keys.empty() && !cache_key_metas.empty() && keys.size() != cache_key_metas.size()) {
         return {ER_INVALID_PARAMS, {}};
     }
@@ -339,15 +390,28 @@ MetaClient::StartWriteWithMeta(const std::string &trace_id,
     std::string instance_id;
     auto ec = MetaClientImpl::GetMetadataStub(*this, stub, instance_id);
     if (ec == ER_SERVICE_UNSUPPORTED) {
-        return StartWrite(trace_id, keys, tokens, location_spec_group_names, write_timeout_seconds,
-                          min_replica_count, storage_replica_requirement);
+        return StartWrite(trace_id,
+                          keys,
+                          tokens,
+                          location_spec_group_names,
+                          write_timeout_seconds,
+                          min_replica_count,
+                          storage_replica_requirement);
     }
     if (ec != ER_OK) {
         return {ec, {}};
     }
-    return stub->StartWriteCache(trace_id, instance_id, keys, tokens, location_spec_group_names,
-                                 write_timeout_seconds, min_replica_count, storage_replica_requirement, cache_key_metas,
-                                 refresh_existing_key_meta);
+    return stub->StartWriteCache(trace_id,
+                                 instance_id,
+                                 keys,
+                                 tokens,
+                                 location_spec_group_names,
+                                 write_timeout_seconds,
+                                 min_replica_count,
+                                 storage_replica_requirement,
+                                 cache_key_metas,
+                                 refresh_existing_key_meta,
+                                 session_id);
 }
 
 std::pair<ClientErrorCode, Locations>

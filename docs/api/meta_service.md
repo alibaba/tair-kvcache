@@ -80,6 +80,10 @@ curl -g -vvv -X POST http://localhost:6382/api/getCacheLocation \
 
 `StartWriteCache` 判断是否需要补写时，`DELETING` 状态的 Location 不计入已有副本。该规则适用于普通写入、`min_replica_count` 和按存储类型补写。
 
+`session_id` 是可选的分配提示，最多为 1024 字节。`routing_key` 中仅可设置 `session_id` 或 `emb_key`，不得同时设置两者。该提示不改变实例隔离、缓存键或 `FinishWriteCache` 使用的 `write_session_id`。C++ 客户端仅传递分配提示时调用 `StartWriteWithSession`，同时传递键元数据时调用接受会话标识的 `StartWriteWithMeta` 重载。空字符串表示不指定分配偏好。仅实现会话选址的后端使用该提示，其他后端沿用原分配策略。
+
+服务端将提示随新建的 Location 持久化，复制或迁移时保留原写入者的提示。向 Tair Mempool 批量分配复制或迁移目标时，按写入者和分配大小分组；文件后端仍可将不同写入者的等大块分配到同一文件。历史记录若不含该字段，即按无偏好处理。标识不应包含个人信息或凭据。
+
 可选的 `cache_key_metas` 按输入 block 顺序携带引擎自定义字节，每项最多 256 字节，HTTP JSON 使用 Base64。省略数组或单项为空表示来源未知。新分配的副本使用该块提供的值，已有副本默认保留原值。
 
 `GetCacheLocation` 和 `GetCacheLocationsByBackend` 通过返回位置的 `cache_key_meta` 提供来源。查询合并同一存储的多个副本时，优先采用选中副本的 spec。缺少的 spec 取自位置 ID 字典序最小的可用副本。实际提供所请求 spec 的副本标签一致时返回该标签，标签缺失或冲突时返回空值。

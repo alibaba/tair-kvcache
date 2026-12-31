@@ -2,6 +2,14 @@
 * include: 头文件
 * src: 源文件
 
+## C++ MetaClient 写入接口
+
+- 普通写入使用 `StartWrite`。保留原有的虚函数签名，调用方可以直接获取 `&MetaClient::StartWrite`。
+- 只需指定分配亲和性时，使用 `StartWriteWithSession`（`KVCM_HAS_START_WRITE_WITH_SESSION`）。
+- 同时传递每个键的元数据和会话时，使用 `StartWriteWithMeta` 的会话版本（`KVCM_HAS_START_WRITE_WITH_META_SESSION`）。
+
+分配提示 `session_id` 最多为 1,024 字节。完成写入时仍使用服务端返回的 `write_session_id`。
+
 ## 元数据接口
 
 `MetaClient::StartWrite` 的 `min_replica_count` 默认 0，由服务端按 1 解释；负数会返回参数错误。其后可选的 `storage_replica_requirement` 用于按指定存储类型补写，例如：

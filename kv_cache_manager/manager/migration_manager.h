@@ -95,6 +95,7 @@ public:
         // 保留源端、绝不打标。与热层→冷层迁移共用同一套 Copy 流水线，只靠本标记区分额度与指标。
         bool is_replica_request = false;
         uint64_t replica_generation = 0;
+        std::string allocation_session_id = {};
     };
 
     // Copy 提交的 group 级硬上限。BatchSubmit 在短准入锁 + task_mutex_ 内统计 active 并 reserve，

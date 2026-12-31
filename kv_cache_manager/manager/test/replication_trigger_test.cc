@@ -696,9 +696,12 @@ TEST_F(ReplicationTriggerTest, TestBatchHookMarksDrainingLocation) {
     stub.set(ADDR(MigrationManager, SubmitReplicaBatch), replication_capture_stub::SubmitReplicaBatch_stub);
 
     LocationsPerKey locations_per_key;
-    locations_per_key.push_back({MakeLocation("loc_51", MakeBackendUri(51, 3))});
+    auto source = std::make_shared<CacheLocation>(*MakeLocation("loc_51", MakeBackendUri(51, 3)));
+    source->set_allocation_session_id("writer-51");
+    locations_per_key.push_back({source});
     ServeBatch({51}, locations_per_key);
     ASSERT_EQ(1u, trigger_->queue_.size());
+    EXPECT_EQ("writer-51", trigger_->queue_.front().allocation_session_id);
     ASSERT_EQ(1u, GetAdmission()->marks.size());
 
     std::vector<ReplicationTrigger::ReplicationTask> batch;
@@ -712,6 +715,7 @@ TEST_F(ReplicationTriggerTest, TestBatchHookMarksDrainingLocation) {
     ASSERT_EQ(std::string(kInstance), request.instance_id);
     ASSERT_EQ(51, request.block_key);
     ASSERT_EQ("loc_51", request.src_location_id);
+    EXPECT_EQ("writer-51", request.allocation_session_id);
     ASSERT_EQ(std::string(kStorage), request.src_storage_name);
     // 加副本而非迁移：源与目标是同一个已注册 storage。
     ASSERT_EQ(request.src_storage_name, request.dst_storage_name);

@@ -112,6 +112,7 @@ private:
         int64_t src_create_time = 0;
         uint64_t generation = 0;
         uint32_t retry_count = 0;
+        std::string allocation_session_id = {};
     };
 
     // 去重粒度到源 location：同一排空节点上同一 block 可能有多行持久化 location，
