@@ -482,7 +482,8 @@ protected:
         context.set_deadline(std::chrono::system_clock::now() + 2s);
         proto::admin::CheckHealthRequest request;
         proto::admin::CheckHealthResponse response;
-        EXPECT_TRUE(stub->CheckHealth(&context, request, &response).ok());
+        const auto status = stub->CheckHealth(&context, request, &response);
+        ASSERT_TRUE(status.ok()) << status.error_code() << " " << status.error_message();
         EXPECT_TRUE(response.is_health());
     }
 
@@ -611,7 +612,9 @@ TEST_P(MetaServiceGrpcDispatchTest, LowCoreAutomaticQuotaKeepsAdminHealthAvailab
 }
 
 TEST_P(MetaServiceGrpcDispatchTest, KvMetaSharesBoundedQueueAndKeepsAdminResponsive) {
-    ASSERT_NO_FATAL_FAILURE(Start(1, true, 1, nullptr, true, true));
+    // The synchronous Trim handler can still be returning when CheckHealth arrives.
+    // Allow both handlers and a poller without changing the bounded async executor.
+    ASSERT_NO_FATAL_FAILURE(Start(1, true, 1, nullptr, true, true, /*grpc_threads=*/3));
     ASSERT_NO_FATAL_FAILURE(BlockWorker());
     auto pending =
         std::async(std::launch::async, [this] { return CallKvMeta(&proto::kv_meta::MetaService::Stub::Get); });

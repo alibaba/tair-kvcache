@@ -185,7 +185,6 @@ cc_library(
         "//conditions:default": [],
     }),
     hdrs = glob(["mooncake-transfer-engine/include/**/*.h"]),
-    defines = ["YLT_ENABLE_IBV"],
     includes = [
         "mooncake-transfer-engine/include",
         # "/usr/include",

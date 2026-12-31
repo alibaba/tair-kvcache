@@ -25,16 +25,16 @@ py_library(
     data = [
         "//src/master/optimizer:online_optimizer_server_main",
     ],
-    deps = [],
+    deps = ["//integration_test/testlib:ranged_port_util"],
 )
 
 py_test(
     name = "optimizer_http_interface_test",
     srcs = ["http_interface_test.py"],
-    main = "http_interface_test.py",
     data = [
         "//src/master/optimizer:online_optimizer_server_main",
     ],
+    main = "http_interface_test.py",
     tags = ["no-remote-exec"],
     deps = [
         ":optimizer_interface_cases",
@@ -45,10 +45,10 @@ py_test(
 py_test(
     name = "optimizer_grpc_interface_test",
     srcs = ["grpc_interface_test.py"],
-    main = "grpc_interface_test.py",
     data = [
         "//src/master/optimizer:online_optimizer_server_main",
     ],
+    main = "grpc_interface_test.py",
     tags = ["no-remote-exec"],
     deps = [
         ":optimizer_interface_cases",
