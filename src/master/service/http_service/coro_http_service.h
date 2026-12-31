@@ -49,12 +49,14 @@ public:
     bool WaitForExit();
     void Stop();
 
-    // Register and merge routes before starting the listener. A duplicate
-    // method/path pair rejects the entire merge. Handler captures are copied.
+    // Register only nonempty static paths before starting the listener.
+    // StartListening rejects paths containing ':', '{' or ')'.
     void RegisterGetHandler(const std::string &api, HandlerType handler);
     void RegisterPostHandler(const std::string &api, HandlerType handler);
     void RegisterDeleteHandler(const std::string &api, HandlerType handler);
     void RegisterPutHandler(const std::string &api, HandlerType handler);
+    // Copy handlers and their captures. An invalid static path or a duplicate
+    // method/path pair rejects the entire merge without changing the listener.
     bool MergeFrom(const CoroHttpService &other, HandlerWrapper wrapper = {});
 
     // Call done when all access to the request and response has ended.
@@ -120,6 +122,7 @@ protected:
                                 bool (*request_parser)(char *, size_t, PbRequestMessage *) = nullptr);
 
 private:
+    bool HasValidStaticRoutes() const;
     static void SetJsonResponse(coro_http::coro_http_response &res,
                                 const google::protobuf::Message &message,
                                 CachedJsonResponse cached,

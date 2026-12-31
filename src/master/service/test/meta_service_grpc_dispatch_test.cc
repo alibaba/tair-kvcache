@@ -27,6 +27,7 @@
 #include "src/master/metrics/metrics_lifecycle.h"
 #include "src/master/metrics/metrics_registry.h"
 #include "src/master/protocol/protobuf/admin_service.grpc.pb.h"
+#include "src/master/service/grpc_service/async_grpc_dispatcher.h"
 #include "src/master/service/grpc_service/grpc_server_options.h"
 #include "src/master/service/grpc_service/kv_meta_service_grpc.h"
 #include "src/master/service/grpc_service/meta_service_grpc.h"
@@ -300,6 +301,28 @@ void ObserveQueuedRequestContext(MetaServiceImpl *,
     response->mutable_header()->set_request_id(context->request_id());
     response->set_self_node_id(std::to_string(context->request_begin_time_us()));
     response->set_leader_node_id(context->client_ip());
+}
+
+TEST(MetaServiceGrpcRegistrationTest, SharedAndStandaloneDispatchersAreMutuallyExclusive) {
+    auto executor = std::make_shared<ServiceRequestExecutor>();
+    MetaServiceGRpc shared(nullptr, nullptr, nullptr, executor);
+    MetaServiceGRpc standalone(nullptr, nullptr, nullptr, executor);
+    grpc::ServerBuilder shared_builder;
+    grpc::ServerBuilder standalone_builder;
+    AsyncGrpcDispatcher dispatcher(executor, nullptr);
+    ASSERT_TRUE(dispatcher.Prepare(shared_builder, 1));
+    ASSERT_TRUE(shared.RegisterMethods(shared_builder, dispatcher));
+    EXPECT_FALSE(shared.RegisterAsyncServices(standalone_builder, 1));
+    EXPECT_EQ(nullptr, shared.owned_dispatcher_);
+    EXPECT_DEBUG_DEATH(shared.ShutdownCompletionQueueAndJoin(), "using_shared_dispatcher_");
+
+    EXPECT_FALSE(standalone.RegisterAsyncServices(standalone_builder, 0));
+    EXPECT_EQ(nullptr, standalone.owned_dispatcher_);
+    standalone.ShutdownCompletionQueueAndJoin();
+    ASSERT_TRUE(standalone.RegisterAsyncServices(standalone_builder, 1));
+    EXPECT_FALSE(standalone.RegisterMethods(shared_builder, dispatcher));
+    EXPECT_FALSE(standalone.RegisterAsyncServices(standalone_builder, 1));
+    ASSERT_TRUE(dispatcher.StartPollers());
 }
 
 class MetaServiceGrpcDispatchTest : public TESTBASE, public ::testing::WithParamInterface<std::size_t> {

@@ -195,6 +195,7 @@ cc_test(
         "//src/master/service:server",
         "//src/master/service:service_request_executor",
         "//src/master/service/grpc_service",
+        "//src/master/service/grpc_service:async_grpc_dispatcher",
         "//src/master/service/grpc_service:grpc_server_options",
         "//src/master/service/util:common",
         "@cpp_stub",
@@ -468,6 +469,7 @@ cc_test(
         "//src/master/service",
         "//src/master/service:grpc_wrapper",
         "//src/master/service:kv_meta_service_impl",
+        "@yalantinglibs//:ylt",
     ],
 )
 

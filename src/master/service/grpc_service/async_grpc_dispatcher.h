@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -44,15 +45,23 @@ struct UnaryMethodOptions {
 
     std::string name;
     Counter queue_full_counter;
+    // Prefer AsyncGrpcDispatcher::BindUnaryRequest. A custom request must be
+    // noexcept and post exactly one receive with the supplied CQ and tag.
+    // Returning without posting leaks the call lease and stalls shutdown.
+    // Reposts and trace extraction run on shared CQ pollers. Keep both
+    // callbacks bounded and non-blocking so other services can make progress.
     RequestFn request;
     TraceIdFn extract_trace_id;
-    // Returning false skips the handler and sends the prepared response.
+    // Blocking work belongs in prepare, run or async_run on executor workers.
+    // Returning false from prepare skips the handler and sends the prepared response.
     PrepareFn prepare;
     RunFn run;
     // Takes precedence over run. The handler must invoke done when it stops
     // using the borrowed arguments, even if the client cancels.
     AsyncRunFn async_run;
-    // Early rejection runs on the poller with a null RequestContext.
+    // Admission rejection runs on the shared CQ poller (possibly with a null
+    // RequestContext). Discard runs on the thread closing executor admission.
+    // Keep reject bounded and non-blocking in both cases.
     RejectFn reject;
     ServiceRequestExecutor::Admission admission = ServiceRequestExecutor::Admission::kRegular;
 };
@@ -72,6 +81,26 @@ public:
 
     template <typename Request, typename Response>
     using UnaryMethodOptions = kv_cache_manager::UnaryMethodOptions<Request, Response>;
+
+    // Deduce Service from the generated method, which may be inherited by the adapter.
+    template <typename Service, typename Request, typename Response>
+    static typename UnaryMethodOptions<Request, Response>::RequestFn
+    BindUnaryRequest(std::add_pointer_t<Service> service,
+                     void (Service::*method)(grpc::ServerContext *,
+                                             Request *,
+                                             grpc::ServerAsyncResponseWriter<Response> *,
+                                             grpc::CompletionQueue *,
+                                             grpc::ServerCompletionQueue *,
+                                             void *)) {
+        if (!service || !method) {
+            return {};
+        }
+        return [service, method](grpc::ServerContext *context,
+                                 Request *request,
+                                 grpc::ServerAsyncResponseWriter<Response> *writer,
+                                 grpc::ServerCompletionQueue *cq,
+                                 void *tag) noexcept { (service->*method)(context, request, writer, cq, cq, tag); };
+    }
 
     template <typename Request, typename Response, bool UseArena = false>
     bool RegisterUnaryMethod(const UnaryMethodOptions<Request, Response> &options) {

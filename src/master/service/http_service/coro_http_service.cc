@@ -23,6 +23,11 @@ using SubmitResult = ServiceRequestExecutor::SubmitResult;
 using CompletionToken = ServiceRequestExecutor::CompletionToken;
 using RawHttpReply = CoroHttpService::RawHttpReply;
 
+bool IsValidStaticRoute(const std::string &path) {
+    // YLT interprets these characters as parameter or regex routes.
+    return !path.empty() && path.find_first_of(":{)") == std::string::npos;
+}
+
 const char *RejectionMessage(SubmitResult reason) {
     return reason == SubmitResult::kFull ? "service request queue is full" : "service is stopping";
 }
@@ -156,9 +161,10 @@ CoroHttpService::DispatchAsyncHttpRequest(ServiceRequestExecutor &executor,
                                           std::shared_ptr<const RequestContext> context,
                                           ServiceRequestExecutor::Admission admission) {
     auto on_reject = [reject = std::move(reject)](SubmitResult reason, const char *message) {
-        if (reject) {
-            reject(reason, message);
+        if (!reject) {
+            return HttpDispatchResult{std::nullopt, true, {}};
         }
+        reject(reason, message);
         return HttpDispatchResult{};
     };
     return DispatchAsync<HttpDispatchResult>(executor,
@@ -332,7 +338,22 @@ bool CoroHttpService::Start(int32_t port, size_t thread_num) {
     return StartListening(port, thread_num) && WaitForExit();
 }
 
+bool CoroHttpService::HasValidStaticRoutes() const {
+    for (const auto *routes : {&get_handlers_, &post_handlers_, &delete_handlers_, &put_handlers_}) {
+        for (const auto &[path, handler] : *routes) {
+            if (!IsValidStaticRoute(path)) {
+                KVCM_LOG_ERROR("Expected a nonempty static HTTP route, got [%s]", path.c_str());
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool CoroHttpService::StartListening(int32_t port, size_t thread_num) {
+    if (!HasValidStaticRoutes()) {
+        return false;
+    }
     server_ = std::make_unique<coro_http::coro_http_server>(thread_num, static_cast<unsigned short>(port), "0.0.0.0");
 
     for (const auto &[path, handler] : get_handlers_) {
@@ -368,6 +389,9 @@ bool CoroHttpService::WaitForExit() {
 }
 
 bool CoroHttpService::MergeFrom(const CoroHttpService &other, HandlerWrapper wrapper) {
+    if (!other.HasValidStaticRoutes()) {
+        return false;
+    }
     if (other.has_duplicate_route_) {
         KVCM_LOG_ERROR("Rejecting HTTP route merge from source with duplicate route registrations");
         return false;

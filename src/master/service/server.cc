@@ -905,6 +905,7 @@ bool Server::PublishNodeInfo() {
         KVCM_LOG_ERROR("failed to write node info for node_id[%s], ec=%d", node_id.c_str(), ec);
         return false;
     }
+    rpc_listening_port_ = rpc_port;
     KVCM_LOG_INFO("node info written for node_id[%s]", node_id.c_str());
     return true;
 }

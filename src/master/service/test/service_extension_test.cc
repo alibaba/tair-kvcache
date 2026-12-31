@@ -29,6 +29,7 @@ namespace kv_cache_manager {
 namespace {
 
 using namespace std::chrono_literals;
+using EchoAsyncService = proto::test_ext::ExtensionEchoService::AsyncService;
 
 class EchoHttpAdapter final : public CoroHttpService {
 public:
@@ -133,18 +134,13 @@ public:
                               std::shared_ptr<ServiceRequestExecutor> executor) override {
         Record("svc_reg_grpc");
         executor_ = std::move(executor);
-        grpc_service_ = std::make_unique<proto::test_ext::ExtensionEchoService::AsyncService>();
+        grpc_service_ = std::make_unique<EchoAsyncService>();
         builder.RegisterService(grpc_service_.get());
 
         UnaryMethodOptions<proto::test_ext::EchoRequest, proto::test_ext::EchoResponse> options;
         options.name = "ExtensionEchoService.Echo";
         options.queue_full_counter = dispatcher.GetQueueFullCounter("test_ext");
-        auto *service = grpc_service_.get();
-        options.request = [service](grpc::ServerContext *ctx,
-                                    proto::test_ext::EchoRequest *req,
-                                    grpc::ServerAsyncResponseWriter<proto::test_ext::EchoResponse> *writer,
-                                    grpc::ServerCompletionQueue *cq,
-                                    void *tag) { service->RequestEcho(ctx, req, writer, cq, cq, tag); };
+        options.request = AsyncGrpcDispatcher::BindUnaryRequest(grpc_service_.get(), &EchoAsyncService::RequestEcho);
         options.extract_trace_id = [](const grpc::ServerContext &, const proto::test_ext::EchoRequest &req) {
             return req.trace_id();
         };
@@ -203,7 +199,7 @@ private:
     bool conflict_http_ = false;
     std::string observed_setting_;
     std::shared_ptr<ServiceRequestExecutor> executor_;
-    std::unique_ptr<proto::test_ext::ExtensionEchoService::AsyncService> grpc_service_;
+    std::unique_ptr<EchoAsyncService> grpc_service_;
     std::unique_ptr<EchoHttpAdapter> http_adapter_;
 };
 
@@ -307,7 +303,8 @@ TEST(ServiceExtensionTest, UnaryRegistrationRequiresPreparedQueuesAndValidCallba
     grpc::ServerBuilder builder;
     AsyncGrpcDispatcher dispatcher(std::make_shared<ServiceRequestExecutor>(), nullptr);
     UnaryMethodOptions<proto::test_ext::EchoRequest, proto::test_ext::EchoResponse> options;
-    const auto request = [](auto *, auto *, auto *, auto *, void *) {};
+    EchoAsyncService service;
+    const auto request = AsyncGrpcDispatcher::BindUnaryRequest(&service, &EchoAsyncService::RequestEcho);
     const auto run = [](auto &, auto *, auto *, auto *) {};
     options.request = request;
     options.run = run;
@@ -316,7 +313,12 @@ TEST(ServiceExtensionTest, UnaryRegistrationRequiresPreparedQueuesAndValidCallba
     options.run = nullptr;
     EXPECT_FALSE(dispatcher.RegisterUnaryMethod(options));
     options.run = run;
-    options.request = nullptr;
+    options.request = AsyncGrpcDispatcher::BindUnaryRequest(nullptr, &EchoAsyncService::RequestEcho);
+    EXPECT_FALSE(options.request);
+    EXPECT_FALSE(dispatcher.RegisterUnaryMethod(options));
+    decltype(&EchoAsyncService::RequestEcho) null_method = nullptr;
+    options.request = AsyncGrpcDispatcher::BindUnaryRequest(&service, null_method);
+    EXPECT_FALSE(options.request);
     EXPECT_FALSE(dispatcher.RegisterUnaryMethod(options));
     options.request = request;
     ASSERT_TRUE(dispatcher.StartPollers());
@@ -326,7 +328,7 @@ TEST(ServiceExtensionTest, UnaryRegistrationRequiresPreparedQueuesAndValidCallba
 TEST(ServiceExtensionTest, ExpiryDuringPrepareSkipsAsyncRun) {
     auto executor = std::make_shared<ServiceRequestExecutor>();
     ASSERT_TRUE(executor->Init(1));
-    proto::test_ext::ExtensionEchoService::AsyncService service;
+    EchoAsyncService service;
     grpc::ServerBuilder builder;
     int port = 0;
     builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
@@ -335,9 +337,7 @@ TEST(ServiceExtensionTest, ExpiryDuringPrepareSkipsAsyncRun) {
     ASSERT_TRUE(dispatcher.Prepare(builder, 1));
     std::atomic<bool> prepared{false}, ran{false};
     UnaryMethodOptions<proto::test_ext::EchoRequest, proto::test_ext::EchoResponse> options;
-    options.request = [&](auto *ctx, auto *req, auto *writer, auto *cq, void *tag) {
-        service.RequestEcho(ctx, req, writer, cq, cq, tag);
-    };
+    options.request = AsyncGrpcDispatcher::BindUnaryRequest(&service, &EchoAsyncService::RequestEcho);
     options.prepare = [&](grpc::ServerContext &ctx, auto *, auto *, auto *) {
         std::this_thread::sleep_until(ctx.deadline());
         prepared = true;
@@ -548,7 +548,7 @@ private:
     std::string path_;
 };
 
-TEST(ServiceExtensionTest, DirectHttpRouteRegistrationCollisionIsRejected) {
+TEST(ServiceExtensionTest, InvalidDirectHttpRoutesFailServerStart) {
     ServerConfig config;
     ASSERT_TRUE(config.Parse("",
                              {{"kvcm.service.rpc_port", "0"},
@@ -560,10 +560,11 @@ TEST(ServiceExtensionTest, DirectHttpRouteRegistrationCollisionIsRejected) {
                               {"kvcm.service.worker_thread_num", "1"},
                               {"kvcm.coordination.uri", "memory://"}}));
 
-    // Direct registration colliding with a built-in MetaServiceHttp route must fail.
-    {
+    // Reject both a built-in route collision and a parameterized route.
+    for (const auto *path : {"/api/getClusterInfo", "/jobs/:id/status"}) {
+        SCOPED_TRACE(path);
         Server server;
-        ASSERT_TRUE(server.AddServiceExtension(std::make_unique<DirectRouteExtension>("/api/getClusterInfo")));
+        ASSERT_TRUE(server.AddServiceExtension(std::make_unique<DirectRouteExtension>(path)));
         ASSERT_TRUE(server.Init(config));
         EXPECT_FALSE(server.Start());
         server.Stop();
@@ -596,16 +597,11 @@ public:
     bool RegisterGrpcServices(grpc::ServerBuilder &builder,
                               AsyncGrpcDispatcher &dispatcher,
                               std::shared_ptr<ServiceRequestExecutor>) override {
-        grpc_service_ = std::make_unique<proto::test_ext::ExtensionEchoService::AsyncService>();
+        grpc_service_ = std::make_unique<EchoAsyncService>();
         builder.RegisterService(grpc_service_.get());
         UnaryMethodOptions<proto::test_ext::EchoRequest, proto::test_ext::EchoResponse> options;
         options.name = "ExtensionEchoService.Echo";
-        auto *service = grpc_service_.get();
-        options.request = [service](grpc::ServerContext *ctx,
-                                    proto::test_ext::EchoRequest *req,
-                                    grpc::ServerAsyncResponseWriter<proto::test_ext::EchoResponse> *writer,
-                                    grpc::ServerCompletionQueue *cq,
-                                    void *tag) { service->RequestEcho(ctx, req, writer, cq, cq, tag); };
+        options.request = AsyncGrpcDispatcher::BindUnaryRequest(grpc_service_.get(), &EchoAsyncService::RequestEcho);
         options.run = [this](grpc::ServerContext &,
                              RequestContext *,
                              const proto::test_ext::EchoRequest *req,
@@ -640,7 +636,7 @@ private:
     std::shared_future<void> allow_finish_;
     std::atomic<int> &http_calls_;
     std::atomic<int> &grpc_calls_;
-    std::unique_ptr<proto::test_ext::ExtensionEchoService::AsyncService> grpc_service_;
+    std::unique_ptr<EchoAsyncService> grpc_service_;
 };
 
 TEST(ServiceExtensionTest, ExtensionTrafficIsGatedUntilAllStartHooksSucceed) {
@@ -831,17 +827,12 @@ public:
     bool RegisterGrpcServices(grpc::ServerBuilder &builder,
                               AsyncGrpcDispatcher &dispatcher,
                               std::shared_ptr<ServiceRequestExecutor>) override {
-        grpc_service_ = std::make_unique<proto::test_ext::ExtensionEchoService::AsyncService>();
+        grpc_service_ = std::make_unique<EchoAsyncService>();
         builder.RegisterService(grpc_service_.get());
 
         UnaryMethodOptions<proto::test_ext::EchoRequest, proto::test_ext::EchoResponse> options;
         options.name = "ExtensionEchoService.Echo";
-        auto *service = grpc_service_.get();
-        options.request = [service](grpc::ServerContext *ctx,
-                                    proto::test_ext::EchoRequest *req,
-                                    grpc::ServerAsyncResponseWriter<proto::test_ext::EchoResponse> *writer,
-                                    grpc::ServerCompletionQueue *cq,
-                                    void *tag) { service->RequestEcho(ctx, req, writer, cq, cq, tag); };
+        options.request = AsyncGrpcDispatcher::BindUnaryRequest(grpc_service_.get(), &EchoAsyncService::RequestEcho);
         options.async_run =
             [this](grpc::ServerContext &,
                    RequestContext *,
@@ -878,7 +869,7 @@ public:
 private:
     Gate &handoff_gate_;
     Gate &shutdown_gate_;
-    std::unique_ptr<proto::test_ext::ExtensionEchoService::AsyncService> grpc_service_;
+    std::unique_ptr<EchoAsyncService> grpc_service_;
 };
 
 TEST(ServiceExtensionTest, AsyncGrpcThrowAfterHandoffAndShutdownWithInflightCall) {

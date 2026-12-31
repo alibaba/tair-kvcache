@@ -54,9 +54,7 @@ bool KvMetaServiceGRpc::RegisterMethods(grpc::ServerBuilder &builder, AsyncGrpcD
         UnaryMethodOptions<proto::kv_meta::Req, proto::kv_meta::Resp> options;                                         \
         options.name = "KvMeta." #method;                                                                              \
         options.queue_full_counter = queue_full;                                                                       \
-        options.request = [this](auto *rpc, auto *req, auto *writer, auto *cq, void *tag) {                            \
-            Request##method(rpc, req, writer, cq, cq, tag);                                                            \
-        };                                                                                                             \
+        options.request = AsyncGrpcDispatcher::BindUnaryRequest(this, &KvMetaServiceGRpc::Request##method);            \
         options.extract_trace_id = [](const auto &, const auto &req) { return req.trace_id(); };                       \
         options.run = [this](auto &, auto *context, const auto *req, auto *resp) { method(context, req, resp); };      \
         options.reject = reject;                                                                                       \

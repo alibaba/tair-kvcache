@@ -37,6 +37,7 @@ public:
     // With a shared dispatcher, the caller drives its lifecycle directly.
     bool RegisterMethods(grpc::ServerBuilder &builder, AsyncGrpcDispatcher &dispatcher);
 
+    // Standalone only. Do not combine these lifecycle methods with RegisterMethods.
     // Register the services and prepare one CQ per poller before BuildAndStart.
     // The optional KVMeta service must outlive the registered calls.
     bool RegisterAsyncServices(grpc::ServerBuilder &builder,
@@ -49,6 +50,8 @@ public:
     void ShutdownCompletionQueueAndJoin();
 
 private:
+    bool RegisterMethodsOnDispatcher(grpc::ServerBuilder &builder, AsyncGrpcDispatcher &dispatcher);
+
     bool PrepareRegisterInstance(RequestContext *request_context,
                                  const proto::meta::RegisterInstanceRequest *request,
                                  proto::meta::RegisterInstanceResponse *response);
@@ -100,6 +103,8 @@ private:
     std::shared_ptr<AsyncMetaHandler> handler_;
     std::shared_ptr<MetaRequestFilter> filter_;
     bool leader_guard_before_registry_binding_ = false;
+    std::shared_ptr<ServiceRequestExecutor> executor_;
+    bool using_shared_dispatcher_ = false;
     std::unique_ptr<AsyncGrpcDispatcher> owned_dispatcher_;
 };
 

@@ -255,6 +255,24 @@ TEST(CoroHttpDispatchTest, MergeIsAtomicAndListenerServesAllMethodsOnTheSamePath
     listener.WaitForExit();
 }
 
+TEST(CoroHttpDispatchTest, InvalidStaticPathsRejectEntireMergeAndListenerStartup) {
+    ServiceRequestExecutor executor;
+    for (const auto *path : {"", "/jobs/:id/status", "/jobs/{id}", "/jobs/(.*)"}) {
+        SCOPED_TRACE(path);
+        DispatchService listener(executor, {});
+        DispatchService routes(executor, {});
+        routes.RegisterGetHandler("/jobs", routes.SynchronousHandler());
+        routes.RegisterPutHandler(path, routes.SynchronousHandler());
+        EXPECT_FALSE(listener.MergeFrom(routes));
+        EXPECT_FALSE(routes.StartListening(0, 1));
+        EXPECT_EQ(0, routes.ListeningPort());
+
+        DispatchService valid(executor, {});
+        valid.RegisterGetHandler("/jobs", valid.SynchronousHandler());
+        EXPECT_TRUE(listener.MergeFrom(valid));
+    }
+}
+
 void CheckAsyncDrainUntilIoResumes(bool drop_callbacks) {
     auto executor = std::make_shared<ServiceRequestExecutor>();
     ASSERT_TRUE(executor->Init(1));
@@ -441,7 +459,18 @@ TEST(CoroHttpDispatchTest, NullDispatchArgumentsAreSafe) {
     executor->CloseAdmission();
     auto rejected = CoroHttpService::DispatchAsyncHttpRequest(
         *executor, [](AsyncDone) { ADD_FAILURE() << "unexpected work"; }, nullptr, nullptr);
-    EXPECT_FALSE(async_simple::coro::syncAwait(std::move(rejected)).completion);
+    auto result = async_simple::coro::syncAwait(std::move(rejected));
+    EXPECT_TRUE(result.failed);
+    EXPECT_FALSE(result.completion);
+
+    DispatchService service(*executor, {});
+    for (bool arena : {false, true}) {
+        auto handler =
+            service.BorrowingHandler([](auto *, auto *, AsyncDone) { ADD_FAILURE() << "unexpected work"; }, arena);
+        const auto reply = io.Start(handler, R"("input")").get();
+        EXPECT_EQ(Status::internal_server_error, reply.status);
+        EXPECT_EQ("{}", reply.body);
+    }
 }
 
 TEST(CoroHttpDispatchTest, RawResponseOmitsEmptyAndDuplicateContentType) {

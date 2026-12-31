@@ -1,5 +1,6 @@
 #include "src/master/service/grpc_service/meta_service_grpc.h"
 
+#include <cassert>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -90,9 +91,9 @@ MetaServiceGRpc::MetaServiceGRpc(std::shared_ptr<MetricsRegistry> metrics_regist
                                  std::shared_ptr<RegistryManager> registry_manager,
                                  std::shared_ptr<ServiceRequestExecutor> executor,
                                  std::shared_ptr<MetricsLifecycle> metrics_lifecycle)
-    : MetaServiceMetricsBase(metrics_registry, registry_manager, std::move(metrics_lifecycle))
+    : MetaServiceMetricsBase(std::move(metrics_registry), std::move(registry_manager), std::move(metrics_lifecycle))
     , meta_service_impl_(std::move(meta_service_impl))
-    , owned_dispatcher_(std::make_unique<AsyncGrpcDispatcher>(std::move(executor), std::move(metrics_registry))) {}
+    , executor_(std::move(executor)) {}
 
 MetaServiceGRpc::~MetaServiceGRpc() = default;
 
@@ -103,6 +104,15 @@ void MetaServiceGRpc::Init() {
 }
 
 bool MetaServiceGRpc::RegisterMethods(grpc::ServerBuilder &builder, AsyncGrpcDispatcher &dispatcher) {
+    if (using_shared_dispatcher_ || owned_dispatcher_) {
+        KVCM_LOG_ERROR("Meta gRPC service already registered with a dispatcher");
+        return false;
+    }
+    using_shared_dispatcher_ = true;
+    return RegisterMethodsOnDispatcher(builder, dispatcher);
+}
+
+bool MetaServiceGRpc::RegisterMethodsOnDispatcher(grpc::ServerBuilder &builder, AsyncGrpcDispatcher &dispatcher) {
     builder.RegisterService(this);
     const auto queue_full = dispatcher.GetQueueFullCounter("meta");
 #define ADD_METHOD(method, Req, Resp)                                                                                  \
@@ -110,9 +120,7 @@ bool MetaServiceGRpc::RegisterMethods(grpc::ServerBuilder &builder, AsyncGrpcDis
         using Request = proto::meta::Req;                                                                              \
         using Response = proto::meta::Resp;                                                                            \
         auto options = MakeMetaOptions<Request, Response>(#method, queue_full, handler_);                              \
-        options.request = [this](auto *rpc, auto *req, auto *writer, auto *cq, void *tag) {                            \
-            Request##method(rpc, req, writer, cq, cq, tag);                                                            \
-        };                                                                                                             \
+        options.request = AsyncGrpcDispatcher::BindUnaryRequest(this, &MetaServiceGRpc::Request##method);              \
         options.prepare = [this](auto &rpc, auto *context, const auto *req, auto *resp) {                              \
             return CheckFilter(filter_,                                                                                \
                                handler_,                                                                               \
@@ -139,15 +147,46 @@ bool MetaServiceGRpc::RegisterMethods(grpc::ServerBuilder &builder, AsyncGrpcDis
 bool MetaServiceGRpc::RegisterAsyncServices(grpc::ServerBuilder &builder,
                                             std::size_t poller_count,
                                             KvMetaServiceGRpc *kv_meta_service) {
-    return owned_dispatcher_->Prepare(builder, poller_count) && RegisterMethods(builder, *owned_dispatcher_) &&
-           (!kv_meta_service || kv_meta_service->RegisterMethods(builder, *owned_dispatcher_)) &&
-           owned_dispatcher_->StartPollers();
+    if (using_shared_dispatcher_ || owned_dispatcher_) {
+        KVCM_LOG_ERROR("Meta gRPC service already registered with a dispatcher");
+        return false;
+    }
+    auto dispatcher = std::make_unique<AsyncGrpcDispatcher>(executor_, GetMetricsRegistry());
+    if (!dispatcher->Prepare(builder, poller_count) || !RegisterMethodsOnDispatcher(builder, *dispatcher) ||
+        (kv_meta_service && !kv_meta_service->RegisterMethods(builder, *dispatcher)) || !dispatcher->StartPollers()) {
+        return false;
+    }
+    owned_dispatcher_ = std::move(dispatcher);
+    return true;
 }
 
-void MetaServiceGRpc::StartAccepting() { owned_dispatcher_->StartAccepting(); }
-void MetaServiceGRpc::StopAccepting() { owned_dispatcher_->StopAccepting(); }
-void MetaServiceGRpc::WaitForCalls() { owned_dispatcher_->WaitForCalls(); }
-void MetaServiceGRpc::ShutdownCompletionQueueAndJoin() { owned_dispatcher_->ShutdownCompletionQueueAndJoin(); }
+void MetaServiceGRpc::StartAccepting() {
+    assert(!using_shared_dispatcher_);
+    if (owned_dispatcher_) {
+        owned_dispatcher_->StartAccepting();
+    }
+}
+
+void MetaServiceGRpc::StopAccepting() {
+    assert(!using_shared_dispatcher_);
+    if (owned_dispatcher_) {
+        owned_dispatcher_->StopAccepting();
+    }
+}
+
+void MetaServiceGRpc::WaitForCalls() {
+    assert(!using_shared_dispatcher_);
+    if (owned_dispatcher_) {
+        owned_dispatcher_->WaitForCalls();
+    }
+}
+
+void MetaServiceGRpc::ShutdownCompletionQueueAndJoin() {
+    assert(!using_shared_dispatcher_);
+    if (owned_dispatcher_) {
+        owned_dispatcher_->ShutdownCompletionQueueAndJoin();
+    }
+}
 
 bool MetaServiceGRpc::PrepareRegisterInstance(RequestContext *request_context,
                                               const proto::meta::RegisterInstanceRequest *request,
