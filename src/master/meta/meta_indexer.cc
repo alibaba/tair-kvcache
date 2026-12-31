@@ -1,6 +1,7 @@
 #include "src/master/meta/meta_indexer.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
@@ -223,8 +224,8 @@ MetaIndexer::MetaIndexer(std::shared_ptr<const InstanceInfo> instance_info) : in
 }
 
 MetaIndexer::~MetaIndexer() {
-    // Flush changes since the last periodic save unless retired or initialization failed.
-    if (backend_manager_) {
+    // A demoted writer must not overwrite the new leader's Redis counters.
+    if (backend_manager_ && !backend_manager_->HasSyncRedisPrimary()) {
         const ErrorCode ec = SaveMetaData();
         if (ec != EC_OK) {
             KVCM_LOG_WARN("meta indexer final metadata save failed, ec[%d]", ec);
@@ -3065,7 +3066,66 @@ std::vector<MetaIndexer::IndexBatch> MetaIndexer::MakeBatches(const KeyVector &k
     return result;
 }
 
+// Before accepting writes, reconstruct all three counters from the same
+// persistent view. A periodic aggregate can predate an acknowledged delete.
+ErrorCode MetaIndexer::RebuildPersistentCounters() noexcept {
+    try {
+        RequestContext context("recover_persistent_counters");
+        std::unordered_set<KeyType> seen;
+        std::array<std::uint64_t, static_cast<size_t>(DataStorageType::COUNT)> usage{};
+        int64_t locations = 0;
+        std::string cursor = SCAN_BASE_CURSOR;
+        do {
+            MaintenanceScanBatch batch;
+            const auto ec = backend_manager_->ScanPersistentLocationsForRecovery(&context, cursor, 512, batch);
+            if (ec != EC_OK) {
+                // Init accepts EC_NOENT for a missing aggregate, never for a failed page.
+                return ec == EC_NOENT ? EC_ERROR : ec;
+            }
+            for (size_t i = 0; i < batch.keys.size(); ++i) {
+                const auto result = batch.location_results[i];
+                if (result == EC_NOENT) {
+                    continue;
+                }
+                if (result != EC_OK) {
+                    return result;
+                }
+                // SCAN can return a key more than once, including across pages.
+                if (batch.locations[i].empty() || !seen.insert(batch.keys[i]).second) {
+                    continue;
+                }
+                for (const auto &[id, location] : batch.locations[i]) {
+                    if (!location) {
+                        return EC_CORRUPTION;
+                    }
+                    const size_t type = static_cast<size_t>(ToBaseType(location->type()));
+                    const auto bytes = GetLocationSpecsSize(*location);
+                    if (type >= usage.size() || bytes > std::numeric_limits<uint64_t>::max() - usage[type]) {
+                        return EC_CORRUPTION;
+                    }
+                    usage[type] += bytes;
+                    ++locations;
+                }
+            }
+            cursor = std::move(batch.next_cursor);
+        } while (cursor != SCAN_BASE_CURSOR);
+
+        key_count_.store(seen.size());
+        location_count_.store(locations);
+        storage_usage_data_.Reset();
+        for (size_t i = 0; i < usage.size(); ++i) {
+            storage_usage_data_.AddStorageUsageByType(static_cast<DataStorageType>(i), usage[i]);
+        }
+        return EC_OK;
+    } catch (...) {
+        return EC_ERROR;
+    }
+}
+
 ErrorCode MetaIndexer::RecoverMetaData() noexcept {
+    if (backend_manager_->HasSyncRedisPrimary()) {
+        return RebuildPersistentCounters();
+    }
     PropertyMap metadata_map;
     ErrorCode ec = backend_manager_->GetMetaData(metadata_map);
     if (ec == EC_NOENT) {

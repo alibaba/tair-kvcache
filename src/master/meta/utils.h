@@ -13,6 +13,8 @@
 
 namespace kv_cache_manager {
 
+std::uint64_t GetLocationSpecsSize(const CacheLocation &location);
+
 inline constexpr uint64_t kDefaultMetaShardHashSeed = 0x9E3779B97F4A7C15ULL;
 
 inline uint64_t HashKey(KeyType key) noexcept {

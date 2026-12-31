@@ -260,6 +260,7 @@ public:
     bool IsMemoryPrimary() const noexcept { return memory_primary_; }
     bool HasCacheBackend() const noexcept { return cache_backend_ != nullptr; }
     bool HasCachedAsyncRedisPrimary() const noexcept;
+    bool HasSyncRedisPrimary() const noexcept;
     bool HasSyncRemoteWrites() const noexcept {
         return persistent_backend_ && persistent_backend_->HasSyncPersistentWrites();
     }

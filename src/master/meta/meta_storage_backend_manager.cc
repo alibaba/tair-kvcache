@@ -2228,6 +2228,10 @@ void MetaStorageBackendManager::GetSingleLocationViewsWithKeyStatusInto(RequestC
             request_context, keys, location_ids, out_locations, out_key_error_codes, out_results, scratch);
 }
 
+bool MetaStorageBackendManager::HasSyncRedisPrimary() const noexcept {
+    return persistent_backend_ && persistent_backend_->GetStorageType() == META_REDIS_BACKEND_TYPE_STR;
+}
+
 bool MetaStorageBackendManager::HasCachedAsyncRedisPrimary() const noexcept {
     return cache_backend_ && !memory_primary_ &&
            persistent_backend_->GetStorageType() == META_ASYNC_REDIS_BACKEND_TYPE_STR;
