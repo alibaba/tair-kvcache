@@ -82,6 +82,9 @@ void LoggingMetricsReporter::ReportInterval() {
                 executor << metrics_prefix_ << ".";
             }
             executor << name << "]:";
+            if (auto path = tags.find("path"); path != tags.end()) {
+                executor << "[{path:" << path->second << "}]:";
+            }
             if (std::holds_alternative<CounterValue>(val->value)) {
                 executor << std::get<CounterValue>(val->value).load();
             } else if (std::holds_alternative<GaugeValue>(val->value)) {

@@ -53,7 +53,7 @@ KVCache Manager 采用中心化元数据管理 + 去中心化数据搬运：KVCM
 | 模块 | 目录 | 职责 |
 |---|---|---|
 | **入口** | `main.cpp` | 构造 `CommandLine` 并运行，唯一依赖 `service`。 |
-| **service** | `service/` | 接入层。`Server` 在启动时创建并串联几乎所有组件（整个服务的装配入口）；`ServiceRequestExecutor` 以共享有界 FIFO 将 Meta HTTP/gRPC Request 分发至工作线程；`*ServiceImpl`（meta/admin/debug）实现与传输无关的业务入口，`grpc_service/`、`http_service/` 是对应传输适配层，`util/` 负责 proto↔领域对象转换、Leader 请求门禁、调用守卫与访问日志。复制模式由 Server 编排热接管/Ready，Meta/Admin 在请求准入和结束时检查本地 epoch。KVMeta 默认关闭，启用后共享主 gRPC 监听器、CompletionQueue 和有界工作池，暂不支持与复制同时启用。`OptimizerEventStreamService` 复用 Meta gRPC server 暴露订阅流，不新增端口。 |
+| **service** | `service/` | 接入层。`Server` 在启动时创建并串联几乎所有组件（整个服务的装配入口）；`ServiceRequestExecutor` 按请求类型将 Meta HTTP/gRPC 请求分发到快速池和普通池；`*ServiceImpl`（meta/admin/debug）实现与传输无关的业务入口，`grpc_service/`、`http_service/` 是对应传输适配层，`util/` 负责 proto↔领域对象转换、Leader 请求门禁、调用守卫与访问日志。复制模式由 Server 编排热接管/Ready，Meta/Admin 在请求准入和结束时检查本地 epoch。KVMeta 默认关闭，启用后共享主 gRPC 监听器、CompletionQueue 和有界工作池，暂不支持与复制同时启用。`OptimizerEventStreamService` 复用 Meta gRPC server 暴露订阅流，不新增端口。 |
 | **manager** | `manager/` | 编排层与业务核心。`CacheManager` 是中心门面，对外提供注册实例、查询/写入/删除 Cache、`ReportEvent`/`GetHostCacheState`、容量回收、后台 GC 与分层迁移等能力，并协调 `MetaSearcherManager`、`WriteLocationManager`、`DataStorageSelector`、`CacheReclaimer`、`ReclaimerTaskSupervisor`、`CacheGarbageCollector`、`MigrationManager`、`ReplicationTrigger`、`SchedulePlanExecutor` 等子组件，同时把生成的 `SelectLocationPolicy` 传给 `MetaSearcher`；复制模式共享本地主代次守卫，隔离旧会话与后台提交。`KvMetaManager` 提供隔离的变长对象接口，复用 Registry、MetaIndexer 和存储后端。 |
 | **meta** | `meta/` | 元数据平面。`MetaIndexerManager` 按 `instance_id` 隔离管理 `MetaIndexer` 并共享 `QueryExecutor`；`MetaIndexer` 提供索引读写与分片锁；`MetaStorageBackendManager` 组合 Local、Redis、RocksDB 等后端。可选复制从成功的 Local 修改捕获字段变更，`MetadataReplicationBuffer` 提供有界窗口；`MetadataReplicaStore` 维护不执行业务副作用的备机 Local 和尽力 RocksDB 备份，按实际变更维护计数，内存成功不等盘。`MetadataStoreRuntime` 支持内部热存储转交，接入不授予主权。`CacheLocation` 是被广泛共享的核心类型。 |
 | **replication** | `src/master/service/replication/` | 可选的列内主备传输。通过独立内部 gRPC 会话批量复制确定变更，负责身份核验、lane 顺序、P/M/D、独立磁盘质量、短断线重试与失同步状态；按 M 退窗，磁盘备份错误不使健康内存流失效。由 Server 装配，依赖 meta 和 protocol，不重新执行 CacheManager 业务。接管时冻结旧接收并转交热存储，来源批次检查保守 PTTL 授权缓存。在锁外恢复本机备份或远端 Checkpoint，恢复期间按独立 Q 缓存增量，再衔接 M；旧 Session 和旧恢复回调不能重新开放接收。详见[元数据异步复制](metadata_replication.md)。 |
@@ -263,7 +263,7 @@ flowchart TD
 
 ### 4.1 服务端请求的通用路径
 
-普通 Meta HTTP/gRPC 和 KVMeta gRPC 业务请求经 `Request` / `ServiceRequestExecutor` 分发到共享有界 FIFO 工作池，默认等待队列容量为 2048。gRPC 使用独立 CompletionQueue，HTTP 以协程挂起释放 IO 线程；业务与 Leader 门禁在 worker 执行。Admin、Debug、健康检查和 Optimizer stream 保持原路径。指标与停机顺序见 [MetaService Reactor 请求分发](service_request_dispatch.md)。
+Meta HTTP/gRPC 的 GetCacheLocation、GetCacheLocationLen、GetCacheMeta 默认使用快速池，其他 Meta 请求和全部 KVMeta gRPC 请求使用普通池。同一个 `ServiceRequestExecutor` 管理两个独立加锁的 FIFO，默认容量分别为 64 和 2048。两条队列各有专属线程，共享线程优先领取快速请求。gRPC 使用独立 CompletionQueue，HTTP 以协程挂起释放 IO 线程；业务与 Leader 门禁在 worker 执行。Admin、Debug、健康检查和 Optimizer stream 保持原路径。指标与停机顺序见 [MetaService Reactor 请求分发](service_request_dispatch.md)。
 
 
 一次元数据面请求进入 KVCM 后（C++ gRPC、Python HTTP、Java gRPC/HTTP 入口等价）：

@@ -1,12 +1,14 @@
 #include "src/master/service/server_config.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <locale>
 #include <sstream>
 #include <stdio.h>
 #include <unordered_set>
@@ -81,14 +83,20 @@ uint32_t ServerConfig::ResolveServiceGrpcCqThreadNum(unsigned int hardware_threa
     return std::clamp(hardware_threads / 4, 2u, 32u);
 }
 
-uint32_t ServerConfig::ResolveServiceWorkerThreadNum(unsigned int hardware_threads) const {
+uint32_t ServerConfig::ResolveServiceWorkerThreadNum(double effective_cpus) const {
     if (service_worker_thread_num_ > 0) {
         return service_worker_thread_num_;
     }
-    if (service_grpc_max_threads_ > 0) {
-        return service_grpc_max_threads_;
+    return std::max(2u, static_cast<uint32_t>(std::ceil(effective_cpus * 1.2)));
+}
+
+uint32_t ServerConfig::ResolveFastPathWorkerThreadNum(uint32_t total) const {
+    if (total <= 1 || fast_path_ratio_ == 0) {
+        return 0;
     }
-    return std::max(2u, hardware_threads);
+    // Compare shares to avoid rounding 50 * 0.14 up from 7.000000000000001 to 8.
+    const auto base = static_cast<uint32_t>(total * fast_path_ratio_);
+    return std::min(total - 1, base + (static_cast<double>(base) / total < fast_path_ratio_));
 }
 
 std::vector<double> ServerConfig::ParseRevisitIntervalBuckets(const std::string &buckets_str) {
@@ -355,6 +363,27 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
      [](const std::string &value, ServerConfig *config) {
          return !value.empty() && value.front() != '-' &&
                 ParseUint32Setting(value, config->service_worker_queue_capacity_);
+     }},
+    {"kvcm.service.fast_path_ratio",
+     [](const std::string &value, ServerConfig *config) {
+         double ratio = 0;
+         std::istringstream input(value);
+         input.imbue(std::locale::classic());
+         if (!(input >> std::noskipws >> ratio) || !input.eof() || !std::isfinite(ratio) || ratio < 0 || ratio >= 1) {
+             return false;
+         }
+         config->fast_path_ratio_ = ratio;
+         return true;
+     }},
+    {"kvcm.service.fast_path_worker_thread_num",
+     [](const std::string &, ServerConfig *) {
+         fprintf(stderr, "Replace experimental fast_path_worker_thread_num with kvcm.service.fast_path_ratio\n");
+         return false;
+     }},
+    {"kvcm.service.fast_path_worker_queue_capacity",
+     [](const std::string &value, ServerConfig *config) {
+         return !value.empty() && value.front() != '-' &&
+                ParseUint32Setting(value, config->fast_path_worker_queue_capacity_);
      }},
     {"kvcm.service.worker_shutdown_mode",
      [](const std::string &value, ServerConfig *config) {
@@ -810,6 +839,8 @@ void ServerConfig::UpdateDefaultConfig() {
     service_grpc_cq_thread_num_ = 0;
     service_worker_thread_num_ = 0;
     service_worker_queue_capacity_ = 2048;
+    fast_path_ratio_ = 0.25;
+    fast_path_worker_queue_capacity_ = kDefaultFastQueueCapacity;
     service_worker_shutdown_mode_ = "discard_pending";
     include_access_log_payload_ = false;
     report_event_full_access_log_ = false;
@@ -1069,6 +1100,11 @@ bool ServerConfig::Check() {
     // Zero derives the quota from hardware concurrency; -1 keeps the framework default.
     if (service_grpc_max_threads_ < -1 || service_grpc_max_threads_ == 1) {
         fprintf(stderr, "kvcm.service.grpc_max_threads must be -1 (framework default), 0 (auto), or at least 2\n");
+        return false;
+    }
+
+    if (fast_path_ratio_ > 0 && service_worker_thread_num_ != 1 && fast_path_worker_queue_capacity_ == 0) {
+        fprintf(stderr, "Fast path requires a positive queue capacity\n");
         return false;
     }
 

@@ -40,7 +40,7 @@ void LogDispatchException(const char *phase, const char *type, const RequestCont
 } // namespace
 
 async_simple::coro::Lazy<CoroHttpService::HttpDispatchResult>
-CoroHttpService::DispatchHttpRequest(ServiceRequestExecutor &executor,
+CoroHttpService::DispatchHttpRequest(ServiceRequestPools::Queue executor,
                                     std::function<CachedJsonResponse()> run,
                                     std::function<void(ServiceRequestExecutor::SubmitResult, const char *)> reject,
                                     const char *request_type,

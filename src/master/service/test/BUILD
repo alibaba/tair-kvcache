@@ -246,6 +246,7 @@ cc_test(
         "testdata/server_config_simple.conf",
     ],
     deps = [
+        "//src/master/common:cpu_util",
         "//src/master/common:unittest",
         "//src/master/service",
     ],

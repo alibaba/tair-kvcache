@@ -12,7 +12,7 @@
 
 #include "google/protobuf/arena.h"
 #include "google/protobuf/message.h"
-#include "src/master/service/service_request_executor.h"
+#include "src/master/service/service_request_pools.h"
 #include "src/master/service/util/proto_message_json_util.h"
 #include "ylt/coro_http/coro_http_server.hpp"
 
@@ -50,13 +50,18 @@ public:
     static std::string GetHttpClientIp(const coro_http::coro_http_connection *http_conn);
 
 protected:
-    virtual CachedJsonResponse TryRejectRequest() { return std::nullopt; }
+    template <typename Request>
+    CachedJsonResponse Precheck() {
+        return TryRejectRequest(ServiceRequestPools::PathFor<Request>());
+    }
+
+    virtual CachedJsonResponse TryRejectRequest(RequestPath) { return std::nullopt; }
     void RegisterGetHandler(const std::string &api, HandlerType handler);
     void RegisterPostHandler(const std::string &api, HandlerType handler);
     HandlerType WrapWithLogger(const std::string &api, HandlerType handler);
 
     static async_simple::coro::Lazy<HttpDispatchResult>
-    DispatchHttpRequest(ServiceRequestExecutor &executor,
+    DispatchHttpRequest(ServiceRequestPools::Queue executor,
                         std::function<CachedJsonResponse()> run,
                         std::function<void(ServiceRequestExecutor::SubmitResult, const char *)> reject,
                         const char *request_type = "",
@@ -96,7 +101,7 @@ CoroHttpService::HandlerType CoroHttpService::GetHandler(Callback callback) {
     return [this,
             callback = std::move(callback)](coro_http::coro_http_request &req,
                                             coro_http::coro_http_response &res) -> async_simple::coro::Lazy<void> {
-        if (auto rejection = TryRejectRequest()) {
+        if (auto rejection = Precheck<PbRequestMessage>()) {
             res.add_header("Content-Type", "application/json");
             res.set_status_and_content(coro_http::status_type::ok, std::move(*rejection));
             co_return;
@@ -147,7 +152,7 @@ CoroHttpService::GetArenaHandler(Callback callback, bool (*request_parser)(char 
     return [this, callback = std::move(callback), request_parser](
                coro_http::coro_http_request &req,
                coro_http::coro_http_response &res) -> async_simple::coro::Lazy<void> {
-        if (auto rejection = TryRejectRequest()) {
+        if (auto rejection = Precheck<PbRequestMessage>()) {
             res.add_header("Content-Type", "application/json");
             res.set_status_and_content(coro_http::status_type::ok, std::move(*rejection));
             co_return;

@@ -60,7 +60,7 @@ class WorkerStallFixture:
         self.addCleanup(gate.server_close)
         self.addCleanup(gate.shutdown)
         self.addCleanup(self._stop_all)
-        self.pool = ThreadPoolExecutor(max_workers=2)
+        self.pool = ThreadPoolExecutor(max_workers=3)
         self.addCleanup(self.pool.shutdown)
         self.addCleanup(gate.release.set)
         self.gate = gate
@@ -164,6 +164,38 @@ class ServerWorkerStallTest(WorkerStallFixture, ServerRecoveryFaultTestBase):
         self._expect_locations(1, self.KEY, original)
         self._write(1, self.KEY + 1)
         self.assertEqual(epoch, self._node_values(1)["serving_epoch"])
+
+
+class SplitWorkerStallTest(WorkerStallFixture, ServerRecoveryFaultTestBase):
+    def _start_primary(self, settings):
+        # One Fast, one Normal and one shared worker.
+        self._start(1, {**settings, "kvcm.service.worker_thread_num": 3})
+
+    def test_match_progress_does_not_hide_normal_stall(self):
+        def normal_at(name, value):
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.ports[1][2]}/metrics", timeout=3) as response:
+                return f'kvcm_service_request_{name}{{path="normal"}} {value}\n' in response.read().decode()
+
+        self._start(0)
+        self._wait(lambda: self._replication_values(1).get("state") == 2)
+        original = self._write(1, self.KEY)
+        self._wait(self._progress)
+        self._wait_readable_standby(0)
+
+        # Wait for the shared worker to claim the second registration before filling the only queue slot.
+        active = [self._block_registration() for _ in range(2)]
+        self._wait(lambda: normal_at("running", 2))
+        pending = self.pool.submit(self._request, "getInstanceInfo", instance_id=self.INSTANCE)
+        self._wait(lambda: normal_at("queue_length", 1))
+        self._expect_locations(1, self.KEY, original)
+        self.assertFalse(pending.done())
+        self._wait(lambda: self._event_counts(1, "leader_demotions").get("worker_stall") == 1)
+        self._wait(lambda: self._post(0, "checkHealth")["is_leader"])
+        self.assertFalse(any(request.done() for request in active))
+        self.gate.release.set()
+        for request in [*active, pending]:
+            self.assertEqual("SERVER_NOT_LEADER", request.result())
+        self._expect_locations(0, self.KEY, original)
 
 
 if __name__ == "__main__":
