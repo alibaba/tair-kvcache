@@ -211,8 +211,13 @@ class ServerNetworkTest(ServerNetworkTestBase):
                 first = self.KEY + len(committed)
                 keys = range(first, first + 24)
                 committed.update(zip(keys, pool.map(lambda key: self._write(1, key), keys)))
-                values = self._wait(lambda: self._isolated_tail(2 * len(keys), before))
-                self.assertGreater(values["buffered_records"], 0, values)
+
+                # A scrape can read buffered_records before a metrics update and published_records after it.
+                def buffered_tail():
+                    values = self._isolated_tail(2 * len(keys), before)
+                    return values if values and values["buffered_records"] > 0 else None
+
+                values = self._wait(buffered_tail)
                 self._assert_write_rejected(0, first)
                 self.replication[1].reconnect()
                 self._wait(lambda: self._caught_up(minimum=values["published_records"])

@@ -2,6 +2,7 @@
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <rocksdb/env.h>
@@ -29,12 +30,18 @@ namespace {
 class RecordingObserver : public MetadataMutationObserver {
 public:
     void OnPreparedMutations(const std::string &instance, PreparedMetadataMutations batch) noexcept override {
-        std::lock_guard lock(mutex_);
-        instance_id_ = instance;
-        for (auto &mutation : batch) {
-            mutations_.push_back(std::move(mutation));
+        {
+            std::lock_guard lock(mutex_);
+            instance_id_ = instance;
+            for (auto &mutation : batch) {
+                mutations_.push_back(std::move(mutation));
+            }
+        }
+        if (after_publish) {
+            after_publish();
         }
     }
+    std::function<void()> after_publish;
     void OnCaptureFailure(const std::string &) noexcept override { failed.store(true); }
 
     PreparedMetadataMutations Records() const {
@@ -475,6 +482,9 @@ TEST_F(SharedMetadataEncodingTest, QueueDropStillPublishesEverySuccessfulLocalMu
     CacheLocationMapVector locations;
     PropertyMapVector properties;
     EXPECT_EQ((std::vector<ErrorCode>{EC_NOENT, EC_NOENT}), rocks_->Get(nullptr, {11, 12}, locations, properties));
+    MetadataCheckpoint checkpoint;
+    EXPECT_EQ(EC_MISMATCH, manager_.CreateCheckpoint(root_ + "/dropped-backup", checkpoint));
+    EXPECT_TRUE(checkpoint.files.empty());
 }
 
 TEST_F(SharedMetadataEncodingTest, ForcedDeletingSubsetReusesOriginalEncoding) {
@@ -494,11 +504,100 @@ TEST_F(SharedMetadataEncodingTest, ForcedDeletingSubsetReusesOriginalEncoding) {
     EXPECT_FALSE(observer_->failed.load());
 }
 
+TEST_F(SharedMetadataEncodingTest, RejectedDeletesCannotReappearInABootstrapCheckpoint) {
+    auto window = std::make_shared<MetadataReplicationBuffer>();
+    MetadataReplicationOrigin origin{"group", "primary", "history", "instance", "generation", "baseline", 1, 1};
+    ASSERT_EQ(EC_OK, window->RegisterInstance("instance", origin));
+    ASSERT_EQ(EC_OK, manager_.SetMutationObserver(nullptr));
+    ASSERT_EQ(EC_OK, manager_.SetMutationObserver(window));
+    MetadataEncodingPipeline::Options limits;
+    limits.max_records = 1;
+    auto bounded = std::make_shared<MetadataEncodingPipeline>("instance", rocks_, limits);
+    ASSERT_EQ(EC_OK, bounded->Open());
+    auto previous = std::atomic_exchange(&manager_.encoding_pipeline_, bounded);
+    ASSERT_EQ(EC_OK, previous->Close());
+
+    for (const auto key : {11, 12}) {
+        auto batch = Batch({key});
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager_.Upsert(nullptr, batch));
+        ASSERT_TRUE(manager_.SyncAll());
+    }
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), manager_.Delete(nullptr, {11, 12}));
+    ASSERT_TRUE(manager_.SyncAll());
+    const auto stats = window->Stats("instance");
+    ASSERT_EQ(1u, stats.lanes.size());
+    EXPECT_EQ(3u, stats.lanes.front().published_sequence);
+    EXPECT_FALSE(stats.capture_failed);
+    std::vector<bool> exists;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager_.cache_backend_->Exists(nullptr, {11}, exists));
+    EXPECT_EQ(std::vector<bool>{false}, exists);
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, rocks_->Exists(nullptr, {11}, exists));
+    EXPECT_EQ(std::vector<bool>{true}, exists);
+
+    MetadataCheckpoint checkpoint;
+    EXPECT_EQ(EC_MISMATCH, manager_.CreateCheckpoint(root_ + "/stale", checkpoint));
+    EXPECT_TRUE(checkpoint.files.empty());
+    EXPECT_FALSE(std::filesystem::exists(root_ + "/stale"));
+    auto next = Batch({13});
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager_.Upsert(nullptr, next));
+    ASSERT_TRUE(manager_.SyncAll());
+    EXPECT_EQ(4u, window->Stats("instance").lanes.front().published_sequence);
+    ASSERT_EQ(EC_OK, manager_.SetMutationObserver(nullptr));
+    ASSERT_EQ(EC_OK, manager_.SetMutationObserver(observer_));
+    EXPECT_EQ(EC_MISMATCH, manager_.CreateCheckpoint(root_ + "/reattached", checkpoint));
+}
+
+TEST_F(SharedMetadataEncodingTest, BootstrapCheckpointWaitsForPublishedEncodingAndQueuedWrite) {
+    using namespace std::chrono_literals;
+    struct Gate {
+        std::promise<void> entered, resume;
+        void Wait() {
+            entered.set_value();
+            resume.get_future().wait_for(std::chrono::seconds(5));
+        }
+    };
+    auto encoder = std::make_shared<Gate>();
+    auto writer = std::make_shared<Gate>();
+    observer_->after_publish = [encoder] { encoder->Wait(); };
+    rocks_->SetBeforeWriteHookForTesting([writer] {
+        writer->Wait();
+        return EC_OK;
+    });
+    auto batch = Batch({11});
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager_.Upsert(nullptr, batch));
+    ASSERT_EQ(std::future_status::ready, encoder->entered.get_future().wait_for(5s));
+    ASSERT_EQ(1, observer_->Records().size());
+    MetadataCheckpoint checkpoint;
+    const auto path = root_ + "/export";
+    auto creation = std::async(std::launch::async, [&] { return manager_.CreateCheckpoint(path, checkpoint); });
+    EXPECT_EQ(std::future_status::timeout, creation.wait_for(50ms));
+    encoder->resume.set_value();
+    EXPECT_EQ(std::future_status::ready, writer->entered.get_future().wait_for(5s));
+    EXPECT_EQ(std::future_status::timeout, creation.wait_for(50ms));
+    writer->resume.set_value();
+    ASSERT_EQ(EC_OK, creation.get());
+
+    auto config = std::make_shared<MetaStorageBackendConfig>("rocksdb");
+    config->SetStorageUri("rocksdb://" + root_ + "/destination");
+    MetaRocksBackend destination;
+    ASSERT_EQ(EC_OK, destination.Init("instance", config));
+    ASSERT_EQ(EC_OK, destination.RestoreCheckpoint(checkpoint));
+    ASSERT_EQ(EC_OK, destination.Open());
+    PropertyMapVector properties;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, destination.GetProperties(nullptr, {11}, {"BP#note"}, properties));
+    ASSERT_EQ(1u, properties.size());
+    EXPECT_EQ(std::string("a\0b", 3), properties.front().at("BP#note"));
+}
+
 TEST_F(SharedMetadataEncodingTest, UnhealthyBackupDoesNotSuppressCaptureOrChangeLocalSuccess) {
     rocks_->SetBeforeWriteHookForTesting([] { return EC_IO_ERROR; });
     auto first = Batch({11});
     ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager_.Upsert(nullptr, first));
     ASSERT_FALSE(manager_.SyncAll());
+    MetadataCheckpoint checkpoint;
+    EXPECT_NE(EC_OK, manager_.CreateCheckpoint(root_ + "/failed", checkpoint));
+    EXPECT_TRUE(checkpoint.files.empty());
+    EXPECT_FALSE(std::filesystem::exists(root_ + "/failed"));
     auto second = Batch({12});
     EXPECT_EQ(std::vector<ErrorCode>{EC_OK}, manager_.Upsert(nullptr, second));
     EXPECT_FALSE(manager_.SyncAll());

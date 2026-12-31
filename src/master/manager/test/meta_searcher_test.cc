@@ -7144,6 +7144,34 @@ TEST_F(MetaSearcherTest, TestPrefixMatchSourceCandidatesExcludeNonContributors) 
     EXPECT_EQ(source_candidates[0].size(), 1u) << "identical-spec replica must not become a replication source";
 }
 
+TEST_F(MetaSearcherTest, UnmaskedPrefixKeepsDuplicateKeysAndStopsCollectingSourcesAtFirstMiss) {
+    const std::vector<LocationSpec> specs{{"tp0", "nfs:///a"}};
+    const auto loc =
+        std::make_shared<CacheLocation>("first", CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_NFS, 1, specs);
+    CacheLocationMapVector rows{{{"first", loc}}};
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, meta_indexer_->Put(request_context_.get(), {71}, rows, properties).ec);
+
+    const KeyVector keys{71, 71, 72, 71};
+    CacheLocationVector matches;
+    LocationsPerKey sources(keys.size(), CacheLocationVector{loc});
+    const BlockMask masks[] = {BlockMask{}, BlockMaskOffset{0}, BlockMaskVector(keys.size(), false)};
+    for (const auto &mask : masks) {
+        ASSERT_EQ(EC_OK,
+                  meta_searcher_->PrefixMatch(
+                      request_context_.get(), keys, mask, matches, &policy_, {}, {}, {}, &sources));
+        ASSERT_EQ(2u, matches.size());
+        ASSERT_EQ(keys.size(), sources.size());
+        for (size_t i = 0; i < matches.size(); ++i) {
+            ASSERT_EQ(1u, sources[i].size());
+            EXPECT_EQ("first", sources[i][0]->id());
+            EXPECT_EQ(matches[i], sources[i][0]);
+        }
+        EXPECT_TRUE(sources[2].empty());
+        EXPECT_TRUE(sources[3].empty());
+    }
+}
+
 TEST_F(MetaSearcherTest, CompactReverseWindowRechecksLocationsAfterAMiss) {
     const KeyVector keys{71, 72, 73};
     const auto serving = [](const std::string &id) {

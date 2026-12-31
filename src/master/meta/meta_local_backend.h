@@ -35,12 +35,16 @@ struct LocalItemExtra {
 
 class LocalLocationStore {
 public:
-    ssize_t Merge(const CacheLocationMap &locations, std::unique_ptr<LocalItemExtra> &extra);
+    ssize_t Merge(const CacheLocationMap &locations,
+                  std::unique_ptr<LocalItemExtra> &extra,
+                  CacheLocationVector *retired_locations = nullptr);
     ssize_t Upsert(const LocationId &location_id,
                    CacheLocationConstPtr location,
                    std::unique_ptr<LocalItemExtra> &extra,
                    CacheLocationVector *retired_locations = nullptr);
-    ssize_t Erase(const LocationIdVector &location_ids, LocalItemExtra *extra);
+    ssize_t Erase(const LocationIdVector &location_ids,
+                  LocalItemExtra *extra,
+                  CacheLocationVector *retired_locations = nullptr);
 
     const CacheLocationConstPtr *Find(const LocationId &location_id, const LocalItemExtra *extra) const;
     void CopyTo(CacheLocationMap &out, const LocalItemExtra *extra) const;
@@ -119,16 +123,16 @@ struct MetaMemCacheItem {
                                const PropertyMap &properties,
                                bool preserve_key_meta = false) const;
 
-    ssize_t MergeLocations(const CacheLocationMap &locations) {
-        return MutateExtra([&] { return locations_.Merge(locations, extra_); });
+    ssize_t MergeLocations(const CacheLocationMap &locations, CacheLocationVector *retired_locations = nullptr) {
+        return MutateExtra([&] { return locations_.Merge(locations, extra_, retired_locations); });
     }
     ssize_t UpsertLocation(const LocationId &id,
                            CacheLocationConstPtr location,
                            CacheLocationVector *retired_locations = nullptr) {
         return MutateExtra([&] { return locations_.Upsert(id, std::move(location), extra_, retired_locations); });
     }
-    ssize_t EraseLocations(const LocationIdVector &ids) {
-        return MutateExtra([&] { return locations_.Erase(ids, extra_.get()); });
+    ssize_t EraseLocations(const LocationIdVector &ids, CacheLocationVector *retired_locations = nullptr) {
+        return MutateExtra([&] { return locations_.Erase(ids, extra_.get(), retired_locations); });
     }
     const CacheLocationConstPtr *FindLocation(const LocationId &id) const { return locations_.Find(id, extra_.get()); }
     void CopyLocations(CacheLocationMap &out) const { locations_.CopyTo(out, extra_.get()); }
@@ -156,10 +160,10 @@ struct MetaMemCacheItem {
     }
 
     static MetaMemCacheItem *Create(const CacheLocationMap &locations, const PropertyMap &properties) {
-        auto *item = new MetaMemCacheItem();
+        auto item = std::make_unique<MetaMemCacheItem>();
         item->MergeLocations(locations);
         item->MergeProperties(properties);
-        return item;
+        return item.release();
     }
     static MetaMemCacheItem *CreateSingleLocation(const LocationId &location_id, CacheLocationConstPtr location) {
         auto *item = new MetaMemCacheItem();
@@ -266,6 +270,20 @@ public:
                                            const KeyTypeVec &keys,
                                            const LocationIdsPerKey &location_ids) noexcept override;
 
+    // Replica lanes serialize writes to a key. Keep only displaced locations for
+    // accounting outside the item lock and reuse the vector across the batch.
+    struct MutationDelta {
+        bool existed = false;
+        CacheLocationVector retired;
+    };
+    ErrorCode WriteWithDelta(KeyType key,
+                             const CacheLocationMap &locations,
+                             const PropertyMap &properties,
+                             bool replace,
+                             MutationDelta &delta);
+    // A null id list deletes the entire key, including properties.
+    ErrorCode DeleteWithDelta(KeyType key, const LocationIdVector *location_ids, MutationDelta &delta);
+
     // Conditional write: only processes keys where previous_error_codes[i] == EC_OK.
     std::vector<ErrorCode> Put(RequestContext *request_context,
                                const KeyTypeVec &keys,
@@ -342,8 +360,11 @@ public:
     std::vector<ErrorCode> GetLocationsForMaintenance(RequestContext *request_context,
                                                       const KeyTypeVec &keys,
                                                       CacheLocationMapVector &out_locations) noexcept override;
-    // Standby reads must preserve the recency order inherited on takeover.
-    std::vector<ErrorCode> PeekLocationValues(const KeyTypeVec &keys, CompactLocationsPerKey &out_locations) noexcept;
+    // Standby reads preserve recency. An optional prefix filter runs after the
+    // shard and item locks are released. Unvisited suffix slots stay empty.
+    std::vector<ErrorCode> PeekLocationValues(const KeyTypeVec &keys,
+                                              CompactLocationsPerKey &out_locations,
+                                              const std::function<bool(const CacheLocation &)> &prefix_filter = {});
     std::vector<std::vector<ErrorCode>> GetLocationsForMaintenance(RequestContext *request_context,
                                                                    const KeyTypeVec &keys,
                                                                    const LocationIdsPerKey &location_ids,
@@ -455,16 +476,13 @@ private:
                                   Cache::Handle *handle,
                                   const CacheLocationMap &locations,
                                   const PropertyMap &properties,
-                                  bool check_capacity);
+                                  bool check_capacity,
+                                  CacheLocationVector *retired_locations = nullptr);
     ErrorCode UpdateHandleInPlaceSingleLocation(KeyType key,
                                                 Cache::Handle *handle,
                                                 const LocationId &location_id,
                                                 CacheLocationConstPtr location,
                                                 CacheLocationVector *retired_locations = nullptr);
-    ErrorCode UpdateInPlace(std::string_view key_sv,
-                            const CacheLocationMap &locations,
-                            const PropertyMap &properties,
-                            bool check_capacity);
     ErrorCode CreateAndInsertSingleLocation(std::string_view key_sv,
                                             const LocationId &location_id,
                                             CacheLocationConstPtr location);
@@ -479,10 +497,15 @@ private:
                                                  std::vector<ErrorCode> &out_results,
                                                  SingleLocationRmwScratch &scratch,
                                                  bool retain_handles) noexcept;
-    ErrorCode
-    UpsertForOneKey(KeyType key, const CacheLocationMap &locations, const PropertyMap &properties, bool check_capacity);
+    ErrorCode UpsertForOneKey(KeyType key,
+                              const CacheLocationMap &locations,
+                              const PropertyMap &properties,
+                              bool check_capacity,
+                              MutationDelta *delta = nullptr);
     ErrorCode DeleteForOneKey(KeyType key);
-    ErrorCode DeleteLocationsForOneKey(KeyType key, const std::vector<LocationId> &location_ids);
+    ErrorCode DeleteLocationsForOneKey(KeyType key,
+                                       const LocationIdVector &location_ids,
+                                       CacheLocationVector *retired_locations = nullptr);
     ErrorCode GetForOneKeyForMaintenance(KeyType key,
                                          CacheLocationMap *out_location_map,
                                          std::vector<LocationId> *out_location_ids,

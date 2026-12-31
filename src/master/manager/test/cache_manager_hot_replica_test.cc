@@ -158,6 +158,15 @@ TEST_F(CacheManagerHotReplicaTest, StandbyQueriesUseOnlyReplicatedLocationsAndTh
         manager->GetCacheLocationLen(&context, id, Query::QT_BATCH_GET, {}, tokens, 0, &store);
     EXPECT_EQ(EC_OK, token_ec);
     EXPECT_EQ(1, token_hits);
+    auto [generated_ec, generated] =
+        manager->GetCacheLocation(&context, id, Query::QT_PREFIX_MATCH, {}, tokens, BlockMask{}, 0, {}, &store);
+    ASSERT_EQ(EC_OK, generated_ec);
+    ASSERT_EQ(1u, generated.cache_locations_view().size());
+    EXPECT_EQ("nfs://test/block", generated.cache_locations_view().front().SpecUriString(0));
+    auto [explicit_ec, explicit_hits] =
+        manager->GetCacheLocationLen(&context, id, Query::QT_PREFIX_MATCH, {7, 7, 8}, tokens, 0, &store);
+    EXPECT_EQ(EC_OK, explicit_ec);
+    EXPECT_EQ(2, explicit_hits);
     auto [window_ec, window] =
         manager->GetCacheLocationLen(&context, id, Query::QT_REVERSE_ROLL_SW_MATCH, {8, 7, 7}, {}, 2, &store);
     EXPECT_EQ(EC_OK, window_ec);
@@ -227,8 +236,9 @@ TEST_F(CacheManagerHotReplicaTest, StandbyMatchesOnlyCompleteServingAddresses) {
                                 put(2, CLS_WRITING, nfs, valid),
                                 put(3, CLS_SERVING, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, valid),
                                 put(4, CLS_SERVING, nfs, {}),
-                                put(5, CLS_SERVING, nfs, {{"tp0", ""}})}));
-    for (KeyType key : {2, 3, 4, 5}) {
+                                put(5, CLS_SERVING, nfs, {{"tp0", ""}}),
+                                put(6, CLS_SERVING, nfs, {{"tp0", "nfs://test/block"}, {"tp1", ""}})}));
+    for (KeyType key : {2, 3, 4, 5, 6}) {
         SCOPED_TRACE(key);
         auto [prefix_ec, prefix] =
             manager->GetCacheLocationLen(&context, id, Query::QT_PREFIX_MATCH, {1, key, 1}, {}, 0, &store);
@@ -238,6 +248,20 @@ TEST_F(CacheManagerHotReplicaTest, StandbyMatchesOnlyCompleteServingAddresses) {
             manager->GetCacheLocationLen(&context, id, Query::QT_REVERSE_ROLL_SW_MATCH, {1, key, 1}, {}, 2, &store);
         ASSERT_EQ(EC_OK, window_ec);
         EXPECT_EQ(0, window);
+    }
+    auto [masked_ec, masked] = manager->GetCacheLocation(&context,
+                                                         id,
+                                                         Query::QT_PREFIX_MATCH,
+                                                         {1, 2, 1, 6, 1},
+                                                         {},
+                                                         BlockMaskVector{false, true, false, false, false},
+                                                         0,
+                                                         {},
+                                                         &store);
+    ASSERT_EQ(EC_OK, masked_ec);
+    ASSERT_EQ(2u, masked.cache_locations_view().size());
+    for (const auto &location : masked.cache_locations_view()) {
+        EXPECT_EQ("nfs://test/block", location.SpecUriString(0));
     }
     auto [ec, meta] = manager->GetCacheMeta(&context, id, {2, 3, 4, 5}, {}, BlockMaskOffset{0}, 0, &store);
     ASSERT_EQ(EC_OK, ec);
@@ -354,6 +378,25 @@ TEST_F(CacheManagerHotReplicaTest, ConfigurationFailureLeavesReplicaOwnershipUnt
     std::vector<MetadataReplicationOrigin> hot;
     EXPECT_EQ(EC_OK, store.GetHotOrigins(hot));
     EXPECT_EQ(0, manager->meta_indexer_manager()->GetIndexerSize());
+}
+
+TEST_F(CacheManagerHotReplicaTest, PendingDeletionIsHeldForRetryOutsideTheServingIndex) {
+    auto store = std::make_shared<MetadataReplicaStore>(MetadataReplicaStore::Options{Uri(), 8});
+    manager->SetReplicaStore(store, true);
+    auto old = origin;
+    old.instance_id = "old";
+    auto extra = std::make_shared<InstanceInfo>(*instance);
+    extra->set_instance_id(old.instance_id);
+    old.registration_fingerprint = MetaIndexerManager::RegistrationFingerprint(*extra, *config);
+    extra->set_state(InstanceInfo::State::kDeleting);
+    registry->removing_instance_infos_[old.instance_id] = {extra};
+    ASSERT_EQ(EC_OK, store->OpenInstance(origin));
+    ASSERT_EQ(EC_OK, store->OpenInstance(old));
+    ASSERT_EQ(EC_OK, manager->AdoptHotReplica(*store, {origin}));
+    EXPECT_TRUE(manager->meta_indexer_manager()->GetMetaIndexer(origin.instance_id));
+    EXPECT_FALSE(manager->meta_indexer_manager()->GetMetaIndexer(old.instance_id));
+    EXPECT_TRUE(registry->GetRemovingInstanceInfo(old.instance_id));
+    EXPECT_TRUE(manager->deleting_replicas_.count(old.instance_id));
 }
 
 TEST_F(CacheManagerHotReplicaTest, RetirementRequiresMatchingDurableProofBeforeTransferringAnyRuntime) {

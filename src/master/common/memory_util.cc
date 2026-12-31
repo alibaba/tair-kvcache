@@ -1,6 +1,7 @@
 #include "src/master/common/memory_util.h"
 
 #include <charconv>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -89,6 +90,34 @@ bool ReadSystemTotalMemoryBytes(const char *meminfo_path, uint64_t &out_total_by
     }
     out_total_bytes = info.total_bytes;
     return true;
+}
+
+bool IsMemTotalBelowNodeMemory(const char *node_dir, uint64_t total_bytes) {
+    namespace fs = std::filesystem;
+    uint64_t node_bytes = 0;
+    std::error_code error;
+    fs::directory_iterator it(node_dir, error);
+    for (; !error && it != fs::directory_iterator(); it.increment(error)) {
+        const auto name = it->path().filename().string();
+        if (name.size() <= 4 || name.compare(0, 4, "node") != 0 ||
+            name.find_first_not_of("0123456789", 4) != std::string::npos) {
+            continue;
+        }
+        std::ifstream input(it->path() / "meminfo");
+        std::string line;
+        if (!std::getline(input, line)) {
+            return false;
+        }
+        std::istringstream fields(line);
+        std::string prefix, id, key;
+        uint64_t bytes = 0;
+        if (!(fields >> prefix >> id >> key) || prefix != "Node" || "node" + id != name || key != "MemTotal:" ||
+            !ParseKiBValue(fields, bytes) || bytes > std::numeric_limits<uint64_t>::max() - node_bytes) {
+            return false;
+        }
+        node_bytes += bytes;
+    }
+    return !error && total_bytes > 0 && total_bytes < node_bytes;
 }
 
 } // namespace kv_cache_manager

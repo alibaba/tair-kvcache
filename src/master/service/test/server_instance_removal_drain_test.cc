@@ -121,7 +121,7 @@ public:
         group->cache_config_->meta_indexer_config_ = std::make_shared<MetaIndexerConfig>();
         const auto backend = group->cache_config_->meta_indexer_config_->GetMetaStorageBackendConfig();
         backend->SetStorageType(META_LOCAL_BACKEND_TYPE_STR);
-        backend->SetStorageUri("local://?index_capacity_ratio=0.4");
+        backend->SetStorageUri("local://?group_index_capacity_ratio=0.4");
         group->set_name(kGroup);
         RequestContext context("create-group");
         ASSERT_EQ(EC_OK, server_.registry_manager_->CreateInstanceGroup(&context, *group));

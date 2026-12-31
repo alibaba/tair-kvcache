@@ -586,7 +586,7 @@ private:
                                         const TokenIdsVector &tokens,
                                         const BlockMask &block_mask,
                                         int32_t sw_size,
-                                        KeyVector &query_keys,
+                                        KeyVector &generated_keys,
                                         CacheLocationVector &cache_locations,
                                         const std::vector<std::string> &requested_specs = {},
                                         LocationsPerKey *out_source_candidates = nullptr) const;
@@ -620,6 +620,8 @@ private:
     std::shared_ptr<MetaIndexerManager> meta_indexer_manager_;
     // Failed hot adoption retains ownership until explicit cleanup; demotion never waits for disk teardown.
     std::vector<std::unique_ptr<MetadataStoreRuntime>> pending_hot_runtimes_;
+    // Isolated from queries and replication until RemoveInstance retries. Cleared on demotion.
+    std::unordered_map<std::string, std::shared_ptr<MetaIndexer>> deleting_replicas_;
     // Kept across role changes to prevent reusing a directory while the old copy is closing.
     std::weak_ptr<MetadataReplicaStore> replica_store_;
     bool nacos_replica_registry_ = false;

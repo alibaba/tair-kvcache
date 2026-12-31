@@ -1631,7 +1631,7 @@ TEST_F(CacheManagerTest, RegisterInstanceRetriesLocalInitWithUpdatedGroup) {
     EXPECT_EQ(nullptr, cache_manager_->meta_indexer_manager()->GetMetaIndexer("retry"));
 
     // Both instances use the repaired group configuration.
-    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&index_capacity_ratio=0.4");
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&group_index_capacity_ratio=0.4");
     ASSERT_EQ(EC_OK, RegisterIndexInstance("peer"));
     ASSERT_EQ(EC_OK, RegisterIndexInstance("retry"));
     const auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), "retry");
@@ -1690,7 +1690,7 @@ TEST_F(CacheManagerTest, RegisterInstanceSharesGroupBudgetAfterRedisInitFailure)
     ASSERT_NE(EC_OK, RegisterIndexInstance("retry"));
     ASSERT_TRUE(registry_manager_->GetInstanceInfo(request_context_.get(), "retry"));
 
-    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&index_capacity_ratio=0.5");
+    UpdateIndexBackend("local", "local://?capacity=auto&num_shard_bits=auto&group_index_capacity_ratio=0.5");
     ASSERT_EQ(EC_OK, RegisterIndexInstance("peer"));
     // The second instance shares the 500 MiB group limit, even with only 300 MiB unassigned.
     ASSERT_EQ(EC_OK, RegisterIndexInstance("retry"));
@@ -1700,7 +1700,7 @@ TEST_F(CacheManagerTest, RegisterInstanceSharesGroupBudgetAfterRedisInitFailure)
     ASSERT_TRUE(sizing);
     EXPECT_EQ(500u, sizing->capacity_mib);
     EXPECT_EQ(7, sizing->shard_bits);
-    EXPECT_DOUBLE_EQ(0.5, sizing->index_capacity_ratio);
+    EXPECT_DOUBLE_EQ(0.5, sizing->group_index_capacity_ratio);
 }
 
 TEST_F(CacheManagerTest, TestRegisterInstanceRejectsDifferentInstanceGroup) {

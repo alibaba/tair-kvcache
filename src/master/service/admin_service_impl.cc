@@ -142,7 +142,7 @@ void FillCacheSizing(const MetaCacheSizing &sizing,
         out->set_num_shard_bits(sizing.shard_bits);
     }
     if (sizing.capacity_auto) {
-        out->set_index_capacity_ratio(sizing.index_capacity_ratio);
+        out->set_group_index_capacity_ratio(sizing.group_index_capacity_ratio);
     }
     out->set_max_total_index_capacity_ratio(max_total_index_capacity_ratio);
 }

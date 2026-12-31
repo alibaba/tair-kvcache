@@ -44,6 +44,11 @@ public:
                                   const std::vector<ErrorCode> &previous,
                                   const std::vector<size_t> &must_persist_indices,
                                   std::shared_ptr<MetadataMutationObserver> observer) noexcept;
+    // RMW keeps keys and admission indices. Eligible maps may be moved even if enqueue subsequently fails.
+    std::vector<ErrorCode> SubmitUpsert(BatchMetaData &batch,
+                                        const std::vector<ErrorCode> &previous,
+                                        const std::vector<size_t> &must_persist_indices,
+                                        std::shared_ptr<MetadataMutationObserver> observer) noexcept;
     std::vector<ErrorCode> SubmitDiskDeletes(const KeyVector &keys) noexcept;
     bool Drain() noexcept;
     bool IsReplicationDrained() const noexcept;
@@ -62,7 +67,8 @@ private:
                                       const std::vector<ErrorCode> &previous,
                                       const std::vector<size_t> &must_persist_indices,
                                       std::shared_ptr<MetadataMutationObserver> observer,
-                                      bool replicate) noexcept;
+                                      bool replicate,
+                                      BatchMetaData *consume = nullptr) noexcept;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

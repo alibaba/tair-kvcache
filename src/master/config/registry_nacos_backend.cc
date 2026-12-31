@@ -95,6 +95,10 @@ ErrorCode RegistryNacosBackend::ClaimExisting(LeaseTerm lease, Snapshot &out) {
 
 ErrorCode RegistryNacosBackend::ReadSnapshot(Snapshot &out) { return LoadSnapshot(Access::Observe, {}, out); }
 
+ErrorCode RegistryNacosBackend::ReadBootstrapSnapshot(Snapshot &out) {
+    return LoadSnapshot(Access::ObserveBootstrap, {}, out);
+}
+
 ErrorCode RegistryNacosBackend::ClearRetired(const std::string &id) {
     std::lock_guard guard(mutex_);
     if (!lease_.IsBound() || !lease_.IsValid() || !ValidId(id)) {
@@ -120,7 +124,7 @@ ErrorCode RegistryNacosBackend::ClearRetired(const std::string &id) {
 
 ErrorCode RegistryNacosBackend::LoadSnapshot(Access access, LeaseTerm lease, Snapshot &out) {
     std::lock_guard guard(mutex_);
-    const bool claim = access != Access::Observe;
+    const bool claim = access == Access::TakeOver || access == Access::Recover;
     if (claim) {
         lease_ = std::move(lease);
         confirmed_.clear();
@@ -156,8 +160,9 @@ ErrorCode RegistryNacosBackend::LoadSnapshot(Access access, LeaseTerm lease, Sna
             std::string version;
             ec = Read(slot, bucket, version);
             if (bootstrap) {
-                // Empty before first publication. A partial layout cannot authorize a fresh cluster.
-                if (ec == EC_NOENT) {
+                // Normal readers must reject a partial layout. A previously claimed, unpublished
+                // bootstrap may have crashed between creating empty buckets and publishing the layout.
+                if (ec == EC_NOENT || (access == Access::ObserveBootstrap && ec == EC_OK && bucket.table.empty())) {
                     continue;
                 }
                 return ec == EC_OK ? EC_MISMATCH : ec;

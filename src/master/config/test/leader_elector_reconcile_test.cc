@@ -461,6 +461,90 @@ TEST_F(LeaderReconcileTest, FencedPromotionExceptionReleasesEpochAndBacksOff) {
     EXPECT_GT(next, reports.front().first);
 }
 
+TEST_F(LeaderReconcileTest, StalledPromotionReleasesLeaseBeforeCallbackReturns) {
+    BlockingPoint recovery;
+    std::atomic<bool> published{false};
+    elector->ConfigurePromotion(
+        [&] {
+            const auto epoch = elector->CurrentLeaseEpoch();
+            EXPECT_TRUE(elector->AdvancePromotion(epoch));
+            recovery.Block();
+            EXPECT_FALSE(elector->AdvancePromotion(epoch));
+            EXPECT_FALSE(elector->RunIfCurrentPromotionValid([&] { ready = true; }));
+            return true;
+        },
+        [&](uint64_t, bool serving) { published = published || serving; });
+    Acquire();
+    const auto first = elector->CurrentLeaseEpoch();
+    auto worker = std::async(std::launch::async, [&] { Reconcile(); });
+    EXPECT_TRUE(recovery.WaitEntered());
+    // No deadline extension from renewals alone, even when each one succeeds.
+    elector->HoldLeader(elector->LeaseNowUs());
+    {
+        std::lock_guard guard(elector->transition_mutex_);
+        elector->promotion_progress_us_ -= 2 * elector->lease_timeout_us_;
+    }
+    backend->after_epoch_renew = [] { ADD_FAILURE() << "renewed a stalled promotion"; };
+    elector->HoldLeader(elector->LeaseNowUs());
+    backend->after_epoch_renew = {};
+    EXPECT_FALSE(elector->DoCheckLeaseTimeout(elector->LeaseNowUs()));
+    EXPECT_FALSE(elector->IsLeader());
+    EXPECT_EQ(1, backend->epoch_releases);
+    uint64_t next = 0;
+    EXPECT_EQ(EC_OK,
+              backend->UpdateEpochLease("lock", "backup", CoordinationBackend::LeaseAction::Acquire, 60000, next));
+    EXPECT_GT(next, first);
+    recovery.Release();
+    worker.get();
+    EXPECT_FALSE(published);
+    EXPECT_FALSE(ready);
+    EXPECT_EQ(0u, elector->ServingEpoch());
+    EXPECT_EQ(1, cleanups);
+    EXPECT_EQ(RoleState::FOLLOWER, elector->GetRoleState());
+    EXPECT_EQ(EC_OK, backend->UpdateEpochLease("lock", "backup", CoordinationBackend::LeaseAction::Renew, 60000, next));
+}
+
+TEST_F(LeaderReconcileTest, OnlyCurrentTermProgressExtendsThePromotionBudget) {
+    elector->ConfigurePromotion(
+        [&] {
+            const auto epoch = elector->CurrentLeaseEpoch();
+            for (int step = 0; step < 3; ++step) {
+                elector->promotion_progress_us_ -= elector->lease_timeout_us_;
+                const auto previous = elector->promotion_progress_us_;
+                EXPECT_FALSE(elector->AdvancePromotion(epoch + 1));
+                EXPECT_EQ(previous, elector->promotion_progress_us_);
+                EXPECT_TRUE(elector->AdvancePromotion(epoch));
+                EXPECT_GT(elector->promotion_progress_us_, previous);
+            }
+            return true;
+        },
+        [](uint64_t, bool) {});
+    Acquire();
+    Reconcile();
+    EXPECT_NE(0u, elector->ServingEpoch());
+    EXPECT_FALSE(elector->AdvancePromotion(elector->ServingEpoch()));
+    EXPECT_EQ(-1, elector->promotion_progress_us_);
+}
+
+TEST_F(LeaderReconcileTest, LatePromotionCannotPublishBetweenLeaseChecks) {
+    elector->ConfigurePromotion(
+        [&] {
+            const auto epoch = elector->CurrentLeaseEpoch();
+            elector->promotion_progress_us_ -= 2 * elector->lease_timeout_us_;
+            EXPECT_EQ(0u, elector->CurrentLeaseEpoch());
+            EXPECT_FALSE(elector->AdvancePromotion(epoch));
+            EXPECT_FALSE(elector->RunIfCurrentPromotionValid([&] { ready = true; }));
+            return true;
+        },
+        [](uint64_t, bool serving) { EXPECT_FALSE(serving); });
+    Acquire();
+    Reconcile();
+    EXPECT_FALSE(ready);
+    EXPECT_EQ(1, backend->epoch_releases);
+    EXPECT_EQ(1, cleanups);
+    ExpectBackendUnlocked();
+}
+
 TEST_F(LeaderReconcileTest, FailedOrdinaryPromotionReleasesLockAndRecampaignsAfterCleanup) {
     elector->ConfigurePromotion([&] { return ++recoveries == 2; });
     Acquire();

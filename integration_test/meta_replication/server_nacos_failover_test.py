@@ -73,14 +73,14 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
             value = ((value ^ byte) * 16777619) & 0xffffffff
         return f"registry-v1-{value % 16}"
 
-    def _seed_two_instances(self):
-        # Both instances must be present before the first replication history starts.
+    def _seed_instances(self, *extra):
+        # All instances must be present before the first replication history starts.
         seed = json.loads(self.startup.read_text())
         tables = {f"registry-v1-{slot}": {} for slot in range(16)}
         storage = seed["storage_config"]
         tables[self._bucket_key("storage")]["storage"] = {storage["global_unique_name"]: json.dumps(storage)}
         tables[self._bucket_key("instance_group")]["instance_group"] = {self.GROUP: json.dumps(seed["instance_group"])}
-        for name in (self.INSTANCE, self.RETIRED_INSTANCE):
+        for name in (self.INSTANCE, self.RETIRED_INSTANCE, *extra):
             table = tables[self._bucket_key(name)]
             table.setdefault("instance", {})[name] = name
             table[name] = {name: json.dumps(dict(seed["bootstrap_instance"], instance_id=name))}
@@ -182,6 +182,278 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
         self.assertEqual(standby["owner"], self._ready(1)["owner"])
         self._write(1, self.KEY + 1)
 
+    def test_restarted_peer_joins_same_primary_after_retirement(self):
+        self._seed_instances()
+        initial = self._boot(3)
+        removed = self.RETIRED_INSTANCE
+        with patch.object(self, "INSTANCE", removed):
+            self._write_replicated(0, self.KEY + 1)
+        members = self._ready(0)["members"]
+        original = members[2]["owner"]
+        self.assertTrue(original)
+        result = self._post(0, "removeInstance", {"instance_group": self.GROUP, "instance_id": removed})
+        self.assertEqual("OK", self._status(result), result)
+        # An existing receiver keeps the old stream for takeover, but must stop serving the retired instance.
+        with patch.object(self, "INSTANCE", removed):
+            self._wait(lambda: self._status(self._query(1, self.KEY + 1)) == "INSTANCE_NOT_EXIST")
+            self.assertFalse(self._query(1, self.KEY + 1).get("locations"))
+        self._wait_readable_standby(1)
+        self.assertEqual(initial, self._query(1, self.KEY).get("locations"))
+        self._crash(2)
+        while_offline = self._write_replicated(0, self.KEY + 2)
+        self._start_member(2)
+        self._wait_readable_standby(2)
+        self._wait(lambda: self._ready(0)["members"][2]["owner"] not in ("", original))
+        recovered = self._ready(0)["members"]
+        self.assertEqual(members[1]["copy_id"], recovered[1]["copy_id"])
+        for key, expected in ((self.KEY, initial), (self.KEY + 2, while_offline)):
+            self.assertEqual(expected, self._query(2, key).get("locations"))
+        with patch.object(self, "INSTANCE", removed):
+            reply = self._query(2, self.KEY + 1)
+            self.assertEqual("INSTANCE_NOT_EXIST", self._status(reply), reply)
+            self.assertFalse(reply.get("locations"), reply)
+        self._write_replicated(0, self.KEY + 3)
+
+    def test_window_gap_after_retirement_rebuilds_only_the_lagging_peer(self):
+        self._seed_instances()
+        self._prepare_nodes(3)
+        self._start_member(0, {"kvcm.meta_replication.buffer_records": 16})
+        self._wait(lambda: self._status(self._post(0, "listStorage")) == "OK")
+        for node in (1, 2):
+            self._start_member(node)
+            self._wait_readable_standby(node)
+        self.epoch = self._wait(lambda: self._node_values(0).get("serving_epoch"))
+        initial = self._write_replicated(0, self.KEY)
+        self._wait(lambda: self._progress(0, peer_slot=2))
+        with patch.object(self, "INSTANCE", self.RETIRED_INSTANCE):
+            self._write_replicated(0, self.KEY + 1)
+        result = self._post(0, "removeInstance", {"instance_group": self.GROUP, "instance_id": self.RETIRED_INSTANCE})
+        self.assertEqual("OK", self._status(result), result)
+        members = self._ready(0)["members"]
+        self._wait(lambda: "recovery_attempts_total" in self._node_values(2))
+        attempts = self._node_values(2)["recovery_attempts_total"]
+        with self._paused(2):
+            # Keep slot 1 caught up while slot 2 falls beyond the retained window.
+            for key in range(self.KEY + 2, self.KEY + 18):
+                locations = self._write(0, key)
+                self._wait(lambda: self._query(1, key).get("locations") == locations)
+            self._wait(lambda: self._replication_values(0, peer_slot=2).get("memory_lag_records", 0) > 16)
+
+        self._wait(lambda: self._node_values(2).get("recovery_attempts_total", 0) > attempts)
+        self._wait_readable_standby(2)
+        recovered = self._ready(0)["members"]
+        self.assertEqual(members[1]["copy_id"], recovered[1]["copy_id"])
+        self.assertEqual(members[2]["owner"], recovered[2]["owner"])
+        self.assertEqual(initial, self._query(2, self.KEY).get("locations"))
+        self.assertEqual(locations, self._query(2, self.KEY + 17).get("locations"))
+        with patch.object(self, "INSTANCE", self.RETIRED_INSTANCE):
+            reply = self._query(2, self.KEY + 1)
+            self.assertEqual("INSTANCE_NOT_EXIST", self._status(reply), reply)
+            self.assertFalse(reply.get("locations"), reply)
+        self._write_replicated(0, self.KEY + 18)
+
+    def test_retirement_history_drains_after_removing_last_instance(self):
+        self._seed_instances()
+        self._boot(3)
+        removed = self.RETIRED_INSTANCE
+        with patch.object(self, "INSTANCE", removed):
+            self._write_replicated(0, self.KEY + 1)
+        seed = json.loads(self.startup.read_text())["bootstrap_instance"]
+        registration = {
+            "instance_group": self.GROUP, "instance_id": removed, "block_size": seed["block_size"],
+            "location_spec_infos": seed["location_spec_infos"], "model_deployment": seed["model_deployment"],
+        }
+
+        def marker(name):
+            data = json.loads(self._nacos_get(self._bucket_key(name))["content"])
+            return data["table"].get("instance", {}).get(name)
+
+        for name in (removed, self.INSTANCE):
+            result = self._post(0, "removeInstance", {"instance_group": self.GROUP, "instance_id": name})
+            self.assertEqual("OK", self._status(result), result)
+            if name == removed:
+                time.sleep(5 * self.loop_interval_ms / 1000)
+                self.assertEqual(removed + ":retired", marker(removed))
+                blocked = self._post(0, "registerInstance", registration, meta=True)
+                self.assertIn("previous replica history is still in use", blocked["header"]["status"]["message"])
+        self._wait(lambda: all(marker(name) is None for name in (removed, self.INSTANCE)))
+        self._wait(lambda: all(not m["owner"] for m in self._ready(0)["members"][1:3]))
+        for peer in (1, 2):
+            self._wait(lambda: not self._post(peer, "checkHealth")["read_ready"])
+        result = self._post(0, "registerInstance", registration, meta=True)
+        self.assertEqual("OK", self._status(result), result)
+        with patch.object(self, "INSTANCE", removed):
+            missing = self._query(0, self.KEY + 1)
+            self.assertEqual("OK", self._status(missing), missing)
+            self.assertFalse(missing.get("locations"), missing)
+            self._write(0, self.KEY + 2)
+
+    def test_retirement_survives_two_failures_before_rebind(self):
+        self._check_retirement_failover(rebind=False)
+
+    def test_retirement_rebinds_only_the_surviving_instance(self):
+        self._check_retirement_failover(rebind=True)
+
+    def _check_retirement_failover(self, rebind):
+        self._seed_instances()
+        initial = self._boot(3)
+        removed = self.RETIRED_INSTANCE
+        with patch.object(self, "INSTANCE", removed):
+            self._write_replicated(0, self.KEY + 1)
+        original = self._ready(0)["members"][2]["copy_id"]
+        self.assertTrue(original)
+        expected = {self.KEY: initial}
+
+        def marker():
+            row = self._nacos_get(self._bucket_key(removed))
+            return json.loads(row["content"])["table"].get("instance", {}).get(removed)
+
+        with self._paused(2):
+            result = self._post(0, "removeInstance", {"instance_group": self.GROUP, "instance_id": removed})
+            self.assertEqual("OK", self._status(result), result)
+            # Let the primary refresh its roster before crashing. Both members still have the old stream.
+            time.sleep(5 * self.loop_interval_ms / 1000)
+            self.assertEqual(removed + ":retired", marker())
+            self._crash(0)
+            self._expect_promotion(1, expected)
+            self.assertEqual(original, self._ready(1)["fallback"]["members"][2]["copy_id"])
+            self.assertEqual(removed + ":retired", marker())
+            if not rebind:
+                self._crash(1)
+
+        if rebind:
+            self._wait(lambda: self._ready(1)["members"][2].get("degraded"))
+            self._wait_readable_standby(2)
+            self._wait(lambda: marker() is None)
+            with patch.object(self, "INSTANCE", removed):
+                reply = self._query(2, self.KEY + 1)
+                self.assertEqual("INSTANCE_NOT_EXIST", self._status(reply), reply)
+                self.assertFalse(reply.get("locations"), reply)
+            expected[self.KEY + 2] = self._write_replicated(1, self.KEY + 2)
+            self._crash(1)
+
+        self._expect_promotion(2, expected)
+        self._wait(lambda: marker() is None)
+        result = self._post(2, "listInstanceInfo", {"instance_group_name": self.GROUP})
+        self.assertEqual("OK", self._status(result), result)
+        self.assertEqual([self.INSTANCE], [info["instance_id"] for info in result["instance_info"]])
+        self._write(2, self.KEY + 3)
+
+    def _persist_delete_intent(self, removed):
+        key = self._bucket_key(removed)
+        # Reproduce BeginRemoveInstance's persisted intent before trimming the old index.
+        row = self._nacos_get(key)
+        bucket = json.loads(row["content"])
+        table = bucket["table"]
+        table["instance"][removed] = ""
+        info = json.loads(table[removed][removed])
+        info["state"] = "deleting"
+        table[removed][removed] = json.dumps(info)
+        bucket["revision"] = uuid.uuid4().hex
+        self._nacos_cas(key, json.dumps(bucket), row["md5"])
+
+    def test_pending_deletion_does_not_mask_a_retired_instance(self):
+        pending = "replication-instance-pending"
+        self._seed_instances(pending)
+        initial = self._boot(2)
+        removed = self.RETIRED_INSTANCE
+        for name in (removed, pending):
+            with patch.object(self, "INSTANCE", name):
+                self._write_replicated(0, self.KEY + 1)
+
+        # The receiver observes the retirement and a second unfinished deletion in one refresh.
+        with self._paused(1):
+            result = self._post(0, "removeInstance", {"instance_group": self.GROUP, "instance_id": removed})
+            self.assertEqual("OK", self._status(result), result)
+            self._persist_delete_intent(pending)
+        for name in (removed, pending):
+            with patch.object(self, "INSTANCE", name):
+                self._wait(lambda: self._status(self._query(1, self.KEY + 1)) == "INSTANCE_NOT_EXIST")
+                self.assertFalse(self._query(1, self.KEY + 1).get("locations"))
+        self.assertEqual(initial, self._query(1, self.KEY).get("locations"))
+        self._write_replicated(0, self.KEY + 2)
+
+    def test_takeover_after_delete_intent_and_retry(self):
+        self._seed_instances()
+        initial = self._boot(2)
+        removed = self.RETIRED_INSTANCE
+        with patch.object(self, "INSTANCE", removed):
+            self._write_replicated(0, self.KEY + 1)
+        with self._paused(1):
+            self._crash(0)
+            self._persist_delete_intent(removed)
+        self._expect_promotion(1, {self.KEY: initial})
+        self._assert_pending_deletion_hidden(1, removed)
+        self._retry_pending_deletion(1, removed)
+        self._write(1, self.KEY + 2)
+
+    def test_pending_deletion_survives_rebind_and_second_takeover(self):
+        self._check_pending_deletion_after_rebind(finish_on_b=False)
+
+    def test_second_takeover_after_missing_the_retirement_marker(self):
+        self._check_pending_deletion_after_rebind(finish_on_b=True)
+
+    def _check_pending_deletion_after_rebind(self, finish_on_b):
+        self._seed_instances()
+        initial = self._boot(3)
+        removed = self.RETIRED_INSTANCE
+        with patch.object(self, "INSTANCE", removed):
+            self._write_replicated(0, self.KEY + 1)
+        original = self._ready(0)["members"][2]
+        self.assertTrue(original["copy_id"])
+
+        # C misses the intent and must rebind its old copy to B without reviving the deleted index.
+        with self._paused(2):
+            self._persist_delete_intent(removed)
+            self._crash(0)
+            self._expect_promotion(1, {self.KEY: initial})
+            self._assert_pending_deletion_hidden(1, removed)
+            self.assertEqual(original["copy_id"], self._ready(1)["fallback"]["members"][2]["copy_id"])
+
+        self._wait(lambda: self._ready(1)["members"][2].get("degraded"))
+        self.assertEqual(original["copy_id"], self._ready(1)["members"][2]["copy_id"])
+        self._wait_readable_standby(2)
+        self.assertEqual(initial, self._query(2, self.KEY).get("locations"))
+        self._assert_pending_deletion_hidden(2, removed)
+        fresh = self._write_replicated(1, self.KEY + 2)
+        self._wait(lambda: "recovery_attempts_total" in self._node_values(2))
+        attempts = self._node_values(2)["recovery_attempts_total"]
+
+        if finish_on_b:
+            # C last saw the delete intent. Both the terminal marker and B are gone when it resumes.
+            with self._paused(2):
+                self._retry_pending_deletion(1, removed)
+                self._crash(1)
+        else:
+            self._crash(1)
+        self._expect_promotion(2, {self.KEY: initial, self.KEY + 2: fresh})
+        self.assertEqual(original["owner"], self._ready(2)["owner"])
+        self.assertEqual(attempts, self._node_values(2)["recovery_attempts_total"])
+        if finish_on_b:
+            with patch.object(self, "INSTANCE", removed):
+                reply = self._query(2, self.KEY + 1)
+                self.assertEqual("INSTANCE_NOT_EXIST", self._status(reply), reply)
+                self.assertFalse(reply.get("locations"), reply)
+        else:
+            self._assert_pending_deletion_hidden(2, removed)
+            self._retry_pending_deletion(2, removed)
+        self._write(2, self.KEY + 3)
+
+    def _assert_pending_deletion_hidden(self, node, removed):
+        table = json.loads(self._nacos_get(self._bucket_key(removed))["content"])["table"]
+        self.assertEqual("", table["instance"][removed])
+        self.assertEqual("deleting", json.loads(table[removed][removed])["state"])
+        with patch.object(self, "INSTANCE", removed):
+            reply = self._query(node, self.KEY + 1)
+            self.assertEqual("INSTANCE_NOT_EXIST", self._status(reply), reply)
+            self.assertFalse(reply.get("locations"), reply)
+
+    def _retry_pending_deletion(self, node, removed):
+        key = self._bucket_key(removed)
+        result = self._post(node, "removeInstance", {"instance_group": self.GROUP, "instance_id": removed})
+        self.assertEqual("OK", self._status(result), result)
+        self._wait(lambda: removed not in json.loads(self._nacos_get(key)["content"])["table"].get("instance", {}))
+
     def test_takeover_after_instance_retirement(self):
         self._check_retirement_takeover(restart=False)
 
@@ -189,7 +461,7 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
         self._check_retirement_takeover(restart=True)
 
     def _check_retirement_takeover(self, restart):
-        self._seed_two_instances()
+        self._seed_instances()
         initial = self._boot(2)
         removed = self.RETIRED_INSTANCE
         with patch.object(self, "INSTANCE", removed):
@@ -227,13 +499,22 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
             self.assertNotEqual(standby["owner"], self._ready(1)["owner"])
         else:
             self.assertEqual(standby["owner"], self._ready(1)["owner"])
-        current = json.loads(self._nacos_get(key)["content"])
-        self.assertNotEqual(bucket["writer"], current["writer"])
-        self.assertNotIn(removed, current["table"].get("instance", {}))
-        self.assertNotIn(removed, current["table"])
+        # Promotion must fence the old writer and hide the instance immediately.
+        # The roster monitor clears the terminal marker on a later tick.
+        def retirement_drained():
+            current = json.loads(self._nacos_get(key)["content"])
+            self.assertNotEqual(bucket["writer"], current["writer"])
+            self.assertNotIn(removed, current["table"])
+            registrations = current["table"].get("instance", {})
+            if removed not in registrations:
+                return True
+            self.assertEqual(removed + ":retired", registrations[removed])
+            return False
+
         result = self._post(1, "listInstanceInfo", {"instance_group_name": self.GROUP})
         self.assertEqual("OK", self._status(result), result)
         self.assertEqual([self.INSTANCE], [info["instance_id"] for info in result["instance_info"]])
+        self._wait(retirement_drained)
         self._write(1, self.KEY + 2)
 
         # Registration opens the group database, which differs from the standby's replica directory.
@@ -315,6 +596,41 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
         self._assert_write_rejected(0, self.KEY + 1)
         self._verify_group(1, self.KEY, initial)
 
+    def test_planned_handoff_after_retirement(self):
+        self._seed_instances()
+        initial = self._boot(2)
+        with patch.object(self, "INSTANCE", self.RETIRED_INSTANCE):
+            self._write_replicated(0, self.KEY + 1)
+        result = self._post(0, "removeInstance", {"instance_group": self.GROUP, "instance_id": self.RETIRED_INSTANCE})
+        self.assertEqual("OK", self._status(result), result)
+        updated = self._write_replicated(0, self.KEY + 2)
+        result = self._post(0, "leaderDemote")
+        self.assertEqual("OK", self._status(result), result)
+        self._expect_promotion(1, {self.KEY: initial, self.KEY + 2: updated})
+        with patch.object(self, "INSTANCE", self.RETIRED_INSTANCE):
+            reply = self._query(1, self.KEY + 1)
+            self.assertEqual("INSTANCE_NOT_EXIST", self._status(reply), reply)
+            self.assertFalse(reply.get("locations"), reply)
+        self._assert_write_rejected(0, self.KEY + 3)
+
+    def test_planned_handoff_to_registered_degraded_copy(self):
+        initial = self._boot(3)
+        with self._paused(2):
+            previous = self._write(0, self.KEY + 1)
+            self._wait(lambda: self._query(1, self.KEY + 1).get("locations") == previous)
+            self._crash(0)
+            self._expect_promotion(1, {self.KEY: initial, self.KEY + 1: previous})
+
+        self._wait(lambda: self._ready(1)["members"][2].get("degraded"))
+        self._wait(lambda: self._post(2, "checkHealth")["read_ready"])
+        self._assert_write_rejected(2, self.KEY + 100)
+        fresh = self._write(1, self.KEY + 2)
+        self._wait(lambda: self._query(2, self.KEY + 2).get("locations") == fresh)
+        result = self._post(1, "leaderDemote")
+        self.assertEqual("OK", self._status(result), result)
+        self._expect_promotion(2, {self.KEY: initial, self.KEY + 2: fresh})
+        self._assert_write_rejected(1, self.KEY + 3)
+
     def test_stalled_primary_and_concurrent_candidates(self):
         initial = self._boot(4)
         with self._paused(0):
@@ -393,10 +709,10 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
                     stream["published_records"] == stream.get("replica_memory_records"))
 
         self._wait(replicated)
-        # D retained its copy without a checkpoint. It may take over, but
-        # serving standby reads would hide the gap between the two histories.
+        # A registered rebound copy can serve current writes despite older gaps.
         self.assertEqual(attempts, self._node_values(3)["recovery_attempts_total"])
-        self.assertFalse(self._post(3, "checkHealth")["read_ready"])
+        self._wait(lambda: self._post(3, "checkHealth")["read_ready"])
+        self.assertEqual(fresh, self._query(3, self.KEY + 3).get("locations"))
         self._crash(2)
         self._expect_promotion(3, {self.KEY: initial, self.KEY + 3: fresh})
         self._write(3, self.KEY + 4)

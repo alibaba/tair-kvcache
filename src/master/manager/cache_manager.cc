@@ -1058,6 +1058,12 @@ CacheManager::RegisterInstance(RequestContext *request_context,
             request_context->error_tracer()->AddErrorMsg("register instance failed: instance removal pending");
             return {EC_ERROR, {}};
         }
+        const auto retired = registry_manager_->ReplicaRetirements();
+        if (std::find(retired.begin(), retired.end(), instance_id) != retired.end()) {
+            request_context->error_tracer()->AddErrorMsg(
+                "previous replica history is still in use, retry registration");
+            return {EC_MISMATCH, {}};
+        }
         if (!registry_manager_->GetInstanceInfo(request_context, instance_id)) {
             prepared_group = registry_manager_->GetInstanceGroupConfig(instance_group);
             if (!prepared_group) {
@@ -1222,11 +1228,19 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
         return EC_SERVICE_NOT_LEADER;
     }
 
-    auto meta_indexer = meta_indexer_manager_->ExtractMetaIndexer(instance_id);
+    const bool retain_history = !is_kv_meta && registry_manager_->CanRetainReplicaHistoryOnRemoval(instance_id);
+    auto meta_indexer = meta_indexer_manager_->ExtractMetaIndexer(instance_id, retain_history);
+    bool from_replica = false;
+    if (!meta_indexer) {
+        if (auto isolated = deleting_replicas_.extract(instance_id)) {
+            from_replica = true;
+            meta_indexer = std::move(isolated.mapped());
+        }
+    }
     if (!meta_indexer) {
         ec = meta_searcher_manager_->CreateRegisteredIndexer(request_context, instance_id, /*removing=*/true);
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "remove instance failed: create meta indexer");
-        meta_indexer = meta_indexer_manager_->ExtractMetaIndexer(instance_id);
+        meta_indexer = meta_indexer_manager_->ExtractMetaIndexer(instance_id, retain_history);
     }
     if (!meta_indexer) {
         RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, EC_ERROR, "remove instance failed: extract meta indexer");
@@ -1350,7 +1364,10 @@ ErrorCode CacheManager::RemoveInstance(RequestContext *request_context,
         if (ec == EC_SERVICE_NOT_LEADER) {
             failure_reason = "leadership changed";
         }
-        if (!meta_indexer_manager_->RestoreMetaIndexer(instance_id, meta_indexer)) {
+        if (from_replica) {
+            lifecycle_guard.lock();
+            deleting_replicas_.emplace(instance_id, std::move(meta_indexer));
+        } else if (!meta_indexer_manager_->RestoreMetaIndexer(instance_id, meta_indexer, retain_history)) {
             RETURN_IF_EC_NOT_OK_WITH_LOG(
                 ERROR, EC_ERROR, "remove instance failed: restore meta indexer, instance[%s]", instance_id.c_str());
         }
@@ -1596,43 +1613,29 @@ ErrorCode CacheManager::PerformCacheLocationQuery(RequestContext *request_contex
                                                   const TokenIdsVector &tokens,
                                                   const BlockMask &block_mask,
                                                   int32_t sw_size,
-                                                  KeyVector &query_keys,
+                                                  KeyVector &generated_keys,
                                                   CacheLocationVector &cache_locations,
                                                   const std::vector<std::string> &requested_specs,
                                                   LocationsPerKey *out_source_candidates) const {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
-    ErrorCode ec = EC_ERROR;
-    if (!keys.empty()) {
-        KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, manager, request_key_count, keys.size());
-        ec = GetCacheLocationByQueryType(meta_searcher,
-                                         request_context,
-                                         instance_id,
-                                         query_type,
-                                         keys,
-                                         block_mask,
-                                         sw_size,
-                                         cache_locations,
-                                         requested_specs,
-                                         out_source_candidates);
-    } else {
-        auto [ec_temp, block_size] = GetBlockSize(request_context, instance_id);
-        RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec_temp, "get block_size failed");
-        auto gen_keys = GenKeyVector(tokens, block_size);
-        KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, manager, request_key_count, gen_keys.size());
-        query_keys = gen_keys;
-        ec = GetCacheLocationByQueryType(meta_searcher,
-                                         request_context,
-                                         instance_id,
-                                         query_type,
-                                         gen_keys,
-                                         block_mask,
-                                         sw_size,
-                                         cache_locations,
-                                         requested_specs,
-                                         out_source_candidates);
+    if (keys.empty()) {
+        auto [ec, block_size] = GetBlockSize(request_context, instance_id);
+        RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "get block_size failed");
+        generated_keys = GenKeyVector(tokens, block_size);
     }
-    return ec;
+    const auto &effective_keys = keys.empty() ? generated_keys : keys;
+    KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, manager, request_key_count, effective_keys.size());
+    return GetCacheLocationByQueryType(meta_searcher,
+                                       request_context,
+                                       instance_id,
+                                       query_type,
+                                       effective_keys,
+                                       block_mask,
+                                       sw_size,
+                                       cache_locations,
+                                       requested_specs,
+                                       out_source_candidates);
 }
 
 std::pair<ErrorCode, CacheLocationViewVecWrapper>
@@ -1657,7 +1660,7 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
                            ? KVCM_METRICS_COLLECTOR_CHRONO_SCOPE(service_metrics_collector, ManagerBatchGet)
                            : KVCM_METRICS_COLLECTOR_CHRONO_SCOPE(service_metrics_collector, ManagerPrefixMatch);
     CacheLocationVector cache_locations;
-    KeyVector query_keys = keys;
+    KeyVector generated_keys;
     // 副本复制旁路：收集真正参与合并的真实候选，按原始 query_keys 逐项对齐。仅当触发器
     // 运行中且确有 storage 排空时才收集，否则传 nullptr，查询链路完全跳过（零开销）。
     LocationsPerKey source_candidates;
@@ -1671,7 +1674,7 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
         tokens,
         block_mask,
         sw_size,
-        query_keys,
+        generated_keys,
         cache_locations,
         location_spec_names,
         !replica && replication_trigger_ && replication_trigger_->WantSourceCandidates() ? &source_candidates : nullptr);
@@ -1688,6 +1691,7 @@ CacheManager::GetCacheLocation(RequestContext *request_context,
         KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, manager, prefix_match_len, match_len);
     }
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, CacheLocationViewVecWrapper, "get cache location failed");
+    const auto &query_keys = keys.empty() ? generated_keys : keys;
     // accumulate hit/query block counters for hit-rate monitoring (only on success)
     if (service_metrics_collector) {
         size_t query_count = query_keys.size();
@@ -2008,7 +2012,7 @@ std::pair<ErrorCode, int64_t> CacheManager::GetCacheLocationLen(RequestContext *
         RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, EC_ERROR, int64_t, "unknown query type");
     }
     CacheLocationVector cache_locations;
-    KeyVector query_keys = keys;
+    KeyVector generated_keys;
     ec = PerformCacheLocationQuery(request_context,
                                    service_metrics_collector,
                                    meta_searcher.get(),
@@ -2018,7 +2022,7 @@ std::pair<ErrorCode, int64_t> CacheManager::GetCacheLocationLen(RequestContext *
                                    tokens,
                                    BlockMask(),
                                    sw_size,
-                                   query_keys,
+                                   generated_keys,
                                    cache_locations);
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec, int64_t, "get cache location length failed");
     int64_t cache_location_len = 0;
@@ -2054,6 +2058,7 @@ std::pair<ErrorCode, int64_t> CacheManager::GetCacheLocationLen(RequestContext *
         auto cache_get_event = std::make_shared<CacheGetEvent>(instance_id);
         cache_get_event->SetEventTriggerTime();
         cache_get_event->set_trace_id(request_context->trace_id());
+        const auto &query_keys = keys.empty() ? generated_keys : keys;
         cache_get_event->SetAddtionalArgs(QueryTypeToString(query_type), query_keys, tokens, BlockMask(), sw_size, {});
         event_manager_->Publish(cache_get_event);
     }
@@ -2227,54 +2232,35 @@ CacheManager::StartWriteCache(RequestContext *request_context,
     std::vector<std::string_view> new_location_spec_group_names;
     std::vector<std::string> new_keys_tiered_targets;
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, ManagerFilterWriteCache);
-    KeyVector query_keys = keys;
-
+    KeyVector generated_keys;
+    if (keys.empty()) {
+        auto [ec_temp, block_size] = GetBlockSize(request_context, instance_id);
+        RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec_temp, StartWriteCacheInfo, "start write cache failed");
+        generated_keys = GenKeyVector(tokens, block_size);
+    }
+    const auto &query_keys = keys.empty() ? generated_keys : keys;
+    KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, manager, request_key_count, query_keys.size());
     ExistingKeyMetaRefresh refresh{cache_key_metas, refresh_existing_key_meta, {}};
-    auto *refresh_if_requested = refresh.target.empty() ? nullptr : &refresh;
     // Default (0) and explicit single-copy writes compete for the same part.
     // Preserve independent storage targets, top-ups and distinct placement constraints.
     const bool single_copy =
         !target_storage_type && min_replica_count <= 1 &&
         std::all_of(excluded_storage_types.begin(), excluded_storage_types.end(), IsEventReportStorageType);
     PartWriteAdmission admission(*meta_searcher);
-    ErrorCode filter_ec;
-    if (!keys.empty()) {
-        KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, manager, request_key_count, keys.size());
-        filter_ec = FilterWriteCache(request_context,
-                                     instance_id,
-                                     meta_searcher.get(),
-                                     keys,
-                                     new_keys,
-                                     location_spec_group_names,
-                                     new_location_spec_group_names,
-                                     block_mask,
-                                     min_replica_count,
-                                     new_keys_tiered_targets,
-                                     target_storage_type,
-                                     excluded_storage_types,
-                                     refresh_if_requested,
-                                     single_copy ? &admission : nullptr);
-    } else {
-        auto [ec_temp, block_size] = GetBlockSize(request_context, instance_id);
-        RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, ec_temp, StartWriteCacheInfo, "start write cache failed");
-        auto gen_keys = GenKeyVector(tokens, block_size);
-        query_keys = gen_keys;
-        KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, manager, request_key_count, gen_keys.size());
-        filter_ec = FilterWriteCache(request_context,
-                                     instance_id,
-                                     meta_searcher.get(),
-                                     gen_keys,
-                                     new_keys,
-                                     location_spec_group_names,
-                                     new_location_spec_group_names,
-                                     block_mask,
-                                     min_replica_count,
-                                     new_keys_tiered_targets,
-                                     target_storage_type,
-                                     excluded_storage_types,
-                                     refresh_if_requested,
-                                     single_copy ? &admission : nullptr);
-    }
+    const auto filter_ec = FilterWriteCache(request_context,
+                                           instance_id,
+                                           meta_searcher.get(),
+                                           query_keys,
+                                           new_keys,
+                                           location_spec_group_names,
+                                           new_location_spec_group_names,
+                                           block_mask,
+                                           min_replica_count,
+                                           new_keys_tiered_targets,
+                                           target_storage_type,
+                                           excluded_storage_types,
+                                           refresh.target.empty() ? nullptr : &refresh,
+                                           single_copy ? &admission : nullptr);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, ManagerFilterWriteCache);
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, filter_ec, StartWriteCacheInfo, "filter write cache failed");
 
@@ -2420,11 +2406,11 @@ CacheManager::StartWriteCache(RequestContext *request_context,
             static_cast<void>(ec);
         });
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, PutWriteLocationManager);
-    auto start_write_event = std::make_shared<StartWriteCacheEvent>(instance_id);
-    start_write_event->SetEventTriggerTime();
-    start_write_event->SetAddtionalArgs(
-        write_session_id, query_keys, tokens, block_mask, location_spec_group_names, write_timeout_seconds);
     if (event_manager_) {
+        auto start_write_event = std::make_shared<StartWriteCacheEvent>(instance_id);
+        start_write_event->SetEventTriggerTime();
+        start_write_event->SetAddtionalArgs(
+            write_session_id, query_keys, tokens, block_mask, location_spec_group_names, write_timeout_seconds);
         event_manager_->Publish(start_write_event);
     }
     return {EC_OK,
@@ -6651,7 +6637,7 @@ ErrorCode CacheManager::ValidateHotReplica(const std::vector<MetadataReplication
     if (!registry_manager_ || !registry_manager_->IsRecoverComplete()) {
         return EC_TIMEOUT;
     }
-    if (origins.empty() || !registry_manager_->ListRemovingInstanceInfos().empty()) {
+    if (origins.empty() || (!nacos_replica_registry_ && !registry_manager_->ListRemovingInstanceInfos().empty())) {
         return EC_MISMATCH;
     }
     RequestContext context("validate-hot-replica");
@@ -6689,14 +6675,9 @@ ErrorCode CacheManager::ValidateHotReplica(const std::vector<MetadataReplication
                 instances.erase(id);
             }
         }
-        if (persisted_instances.size() != instances.size() || persisted_groups.size() != groups.size()) {
+        if (persisted_instances.size() != instances.size() ||
+            registry_manager_->RefreshReplicaGroupCapacities(persisted_groups) != EC_OK) {
             return EC_MISMATCH;
-        }
-        for (const auto &group : groups) {
-            const auto found = persisted_groups.find(group->name());
-            if (found == persisted_groups.end() || found->second->ToJsonString() != group->ToJsonString()) {
-                return EC_MISMATCH;
-            }
         }
         for (const auto &[id, instance] : instances) {
             const auto found = persisted_instances.find(id);
@@ -6742,7 +6723,7 @@ ErrorCode CacheManager::ValidateHotReplica(const std::vector<MetadataReplication
         const auto uri = StandardUri::FromUri(storage->GetStorageUri());
         if (!uri.Valid() || uri.GetParam("persistent_type") != META_ROCKS_BACKEND_TYPE_STR ||
             (!uri.GetParam("cache_type").empty() && uri.GetParam("cache_type") != META_LOCAL_BACKEND_TYPE_STR) ||
-            origin.registration_fingerprint != MetaIndexerManager::RegistrationFingerprint(*instance, *config)) {
+            !MetaIndexerManager::MatchesRegistration(*instance, *config, origin.registration_fingerprint)) {
             return EC_MISMATCH;
         }
     }
@@ -6765,7 +6746,27 @@ ErrorCode CacheManager::AdoptHotReplica(MetadataReplicaStore &store,
         return EC_EXIST;
     }
     std::vector<MetadataReplicationOrigin> current;
-    ec = store.GetHotOrigins(current);
+    ec = store.GetHotOrigins(current, /*include_deleting=*/true);
+    std::vector<MetadataReplicationOrigin> deleting;
+    if (nacos_replica_registry_) {
+        for (auto it = current.begin(); it != current.end();) {
+            const auto pending = registry_manager_->GetRemovingInstanceInfo(it->instance_id);
+            if (!pending) {
+                ++it;
+                continue;
+            }
+            const auto group = registry_manager_->GetInstanceGroupConfig(pending->instance_group_name());
+            const auto config = group && group->cache_config() ? group->cache_config()->meta_indexer_config() : nullptr;
+            auto original = *pending;
+            original.set_state(InstanceInfo::State::kServing);
+            original.set_idle_removal_id({});
+            if (!config || !MetaIndexerManager::MatchesRegistration(original, *config, it->registration_fingerprint)) {
+                return EC_MISMATCH;
+            }
+            deleting.push_back(*it);
+            it = current.erase(it);
+        }
+    }
     if (!retired.empty()) {
         current.erase(std::remove_if(current.begin(), current.end(), [&](const auto &origin) {
                           return std::find(retired.begin(), retired.end(), origin.instance_id) != retired.end();
@@ -6821,6 +6822,26 @@ ErrorCode CacheManager::AdoptHotReplica(MetadataReplicaStore &store,
         if (ec != EC_OK) {
             return ec;
         }
+    }
+    // Keep the removal evidence without publishing a searcher or including it in the next replication stream.
+    for (const auto &copy : deleting) {
+        const auto pending = registry_manager_->GetRemovingInstanceInfo(copy.instance_id);
+        const auto group = pending ? registry_manager_->GetInstanceGroupConfig(pending->instance_group_name()) : nullptr;
+        if (!group || !group->cache_config()) {
+            return EC_MISMATCH;
+        }
+        pending_hot_runtimes_.push_back(std::make_unique<MetadataStoreRuntime>());
+        auto &runtime = *pending_hot_runtimes_.back();
+        auto index = std::make_shared<MetaIndexer>(pending);
+        ec = store.TakeHotRuntime(copy.instance_id, runtime, /*for_removal=*/true);
+        if (ec == EC_OK) {
+            ec = index->InitFromHotRuntime(group->cache_config()->meta_indexer_config(), runtime);
+        }
+        if (ec != EC_OK) {
+            return ec;
+        }
+        deleting_replicas_.emplace(copy.instance_id, std::move(index));
+        pending_hot_runtimes_.pop_back();
     }
     // A failed catalog read before transfer must leave the entire frozen copy eligible for retry.
     if (!retired.empty()) {
@@ -7092,6 +7113,7 @@ ErrorCode CacheManager::DoCleanup() {
         meta_indexer_manager_->DoCleanup();
     }
     pending_hot_runtimes_.clear();
+    deleting_replicas_.clear();
     if (metrics_recorder_) {
         metrics_recorder_->DoCleanup();
     }

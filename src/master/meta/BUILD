@@ -1,4 +1,4 @@
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//bazel:layer_meta_visibility"])
 
 cc_library(
     name = "metadata_replication",
@@ -42,6 +42,7 @@ cc_library(
     deps = [
         ":metadata_replication",
         ":utils",
+        "@zstd_lib//:zstd",
     ],
 )
 
@@ -56,6 +57,7 @@ cc_library(
         ":metadata_recovery",
         ":metadata_replication",
         ":metadata_store_runtime",
+        ":query_executor",
         ":utils",
         "//src/master/common:logger",
         "//src/master/common:standard_uri",
@@ -86,6 +88,12 @@ cc_library(
     ],
     hdrs = [
         "meta_indexer_manager.h",
+    ],
+    # Redis health probe in metrics inspects indexer backends.
+    visibility = [
+        "//bazel:layer_meta_visibility",
+        "//src/master/metrics:__pkg__",
+        "//src/master/metrics/test:__pkg__",
     ],
     deps = [
         ":meta_indexer",
@@ -123,6 +131,11 @@ cc_library(
         "common.h",
         "meta_indexer.h",
         "meta_storage_backend_factory.h",
+    ],
+    # Test-only dependency from RedisHealthMetricsTest.
+    visibility = [
+        "//bazel:layer_meta_visibility",
+        "//src/master/metrics/test:__pkg__",
     ],
     deps = [
         ":cache_location",
@@ -232,6 +245,12 @@ cc_library(
     ],
     hdrs = [
         "cache_location.h",
+    ],
+    # Shared value type used by spec_events and optimizer.
+    visibility = [
+        "//bazel:layer_meta_visibility",
+        "//src/master/event/spec_events:__pkg__",
+        "//src/master/optimizer:__subpackages__",
     ],
     deps = [
         ":common",
@@ -398,6 +417,7 @@ cc_library(
         ":meta_rocks_codec",
         ":meta_storage_backend",
         ":metadata_replication",
+        ":query_executor",
         ":utils",
         "//src/master/common",
         "//src/master/common:standard_uri",

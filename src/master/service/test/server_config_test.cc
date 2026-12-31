@@ -179,6 +179,27 @@ TEST_F(ServerConfigTest, MetadataReplicationRejectsKvMetaWhileOrdinaryKvMetaRema
     EXPECT_TRUE(config.Check());
 }
 
+TEST_F(ServerConfigTest, ReplicationWindowHasIndependentCountsAndBytes) {
+    auto settings = ReplicationSettings();
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("", settings));
+    EXPECT_EQ(102400u, config.MetaReplicationBufferRecords());
+    settings["kvcm.meta_replication.buffer_records"] = "2097152";
+    ASSERT_TRUE(config.Parse("", settings));
+    ASSERT_TRUE(config.Check());
+    EXPECT_EQ(2097152u, config.MetaReplicationBufferRecords());
+    EXPECT_EQ(64ULL << 20, config.MetaReplicationBufferBytes());
+    settings["kvcm.meta_replication.buffer_records"] = "0";
+    ASSERT_TRUE(config.Parse("", settings));
+    EXPECT_FALSE(config.Check());
+    for (auto value : {"-1", "", "1junk", "4294967296"}) {
+        settings["kvcm.meta_replication.buffer_records"] = value;
+        EXPECT_FALSE(config.Parse("", settings));
+    }
+    ASSERT_TRUE(config.Parse("", ReplicationSettings()));
+    EXPECT_EQ(102400u, config.MetaReplicationBufferRecords());
+}
+
 TEST_F(ServerConfigTest, MetadataReplicationBudgetsAreBoundedAndPositive) {
     for (const auto &[name, value] : std::vector<std::pair<std::string, std::string>>{{"buffer_bytes", "0"},
                                                                                       {"buffer_bytes", "1024"},
@@ -214,6 +235,8 @@ TEST_F(ServerConfigTest, MetadataRecoveryUsesBoundedBackgroundResources) {
     EXPECT_TRUE(config.MetaRecoveryEnabled());
     EXPECT_EQ(256ULL * 1024 * 1024, config.MetaRecoveryInboxBytes());
     EXPECT_EQ(300000u, config.MetaRecoveryTimeoutMs());
+    EXPECT_EQ(4u, config.MetaRecoveryScanWorkers());
+    EXPECT_EQ(1u, config.MetaRecoveryReplayWorkers());
     EXPECT_TRUE(config.MetaRecoveryWorkDirectory().empty());
     EXPECT_EQ(0u, config.MetaRecoveryMinFreeBytes());
     auto reserve = settings;
@@ -230,7 +253,12 @@ TEST_F(ServerConfigTest, MetadataRecoveryUsesBoundedBackgroundResources) {
     staging["kvcm.meta_recovery.work_directory"] = "relative";
     EXPECT_FALSE(config.Parse("", staging));
     staging["kvcm.meta_recovery.work_directory"] = "/data/kvcm-staging";
+    staging["kvcm.meta_recovery.scan_workers"] = "8";
+    staging["kvcm.meta_recovery.replay_workers"] = "8";
     ASSERT_TRUE(config.Parse("", staging));
+    ASSERT_TRUE(config.Check());
+    EXPECT_EQ(8u, config.MetaRecoveryScanWorkers());
+    EXPECT_EQ(8u, config.MetaRecoveryReplayWorkers());
     EXPECT_EQ("/data/kvcm-staging", config.MetaRecoveryWorkDirectory());
     auto undersized = settings;
     undersized["kvcm.service.grpc_max_receive_message_bytes"] = "1024";
@@ -242,7 +270,11 @@ TEST_F(ServerConfigTest, MetadataRecoveryUsesBoundedBackgroundResources) {
                                                                                       {"max_snapshot_bytes", "0"},
                                                                                       {"chunk_bytes", "4194305"},
                                                                                       {"bytes_per_second", "0"},
-                                                                                      {"scan_batch_size", "65537"}}) {
+                                                                                      {"scan_batch_size", "65537"},
+                                                                                      {"scan_workers", "0"},
+                                                                                      {"scan_workers", "9"},
+                                                                                      {"replay_workers", "0"},
+                                                                                      {"replay_workers", "9"}}) {
         auto invalid = settings;
         invalid["kvcm.meta_recovery." + name] = value;
         ASSERT_TRUE(config.Parse("", invalid));

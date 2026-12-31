@@ -22,6 +22,8 @@ public:
     ErrorCode ClearRetired(const std::string &id);
     // Standby observation does not claim the writer or repair missing buckets.
     ErrorCode ReadSnapshot(Snapshot &out);
+    // After a first-boot interruption only empty, partially created buckets may lack a layout.
+    ErrorCode ReadBootstrapSnapshot(Snapshot &out);
     ErrorCode Load(const std::string &key, Fields &out) noexcept override;
     ErrorCode Save(const std::string &key, const Fields &value) noexcept override;
     ErrorCode Delete(const std::string &key) noexcept override;
@@ -34,6 +36,7 @@ private:
     struct Bucket;
     enum class Access {
         Observe,
+        ObserveBootstrap,
         Recover,
         TakeOver
     };

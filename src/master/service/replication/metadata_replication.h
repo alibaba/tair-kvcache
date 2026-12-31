@@ -105,6 +105,7 @@ public:
         int64_t rpc_timeout_ms = 1000;
         int64_t retry_interval_ms = 100;
         std::string recovery_work_directory;
+        // Maximum interval without progress during remote bootstrap.
         int64_t recovery_timeout_ms = 300000;
         uint64_t recovery_max_snapshot_bytes = 1ULL << 40;
         uint32_t recovery_chunk_bytes = 1u << 20;
@@ -125,8 +126,7 @@ public:
         // Optional per-batch authorization; reads cached local role state only.
         std::function<bool(const MetadataReplicationOrigin &)> validate_stream;
         std::function<ErrorCode(const MetadataReplicationOrigin &, const std::function<bool()> &)> open_instance;
-        std::function<ErrorCode(const std::string &, uint32_t, uint64_t, const std::vector<MetadataMutation> &)>
-            apply_batch;
+        std::function<ErrorCode(const std::string &, uint32_t, uint64_t, std::vector<MetadataMutation>)> apply_batch;
         std::function<Progress(const std::string &)> get_progress;
         std::function<MetadataBackupStatus(const std::string &)> get_backup_status;
         std::function<void(const MetadataReplicationOrigin &)> source_accepted;
@@ -144,9 +144,9 @@ public:
         std::function<ErrorCode(const MetadataReplicationOrigin &, const std::vector<uint64_t> &, const std::string &)>
             begin;
         std::function<ErrorCode(
-            const std::string &, const std::string &, uint32_t, uint64_t, const std::vector<MetadataMutation> &)>
+            const std::string &, const std::string &, uint32_t, uint64_t, std::vector<MetadataMutation>)>
             receive;
-        std::function<std::vector<uint64_t>(const std::string &, const std::string &)> received;
+        std::function<MetadataRecoveryProgress(const std::string &, const std::string &)> progress;
         std::function<ErrorCode(
             const std::string &, const std::string &, const MetadataCheckpoint *, const std::string *)>
             load_baseline;
@@ -154,6 +154,7 @@ public:
         std::function<void(const std::string &, const std::string &)> cancel;
         std::function<void(bool, const std::string &)> finished;
         std::function<bool()> can_retry_prepare;
+        std::function<std::vector<std::string>()> retired_instances;
     };
 
     enum class RecoveryState {
@@ -240,6 +241,8 @@ public:
     bool HasHealthyReceiverStreams() const;
     bool HasHealthyReceiverStreams(const std::vector<MetadataReplicationOrigin> &expected,
                                    bool require_connection = false) const;
+    // A missing source window stops streaming, but does not invalidate memory already applied.
+    bool CanRetainReceiver(const std::vector<MetadataReplicationOrigin> &expected) const;
     bool AwaitingSourceConfirmation() const;
     void Stop() noexcept;
     grpc::Service *grpc_service() noexcept;

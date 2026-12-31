@@ -7,6 +7,7 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -26,6 +27,7 @@
 #include "src/master/manager/schedule_plan_executor.h"
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/meta_indexer_manager.h"
+#include "src/master/meta/meta_rocks_backend.h"
 #include "src/master/meta/metadata_replica_store.h"
 #include "src/master/metrics/metrics_registry.h"
 #include "src/master/service/admin_service_impl.h"
@@ -324,6 +326,31 @@ protected:
         roster.payload = "history-C\nbaseline";
     }
 
+    void PrepareLiveFallback() {
+        PrepareFallback();
+        backend_->allow_degraded = true;
+        auto &roster = backend_->roster;
+        roster.remaining_ttl_ms = 10000;
+        roster.fallback->origins[1] = {origin_.source_id, origin_.leader_epoch, origin_.history_id};
+        backend_->last_owner = roster.owner;
+        backend_->last_epoch = roster.epoch;
+        ASSERT_EQ(EC_OK, server_->leader_elector_->SetNodeInfo(
+                             roster.owner, NodeEndpointInfo(roster.owner, "127.0.0.1", 3, 0, 0, 0)));
+    }
+
+    void ExpectRetainedMemory() {
+        auto &store = *server_->metadata_replica_store_;
+        std::vector<MetadataReplicationOrigin> copies;
+        ASSERT_EQ(EC_OK, store.GetHotOrigins(copies));
+        ASSERT_EQ(1u, copies.size());
+        EXPECT_EQ(origin_.local_copy_id, copies.front().local_copy_id);
+        CacheLocationMapVector locations;
+        PropertyMapVector properties;
+        ASSERT_EQ(EC_OK, store.Get(origin_.instance_id, {7}, locations, properties));
+        ASSERT_EQ(1u, properties.size());
+        EXPECT_EQ("retained-memory", properties.front().at("BP#value"));
+    }
+
     void FailPublication() {
         FailFirstActivation(backend_->roster.epoch + 1);
         ASSERT_EQ(1, backend_->publications);
@@ -350,18 +377,215 @@ protected:
         EXPECT_EQ("revision-B", backend_->last_activation.member_revision);
     }
 
+    void PrepareUnregisteredReplacement() {
+        auto &roster = backend_->roster;
+        roster.remaining_ttl_ms = 10000;
+        roster.members[1] = {};
+        server_->config_.leader_elector_lease_ms_ = 1;
+        server_->metadata_recovery_source_epoch_.store(roster.epoch);
+        auto &store = *server_->metadata_replica_store_;
+        ASSERT_TRUE(store.ParkForRecovery());
+        // The fixture starts with a memory-only copy. Make the disk available for the new baseline.
+        ASSERT_TRUE(std::filesystem::remove(root_));
+        ASSERT_TRUE(std::filesystem::create_directory(root_));
+        auto config = std::make_shared<MetaStorageBackendConfig>("rocksdb");
+        config->SetStorageUri("rocksdb://" + root_ + "/source?async_queue_count=1");
+        MetaRocksBackend source;
+        ASSERT_EQ(EC_OK, source.Init(origin_.instance_id, config));
+        ASSERT_EQ(EC_OK, source.Open());
+        MetadataCheckpoint checkpoint;
+        ASSERT_EQ(EC_OK, source.CreateCheckpoint(root_ + "/checkpoint", checkpoint));
+        auto replacement = origin_;
+        replacement.local_copy_id = "replacement-B";
+        const auto &id = origin_.instance_id;
+        ASSERT_EQ(EC_OK, store.BeginRecovery(replacement, {0}, "attempt"));
+        ASSERT_EQ(EC_OK, store.LoadRecoveryBaseline(id, "attempt", &checkpoint));
+        ASSERT_EQ(EC_OK,
+                  store.ReceiveRecoveryBatch(
+                      id, "attempt", 0, 1, {{MetadataMutationKind::kUpsert, 7, {{"BP#value", "replacement"}}}}));
+        ASSERT_EQ(EC_OK, store.CompleteRecovery(id, "attempt", {1}));
+        ASSERT_TRUE(server_->metadata_replication_->RebindReceiver({replacement}, [] { return true; }));
+        ASSERT_FALSE(server_->ResolveParkedReplica(true));
+    }
+
     std::string barrier_;
 };
 
-TEST_F(MultiStandbyHotRetryTest, NacosFallbackRebindFencesOldPacketsAndRetainsEligibilityBeforeRegistration) {
-    PrepareFallback();
-    backend_->allow_degraded = true;
+TEST_F(MultiStandbyHotRetryTest, LateRegistrationKeepsCompletedReplacementWhileSourceIsLive) {
+    PrepareUnregisteredReplacement();
+    ASSERT_FALSE(HasFatalFailure());
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_FALSE(server_->ResolveParkedReplica(true));
+    ASSERT_TRUE(server_->metadata_replica_store_->HasParkedReplica());
+    backend_->roster.members[1] = {"candidate-B", "replacement-B", "replacement-revision"};
+    ASSERT_TRUE(server_->ResolveParkedReplica(true));
+    EXPECT_FALSE(server_->metadata_replica_store_->HasParkedReplica());
+    EXPECT_FALSE(server_->metadata_frozen_fallback_.load());
+    CacheLocationMapVector locations;
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, server_->metadata_replica_store_->Get(origin_.instance_id, {7}, locations, properties));
+    ASSERT_EQ(1u, properties.size());
+    EXPECT_EQ("replacement", properties.front().at("BP#value"));
+}
+
+TEST_F(MultiStandbyHotRetryTest, ExpiredSourceRestoresUnregisteredFallback) {
+    PrepareUnregisteredReplacement();
+    ASSERT_FALSE(HasFatalFailure());
+    backend_->roster.remaining_ttl_ms = 0;
+    ASSERT_TRUE(server_->ResolveParkedReplica(true));
+    EXPECT_FALSE(server_->metadata_replica_store_->HasParkedReplica());
+    EXPECT_TRUE(server_->metadata_frozen_fallback_.load());
+    ExpectRetainedMemory();
+}
+
+TEST_F(MultiStandbyHotRetryTest, CapacityOnlyRefreshPreservesHotMemoryAndReplicationIdentity) {
+    auto &registry = *server_->registry_manager_;
+    const auto current = registry.GetInstanceGroupConfig("group");
+    InstanceGroup next;
+    ASSERT_TRUE(next.FromJsonString(current->ToJsonString()));
+    const auto index = next.cache_config()->meta_indexer_config();
+    auto storage = index->GetMetaStorageBackendConfig();
+    auto uri = storage->GetStorageUri();
+    const auto start = uri.find("capacity=32");
+    ASSERT_NE(std::string::npos, start);
+    uri.replace(start, 11, "capacity=64");
+    storage->SetStorageUri(uri);
+    next.set_version(current->version() + 1);
+    ASSERT_EQ(EC_OK, registry.storage_->UpsertField("instance_group", "group", next.ToJsonString()));
+    backend_->roster.remaining_ttl_ms = 10000;
+    registry.memory_limit_probe_ = []() -> std::optional<uint64_t> { return 48 * kCacheMiB; };
+    ASSERT_FALSE(server_->RefreshRecoveryRegistry());
+    server_->RefreshMetadataRole();
+    EXPECT_FALSE(server_->metadata_campaign_eligible_.load());
+    EXPECT_FALSE(server_->ValidateMetadataHandoff(origin_));
+    EXPECT_EQ(current, registry.GetInstanceGroupConfig("group"));
+    ExpectRetainedMemory();
+
+    registry.memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1024 * kCacheMiB; };
+    ASSERT_TRUE(server_->RefreshRecoveryRegistry());
+    server_->RefreshMetadataRole();
+    EXPECT_TRUE(server_->metadata_campaign_eligible_.load());
+    EXPECT_TRUE(server_->ValidateMetadataHandoff(origin_));
+    const auto resized = registry.GetInstanceGroupConfig("group");
+    EXPECT_EQ(next.ToJsonString(), resized->ToJsonString());
+    EXPECT_EQ(current->cache_budget(), resized->cache_budget());
+    EXPECT_EQ(64 * kCacheMiB, resized->cache_budget()->CapacityBytes());
+    EXPECT_TRUE(server_->ValidateRecoverySource(origin_));
+    EXPECT_EQ(EC_OK, server_->cache_manager_->ValidateHotReplica({origin_}, true));
+    std::vector<MetadataReplicationOrigin> copies;
+    ASSERT_EQ(EC_OK, server_->metadata_replica_store_->GetHotOrigins(copies));
+    ASSERT_EQ(1u, copies.size());
+    EXPECT_EQ(origin_.registration_fingerprint, copies.front().registration_fingerprint);
+    EXPECT_EQ(barrier_, server_->ReplicaMemoryBarrier(copies));
+    EXPECT_EQ(EC_MISMATCH, registry.RefreshReplicaGroupCapacities({{current->name(), current}}));
+
+    RequestContext request("resize");
+    const auto instance = registry.GetInstanceInfo(&request, "hot-instance");
+    storage->SetStorageUri(uri + "&async_max_batch=99");
+    EXPECT_NE(origin_.registration_fingerprint, MetaIndexerManager::RegistrationFingerprint(*instance, *index));
+}
+
+TEST_F(MultiStandbyHotRetryTest, PreparedRegistrationCannotSwitchDirectoriesOnOpenOrRetry) {
+    auto &registry = *server_->registry_manager_;
+    RequestContext request("prepared-directory");
+    const auto current = registry.GetInstanceGroupConfig("group");
+    ASSERT_EQ(EC_OK, registry.RegisterInstance(&request, "group", "new", 128, {}, {}, {}, 0, current));
+    const auto instance = registry.GetInstanceInfo(&request, "new");
+    ASSERT_TRUE(instance);
+    InstanceGroup next;
+    ASSERT_TRUE(next.FromJsonString(current->ToJsonString()));
+    next.set_version(current->version() + 1);
+    const auto storage = next.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig();
+    const auto original = storage->GetStorageUri();
+    storage->SetStorageUri("rocksdb:///different" + original.substr(original.find('?')));
+    EXPECT_EQ(EC_MISMATCH, registry.UpdateInstanceGroup(&request, next, current->version()));
+    registry.ReleaseFailedIndex(instance);
+    EXPECT_EQ(EC_MISMATCH, registry.UpdateInstanceGroup(&request, next, current->version()));
+    auto resized = original;
+    resized.replace(resized.find("capacity=32"), 11, "capacity=64");
+    storage->SetStorageUri(resized);
+    ASSERT_EQ(EC_OK, registry.UpdateInstanceGroup(&request, next, current->version()));
+    InstanceInfoConstPtr reopened;
+    std::shared_ptr<const InstanceGroup> group;
+    ASSERT_EQ(EC_OK, registry.PrepareIndexCreation(&request, "new", reopened, group));
+    EXPECT_EQ(resized, group->cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig()->GetStorageUri());
+}
+
+TEST_F(MultiStandbyHotRetryTest, HandoffToAnotherSlotKeepsInheritedMemoryWithoutGrantingLeadership) {
+    PrepareLiveFallback();
+    ASSERT_FALSE(HasFatalFailure());
     auto &roster = backend_->roster;
-    roster.remaining_ttl_ms = 10000;
-    roster.fallback->origins[1] = {origin_.source_id, origin_.leader_epoch, origin_.history_id};
+    roster.members[3] = {"candidate-D", "copy-D", "revision-D"};
+    roster.handoff_version = 1;
+    roster.handoff = CoordinationBackend::ReplicaHandoff{3, "pin", barrier_, 2000};
+    server_->RefreshMetadataRole();
+    server_->metadata_next_recovery_ = {};
+    server_->RefreshMetadataRecovery();
+    ExpectRetainedMemory();
+    roster.remaining_ttl_ms = 0;
+    server_->RefreshMetadataRole();
+    EXPECT_FALSE(server_->metadata_campaign_eligible_.load());
+    EXPECT_FALSE(server_->leader_elector_->campaign_enabled_.load());
+    EXPECT_FALSE(server_->ReadReady());
+
+    roster.handoff.reset();
+    ++roster.handoff_version;
+    server_->RefreshMetadataRole();
+    EXPECT_TRUE(server_->metadata_campaign_eligible_.load());
+    EXPECT_TRUE(server_->PreferMetadataCandidate());
+}
+
+TEST_F(MultiStandbyHotRetryTest, WindowGapBeforeRegistrationKeepsTheInheritedFallback) {
+    PrepareLiveFallback();
+    ASSERT_FALSE(HasFatalFailure());
+    auto &roster = backend_->roster;
+    server_->RefreshMetadataRole();
+    server_->metadata_next_recovery_ = {};
+    server_->RefreshMetadataRecovery();
+    std::vector<MetadataReplicationOrigin> copies;
+    ASSERT_EQ(EC_OK, server_->metadata_replica_store_->GetHotOrigins(copies));
+    ASSERT_EQ(1u, copies.size());
+    ASSERT_EQ(roster.epoch, copies.front().leader_epoch);
+    proto::replication::OpenSessionRequest open;
+    metadata_replication_detail::EncodeOrigin(copies.front(), *open.mutable_origin());
+    open.mutable_target()->set_slot(1);
+    open.mutable_target()->set_topology_id(roster.topology);
+    open.set_requires_existing_baseline(true);
+    proto::replication::OpenSessionResponse response;
+    server_->metadata_replication_->OpenSession(open, response);
+    ASSERT_EQ(proto::replication::OK, response.status().code());
+
+    open.set_recovery_required(true);
+    open.set_replica_process_id(response.replica_process_id());
+    open.set_replica_session_id(response.session_id());
+    proto::replication::OpenSessionResponse ack;
+    server_->metadata_replication_->OpenSession(open, ack);
+    ASSERT_EQ(proto::replication::OK, ack.status().code());
+    server_->metadata_next_recovery_ = {};
+    server_->RefreshMetadataRecovery();
+    ExpectRetainedMemory();
+    EXPECT_FALSE(server_->ReadReady());
+
+    roster.remaining_ttl_ms = 0;
+    server_->RefreshMetadataRole();
+    // A prepare RPC may already be running. Let cancellation drain before the next election tick.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (server_->metadata_replication_->RecoveryRunning() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_FALSE(server_->metadata_replication_->RecoveryRunning());
+    server_->RefreshMetadataRecovery();
+    server_->RefreshMetadataRole();
+    EXPECT_TRUE(server_->metadata_campaign_eligible_.load());
+    EXPECT_TRUE(server_->PreferMetadataCandidate());
+    EXPECT_EQ(1u, backend_->observed_progress);
+}
+
+TEST_F(MultiStandbyHotRetryTest, NacosFallbackRebindFencesOldPacketsAndRetainsEligibilityBeforeRegistration) {
+    PrepareLiveFallback();
+    ASSERT_FALSE(HasFatalFailure());
+    auto &roster = backend_->roster;
     roster.fallback->barrier = "higher-position";
-    backend_->last_owner = roster.owner;
-    backend_->last_epoch = roster.epoch;
     server_->RefreshMetadataRole();
     server_->metadata_next_recovery_ = {};
     server_->RefreshMetadataRecovery();
@@ -438,12 +662,17 @@ TEST_F(MultiStandbyHotRetryTest, NacosFallbackPromotionAllowsLagButRequiresTheRe
     EXPECT_EQ(barrier_, backend_->last_activation.barrier);
 }
 
-TEST_F(MultiStandbyHotRetryTest, RegisteredDegradedCopyCanCampaignButCannotServeReadsOrAcceptHandoff) {
+TEST_F(MultiStandbyHotRetryTest, RegisteredDegradedCopyCanReadAndAcceptHandoffUntilRevoked) {
     backend_->allow_degraded = true;
     backend_->roster.remaining_ttl_ms = 10000;
     backend_->roster.members[1].degraded = true;
     server_->RefreshMetadataRole();
     EXPECT_TRUE(server_->metadata_campaign_eligible_.load());
+    EXPECT_TRUE(server_->ReadReady());
+    EXPECT_TRUE(server_->ValidateMetadataHandoff(origin_));
+    backend_->roster.members[1].copy_id = "replacement";
+    server_->RefreshMetadataRole();
+    EXPECT_FALSE(server_->metadata_campaign_eligible_.load());
     EXPECT_FALSE(server_->ReadReady());
     EXPECT_FALSE(server_->ValidateMetadataHandoff(origin_));
 }

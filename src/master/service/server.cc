@@ -326,7 +326,8 @@ void Server::OnNoLongerLeader() {
                 config_.GetRegistryStorageUri().rfind("nacos://", 0) == 0) {
                 std::vector<MetadataReplicationOrigin> origins;
                 if (metadata_replica_store_->GetHotOrigins(origins) == EC_OK &&
-                    (metadata_local_recovered_.load() || metadata_replication_->HasHealthyReceiverStreams(origins))) {
+                    (metadata_local_recovered_.load() || metadata_replication_->HasHealthyReceiverStreams(origins) ||
+                     CanRetainMetadataReplica(origins))) {
                     metadata_role_.store(MetadataRole::kHotStandby);
                     return;
                 }

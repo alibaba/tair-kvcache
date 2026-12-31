@@ -51,6 +51,8 @@ public:
     bool IsServingEpoch(uint64_t epoch) const noexcept;
     // Also exposes a valid lease while its promotion callback is running.
     uint64_t CurrentLeaseEpoch() const;
+    // A completed activation step extends the promotion budget, never the lease.
+    bool AdvancePromotion(uint64_t epoch);
     // Gates future acquisitions without revoking or interrupting the current lease.
     void SetCampaignEnabled(bool enabled);
     // Set before Start. The predicate runs under transition_mutex_ and must
@@ -134,6 +136,8 @@ private:
     bool CanCampaignLocked(int64_t current_time) const;
     bool AcceptLease(int64_t current_time, int64_t expiration, uint64_t request_epoch, uint64_t granted_epoch = 0);
     bool CheckLeaseLocked(int64_t current_time);
+    bool PromotionStalledLocked(int64_t now) const;
+    void AbortPromotionLocked(std::unique_lock<std::mutex> &lock, int64_t now);
     int64_t ComputeGracefulReleaseWaitUsLocked(int64_t current_time) const;
     void LoseLeaseLocked(int64_t current_time);
     ErrorCode ReleaseLock(uint64_t granted_epoch);
@@ -168,6 +172,7 @@ private:
     // 只保存当前事实，不保存历史任务。失锁及释放收尾推进轮次，旧轮次不能提交。
     uint64_t lock_epoch_ = 0;
     uint64_t promotion_epoch_ = 0;
+    int64_t promotion_progress_us_ = -1;
     bool release_in_progress_ = false;
     mutable std::mutex transition_mutex_;
     std::condition_variable transition_cv_;

@@ -332,14 +332,85 @@ TEST_F(MetaClientTest, TestCreateWithAllNotLeader) {
     ASSERT_EQ(ec, ER_SERVICE_NOT_LEADER);
 }
 
-// 测试连接失败的情况
+TEST_F(MetaClientTest, UnreachableFirstAddressFallsThroughToLeader) {
+    using ::testing::_;
+    auto mock_stub = new MockStub();
+    MetaClientImpl client;
+    client.stub_.reset(mock_stub);
+    ::testing::InSequence ordered;
+    EXPECT_CALL(*mock_stub, AddConnection("127.0.0.1:8080", _)).WillOnce(::testing::Return(ER_CONNECT_FAIL));
+    EXPECT_CALL(*mock_stub, AddConnection("127.0.0.1:9191", _)).WillOnce(::testing::Return(ER_OK));
+    EXPECT_CALL(*mock_stub, RegisterInstance(_, _, _, _, _, _, _, _))
+        .WillOnce(::testing::Return(std::make_pair(ER_OK, std::string("storage"))));
+    ASSERT_EQ(ER_OK, client.Init(client_config_, init_params_));
+    EXPECT_EQ("storage", client.GetStorageConfig());
+}
+
+TEST_F(MetaClientTest, ConnectionFailureSurvivesLaterLeaderErrors) {
+    using ::testing::_;
+    for (auto status : {ER_SERVICE_NOT_LEADER, ER_SERVICE_NOT_READY}) {
+        SCOPED_TRACE(status);
+        auto mock_stub = new MockStub();
+        MetaClientImpl client;
+        client.stub_.reset(mock_stub);
+        ::testing::InSequence ordered;
+        EXPECT_CALL(*mock_stub, AddConnection("127.0.0.1:8080", _)).WillOnce(::testing::Return(ER_CONNECT_FAIL));
+        EXPECT_CALL(*mock_stub, AddConnection("127.0.0.1:9191", _)).WillOnce(::testing::Return(ER_OK));
+        EXPECT_CALL(*mock_stub, RegisterInstance(_, _, _, _, _, _, _, _))
+            .WillOnce(::testing::Return(std::make_pair(status, std::string())));
+        EXPECT_CALL(*mock_stub, RemoveAllConnections());
+        EXPECT_EQ(ER_CONNECT_FAIL, client.Init(client_config_, init_params_));
+    }
+}
+
+TEST_F(MetaClientTest, ConnectionFailureBetweenLeaderErrorsDoesNotMaskTerminalRegistrationError) {
+    using ::testing::_;
+    const auto last = client_config_.find(R"("127.0.0.1:9191")");
+    ASSERT_NE(last, std::string::npos);
+    // Retry distinct addresses in order, skipping the repeated first peer.
+    client_config_.insert(last, R"("127.0.0.1:8181", "127.0.0.1:8080", )");
+    for (auto status : {ER_SERVICE_NOT_READY, ER_INVALID_GRPCSTATUS, ER_OK}) {
+        SCOPED_TRACE(status);
+        auto mock_stub = new MockStub();
+        MetaClientImpl client;
+        client.stub_.reset(mock_stub);
+        ::testing::InSequence ordered;
+        EXPECT_CALL(*mock_stub, AddConnection("127.0.0.1:8080", _)).WillOnce(::testing::Return(ER_OK));
+        EXPECT_CALL(*mock_stub, RegisterInstance(_, _, _, _, _, _, _, _))
+            .WillOnce(::testing::Return(std::make_pair(ER_SERVICE_NOT_LEADER, std::string())));
+        EXPECT_CALL(*mock_stub, RemoveAllConnections());
+        EXPECT_CALL(*mock_stub, AddConnection("127.0.0.1:8181", _)).WillOnce(::testing::Return(ER_CONNECT_FAIL));
+        EXPECT_CALL(*mock_stub, AddConnection("127.0.0.1:9191", _)).WillOnce(::testing::Return(ER_OK));
+        EXPECT_CALL(*mock_stub, RegisterInstance(_, _, _, _, _, _, _, _))
+            .WillOnce(::testing::Return(std::make_pair(status, std::string())));
+        if (status == ER_SERVICE_NOT_READY) {
+            EXPECT_CALL(*mock_stub, RemoveAllConnections());
+        }
+        EXPECT_EQ(status == ER_SERVICE_NOT_READY ? ER_CONNECT_FAIL : status, client.Init(client_config_, init_params_));
+    }
+}
+
+TEST_F(MetaClientTest, DoesNotReplayRegistrationAfterTransportFailure) {
+    using ::testing::_;
+    auto mock_stub = new MockStub();
+    MetaClientImpl client;
+    client.stub_.reset(mock_stub);
+    EXPECT_CALL(*mock_stub, AddConnection("127.0.0.1:8080", _)).WillOnce(::testing::Return(ER_OK));
+    EXPECT_CALL(*mock_stub, AddConnection("127.0.0.1:9191", _)).Times(0);
+    EXPECT_CALL(*mock_stub, RegisterInstance(_, _, _, _, _, _, _, _))
+        .WillOnce(::testing::Return(std::make_pair(ER_INVALID_GRPCSTATUS, std::string())));
+    EXPECT_EQ(ER_INVALID_GRPCSTATUS, client.Init(client_config_, init_params_));
+}
+
 TEST_F(MetaClientTest, TestCreateWithConnectFail) {
     auto mock_stub = new MockStub();
     auto client = std::make_unique<MetaClientImpl>();
     client->stub_.reset(mock_stub);
 
-    // 第一个地址连接失败
     EXPECT_CALL(*mock_stub, AddConnection("127.0.0.1:8080", ::testing::_))
+        .Times(1)
+        .WillOnce(::testing::Return(ER_CONNECT_FAIL));
+    EXPECT_CALL(*mock_stub, AddConnection("127.0.0.1:9191", ::testing::_))
         .Times(1)
         .WillOnce(::testing::Return(ER_CONNECT_FAIL));
 

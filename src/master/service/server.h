@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -30,6 +31,7 @@ class CoordinationBackend;
 class LeaderElector;
 class NodeEndpointInfo;
 class RegistryManager;
+class InstanceInfo;
 class StartupConfig;
 class CacheManager;
 class EventManager;
@@ -113,7 +115,7 @@ private:
     bool GetAppliedCount(const std::vector<MetadataReplicationOrigin> &origins, uint64_t &applied) const;
     bool PreferMetadataCandidate() const;
     void CheckStalledPrimary(uint64_t epoch, const CoordinationBackend::ReplicaReady &roster);
-    bool CheckMetadataBootstrap(StartupConfig &startup) const;
+    bool CheckMetadataBootstrap(StartupConfig &startup, bool &resume);
     bool ValidateReplicationStream(const MetadataReplicationOrigin &origin) const;
     bool ValidateMetadataHandoff(const MetadataReplicationOrigin &origin);
     bool IsHotActivationHistoryCompatible(const MetadataReplicationOrigin &origin,
@@ -149,8 +151,12 @@ private:
         uint64_t applied = 0;
     };
     std::shared_ptr<const InheritedReplica> inherited_replica_;
+    bool CanRetainMetadataReplica(const std::vector<MetadataReplicationOrigin> &origins) const;
+    bool ResolveParkedReplica(bool complete);
     bool RebindMetadataReplica(const std::vector<MetadataReplicationOrigin> &copies,
-                               const CoordinationBackend::ReplicaReady &ready);
+                               const CoordinationBackend::ReplicaReady &ready,
+                               const std::vector<std::string> &retired = {},
+                               const std::map<std::string, std::shared_ptr<const InstanceInfo>> &deleting = {});
     bool MatchesReplicaFallback(const std::vector<MetadataReplicationOrigin> &origins,
                                 const CoordinationBackend::ReplicaReady &ready,
                                 const AdoptedReplica *adopted = nullptr) const;
@@ -255,9 +261,12 @@ private:
     std::shared_ptr<LoopThread> metadata_role_thread_;
     std::shared_ptr<LoopThread> metadata_recovery_thread_;
     std::mutex metadata_recovery_mutex_;
+    bool metadata_capacity_blocked_ = false; // Protected by metadata_recovery_mutex_.
     std::atomic<bool> metadata_role_refresh_pending_{false};
     std::atomic<bool> metadata_recovery_loading_{false};
     std::atomic<bool> metadata_local_recovered_{false};
+    // A restored fallback can only campaign against its original roster. It has no live receiver.
+    std::atomic<bool> metadata_frozen_fallback_{false};
     std::atomic<bool> metadata_recovery_attempt_active_{false};
     std::atomic<uint64_t> metadata_recovery_source_epoch_{0};
     std::atomic<bool> metadata_cleanup_required_{false};

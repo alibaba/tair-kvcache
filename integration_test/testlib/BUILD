@@ -7,11 +7,15 @@ py_library(
 )
 
 py_library(
+    name = "ranged_port_util",
+    srcs = ["ranged_port_util.py"],
+)
+
+py_library(
     name = "test_base",
     srcs = [
         "__init__.py",
         "module_base.py",
-        "ranged_port_util.py",
         "test_base.py",
         "worker.py",
         "worker_manager.py",
@@ -20,12 +24,18 @@ py_library(
         "//integration_test:kv_cache_manager_install",
     ],
     imports = [".."],
-    deps = [":redis_server"],
+    deps = [
+        ":ranged_port_util",
+        ":redis_server",
+    ],
 )
 
 py_test(
     name = "TestBaseTest",
     srcs = ["test_base_test.py"],
     main = "test_base_test.py",
-    deps = [":test_base"],
+    deps = [
+        ":ranged_port_util",
+        ":test_base",
+    ],
 )

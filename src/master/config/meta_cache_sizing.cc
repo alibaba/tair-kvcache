@@ -4,7 +4,6 @@
 #include <array>
 #include <charconv>
 #include <cmath>
-#include <cstdlib>
 #include <limits>
 #include <string_view>
 
@@ -19,6 +18,7 @@ namespace {
 constexpr int32_t kMaxShardBits = 19;
 constexpr size_t kTargetShardMiB = 2;
 constexpr uint64_t kScale = 1000000;
+constexpr char kRenamedGroupRatio[] = "index_capacity_ratio was renamed to group_index_capacity_ratio";
 
 template <typename T>
 bool ParseNumber(const std::string &value, T &out, bool stored, const char *field) {
@@ -228,7 +228,7 @@ bool ValidateCapacityQuery(const std::string &raw, std::string &error, bool stor
     auto pos = raw.find('?');
     constexpr std::array<std::string_view, 7> keys{"capacity",
                                                    "num_shard_bits",
-                                                   "index_capacity_ratio",
+                                                   "group_index_capacity_ratio",
                                                    "index_reclaim_ratio",
                                                    "index_stop_write_ratio",
                                                    "index_resume_write_ratio",
@@ -239,6 +239,10 @@ bool ValidateCapacityQuery(const std::string &raw, std::string &error, bool stor
         pos = raw.find('&', begin);
         const auto item = std::string_view(raw).substr(begin, pos - begin);
         const auto key = item.substr(0, item.find('='));
+        if (!stored && MatchesQueryKey(key, "index_capacity_ratio")) {
+            error = kRenamedGroupRatio;
+            return false;
+        }
         if (MatchesQueryKey(key, "max_total_index_capacity_ratio")) {
             if (stored && key != "max_total_index_capacity_ratio") {
                 KVCM_LOG_WARN("ignoring escaped stored index parameter max_total_index_capacity_ratio");
@@ -295,13 +299,19 @@ std::optional<MetaCacheSizing> ParsePolicy(const StandardUri &uri, bool stored, 
     }
     const auto capacity = uri.GetParam("capacity");
     sizing.capacity_auto = !uri.HasParam("capacity") || capacity == "auto";
-    if (uri.HasParam("index_capacity_ratio") &&
-        !ParseCapacityRatio(uri.GetParam("index_capacity_ratio"), sizing.index_capacity_ratio)) {
+    // Read the old spelling only from existing registry entries. Never silently reset their budget to 75%.
+    const bool legacy_ratio = uri.HasParam("index_capacity_ratio");
+    if (legacy_ratio && (!stored || uri.HasParam("group_index_capacity_ratio"))) {
+        error = kRenamedGroupRatio;
+        return std::nullopt;
+    }
+    const char *ratio_key = legacy_ratio ? "index_capacity_ratio" : "group_index_capacity_ratio";
+    if (uri.HasParam(ratio_key) && !ParseCapacityRatio(uri.GetParam(ratio_key), sizing.group_index_capacity_ratio)) {
         if (!stored || sizing.capacity_auto) {
-            error = "index_capacity_ratio must be a decimal in (0, 1] with at most 6 decimal places";
+            error = "group_index_capacity_ratio must be a decimal in (0, 1] with at most 6 decimal places";
             return std::nullopt;
         }
-        KVCM_LOG_WARN("ignoring malformed stored index_capacity_ratio for fixed capacity");
+        KVCM_LOG_WARN("ignoring malformed stored group_index_capacity_ratio for fixed capacity");
     }
     if (!sizing.capacity_auto &&
         (!ParseNumber(capacity, sizing.capacity_mib, stored, "capacity") || !sizing.capacity_mib ||
@@ -342,8 +352,7 @@ std::optional<uint64_t> CacheMemoryLimitBytes(std::optional<uint64_t> cgroup_byt
         return total_memory_bytes ? std::min(*cgroup_bytes, total_memory_bytes) : *cgroup_bytes;
     }
     // Without a visible cgroup limit, MemTotal may describe the entire Kubernetes node.
-    const auto *kubernetes_host = std::getenv("KUBERNETES_SERVICE_HOST");
-    if (!total_memory_bytes || (kubernetes_host && *kubernetes_host)) {
+    if (!total_memory_bytes || IsKubernetesEnvironment()) {
         return std::nullopt;
     }
     return total_memory_bytes;
@@ -352,10 +361,10 @@ std::optional<uint64_t> CacheMemoryLimitBytes(std::optional<uint64_t> cgroup_byt
 std::optional<MetaCacheSizing>
 CalculateSizing(MetaCacheSizing sizing, std::optional<uint64_t> memory_bytes, std::string &error) {
     if (sizing.capacity_auto) {
-        const uint64_t budget = memory_bytes ? CapacityBytes(*memory_bytes, sizing.index_capacity_ratio) / kCacheMiB
+        const uint64_t budget = memory_bytes ? CapacityBytes(*memory_bytes, sizing.group_index_capacity_ratio) / kCacheMiB
                                              : META_LOCAL_BACKEND_DEFAULT_CAPACITY;
         if (budget == 0 || budget > std::numeric_limits<size_t>::max() / kCacheMiB) {
-            error = "effective memory limit and index_capacity_ratio yield an invalid local cache capacity";
+            error = "effective memory limit and group_index_capacity_ratio yield an invalid local cache capacity";
             return std::nullopt;
         }
         sizing.capacity_mib = static_cast<size_t>(budget);
@@ -384,7 +393,7 @@ std::optional<MetaCacheSizing> ResolveMetaCacheSizing(const StandardUri &uri,
         KVCM_LOG_ERROR("%s", error.c_str());
         return std::nullopt;
     }
-    const auto limit = probe ? probe() : DetectCgroupMemoryLimit();
+    const auto limit = probe ? probe() : DetectContainerMemoryLimit(total_memory_bytes);
     const auto memory = CacheMemoryLimitBytes(limit, total_memory_bytes);
     const auto sizing = CalculateSizing(*policy, memory, error);
     if (!sizing) {
