@@ -13,12 +13,14 @@ def format_cache_sizing(response):
         return response
 
     capacity_auto = sizing.get("capacity_auto", False)
+    # Older Masters return the previous JSON field name during a rolling upgrade.
+    group_ratio = sizing.get("group_index_capacity_ratio", sizing.get("index_capacity_ratio"))
     return {
         **response,
         "cache_sizing": {
             "capacity": _format_value(capacity_auto, sizing.get("capacity_mib"), " MiB"),
             "num_shard_bits": _format_value(sizing.get("num_shard_bits_auto", False), sizing.get("num_shard_bits")),
-            "index_capacity_ratio": sizing.get("index_capacity_ratio") if capacity_auto else None,
+            "group_index_capacity_ratio": group_ratio if capacity_auto else None,
             "max_total_index_capacity_ratio": sizing.get("max_total_index_capacity_ratio"),
         },
     }

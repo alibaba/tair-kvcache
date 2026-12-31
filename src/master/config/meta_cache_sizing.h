@@ -33,9 +33,9 @@ struct MetaCacheSizing {
     bool capacity_auto = false;       // Omitted or auto capacity in the group URI.
     bool num_shard_bits_auto = false; // Derive the shard count from capacity when creating the LRU.
 
-    // Auto group capacity = effective memory limit * index_capacity_ratio, rounded down to whole MiB.
-    // This uses the same base as max_total_index_capacity_ratio. Fixed capacities ignore index_capacity_ratio.
-    double index_capacity_ratio = 0.75;
+    // Auto group capacity = effective memory limit * group_index_capacity_ratio, rounded down to whole MiB.
+    // This uses the same base as max_total_index_capacity_ratio. Fixed capacities ignore group_index_capacity_ratio.
+    double group_index_capacity_ratio = 0.75;
 
     // Compare the sum of all instance LRU usage in this group with each ratio times the group capacity.
     // The URI must satisfy index_reclaim_ratio <= index_resume_write_ratio < index_stop_write_ratio.

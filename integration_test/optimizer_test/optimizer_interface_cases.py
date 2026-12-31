@@ -16,6 +16,8 @@ import subprocess
 import time
 import unittest
 
+from integration_test.testlib.ranged_port_util import RangedPortUtil
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
@@ -81,20 +83,6 @@ class OptimizerServiceClientBase(abc.ABC):
 # --- Optimizer Server Manager ---
 
 
-def _find_free_ports(n=2):
-    """Allocate *n* distinct free ports by holding all sockets open simultaneously."""
-    sockets = []
-    ports = []
-    for _ in range(n):
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.bind(('127.0.0.1', 0))
-        sockets.append(s)
-        ports.append(s.getsockname()[1])
-    for s in sockets:
-        s.close()
-    return ports
-
-
 def _find_binary():
     """Find the optimizer server binary."""
     # Check common Bazel output paths
@@ -134,14 +122,13 @@ class OptimizerServerManager:
     def __init__(self):
         self.rpc_port = 0
         self.http_port = 0
+        self._ports = None
         self._process = None
         self._config_path = None
         self._workdir = None
 
     def start(self, binary_path=None):
         """Start the optimizer server with dynamic ports."""
-        self.rpc_port, self.http_port = _find_free_ports(2)
-
         if binary_path is None:
             binary_path = _find_binary()
         if binary_path is None:
@@ -152,7 +139,9 @@ class OptimizerServerManager:
         self._workdir = os.path.join(tmpdir, f'optimizer_integ_{os.getpid()}')
         os.makedirs(self._workdir, exist_ok=True)
 
-        # Write config
+        # Match the other integration workers' five-port blocks and hold the guard through shutdown.
+        self._ports = RangedPortUtil(10000, 19999).get_unused_ports(4)
+        self.rpc_port, self.http_port = self._ports.get_ports()[:2]
         self._config_path = os.path.join(self._workdir, 'config.json')
         config = {
             "rpc_port": self.rpc_port,
@@ -168,41 +157,30 @@ class OptimizerServerManager:
         logging.info(f"Starting optimizer server: rpc_port={self.rpc_port}, "
                      f"http_port={self.http_port}, binary={binary_path}")
 
-        # Start server process
+        # Inherit the test log so bind errors are visible even if only the HTTP thread exits.
+        self._ports.release_socket()
         self._process = subprocess.Popen(
             [binary_path, '-c', self._config_path],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
             cwd=self._workdir,
         )
 
         # Wait for server to be ready
-        if not self._wait_for_ready(timeout=10):
-            self.stop()
-            raise RuntimeError("Optimizer server failed to start within 10 seconds")
+        self._wait_for_ready(timeout=10)
 
         logging.info(f"Optimizer server started, pid={self._process.pid}")
 
     def _wait_for_ready(self, timeout=10):
         """Wait for the server to accept connections."""
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             if self._process.poll() is not None:
-                stdout = self._process.stdout.read().decode() if self._process.stdout else ""
-                stderr = self._process.stderr.read().decode() if self._process.stderr else ""
-                logging.error(f"Server process exited: code={self._process.returncode}")
-                logging.error(f"stdout: {stdout[:2000]}")
-                logging.error(f"stderr: {stderr[:2000]}")
-                return False
+                raise RuntimeError(f"Optimizer server exited before readiness with code {self._process.returncode}")
             try:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.settimeout(1)
-                sock.connect(('127.0.0.1', self.http_port))
-                sock.close()
-                return True
-            except (ConnectionRefusedError, socket.timeout, OSError):
+                with socket.create_connection(('127.0.0.1', self.http_port), timeout=1):
+                    return
+            except OSError:
                 time.sleep(0.2)
-        return False
+        raise RuntimeError(f"Optimizer HTTP port {self.http_port} was not ready within {timeout} seconds")
 
     def stop(self):
         """Stop the optimizer server."""
@@ -215,6 +193,9 @@ class OptimizerServerManager:
                 self._process.wait()
             logging.info(f"Optimizer server stopped, pid={self._process.pid}")
         self._process = None
+        if self._ports:
+            self._ports.release()
+            self._ports = None
 
 
 # --- Test Base Class ---
@@ -232,14 +213,8 @@ class OptimizerTestBase(abc.ABC, unittest.TestCase):
     def setUpClass(cls):
         """Start the optimizer server once for all tests."""
         cls._server_manager = OptimizerServerManager()
+        cls.addClassCleanup(cls._server_manager.stop)
         cls._server_manager.start()
-
-    @classmethod
-    def tearDownClass(cls):
-        """Stop the optimizer server after all tests."""
-        if cls._server_manager:
-            cls._server_manager.stop()
-            cls._server_manager = None
 
     @abc.abstractmethod
     def _create_client(self) -> OptimizerServiceClientBase:

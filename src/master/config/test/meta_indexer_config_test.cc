@@ -12,6 +12,25 @@ private:
     std::shared_ptr<MetaIndexerConfig> config_;
 };
 
+TEST_F(MetaIndexerConfigTest, CapacityAliasesDoNotChangeTheReplicationIdentity) {
+    auto storage = std::make_shared<MetaStorageBackendConfig>("cached");
+    storage->SetMemoryPrimary(true);
+    const std::string uri = "rocksdb:///replica?persistent_type=rocksdb&cache_type=local";
+    storage->SetStorageUri(uri);
+    MetaIndexerConfig config(1000, 4, 16, storage);
+    const auto identity = config.ReplicationConfigJson();
+    for (const auto *ratio : {"group_index_capacity_ratio", "index_capacity_ratio"}) {
+        const auto query = std::string("?capacity=auto&") + ratio + "=0.5";
+        storage->SetStorageUri(uri + "&" + query.substr(1));
+        std::string extracted;
+        EXPECT_EQ(uri, MetaIndexerConfig::WithoutCapacityParams(storage->GetStorageUri(), &extracted));
+        EXPECT_EQ(query, extracted);
+        EXPECT_EQ(identity, config.ReplicationConfigJson());
+    }
+    storage->SetStorageUri(uri + "&num_shard_bits=3");
+    EXPECT_NE(identity, config.ReplicationConfigJson());
+}
+
 TEST_F(MetaIndexerConfigTest, TestSimple) {
     ASSERT_FALSE(config_->FromJsonString(""));
 

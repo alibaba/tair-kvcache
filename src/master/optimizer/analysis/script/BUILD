@@ -1,7 +1,7 @@
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//bazel:layer_optimizer_visibility"])
 
 PYBIND_DEP = "//src/master/optimizer/pybind:kvcm_py_optimizer_lib"
 

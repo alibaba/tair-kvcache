@@ -1,4 +1,4 @@
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//bazel:layer_optimizer_visibility"])
 
 cc_library(
     name = "manager",

@@ -644,7 +644,7 @@ TEST_F(RegistryManagerLocalBackendTest, RetiredRemovalKeepsGroupBudgetUntilLastC
 TEST_F(RegistryManagerLocalBackendTest, GroupShrinkUsesCombinedLiveUsageAndNeverEvictsLocally) {
     ASSERT_TRUE(InitRegistryManager("local://?cluster_name=live_capacity"));
     registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
-    CreateInstanceGroup("one", "local://?index_capacity_ratio=0.7");
+    CreateInstanceGroup("one", "local://?group_index_capacity_ratio=0.7");
     const auto group = registry_manager_->GetInstanceGroupConfig("one");
     ASSERT_TRUE(group->cache_budget());
     const auto shared = group->cache_budget();
@@ -692,7 +692,7 @@ TEST_F(RegistryManagerLocalBackendTest, GroupShrinkUsesCombinedLiveUsageAndNever
     EXPECT_EQ(650 * kCacheMiB, shared->CapacityBytes());
     const auto original = registry_manager_->GetGroupCacheSizing(*group);
     ASSERT_TRUE(original && original->capacity_auto);
-    EXPECT_DOUBLE_EQ(0.7, original->index_capacity_ratio);
+    EXPECT_DOUBLE_EQ(0.7, original->group_index_capacity_ratio);
     EXPECT_EQ(used, shared->UsageBytes());
     for (const auto &cache : caches) {
         EXPECT_EQ(650 * kCacheMiB, cache->GetCapacity());
@@ -741,7 +741,7 @@ TEST_F(RegistryManagerLocalBackendTest, HostMemoryBoundsAutomaticCapacityAndTota
     ASSERT_TRUE(policy);
     EXPECT_TRUE(policy->capacity_auto);
     EXPECT_TRUE(policy->num_shard_bits_auto);
-    EXPECT_DOUBLE_EQ(0.75, policy->index_capacity_ratio);
+    EXPECT_DOUBLE_EQ(0.75, policy->group_index_capacity_ratio);
     ASSERT_EQ(EC_OK, TryRegister("default", "a"));
     const auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), "a");
     ASSERT_TRUE(instance);
@@ -752,7 +752,7 @@ TEST_F(RegistryManagerLocalBackendTest, HostMemoryBoundsAutomaticCapacityAndTota
     EXPECT_EQ(EC_OK, TryRegister("default", "b"));
 
     // The remaining 5% of host memory fits exactly, including after registry recovery.
-    CreateInstanceGroup("small", "local://?index_capacity_ratio=0.05");
+    CreateInstanceGroup("small", "local://?group_index_capacity_ratio=0.05");
     ASSERT_EQ(EC_OK, TryRegister("small", "c"));
     ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
     ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
@@ -975,7 +975,7 @@ TEST_F(RegistryManagerLocalBackendTest, MixedReservationsRecoverInEitherOrderWit
         const std::string fixed = fixed_first ? "a" : "b";
         const std::string automatic = fixed_first ? "b" : "a";
         CreateInstanceGroup(fixed, "local://?capacity=18432");
-        CreateInstanceGroup(automatic, "local://?capacity=auto&index_capacity_ratio=0.1");
+        CreateInstanceGroup(automatic, "local://?capacity=auto&group_index_capacity_ratio=0.1");
         ASSERT_EQ(EC_OK, TryRegister(fixed, "fixed"));
         ASSERT_EQ(EC_OK, TryRegister(automatic, "automatic"));
 
@@ -999,7 +999,7 @@ TEST_F(RegistryManagerLocalBackendTest, ConcurrentGroupsReserveOnceAndMembersSha
     std::vector<std::future<ErrorCode>> attempts;
     for (int i = 0; i < 4; ++i) {
         attempts.push_back(std::async(std::launch::async, [this, i] {
-            return TryCreateGroup(std::to_string(i), "local://?index_capacity_ratio=0.4");
+            return TryCreateGroup(std::to_string(i), "local://?group_index_capacity_ratio=0.4");
         }));
     }
     size_t accepted = 0;
@@ -1093,8 +1093,8 @@ TEST_F(RegistryManagerLocalBackendTest, GroupResizeReallocatesBudgetAfterSuccess
     const auto uri = "local://" + GetPrivateTestRuntimeDataPath() + "_group_resize";
     ASSERT_TRUE(InitRegistryManager(uri));
     registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
-    CreateInstanceGroup("g", "local://?index_capacity_ratio=0.7");
-    EXPECT_EQ(EC_BADARGS, TryCreateGroup("other", "local://?index_capacity_ratio=0.2"));
+    CreateInstanceGroup("g", "local://?group_index_capacity_ratio=0.7");
+    EXPECT_EQ(EC_BADARGS, TryCreateGroup("other", "local://?group_index_capacity_ratio=0.2"));
     ASSERT_EQ(EC_OK, TryRegister("g", "a"));
     ASSERT_EQ(EC_OK, TryRegister("g", "b"));
     const auto previous = registry_manager_->GetInstanceGroupConfig("g");
@@ -1110,14 +1110,14 @@ TEST_F(RegistryManagerLocalBackendTest, GroupResizeReallocatesBudgetAfterSuccess
     EXPECT_EQ(previous, registry_manager_->GetInstanceGroupConfig("g"));
     EXPECT_EQ(700 * kCacheMiB, previous->cache_budget()->CapacityBytes());
     EXPECT_EQ(700 * kCacheMiB, cache->GetCapacity());
-    EXPECT_EQ(EC_BADARGS, TryCreateGroup("other", "local://?index_capacity_ratio=0.2"));
+    EXPECT_EQ(EC_BADARGS, TryCreateGroup("other", "local://?group_index_capacity_ratio=0.2"));
 
     UpdateSizing("g", "capacity=600");
     EXPECT_EQ(previous->cache_budget(), registry_manager_->GetInstanceGroupConfig("g")->cache_budget());
     EXPECT_EQ(600 * kCacheMiB, previous->cache_budget()->CapacityBytes());
     EXPECT_EQ(600 * kCacheMiB, cache->GetCapacity());
     cache.reset();
-    ASSERT_EQ(EC_OK, TryCreateGroup("other", "local://?index_capacity_ratio=0.2"));
+    ASSERT_EQ(EC_OK, TryCreateGroup("other", "local://?group_index_capacity_ratio=0.2"));
     EXPECT_EQ(EC_BADARGS, TryUpdateSizing("g", "capacity=601"));
     ASSERT_EQ(EC_OK, TryRegister("g", "c"));
     const auto current = registry_manager_->GetInstanceInfo(request_context_.get(), "c");
@@ -1409,12 +1409,37 @@ TEST_F(RegistryManagerLocalBackendTest, RecoveryPreservesLegacySizingWithoutRewr
     }
 }
 
+TEST_F(RegistryManagerLocalBackendTest, RestoreOldGroupRatioAndRenameItInPlace) {
+    ASSERT_TRUE(InitRegistryManager("local://?cluster_name=ratio_rename"));
+    registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
+    const std::string old_uri = "local://?index_capacity_ratio=0.05";
+    EXPECT_EQ(EC_BADARGS, TryCreateGroup("old", old_uri));
+    CreateInstanceGroup("g");
+    RegisterInstance("g", "a");
+    InstanceGroup legacy;
+    ASSERT_TRUE(legacy.FromJsonString(registry_manager_->GetInstanceGroupConfig("g")->ToJsonString()));
+    legacy.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig()->SetStorageUri(old_uri);
+    ASSERT_EQ(EC_OK, registry_manager_->storage_->UpsertField("instance_group", "g", legacy.ToJsonString()));
+    ASSERT_EQ(EC_OK, registry_manager_->DoCleanup());
+    ASSERT_EQ(EC_OK, registry_manager_->DoRecover());
+
+    const auto instance = registry_manager_->GetInstanceInfo(request_context_.get(), "a");
+    ASSERT_TRUE(instance && instance->cache_budget());
+    const auto budget = instance->cache_budget();
+    EXPECT_EQ(50u, budget->sizing().capacity_mib);
+    EXPECT_DOUBLE_EQ(0.05, budget->sizing().group_index_capacity_ratio);
+    EXPECT_EQ(EC_BADARGS, TryUpdateSizing("g", "index_capacity_ratio=0.2"));
+    EXPECT_EQ(50u, budget->sizing().capacity_mib);
+    UpdateSizing("g", "group_index_capacity_ratio=0.2");
+    EXPECT_EQ(200u, budget->sizing().capacity_mib);
+}
+
 TEST_F(RegistryManagerLocalBackendTest, RecoverUsesCurrentLimitAndDoesNotDoubleReserve) {
     const auto uri = "local://" + GetPrivateTestRuntimeDataPath() + "_sizing_registry";
     ASSERT_TRUE(InitRegistryManager(uri));
     registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
     CreateInstanceGroup("g");
-    UpdateSizing("g", "capacity=auto&index_capacity_ratio=0.4");
+    UpdateSizing("g", "capacity=auto&group_index_capacity_ratio=0.4");
     RegisterInstance("g", "a");
     RegisterInstance("g", "b");
     const auto original = registry_manager_->GetInstanceInfo(request_context_.get(), "a");
@@ -1427,7 +1452,7 @@ TEST_F(RegistryManagerLocalBackendTest, RecoverUsesCurrentLimitAndDoesNotDoubleR
     const auto &json = fields.at("a");
     EXPECT_EQ(original->ToJsonString(), json);
     EXPECT_EQ(std::string::npos, json.find("cache_budget"));
-    EXPECT_EQ(std::string::npos, json.find("index_capacity_ratio"));
+    EXPECT_EQ(std::string::npos, json.find("group_index_capacity_ratio"));
     InstanceInfo reloaded(*original);
     ASSERT_TRUE(reloaded.cache_budget());
     ASSERT_TRUE(reloaded.FromJsonString(json));
@@ -1478,17 +1503,19 @@ TEST_F(RegistryManagerLocalBackendTest, ValidateCacheSizingBeforePersistence) {
     const auto backend = updated.cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig();
     backend->SetStorageType("cached");
     registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
-    for (const auto *args : {"index_capacity_ratio=0",
-                             "index_capacity_ratio=1.1",
-                             "index_capacity_ratio=0.4&index_capacity_ratio=0.5",
+    for (const auto *args : {"group_index_capacity_ratio=0",
+                             "group_index_capacity_ratio=1.1",
+                             "group_index_capacity_ratio=0.4&group_index_capacity_ratio=0.5",
                              "max_total_index_capacity_ratio=0.8",
-                             "index_capacity_ratio=1e-1",
-                             "index_capacity%5fratio=0.4",
+                             "group_index_capacity_ratio=1e-1",
+                             "group_index_capacity%5fratio=0.4",
                              "max%5Ftotal_index_capacity_ratio=0.8"}) {
         backend->SetStorageUri(std::string("redis://host:6379?capacity=auto&") + args);
         std::string error;
         EXPECT_EQ(EC_BADARGS, registry_manager_->UpdateInstanceGroup(request_context_.get(), updated, 0, &error));
-        EXPECT_NE(std::string::npos, error.find("index_capacity_ratio"));
+        const auto *field = std::string(args).find("max") == 0 ? "max_total_index_capacity_ratio"
+                                                               : "group_index_capacity_ratio";
+        EXPECT_NE(std::string::npos, error.find(field)) << args;
     }
     EXPECT_EQ(original, registry_manager_->GetInstanceGroupConfig("group")->ToJsonString());
     for (const auto *args : {"capacity=24&capacity=auto", "num_shard_bits=3&num_shard_bits=auto"}) {

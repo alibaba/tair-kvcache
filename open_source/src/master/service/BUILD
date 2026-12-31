@@ -1,4 +1,4 @@
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//bazel:layer_service_visibility"])
 
 cc_library(
     name = "process_extension",

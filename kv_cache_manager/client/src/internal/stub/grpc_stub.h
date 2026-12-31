@@ -1,7 +1,12 @@
 #pragma once
 
-#include <deque>
+#include <atomic>
+#include <chrono>
+#include <grpcpp/support/channel_arguments.h>
+#include <cstdint>
+#include <memory>
 #include <shared_mutex>
+#include <vector>
 
 #include "kv_cache_manager/client/src/internal/stub/stub.h"
 #include "src/master/protocol/protobuf/meta_service.grpc.pb.h"
@@ -10,8 +15,7 @@ namespace kv_cache_manager {
 
 class GrpcStub : public Stub {
 public:
-    GrpcStub() = default;
-    GrpcStub(uint32_t retry_time, uint32_t call_timeout);
+    explicit GrpcStub(uint32_t retry_time = 3, uint32_t call_timeout = 100, std::vector<std::string> addresses = {});
     ClientErrorCode AddConnection(const std::string &address, uint32_t connection_timeout) override;
 
     void RemoveAllConnections() override;
@@ -104,13 +108,34 @@ public:
                                                            const std::string &instance_id) override;
 
 private:
-    std::shared_ptr<proto::meta::MetaService::Stub> GetStub() const;
-    uint32_t retry_time_ = 3;
-    uint32_t call_timeout_ = 100;
+    using RpcStub = proto::meta::MetaService::Stub;
+    enum class RouteState { Ready, TimedOut, Candidate };
+    enum class RouteEvent { Switch, Timeout, Response, Leader };
+    struct Route {
+        std::shared_ptr<RpcStub> stub;
+        uint64_t generation;
+        uint64_t round;
+        gpr_timespec deadline;
+        bool Expired() const { return gpr_time_cmp(gpr_now(GPR_CLOCK_MONOTONIC), deadline) >= 0; }
+    };
+    Route GetStub() const;
+    template <auto Method, typename Request, typename Response>
+    grpc::Status Invoke(const Route &route, const Request &request, Response *response);
+    void Observe(const Route &route, proto::meta::ErrorCode code, bool leader_only);
+    void CheckMissingInstance(const Route &route);
+    void UpdateRoute(const Route &route, RouteEvent event, const char *reason);
+
+    std::vector<std::string> addresses_;
+    uint32_t retry_time_;
+    uint32_t call_timeout_;
+    grpc::ChannelArguments args_;
     mutable std::shared_mutex stubs_mutex_;
-    // TODO : add stub proxy to manage stub
-    std::deque<std::shared_ptr<proto::meta::MetaService::Stub>> stubs_;
-    mutable size_t next_stub_ = 0;
+    std::vector<std::shared_ptr<RpcStub>> stubs_;
+    std::chrono::steady_clock::time_point next_probe_{};
+    uint64_t generation_ = 0;
+    uint64_t round_ = 0;
+    size_t active_ = 0;
+    std::atomic<RouteState> state_{RouteState::Ready};
 };
 
 } // namespace kv_cache_manager

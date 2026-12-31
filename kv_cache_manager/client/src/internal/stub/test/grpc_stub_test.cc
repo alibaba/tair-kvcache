@@ -214,6 +214,36 @@ Stub::LocationSpecInfoMap GrpcStubTest::createLocationSpecInfos(int32_t spec_siz
     return results;
 }
 
+TEST(GrpcStubDeadlineTest, UsesIntegerMillisecondsWithAndWithoutRetries) {
+    for (uint32_t retries : {1u, 3u}) {
+        SCOPED_TRACE(retries);
+        for (uint32_t ms : {1u, 8u, 9u, 30u, 80u, 100u, 1030u}) {
+            SCOPED_TRACE(ms);
+            GrpcStub stub(retries, ms);
+            const auto duration = gpr_time_from_millis(ms, GPR_TIMESPAN);
+            const auto earliest = gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC), duration);
+            const auto route = stub.GetStub();
+            const auto latest = gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC), duration);
+            EXPECT_EQ(GPR_CLOCK_MONOTONIC, route.deadline.clock_type);
+            EXPECT_GE(gpr_time_cmp(route.deadline, earliest), 0);
+            EXPECT_LE(gpr_time_cmp(route.deadline, latest), 0);
+
+            const auto args = stub.args_.c_channel_args();
+            std::string policy;
+            for (size_t i = 0; i < args.num_args; ++i) {
+                if (std::string(args.args[i].key) == GRPC_ARG_SERVICE_CONFIG) {
+                    ASSERT_EQ(GRPC_ARG_STRING, args.args[i].type);
+                    policy = args.args[i].value.string;
+                }
+            }
+            EXPECT_EQ(std::string::npos, policy.find(R"("timeout")"));
+            EXPECT_NE(std::string::npos, policy.find("waitForReady"));
+            EXPECT_EQ(retries > 1, policy.find("retryPolicy") != std::string::npos);
+            EXPECT_EQ(std::string::npos, policy.find(R"("initialBackoff": "0.000s")"));
+        }
+    }
+}
+
 TEST_F(GrpcStubTest, TestBadAddress) {
     // Keep an ephemeral loopback port reserved without listening on it. This
     // guarantees connection refusal without racing another process for port_ + 1.
@@ -272,7 +302,7 @@ TEST_F(GrpcStubTest, TestRetry) {
         context.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(100));
         proto::meta::GetCacheLocationRequest request;
         proto::meta::GetCacheLocationResponse response;
-        stub_->GetStub()->GetCacheLocation(&context, request, &response);
+        stub_->GetStub().stub->GetCacheLocation(&context, request, &response);
     };
 
     // Helper: 关停server后执行rpcOp，验证RPC被阻塞，再重启server验证retry成功
@@ -1041,14 +1071,13 @@ TEST_F(GrpcStubTest, FullQueueReturnsServiceBusy) {
     EXPECT_EQ(ER_SERVICE_BUSY, result.first);
     EXPECT_EQ(1u, executor_->GetSnapshot().rejected);
     executor_->Drain();
-    EXPECT_EQ(ER_SERVICE_INTERNAL_ERROR, stub_->GetClusterInfo("recovered", "").first);
+    EXPECT_EQ(ER_SERVICE_NOT_READY, stub_->GetClusterInfo("recovered", "").first);
 }
 
 TEST_F(GrpcStubTest, TestGetClusterInfoNoLeaderElector) {
     // Test-only scenario: MetaServiceImpl was created with leader_elector=nullptr.
-    // GetClusterInfo should return SERVICE_NOT_READY which maps to ER_SERVICE_INTERNAL_ERROR.
     auto [ec, info] = stub_->GetClusterInfo("trace1", "");
-    ASSERT_EQ(ER_SERVICE_INTERNAL_ERROR, ec);
+    ASSERT_EQ(ER_SERVICE_NOT_READY, ec);
 }
 
 TEST_F(GrpcStubTest, TestGetClusterInfoWithLeaderElector) {
@@ -1107,6 +1136,445 @@ TEST_F(GrpcStubTest, TestGetClusterInfoWithLeaderElector) {
     EXPECT_FALSE(info2.leader_node_id.empty());
 
     leader_elector->Stop();
+}
+
+namespace {
+class FailoverService : public proto::meta::MetaService::Service {
+public:
+    grpc::Status GetClusterInfo(grpc::ServerContext *,
+                                const proto::meta::GetClusterInfoRequest *,
+                                proto::meta::GetClusterInfoResponse *response) override {
+        if (++probes == 1 && hold_probe) {
+            started.set_value();
+            release.get_future().wait();
+        }
+        response->set_self_node_id("here");
+        response->set_leader_node_id(leader_id.load());
+        response->mutable_header()->mutable_status()->set_code(discovery);
+        return grpc::Status::OK;
+    }
+
+    grpc::Status RegisterInstance(grpc::ServerContext *,
+                                  const proto::meta::RegisterInstanceRequest *,
+                                  proto::meta::RegisterInstanceResponse *response) override {
+        return Reply(response->mutable_header());
+    }
+
+    grpc::Status GetInstanceInfo(grpc::ServerContext *,
+                                 const proto::meta::GetInstanceInfoRequest *,
+                                 proto::meta::GetInstanceInfoResponse *response) override {
+        return Reply(response->mutable_header());
+    }
+
+    grpc::Status GetHostCacheState(grpc::ServerContext *,
+                                   const proto::meta::GetHostCacheStateRequest *,
+                                   proto::meta::GetHostCacheStateResponse *response) override {
+        return Reply(response->mutable_header());
+    }
+
+    grpc::Status GetCacheLocation(grpc::ServerContext *,
+                                  const proto::meta::GetCacheLocationRequest *,
+                                  proto::meta::GetCacheLocationResponse *response) override {
+        return Reply(response->mutable_header());
+    }
+
+    grpc::Status StartWriteCache(grpc::ServerContext *,
+                                 const proto::meta::StartWriteCacheRequest *,
+                                 proto::meta::StartWriteCacheResponse *response) override {
+        response->set_write_session_id("original-session");
+        return Reply(response->mutable_header());
+    }
+
+    grpc::Status FinishWriteCache(grpc::ServerContext *,
+                                  const proto::meta::FinishWriteCacheRequest *request,
+                                  proto::meta::CommonResponse *response) override {
+        EXPECT_EQ("original-session", request->write_session_id());
+        return Reply(response->mutable_header());
+    }
+
+    grpc::Status RemoveCache(grpc::ServerContext *,
+                             const proto::meta::RemoveCacheRequest *,
+                             proto::meta::CommonResponse *response) override {
+        return Reply(response->mutable_header());
+    }
+
+    grpc::Status Reply(proto::meta::CommonResponseHeader *header) {
+        if (++calls == 1 && hold_first) {
+            started.set_value();
+            release.get_future().wait();
+        }
+        if (transport != grpc::StatusCode::OK) {
+            return grpc::Status(transport, "lost acknowledgement");
+        }
+        header->mutable_status()->set_code(code);
+        return grpc::Status::OK;
+    }
+
+    FailoverService() {
+        grpc::ServerBuilder builder;
+        int port = 0;
+        builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+        builder.RegisterService(this);
+        server = builder.BuildAndStart();
+        EXPECT_NE(nullptr, server);
+        address = "127.0.0.1:" + std::to_string(port);
+    }
+
+    std::atomic<const char *> leader_id{"elsewhere"};
+    std::atomic<int> probes{0};
+    std::atomic<proto::meta::ErrorCode> discovery{proto::meta::OK};
+    bool hold_probe = false;
+    bool hold_first = false;
+    std::promise<void> started, release;
+    std::atomic<int> calls{0};
+    std::atomic<grpc::StatusCode> transport{grpc::StatusCode::OK};
+    std::atomic<proto::meta::ErrorCode> code{proto::meta::OK};
+    std::string address;
+    std::unique_ptr<grpc::Server> server;
+};
+ClientErrorCode Read(GrpcStub &stub) {
+    return stub.GetCacheLocation("test", "instance", QueryType::QT_PREFIX_MATCH, {1}, {}, size_t{0}, 0, {}).first;
+}
+ClientErrorCode Register(GrpcStub &stub) {
+    return stub.RegisterInstance("test", "group", "instance", 64, {}, {}, {}).first;
+}
+ClientErrorCode Start(GrpcStub &stub) { return stub.StartWriteCache("test", "instance", {1}, {}, {}, 60).first; }
+ClientErrorCode Finish(GrpcStub &stub) {
+    return stub.FinishWriteCache("test", "instance", "original-session", size_t{0}, {});
+}
+ClientErrorCode Remove(GrpcStub &stub) { return stub.RemoveCache("test", "instance", {1}, {}, {}); }
+} // namespace
+
+TEST(GrpcStubFailoverTest, ExpiredLocalBudgetNeverCountsAgainstThePeer) {
+    FailoverService a, b;
+    GrpcStub stub(1, 500, {a.address, b.address});
+    ASSERT_EQ(ER_OK, stub.AddConnection(a.address, 500));
+    ASSERT_EQ(ER_OK, Register(stub));
+
+    // Force the budget to be exhausted before dispatch, without relying on wall-clock sleeps.
+    stub.call_timeout_ = 0;
+    const auto original = stub.GetStub();
+    EXPECT_EQ(ER_INVALID_GRPCSTATUS, Start(stub));
+    EXPECT_EQ(ER_INVALID_GRPCSTATUS, Read(stub));
+    EXPECT_EQ(ER_INVALID_GRPCSTATUS, Finish(stub));
+    EXPECT_EQ(original.round, stub.GetStub().round);
+    EXPECT_EQ(original.generation, stub.GetStub().generation);
+    EXPECT_EQ(GrpcStub::RouteState::Ready, stub.state_.load());
+    EXPECT_EQ(1, a.calls);
+    EXPECT_EQ(0, b.calls);
+    EXPECT_EQ(0, a.probes);
+    stub.call_timeout_ = 500;
+    EXPECT_EQ(ER_OK, Read(stub));
+    EXPECT_EQ(2, a.calls);
+    EXPECT_EQ(0, b.calls);
+}
+
+TEST(GrpcStubFailoverTest, MissingInstanceOnLiveFormerLeaderMovesOnlySubsequentCalls) {
+    for (const char *leader : {"elsewhere", ""}) {
+        for (auto request : {Read, Start}) {
+            FailoverService a, b;
+            GrpcStub stub(1, 500, {a.address, b.address});
+            ASSERT_EQ(ER_OK, stub.AddConnection(a.address, 500));
+            ASSERT_EQ(ER_OK, Register(stub));
+            EXPECT_EQ(0, a.probes);
+            a.leader_id = leader;
+            a.code = proto::meta::INSTANCE_NOT_EXIST;
+            EXPECT_EQ(ER_SERVICE_INSTANCE_NOT_EXIST, request(stub));
+            EXPECT_EQ(0, b.calls);
+            EXPECT_EQ(ER_OK, request(stub));
+            EXPECT_EQ(1, a.probes);
+            EXPECT_EQ(2, a.calls);
+            EXPECT_EQ(1, b.calls);
+        }
+    }
+}
+
+TEST(GrpcStubFailoverTest, LateDiscoveryCannotEvictReelectedLeader) {
+    FailoverService a, b;
+    a.hold_probe = true;
+    GrpcStub stub(1, 3000, {a.address, b.address});
+    ASSERT_EQ(ER_OK, stub.AddConnection(a.address, 500));
+    a.code = proto::meta::INSTANCE_NOT_EXIST;
+    auto pending = std::async(std::launch::async, Read, std::ref(stub));
+    auto started = a.started.get_future().wait_for(std::chrono::seconds(2));
+    EXPECT_EQ(std::future_status::ready, started);
+    a.code = b.code = proto::meta::SERVER_NOT_LEADER;
+    EXPECT_EQ(ER_SERVICE_NOT_LEADER, Read(stub));
+    EXPECT_EQ(ER_SERVICE_NOT_LEADER, Read(stub));
+    a.code = proto::meta::OK;
+    EXPECT_EQ(ER_OK, Start(stub));
+    a.release.set_value();
+    EXPECT_EQ(ER_SERVICE_INSTANCE_NOT_EXIST, pending.get());
+    EXPECT_EQ(ER_OK, Read(stub));
+    EXPECT_EQ(1, b.calls);
+}
+
+TEST(GrpcStubFailoverTest, BusyProbePreservesOriginalErrorAndRoute) {
+    FailoverService a, b;
+    GrpcStub stub(1, 500, {a.address, b.address});
+    ASSERT_EQ(ER_OK, stub.AddConnection(a.address, 500));
+    a.discovery = proto::meta::SERVICE_BUSY;
+    a.code = proto::meta::INSTANCE_NOT_EXIST;
+    EXPECT_EQ(ER_SERVICE_INSTANCE_NOT_EXIST, Read(stub));
+    a.code = proto::meta::OK;
+    EXPECT_EQ(ER_OK, Read(stub));
+    EXPECT_EQ(0, b.calls);
+}
+
+TEST(GrpcStubFailoverTest, BusyDiscoveryAndStandbyReadsDoNotConfirmCandidate) {
+    FailoverService a, b, c;
+    GrpcStub stub(1, 500, {a.address, b.address, c.address});
+    ASSERT_EQ(ER_OK, stub.AddConnection(a.address, 500));
+    a.transport = grpc::StatusCode::UNAVAILABLE;
+    EXPECT_EQ(ER_INVALID_GRPCSTATUS, Read(stub));
+    b.code = proto::meta::SERVICE_BUSY;
+    EXPECT_EQ(ER_SERVICE_BUSY, Read(stub));
+    EXPECT_EQ(ER_OK, stub.GetClusterInfo("test", "").first);
+    b.code = proto::meta::OK;
+    EXPECT_EQ(ER_OK, Read(stub));
+    EXPECT_EQ(GrpcStub::RouteState::Candidate, stub.state_.load());
+    b.code = proto::meta::INSTANCE_NOT_EXIST;
+    EXPECT_EQ(ER_SERVICE_INSTANCE_NOT_EXIST, Start(stub));
+    c.leader_id = "here";
+    c.code = proto::meta::INSTANCE_NOT_EXIST;
+    EXPECT_EQ(ER_SERVICE_INSTANCE_NOT_EXIST, Start(stub));
+    EXPECT_EQ(ER_SERVICE_INSTANCE_NOT_EXIST, Start(stub));
+    EXPECT_EQ(2, c.calls);
+    EXPECT_EQ(1, c.probes);
+    EXPECT_EQ(GrpcStub::RouteState::Ready, stub.state_.load());
+    EXPECT_EQ(1, a.calls);
+}
+
+TEST(GrpcStubFailoverTest, LeaderOnlyReadsConfirmCandidateBeforeIsolatedTimeout) {
+    for (bool get_instance : {true, false}) {
+        SCOPED_TRACE(get_instance ? "GetInstanceInfo" : "GetHostCacheState");
+        FailoverService a, b;
+        GrpcStub stub(1, 1000, {a.address, b.address});
+        ASSERT_EQ(ER_OK, stub.AddConnection(a.address, 500));
+        a.code = proto::meta::SERVER_NOT_LEADER;
+        ASSERT_EQ(ER_SERVICE_NOT_LEADER, Read(stub));
+        if (get_instance) {
+            ASSERT_EQ(ER_OK, stub.GetInstanceInfo("test", "instance").first);
+        } else {
+            ASSERT_EQ(ER_OK,
+                      stub.GetHostCacheState("test", "instance", QueryType::QT_PREFIX_MATCH, {1}, {}, 1, {}).first);
+        }
+        b.transport = grpc::StatusCode::DEADLINE_EXCEEDED;
+        EXPECT_EQ(ER_INVALID_GRPCSTATUS, Read(stub));
+        EXPECT_EQ(GrpcStub::RouteState::TimedOut, stub.state_.load());
+        b.transport = grpc::StatusCode::OK;
+        EXPECT_EQ(ER_OK, Read(stub));
+        EXPECT_EQ(1, a.calls);
+        EXPECT_EQ(3, b.calls);
+        EXPECT_EQ(0, b.probes);
+        EXPECT_EQ(GrpcStub::RouteState::Ready, stub.state_.load());
+    }
+}
+
+TEST(GrpcStubFailoverTest, ConcurrentStandbyReadsDoNotInvalidateCandidateTimeout) {
+    FailoverService a, b;
+    b.hold_first = true;
+    GrpcStub stub(1, 3000, {a.address, b.address});
+    ASSERT_EQ(ER_OK, stub.AddConnection(a.address, 500));
+    const auto first = stub.GetStub();
+    a.code = proto::meta::SERVER_NOT_LEADER;
+    ASSERT_EQ(ER_SERVICE_NOT_LEADER, Read(stub));
+    const auto candidate = stub.GetStub();
+    auto pending = std::async(std::launch::async, Read, std::ref(stub));
+    if (b.started.get_future().wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        b.release.set_value();
+        FAIL() << "first read did not reach the candidate";
+    }
+    EXPECT_EQ(ER_OK, Read(stub));
+    EXPECT_EQ(candidate.round, stub.GetStub().round);
+    EXPECT_EQ(0, b.probes);
+    b.transport = grpc::StatusCode::DEADLINE_EXCEEDED;
+    b.release.set_value();
+    EXPECT_EQ(ER_INVALID_GRPCSTATUS, pending.get());
+    EXPECT_EQ(first.stub, stub.GetStub().stub);
+    // A late success from A's first generation cannot confirm A after A -> B -> A.
+    stub.Observe(first, proto::meta::OK, true);
+    EXPECT_EQ(GrpcStub::RouteState::Candidate, stub.state_.load());
+}
+
+TEST(GrpcStubFailoverTest, ContinuesInConfiguredOrderAfterConnectingToSecondAddress) {
+    FailoverService a, b, c;
+    GrpcStub stub(1, 500, {a.address, b.address, c.address});
+    ASSERT_EQ(ER_OK, stub.AddConnection(b.address, 500));
+    b.code = proto::meta::SERVICE_NOT_READY;
+    EXPECT_EQ(ER_SERVICE_NOT_READY, Read(stub));
+    EXPECT_EQ(ER_OK, Read(stub));
+    EXPECT_EQ(0, a.calls);
+    EXPECT_EQ(1, b.calls);
+    EXPECT_EQ(1, c.calls);
+}
+
+TEST(GrpcStubFailoverTest, PassesThroughServiceNotReady) {
+    FailoverService a;
+    GrpcStub stub(1, 500);
+    ASSERT_EQ(ER_OK, stub.AddConnection(a.address, 500));
+    a.code = a.discovery = proto::meta::SERVICE_NOT_READY;
+    for (auto request : {Register, Read, Start, Finish, Remove}) {
+        EXPECT_EQ(ER_SERVICE_NOT_READY, request(stub));
+    }
+    EXPECT_EQ(ER_SERVICE_NOT_READY, stub.GetClusterInfo("test", "").first);
+}
+
+TEST(GrpcStubFailoverTest, LostRepliesNeverReplayMutationsEvenWithReadRetries) {
+    FailoverService a, b;
+    a.transport = grpc::StatusCode::UNAVAILABLE;
+    for (int retries : {1, 3}) {
+        GrpcStub stub(retries, 1000, {a.address, b.address});
+        for (auto mutate : {Register, Start, Finish, Remove}) {
+            ASSERT_EQ(ER_OK, stub.AddConnection(a.address, 500));
+            a.calls = 0;
+            EXPECT_EQ(ER_INVALID_GRPCSTATUS, mutate(stub));
+            EXPECT_EQ(1, a.calls);
+            EXPECT_EQ(0, b.calls);
+        }
+        ASSERT_EQ(ER_OK, stub.AddConnection(a.address, 500));
+        a.calls = 0;
+        EXPECT_EQ(ER_INVALID_GRPCSTATUS, Read(stub));
+        EXPECT_EQ(retries, a.calls);
+        EXPECT_EQ(0, b.calls);
+    }
+}
+
+TEST(GrpcStubFailoverTest, FailoverDoesNotRecreateOrReplayAnOldWriteSession) {
+    FailoverService a, b;
+    GrpcStub stub(3, 500, {a.address, b.address});
+    ASSERT_EQ(ER_OK, stub.AddConnection(a.address, 500));
+    auto [ec, write] = stub.StartWriteCache("test", "instance", {1}, {}, {}, 60);
+    ASSERT_EQ(ER_OK, ec);
+    a.code = proto::meta::SERVER_NOT_LEADER;
+    EXPECT_EQ(ER_SERVICE_NOT_LEADER, Read(stub));
+    b.transport = grpc::StatusCode::UNAVAILABLE;
+    EXPECT_EQ(ER_INVALID_GRPCSTATUS, stub.FinishWriteCache("test", "instance", write.write_session_id, size_t{0}, {}));
+    EXPECT_EQ(2, a.calls);
+    EXPECT_EQ(1, b.calls);
+}
+
+TEST(GrpcStubFailoverTest, SwitchesSubsequentCallsWithoutReplayingAmbiguousWrites) {
+    FailoverService a, b;
+    GrpcStub stub(1, 1000, {a.address, b.address});
+    ASSERT_EQ(ER_OK, stub.AddConnection(a.address, 1000));
+    auto initial = stub.GetStub();
+    a.transport = grpc::StatusCode::UNAVAILABLE;
+    EXPECT_EQ(ER_INVALID_GRPCSTATUS, Remove(stub));
+    EXPECT_EQ(1, a.calls);
+    EXPECT_EQ(0, b.calls);
+    EXPECT_EQ(ER_OK, Remove(stub));
+    EXPECT_EQ(ER_OK, Remove(stub));
+    EXPECT_EQ(2, b.calls);
+
+    // The first server can become leader again while an earlier failure is in flight.
+    a.transport = grpc::StatusCode::OK;
+    b.code = proto::meta::SERVER_NOT_LEADER;
+    EXPECT_EQ(ER_SERVICE_NOT_LEADER, Remove(stub));
+    stub.UpdateRoute(initial, GrpcStub::RouteEvent::Switch, "not_leader");
+    EXPECT_EQ(ER_OK, Remove(stub));
+    EXPECT_EQ(2, a.calls);
+    a.leader_id = "here";
+    a.code = proto::meta::INSTANCE_NOT_EXIST;
+    EXPECT_EQ(ER_SERVICE_INSTANCE_NOT_EXIST, Remove(stub));
+    a.code = proto::meta::SERVICE_BUSY;
+    EXPECT_EQ(ER_SERVICE_BUSY, Remove(stub));
+    EXPECT_EQ(4, a.calls);
+}
+
+TEST(GrpcStubFailoverTest, IsolatedDeadlineDoesNotMoveTrafficBackToDeadPeer) {
+    FailoverService a, b;
+    GrpcStub stub(1, 1000, {a.address, b.address});
+    ASSERT_EQ(ER_OK, stub.AddConnection(b.address, 1000));
+    b.transport = grpc::StatusCode::DEADLINE_EXCEEDED;
+    EXPECT_EQ(ER_INVALID_GRPCSTATUS, Remove(stub));
+    b.transport = grpc::StatusCode::OK;
+    EXPECT_EQ(ER_OK, Remove(stub));
+    EXPECT_EQ(0, a.calls);
+
+    b.transport = grpc::StatusCode::DEADLINE_EXCEEDED;
+    EXPECT_EQ(ER_INVALID_GRPCSTATUS, Remove(stub));
+    EXPECT_EQ(ER_INVALID_GRPCSTATUS, Remove(stub));
+    EXPECT_EQ(ER_OK, Remove(stub));
+    EXPECT_EQ(1, a.calls);
+    EXPECT_EQ(4, b.calls);
+}
+
+TEST(GrpcStubFailoverTest, TimeoutDoesNotHideConcurrentNonLeaderResponse) {
+    FailoverService a, b;
+    GrpcStub stub(1, 1000, {a.address, b.address});
+    ASSERT_EQ(ER_OK, stub.AddConnection(a.address, 1000));
+    auto pending = stub.GetStub();
+    a.transport = grpc::StatusCode::DEADLINE_EXCEEDED;
+    EXPECT_EQ(ER_INVALID_GRPCSTATUS, Remove(stub));
+    stub.UpdateRoute(pending, GrpcStub::RouteEvent::Timeout, "deadline");
+    EXPECT_EQ(pending.generation, stub.GetStub().generation);
+    // The other RPC on A started before the timeout and returned NOT_LEADER afterwards.
+    stub.UpdateRoute(pending, GrpcStub::RouteEvent::Switch, "not_leader");
+    EXPECT_EQ(ER_OK, Remove(stub));
+    EXPECT_EQ(1, b.calls);
+}
+
+TEST(GrpcStubFailoverTest, OverlappingSuccessBreaksTimeoutStreak) {
+    FailoverService a, b;
+    a.hold_first = true;
+    GrpcStub stub(1, 1000, {a.address, b.address});
+    ASSERT_EQ(ER_OK, stub.AddConnection(a.address, 1000));
+    auto pending = std::async(std::launch::async, Remove, std::ref(stub));
+    const auto started = a.started.get_future().wait_for(std::chrono::seconds(1));
+    if (started != std::future_status::ready) {
+        a.release.set_value();
+        FAIL() << "first request did not reach the server";
+    }
+    a.transport = grpc::StatusCode::DEADLINE_EXCEEDED;
+    EXPECT_EQ(ER_INVALID_GRPCSTATUS, Remove(stub));
+    a.transport = grpc::StatusCode::OK;
+    a.release.set_value();
+    EXPECT_EQ(ER_OK, pending.get());
+
+    a.transport = grpc::StatusCode::DEADLINE_EXCEEDED;
+    EXPECT_EQ(ER_INVALID_GRPCSTATUS, Remove(stub));
+    a.transport = grpc::StatusCode::OK;
+    EXPECT_EQ(ER_OK, Remove(stub));
+    EXPECT_EQ(4, a.calls);
+    EXPECT_EQ(0, b.calls);
+}
+
+TEST(GrpcStubFailoverTest, BusinessResponseBreaksTimeoutStreak) {
+    FailoverService a, b;
+    GrpcStub stub(1, 1000, {a.address, b.address});
+    ASSERT_EQ(ER_OK, stub.AddConnection(a.address, 1000));
+    a.transport = grpc::StatusCode::DEADLINE_EXCEEDED;
+    EXPECT_EQ(ER_INVALID_GRPCSTATUS, Remove(stub));
+    a.transport = grpc::StatusCode::OK;
+    a.code = proto::meta::SERVICE_BUSY;
+    EXPECT_EQ(ER_SERVICE_BUSY, Remove(stub));
+    a.transport = grpc::StatusCode::DEADLINE_EXCEEDED;
+    EXPECT_EQ(ER_INVALID_GRPCSTATUS, Remove(stub));
+    a.transport = grpc::StatusCode::OK;
+    a.code = proto::meta::OK;
+    EXPECT_EQ(ER_OK, Remove(stub));
+    EXPECT_EQ(4, a.calls);
+    EXPECT_EQ(0, b.calls);
+}
+
+TEST(GrpcStubFailoverTest, SkipsRecoveringCandidateAndIgnoresConcurrentStaleFailures) {
+    FailoverService a, b, c;
+    GrpcStub stub(1, 1000, {a.address, b.address, c.address});
+    ASSERT_EQ(ER_OK, stub.AddConnection(a.address, 1000));
+    const auto previous = stub.GetStub();
+    a.code = proto::meta::SERVER_NOT_LEADER;
+    b.code = proto::meta::INSTANCE_NOT_EXIST;
+    EXPECT_EQ(ER_SERVICE_NOT_LEADER, Remove(stub));
+    stub.UpdateRoute(previous, GrpcStub::RouteEvent::Switch, "not_leader");
+    EXPECT_EQ(ER_SERVICE_INSTANCE_NOT_EXIST, Remove(stub));
+    EXPECT_EQ(ER_OK, Remove(stub));
+    EXPECT_EQ(ER_OK, Remove(stub));
+    EXPECT_EQ(1, a.calls);
+    EXPECT_EQ(1, b.calls);
+    EXPECT_EQ(2, c.calls);
+    stub.RemoveAllConnections();
+    EXPECT_EQ(ER_INVALID_STUB, Remove(stub));
 }
 
 TEST(GrpcStubMetadataProtocolTest, SendsReplicaBackendAndHostArgumentsAndKeepsMissPositions) {

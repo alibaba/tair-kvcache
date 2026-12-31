@@ -5,6 +5,7 @@ permissions:
 env:
   # Actions changes HOME to /github/home. Reuse the Bazel download from Dockerfile.dev.
   BAZELISK_HOME: /root/.cache/bazelisk
+  BAZEL_PIP_INDEX_URL: ${{ vars.BAZEL_PIP_INDEX_URL }}
 on:
   push:
     branches: [ "main" ]

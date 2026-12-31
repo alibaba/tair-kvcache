@@ -17,7 +17,7 @@ std::string MetaIndexerConfig::WithoutCapacityParams(const std::string &uri, std
     char separator = '?';
     for (const auto &field : StringUtil::Split(uri.substr(query + 1), "&")) {
         const auto key = field.substr(0, field.find('='));
-        if (key != "capacity" && key != "index_capacity_ratio") {
+        if (key != "capacity" && key != "group_index_capacity_ratio" && key != "index_capacity_ratio") {
             result += separator;
             result += field;
             separator = '&';

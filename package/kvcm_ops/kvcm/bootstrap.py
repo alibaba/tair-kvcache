@@ -368,9 +368,11 @@ def _validate_cache_sizing(uri):
     for item in uri.partition("?")[2].split("&"):
         raw_name, _, raw_value = item.partition("=")
         name = unquote_plus(raw_name)
+        if name == "index_capacity_ratio":
+            raise BootstrapError("index_capacity_ratio was renamed to group_index_capacity_ratio")
         if name == "max_total_index_capacity_ratio":
             raise BootstrapError("max_total_index_capacity_ratio must be set in the Master startup configuration")
-        if name not in ("capacity", "num_shard_bits", "index_capacity_ratio", "enable_index_watermarks",
+        if name not in ("capacity", "num_shard_bits", "group_index_capacity_ratio", "enable_index_watermarks",
                         "index_reclaim_ratio", "index_stop_write_ratio", "index_resume_write_ratio"):
             continue
         if raw_name != name:
@@ -379,10 +381,10 @@ def _validate_cache_sizing(uri):
 
     if _single_query_value(query, "enable_index_watermarks") not in (None, "true", "false"):
         raise BootstrapError("storage URI query parameter enable_index_watermarks must be true or false")
-    # index_capacity_ratio sizes an automatic group from the Master's effective memory limit.
+    # group_index_capacity_ratio sizes an automatic group from the Master's effective memory limit.
     # The three watermarks use group capacity. Validate their order even when enforcement is off.
     ratios = {
-        "index_capacity_ratio": 0.75,
+        "group_index_capacity_ratio": 0.75,
         "index_reclaim_ratio": 0.60,
         "index_stop_write_ratio": 0.90,
         "index_resume_write_ratio": 0.80,
@@ -933,7 +935,8 @@ def _restart_sensitive_indexer_view(group):
         # geometry and all other options verbatim when deciding on a rebuild.
         uri = view["meta_storage_uri"] or "local://"
         base, _, query = uri.partition("?")
-        live = {"capacity", "index_capacity_ratio", "enable_index_watermarks",
+        # The existing group may still have the old name until its URI is updated.
+        live = {"capacity", "group_index_capacity_ratio", "index_capacity_ratio", "enable_index_watermarks",
                 "index_reclaim_ratio", "index_stop_write_ratio", "index_resume_write_ratio"}
         options = [item for item in query.split("&") if item and item.partition("=")[0] not in live]
         view["meta_storage_uri"] = (base, options)
