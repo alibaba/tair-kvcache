@@ -365,7 +365,8 @@ int64_t MetaAsyncRecoverer::EstimateBatchBytes(const KeyTypeVec &keys,
         for (const CacheLocationMap::value_type &entry : map) {
             bytes += kField + PROPERTY_LOCATION_PREFIX.size() + entry.first.size();
             if (const CacheLocationConstPtr &loc = entry.second) {
-                bytes += kLocation + loc->id().size() + 4 * ((loc->cache_key_meta().size() + 2) / 3);
+                bytes += kLocation + loc->id().size() + loc->allocation_session_id().size() +
+                         4 * ((loc->cache_key_meta().size() + 2) / 3);
                 for (size_t i = 0; i < loc->SpecCount(); ++i) {
                     size_t uri_size = 0;
                     if (!loc->TryGetSpecUriSize(i, uri_size)) {

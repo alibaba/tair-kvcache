@@ -85,6 +85,8 @@ struct DataStorageDeleteOptions {
 struct DataStorageCreateRequest {
     std::vector<std::string> keys;
     size_t size_per_key;
+    // Overrides the batch hint when copying locations from different writers.
+    std::string allocation_session_id = {};
 };
 
 using DataStorageCreateResult = std::vector<std::pair<ErrorCode, DataStorageUri>>;
@@ -228,6 +230,21 @@ public:
                                                                      size_t size_per_key,
                                                                      const std::string &trace_id,
                                                                      std::function<void()> cb) = 0;
+    // Backends without a placement policy retain their existing allocation behavior.
+    virtual DataStorageCreateResult CreateWithSession(const std::vector<std::string> &keys,
+                                                      size_t size_per_key,
+                                                      const std::string &trace_id,
+                                                      std::function<void()> cb,
+                                                      const std::string & /*session_id*/) {
+        return Create(keys, size_per_key, trace_id, std::move(cb));
+    }
+    virtual DataStorageBatchCreateResult CreateBatchWithSession(const std::vector<DataStorageCreateRequest> &requests,
+                                                                const std::string &trace_id,
+                                                                std::function<void()> cb,
+                                                                const std::string & /*session_id*/) {
+        return CreateBatch(requests, trace_id, std::move(cb));
+    }
+
     // Preserve request/key order. The default keeps spec boundaries and stops
     // after the first failed Create; unexecuted requests have empty results.
     // Keep returned allocations, including malformed responses, for caller rollback.

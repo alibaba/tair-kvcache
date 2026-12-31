@@ -78,6 +78,10 @@ curl -g -vvv -X POST http://localhost:6382/api/getCacheLocation \
 
 `StartWriteCache` 判断是否需要补写时，`DELETING` 状态的 Location 不计入已有副本。该规则适用于普通写入、`min_replica_count` 和按存储类型补写。
 
+可选的 `session_id` 是写入位置偏好，最多 1024 字节。它与 `emb_key` 共用 `routing_key`，不改变实例隔离、缓存键或 `FinishWriteCache` 使用的 `write_session_id`。使用 C++ 时可向 `StartWrite` 或 `StartWriteWithMeta` 的完整参数列表末尾追加会话标识，空字符串沿用原行为。仅支持该偏好的存储后端参与选址，其他后端仍按原策略分配。
+
+会话标识随新建的 location 持久化，复制或迁移时沿用原写入者的标识。相同大小、不同会话的分配请求分别成组。请使用不含个人信息或凭据的不透明标识。缺少该字段的历史记录按无偏好处理。
+
 可选的 `cache_key_metas` 按输入 block 顺序携带引擎自定义字节，每项最多 256 字节，HTTP JSON 使用 Base64。省略数组或单项为空表示来源未知。新分配的副本使用该块提供的值，已有副本默认保留原值。
 
 `GetCacheLocation` 和 `GetCacheLocationsByBackend` 通过返回位置的 `cache_key_meta` 提供来源。查询合并同一存储的多个副本时，优先采用选中副本的 spec。缺少的 spec 取自位置 ID 字典序最小的可用副本。实际提供所请求 spec 的副本标签一致时返回该标签，标签缺失或冲突时返回空值。

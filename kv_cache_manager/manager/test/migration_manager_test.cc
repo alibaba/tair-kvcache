@@ -4648,6 +4648,32 @@ TEST_F(MigrationManagerTest, TestBatchSubmitPartialFailure) {
     ASSERT_EQ(2u, LocationCount(902));
 }
 
+TEST_F(MigrationManagerTest, BatchAllocationPreservesWritersForEqualSizedSpecs) {
+    using namespace prepared_batch_allocation_stub;
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "writer_grouping/"));
+    auto first = MakePreparedAllocationRequest(710, {111});
+    auto second = MakePreparedAllocationRequest(711, {111});
+    auto third = MakePreparedAllocationRequest(712, {111});
+    first.allocation_session_id = third.allocation_session_id = "writer-a";
+    second.allocation_session_id = "writer-b";
+    Reset([](auto &) {});
+    preparing_reservation_stub::Reset();
+    Stub stub;
+    stub.set(ADDR(DataStorageManager, CreateBatch), CreateBatch_stub);
+    stub.set(ADDR(DataStorageManager, Delete), Delete_stub);
+    stub.set(static_cast<preparing_reservation_stub::CopySubmitLocation>(ADDR(SchedulePlanExecutor, Submit)),
+             preparing_reservation_stub::CopySubmitPending_stub);
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    mgr.DebugEnableCopySubmissionsForTest();
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK}), mgr.BatchSubmit("writers", {first, second, third}));
+    ASSERT_EQ(2u, g_requests.size());
+    EXPECT_EQ("writer-a", g_requests[0].allocation_session_id);
+    EXPECT_EQ(2u, g_requests[0].keys.size());
+    EXPECT_EQ("writer-b", g_requests[1].allocation_session_id);
+    EXPECT_EQ(1u, g_requests[1].keys.size());
+}
+
 TEST_F(MigrationManagerTest, TestBatchSubmitCreateBatchRollsBackOnlyFailedLocation) {
     using namespace prepared_batch_allocation_stub;
     ASSERT_TRUE(CreateMetaIndexer(kInstance));
