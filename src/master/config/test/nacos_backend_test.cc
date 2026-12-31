@@ -83,6 +83,10 @@ public:
                 resume.get_future().wait_for(std::chrono::seconds(8));
             }
             std::lock_guard guard(mutex);
+            if (unavailable) {
+                res.status = post_error.load();
+                return;
+            }
             if (reject_write || (enforce_cas && rows.count(id) && rows.at(id).at("md5") != expected)) {
                 if (delayed) {
                     delayed_rejected.set_value(true);
@@ -91,7 +95,7 @@ public:
                 res.set_content(R"({"code":20005})", "application/json");
                 return;
             }
-            if (unavailable || (fail_at > 0 && --fail_at == 0)) {
+            if (fail_at > 0 && --fail_at == 0) {
                 res.status = 503;
                 return;
             }
@@ -103,8 +107,9 @@ public:
             if (delayed) {
                 delayed_rejected.set_value(false);
             }
+            now += response_delay.load();
             if (lose_response.exchange(false) || (lose_at > 0 && --lose_at == 0)) {
-                res.status = 503; // Upstream committed, but the proxy lost the acknowledgement.
+                res.status = post_error.load(); // Committed, but the proxy lost the acknowledgement.
                 unavailable = lose_readback.load();
                 return;
             }
@@ -112,7 +117,6 @@ public:
                 committed.set_value();
                 resume.get_future().wait_for(std::chrono::seconds(2));
             }
-            now += response_delay.load();
             res.set_content(R"({"code":0,"data":true})", "application/json");
         });
         int port = server.bind_to_any_port("127.0.0.1");
@@ -159,6 +163,7 @@ public:
     std::promise<void> committed;
     std::promise<void> resume;
     std::atomic<bool> lose_response{false};
+    std::atomic<int> post_error{503};
     std::atomic<bool> lose_readback{false};
     std::atomic<int> fail_at{0};
     std::atomic<int> lose_at{0};
@@ -1256,6 +1261,14 @@ TEST_F(NacosBackendTest, VersionsAndIsolation) {
     ASSERT_EQ(EC_OK, client.Read("id/x", row));
     EXPECT_EQ("a + b & %", row.content);
     EXPECT_EQ(EC_MISMATCH, client.CompareExchange("id/x", "", "duplicate"));
+    const auto before = reads.load();
+    EXPECT_EQ(EC_MISMATCH,
+              client.CompareExchange("id/x", "", row.content, NacosConfigClient::Confirmation::ExactContent));
+    EXPECT_EQ(before, reads.load()); // An explicit CAS conflict never needs confirmation.
+    post_error = 500;
+    unavailable = true;
+    EXPECT_EQ(EC_MISMATCH, client.CompareExchange("id/x", "", row.content));
+    unavailable = false;
     const auto first_version = row.version;
     ASSERT_FALSE(first_version.empty());
     EXPECT_EQ(EC_OK, client.CompareExchange("id/x", row.version, "second"));
@@ -1287,6 +1300,69 @@ TEST_F(NacosBackendTest, MasterPreservesEncodedDataIds) {
     std::lock_guard guard(mutex);
     EXPECT_EQ(1u, rows.count("kvcm-4-ha.2e.2f-cas-probe"));
     EXPECT_EQ(1u, rows.count("kvcm-4-ha.2e.2f-kv-id.2fx"));
+}
+
+class NacosAcquisitionTest : public NacosBackendTest, public testing::WithParamInterface<int> {
+public:
+    void SetUp() override {
+        post_error = GetParam();
+        NacosBackendTest::SetUp();
+    }
+};
+
+INSTANTIATE_TEST_SUITE_P(LostReply, NacosAcquisitionTest, testing::Values(500, 503));
+
+TEST_P(NacosAcquisitionTest, LostAcquisitionReplyConfirmsOneWriteWithinOriginalDeadline) {
+    auto backend = MakeBackend();
+    auto standby = MakeBackend();
+    const auto initial_reads = reads.load();
+    const auto initial_posts = posts.load();
+    const auto start = now.load();
+    response_delay = 400;
+    lose_response = true;
+    uint64_t epoch = 0;
+    ASSERT_EQ(EC_OK, backend->UpdateEpochLease("key", "A", Action::Acquire, 30000, epoch));
+    EXPECT_EQ(1u, epoch);
+    EXPECT_EQ(initial_posts + 1, posts.load());
+    EXPECT_EQ(initial_reads + 2, reads.load()); // Observe, then confirm once.
+    auto lease = backend->BindLease("key");
+    EXPECT_EQ(start + 30000, lease->Deadline());
+    EXPECT_TRUE(lease->IsValid());
+    uint64_t other = 0;
+    EXPECT_EQ(EC_EXIST, standby->UpdateEpochLease("key", "B", Action::Acquire, 30000, other));
+    now = start + 30000;
+    EXPECT_FALSE(lease->IsValid());
+}
+
+TEST_P(NacosAcquisitionTest, UnconfirmedOrLateAcquisitionCannotGrantOwnership) {
+    auto backend = MakeBackend();
+    uint64_t epoch = 0;
+    const auto initial_reads = reads.load();
+    lose_response = lose_readback = true;
+    EXPECT_EQ(EC_IO_ERROR, backend->UpdateEpochLease("unknown", "A", Action::Acquire, 30000, epoch));
+    EXPECT_EQ(initial_reads + 2, reads.load());
+    EXPECT_FALSE(backend->BindLease("unknown")->IsValid());
+    unavailable = lose_readback = false;
+    EXPECT_EQ(EC_EXIST, backend->UpdateEpochLease("unknown", "A", Action::Acquire, 30000, epoch));
+    lose_response = true;
+    response_delay = 30000;
+    EXPECT_EQ(EC_NOENT, backend->UpdateEpochLease("late", "A", Action::Acquire, 30000, epoch));
+    EXPECT_FALSE(backend->BindLease("late")->IsValid());
+    EXPECT_EQ(0u, epoch);
+}
+
+TEST_P(NacosAcquisitionTest, ReadbackCannotConfirmAnotherAcquisitionWithSameOwnerAndEpoch) {
+    auto a = MakeBackend();
+    auto b = MakeBackend();
+    hold_request = true;
+    auto delayed = std::async(std::launch::async, [&] { return a->TryLock("key", "A", 30000); });
+    ASSERT_EQ(std::future_status::ready, pending.get_future().wait_for(std::chrono::seconds(2)));
+    ASSERT_EQ(EC_OK, b->TryLock("key", "A", 30000));
+    unavailable = true; // The delayed POST fails before reaching CAS. Reads still see the winner.
+    resume.set_value();
+    EXPECT_EQ(GetParam() == 500 ? EC_EXIST : EC_IO_ERROR, delayed.get());
+    EXPECT_FALSE(a->BindLease("key")->IsValid());
+    EXPECT_TRUE(b->BindLease("key")->IsValid());
 }
 
 TEST_F(NacosBackendTest, SkippedPollAndFailedPublishCannotExtendLease) {

@@ -90,7 +90,8 @@ void WriteMembers(Writer &w, const Members &members, const Fallback *fallback = 
 bool NacosLeaseRecord::FromRapidValue(const Value &v) {
     if (!ReadString(v, "owner", owner) || !ReadEpoch(v, "epoch", epoch) || !epoch ||
         !ReadEpoch(v, "sequence", sequence) || !v.HasMember("ttl_ms") || !Get(v, "ttl_ms", ttl_ms) ||
-        !Get(v, "endpoint", endpoint) || (owner.empty() ? ttl_ms != 0 : ttl_ms <= 0 || ttl_ms > 86400000)) {
+        !Get(v, "endpoint", endpoint) || !Get(v, "acquisition_id", acquisition_id, std::string{}) ||
+        (owner.empty() ? ttl_ms != 0 : ttl_ms <= 0 || ttl_ms > 86400000)) {
         return false;
     }
     if (v.HasMember("bootstrap")) {
@@ -143,6 +144,9 @@ void NacosLeaseRecord::ToRapidWriter(Writer &w) const noexcept {
     Put(w, "epoch", epoch);
     Put(w, "sequence", sequence);
     Put(w, "ttl_ms", ttl_ms);
+    if (!acquisition_id.empty()) {
+        Put(w, "acquisition_id", acquisition_id);
+    }
     if (bootstrap_epoch) {
         w.Key("bootstrap");
         w.StartObject();

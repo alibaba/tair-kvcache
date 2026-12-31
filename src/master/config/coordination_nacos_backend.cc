@@ -6,6 +6,7 @@
 #include <tuple>
 
 #include "src/master/common/logger.h"
+#include "src/master/common/string_util.h"
 #include "src/master/common/timestamp_util.h"
 #include "src/master/config/nacos_lease_record.h"
 #include "src/master/config/nacos_replica_state.h"
@@ -16,7 +17,8 @@ namespace {
 constexpr std::string_view kNodePrefix = "_TAIR_KVCM_NODE_INFO_";
 constexpr int64_t kDiscoveryIntervalMs = 1000;
 constexpr int64_t kElectionPollMs = 100;
-}
+using Confirmation = NacosConfigClient::Confirmation;
+} // namespace
 
 int64_t CoordinationNacosBackend::LeaseTimeMs() {
 #ifdef __linux__
@@ -188,6 +190,8 @@ ErrorCode CoordinationNacosBackend::UpdateLease(const std::string &key,
         }
         ++lease.epoch;
         lease.sequence = 0;
+        // Two attempts can propose the same owner and epoch but start at different times.
+        lease.acquisition_id = StringUtil::GenerateRandomString(32);
         lease.owner = owner;
         lease.endpoint = owner == self_id_ ? self_info_ : "";
         lease.ttl_ms = ttl_ms;
@@ -216,7 +220,8 @@ ErrorCode CoordinationNacosBackend::UpdateLease(const std::string &key,
         }
         ++lease.sequence;
     }
-    ec = client_.CompareExchange("lease-" + key, seen.version, lease.ToJsonString());
+    const auto confirm = action == LeaseAction::Acquire ? Confirmation::ExactContent : Confirmation::None;
+    ec = client_.CompareExchange("lease-" + key, seen.version, lease.ToJsonString(), confirm);
     if (ec != EC_OK) {
         if (ec == EC_MISMATCH && action == LeaseAction::Renew) {
             seen.lease->Revoke();
@@ -333,14 +338,7 @@ ErrorCode CoordinationNacosBackend::Mutate(const std::string &key,
         return EC_BADARGS;
     }
     if (before != content) {
-        ec = client_.CompareExchange("lease-" + key, seen.version, content);
-        if (ec == EC_IO_ERROR || ec == EC_TIMEOUT) {
-            // A retry must not publish a second history or replace a newer roster.
-            NacosConfigClient::Record committed;
-            if (client_.Read("lease-" + key, committed) == EC_OK && committed.content == content) {
-                ec = EC_OK;
-            }
-        }
+        ec = client_.CompareExchange("lease-" + key, seen.version, content, Confirmation::ExactContent);
     }
     return seen.lease->IsValid() ? ec : EC_NOENT;
 }
