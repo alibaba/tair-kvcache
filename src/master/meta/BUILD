@@ -42,6 +42,7 @@ cc_library(
     deps = [
         ":metadata_replication",
         ":utils",
+        "@zstd_lib//:zstd",
     ],
 )
 
@@ -56,6 +57,7 @@ cc_library(
         ":metadata_recovery",
         ":metadata_replication",
         ":metadata_store_runtime",
+        ":query_executor",
         ":utils",
         "//src/master/common:logger",
         "//src/master/common:standard_uri",
@@ -415,6 +417,7 @@ cc_library(
         ":meta_rocks_codec",
         ":meta_storage_backend",
         ":metadata_replication",
+        ":query_executor",
         ":utils",
         "//src/master/common",
         "//src/master/common:standard_uri",

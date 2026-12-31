@@ -1,6 +1,8 @@
 #include "src/master/meta/metadata_encoding_pipeline.h"
 
 #include <algorithm>
+#include <array>
+#include <bitset>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -34,6 +36,8 @@ size_t FieldsBytes(const FieldMap &fields) {
 } // namespace
 
 struct MetadataEncodingPipeline::Impl {
+    static constexpr uint32_t kMaxWorkers = 8;
+    using GapLanes = std::bitset<2048>;
     struct Entry {
         KeyType key = 0;
         size_t index = 0;
@@ -45,6 +49,7 @@ struct MetadataEncodingPipeline::Impl {
     struct Job {
         MetadataMutationKind kind = MetadataMutationKind::kPut;
         std::vector<Entry> entries;
+        std::unique_ptr<GapLanes> gap;
         std::shared_ptr<MetadataMutationObserver> observer;
         bool replicate = true;
         size_t bytes = sizeof(Job) + 128;
@@ -52,6 +57,7 @@ struct MetadataEncodingPipeline::Impl {
     };
     struct Worker {
         std::deque<std::unique_ptr<Job>> queue;
+        std::condition_variable ready;
         uint64_t accepted = 0;
         uint64_t completed = 0;
         size_t records = 0;
@@ -60,38 +66,71 @@ struct MetadataEncodingPipeline::Impl {
         size_t records = 0;
         size_t bytes = 0;
     };
+    using Admissions = std::array<Admission, kMaxWorkers>;
     struct Reservation {
         Impl &owner;
-        std::vector<Admission> &remaining;
+        Admissions &remaining;
         bool replicate;
         bool active = false;
 
-        ~Reservation() {
-            if (!active) {
-                return;
-            }
-            std::lock_guard lock(owner.mutex);
-            bool rolled_back = false;
-            for (size_t i = 0; i < remaining.size(); ++i) {
+        void FinishLocked() {
+            active = false;
+            for (size_t i = 0; i < owner.workers.size(); ++i) {
                 const auto &admission = remaining[i];
+                if (!admission.records) {
+                    continue;
+                }
                 owner.queued_records -= admission.records;
                 owner.queued_bytes -= admission.bytes;
                 owner.workers[i].records -= admission.records;
                 owner.dropped_records += admission.records;
-                rolled_back = rolled_back || admission.records != 0;
+                if (replicate) {
+                    owner.CaptureFailedLocked();
+                }
             }
-            if (rolled_back && replicate) {
-                owner.CaptureFailedLocked();
+            if (--owner.pending_submissions == 0 && owner.closing) {
+                owner.WakeAllWorkers();
             }
-            --owner.pending_submissions;
-            owner.changed.notify_all();
+        }
+
+        ~Reservation() {
+            if (active) {
+                std::lock_guard lock(owner.mutex);
+                FinishLocked();
+            }
         }
     };
 
     Impl(std::string id, MetaRocksBackend *backend, Options limits)
-        : instance_id(std::move(id)), rocks(backend), options(limits) {}
+        : instance_id(std::move(id))
+        , rocks(backend)
+        , options(limits)
+        , workers(std::min({limits.worker_count, limits.lane_count, kMaxWorkers})) {}
 
-    size_t WorkerIndex(KeyType key) const { return (HashKey(key) % options.lane_count) % workers.size(); }
+    size_t WorkerIndex(KeyType key) const {
+        return workers.size() == 1 ? 0 : (HashKey(key) % options.lane_count) % workers.size();
+    }
+
+    void WakeAllWorkers() {
+        for (auto &worker : workers) {
+            worker.ready.notify_one();
+        }
+    }
+
+    ErrorCode CheckSubmissionLocked(const std::shared_ptr<MetadataMutationObserver> &source) {
+        if (!started || closing) {
+            return EC_ERROR;
+        }
+        if (source) {
+            if (observer && observer != source) {
+                return EC_MISMATCH;
+            }
+            if (!observer) {
+                observer = source;
+            }
+        }
+        return EC_OK;
+    }
 
     static size_t
     EntryBytes(const CacheLocationMap *locations, const PropertyMap *properties, const LocationIdVector *ids) {
@@ -118,11 +157,37 @@ struct MetadataEncodingPipeline::Impl {
         return bytes;
     }
 
+    // Coalesce a burst of rejections at the queue tail. The marker has a
+    // ticket so Drain and handoff cannot overtake it. A full queue can exceed
+    // the byte limit by at most one marker per worker (eight workers maximum).
+    void MarkGapLocked(uint32_t lane) {
+        auto &worker = workers[lane % workers.size()];
+        if (worker.queue.empty() || !worker.queue.back()->gap) {
+            if (worker.accepted == std::numeric_limits<uint64_t>::max()) {
+                CaptureFailedLocked();
+                return;
+            }
+            auto marker = std::make_unique<Job>();
+            marker->observer = observer;
+            marker->gap = std::make_unique<GapLanes>();
+            marker->bytes += sizeof(GapLanes);
+            marker->ticket = worker.accepted + 1;
+            worker.queue.push_back(std::move(marker));
+            ++worker.accepted;
+            queued_bytes += worker.queue.back()->bytes;
+            worker.ready.notify_one();
+        }
+        worker.queue.back()->gap->set(lane);
+    }
+
     void CaptureFailedLocked() {
         if (!capture_failed && observer) {
+            if (rocks) {
+                rocks->InvalidateCheckpoint();
+            }
             capture_failed = true;
             failure_pending = true;
-            changed.notify_all();
+            WakeAllWorkers();
         }
     }
 
@@ -135,7 +200,7 @@ struct MetadataEncodingPipeline::Impl {
         if (notify_capture) {
             CaptureFailedLocked();
         }
-        changed.notify_all();
+        progress.notify_all();
     }
 
     void EncodeAndSubmit(Job &job) {
@@ -162,11 +227,14 @@ struct MetadataEncodingPipeline::Impl {
             }
             prepared.push_back(std::make_shared<MetadataReplicationRecord>(std::move(mutation)));
         }
+        if (!rocks) {
+            if (job.replicate) {
+                job.observer->OnPreparedMutations(instance_id, std::move(prepared));
+            }
+            return;
+        }
         if (job.replicate) {
             job.observer->OnPreparedMutations(instance_id, prepared);
-        }
-        if (!rocks) {
-            return;
         }
         size_t begin = 0;
         while (begin < job.entries.size()) {
@@ -176,22 +244,30 @@ struct MetadataEncodingPipeline::Impl {
                 ++end;
             }
             KeyVector keys;
-            PreparedMetadataMutations mutations;
             keys.reserve(end - begin);
-            mutations.reserve(end - begin);
             for (size_t i = begin; i < end; ++i) {
                 keys.push_back(job.entries[i].key);
-                mutations.push_back(prepared[i]);
+            }
+            PreparedMetadataMutations subset;
+            if (keys.size() != prepared.size()) {
+                subset.reserve(keys.size());
+                for (size_t i = begin; i < end; ++i) {
+                    subset.push_back(std::move(prepared[i]));
+                }
             }
             const auto results = rocks->SubmitPrepared(nullptr,
                                                        keys,
-                                                       mutations,
+                                                       subset.empty() ? prepared : subset,
                                                        std::vector<ErrorCode>(keys.size(), EC_OK),
                                                        !job.replicate || (must_persist && options.force_enqueue));
-            if (must_persist) {
-                const auto error =
-                    std::find_if(results.begin(), results.end(), [](ErrorCode value) { return value != EC_OK; });
-                if (results.size() != keys.size() || error != results.end()) {
+            const auto error =
+                std::find_if(results.begin(), results.end(), [](ErrorCode value) { return value != EC_OK; });
+            if (results.size() != keys.size() || error != results.end()) {
+                if (job.replicate) {
+                    // Publication precedes disk admission. A rejected backup is absent even after SyncAll.
+                    (void)rocks->PersistCheckpointGap();
+                }
+                if (must_persist) {
                     if (rocks->HasPersistentFailure()) {
                         // Sync already rejects physical deletion. Keep the successful capture drainable.
                         std::lock_guard lock(mutex);
@@ -213,7 +289,7 @@ struct MetadataEncodingPipeline::Impl {
             {
                 std::unique_lock lock(mutex);
                 auto &worker = workers[worker_index];
-                changed.wait(lock, [&] {
+                worker.ready.wait(lock, [&] {
                     return !worker.queue.empty() || failure_pending || (closing && pending_submissions == 0);
                 });
                 if (failure_pending) {
@@ -237,16 +313,32 @@ struct MetadataEncodingPipeline::Impl {
                 }
             }
             if (failed_observer) {
+                if (rocks) {
+                    (void)rocks->PersistCheckpointGap();
+                }
                 failed_observer->OnCaptureFailure(instance_id);
             }
             if (!job) {
                 continue;
             }
             try {
-                if (hook) {
-                    hook();
+                if (job->gap) {
+                    // Never publish a cursor beyond the missing mutation before fencing its disk image.
+                    if (rocks && rocks->PersistCheckpointGap() != EC_OK) {
+                        Fail(EC_IO_ERROR);
+                    } else {
+                        for (uint32_t lane = worker_index; lane < options.lane_count; lane += workers.size()) {
+                            if (job->gap->test(lane)) {
+                                job->observer->OnCaptureGap(instance_id, lane);
+                            }
+                        }
+                    }
+                } else {
+                    if (hook) {
+                        hook();
+                    }
+                    EncodeAndSubmit(*job);
                 }
-                EncodeAndSubmit(*job);
             } catch (...) {
                 Fail(EC_ERROR, job->replicate);
             }
@@ -260,7 +352,7 @@ struct MetadataEncodingPipeline::Impl {
                 workers[worker_index].records -= records;
                 queued_records -= records;
                 queued_bytes -= bytes;
-                changed.notify_all();
+                progress.notify_all();
             }
         }
     }
@@ -300,7 +392,7 @@ struct MetadataEncodingPipeline::Impl {
             }
             return true;
         };
-        return changed.wait_until(lock, deadline, complete) && failure == EC_OK;
+        return progress.wait_until(lock, deadline, complete) && failure == EC_OK;
     }
 
     const std::string instance_id;
@@ -309,7 +401,7 @@ struct MetadataEncodingPipeline::Impl {
     const Options options;
     std::mutex lifecycle_mutex;
     mutable std::mutex mutex;
-    std::condition_variable changed;
+    std::condition_variable progress;
     std::deque<Worker> workers;
     std::vector<std::thread> threads;
     std::shared_ptr<MetadataMutationObserver> observer;
@@ -341,8 +433,7 @@ ErrorCode MetadataEncodingPipeline::Open() noexcept {
         return EC_BADARGS;
     }
     try {
-        const auto count = std::min({impl_->options.worker_count, impl_->options.lane_count, uint32_t{8}});
-        impl_->workers.resize(count);
+        const auto count = impl_->workers.size();
         impl_->threads.reserve(count);
         {
             std::lock_guard lock(impl_->mutex);
@@ -356,7 +447,7 @@ ErrorCode MetadataEncodingPipeline::Open() noexcept {
         {
             std::lock_guard lock(impl_->mutex);
             impl_->closing = true;
-            impl_->changed.notify_all();
+            impl_->WakeAllWorkers();
         }
         for (auto &thread : impl_->threads) {
             if (thread.joinable()) {
@@ -378,7 +469,7 @@ ErrorCode MetadataEncodingPipeline::Close() noexcept {
             return impl_->failure;
         }
         impl_->closing = true;
-        impl_->changed.notify_all();
+        impl_->WakeAllWorkers();
     }
     for (auto &thread : impl_->threads) {
         if (thread.joinable()) {
@@ -401,6 +492,23 @@ std::vector<ErrorCode> MetadataEncodingPipeline::Submit(MetadataMutationKind kin
                                                         std::shared_ptr<MetadataMutationObserver> observer) noexcept {
     return SubmitImpl(
         kind, keys, locations, properties, location_ids, previous, must_persist_indices, std::move(observer), true);
+}
+
+std::vector<ErrorCode>
+MetadataEncodingPipeline::SubmitUpsert(BatchMetaData &batch,
+                                       const std::vector<ErrorCode> &previous,
+                                       const std::vector<size_t> &must_persist_indices,
+                                       std::shared_ptr<MetadataMutationObserver> observer) noexcept {
+    return SubmitImpl(MetadataMutationKind::kUpsert,
+                      batch.batch_keys,
+                      &batch.batch_locations,
+                      &batch.batch_properties,
+                      nullptr,
+                      previous,
+                      must_persist_indices,
+                      std::move(observer),
+                      true,
+                      &batch);
 }
 
 std::vector<ErrorCode> MetadataEncodingPipeline::SubmitDiskDeletes(const KeyVector &keys) noexcept {
@@ -430,7 +538,8 @@ std::vector<ErrorCode> MetadataEncodingPipeline::SubmitImpl(MetadataMutationKind
                                                             const std::vector<ErrorCode> &previous,
                                                             const std::vector<size_t> &must_persist_indices,
                                                             std::shared_ptr<MetadataMutationObserver> observer,
-                                                            bool replicate) noexcept {
+                                                            bool replicate,
+                                                            BatchMetaData *consume) noexcept {
     try {
         const bool fields = kind == MetadataMutationKind::kPut || kind == MetadataMutationKind::kUpsert;
         const bool erases = kind == MetadataMutationKind::kDeleteLocations;
@@ -438,36 +547,30 @@ std::vector<ErrorCode> MetadataEncodingPipeline::SubmitImpl(MetadataMutationKind
         if (replicate && !observer) {
             return std::vector<ErrorCode>(keys.size(), EC_BADARGS);
         }
-        {
-            std::lock_guard lock(impl_->mutex);
-            if (!impl_->started || impl_->closing) {
-                return std::vector<ErrorCode>(keys.size(), EC_ERROR);
-            }
-            if (replicate && impl_->observer && impl_->observer != observer) {
-                return std::vector<ErrorCode>(keys.size(), EC_MISMATCH);
-            }
-            if (replicate) {
-                impl_->observer = observer;
-            }
+        if (impl_->workers.empty()) {
+            return std::vector<ErrorCode>(keys.size(), EC_ERROR);
         }
+        const auto invalid_batch = [&] {
+            std::lock_guard lock(impl_->mutex);
+            const auto ec = impl_->CheckSubmissionLocked(observer);
+            if (ec == EC_OK && replicate) {
+                impl_->CaptureFailedLocked();
+            }
+            return std::vector<ErrorCode>(keys.size(), ec == EC_OK ? EC_BADARGS : ec);
+        };
         if ((!fields && !deleting) || previous.size() != keys.size() ||
             (fields &&
              (!locations || !properties || locations->size() != keys.size() || properties->size() != keys.size())) ||
             (erases && (!location_ids || location_ids->size() != keys.size()))) {
-            std::lock_guard lock(impl_->mutex);
-            if (replicate) {
-                impl_->CaptureFailedLocked();
-            }
-            return std::vector<ErrorCode>(keys.size(), EC_BADARGS);
+            return invalid_batch();
         }
-        std::vector<bool> must_persist(keys.size(), !replicate);
+        std::vector<bool> must_persist;
+        if (!must_persist_indices.empty()) {
+            must_persist.resize(keys.size());
+        }
         for (const auto index : must_persist_indices) {
             if (index >= keys.size()) {
-                std::lock_guard lock(impl_->mutex);
-                if (replicate) {
-                    impl_->CaptureFailedLocked();
-                }
-                return std::vector<ErrorCode>(keys.size(), EC_BADARGS);
+                return invalid_batch();
             }
             must_persist[index] = true;
         }
@@ -476,18 +579,7 @@ std::vector<ErrorCode> MetadataEncodingPipeline::SubmitImpl(MetadataMutationKind
             return (previous[index] == EC_OK || (deleting && previous[index] == EC_NOENT)) &&
                    (!erases || !(*location_ids)[index].empty());
         };
-        const auto reject_all_locked = [&](ErrorCode error) {
-            if (replicate) {
-                impl_->CaptureFailedLocked();
-            }
-            for (size_t i = 0; i < keys.size(); ++i) {
-                if (eligible(i)) {
-                    results[i] = error;
-                    ++impl_->dropped_records;
-                }
-            }
-        };
-        std::vector<Impl::Admission> admissions(impl_->workers.size());
+        Impl::Admissions admissions{};
         size_t eligible_count = 0;
         size_t bytes = 0;
         for (size_t i = 0; i < keys.size(); ++i) {
@@ -507,35 +599,44 @@ std::vector<ErrorCode> MetadataEncodingPipeline::SubmitImpl(MetadataMutationKind
             ++admission.records;
             ++eligible_count;
             if (eligible_count > impl_->options.max_records || bytes > impl_->options.max_bytes) {
-                std::lock_guard lock(impl_->mutex);
-                reject_all_locked(EC_TIMEOUT);
-                return results;
+                break;
             }
         }
-        if (eligible_count == 0) {
-            return results;
-        }
+        // Reserve before materializing the jobs so concurrent producers share the same memory bound.
         Impl::Reservation reservation{*impl_, admissions, replicate};
         {
             std::lock_guard lock(impl_->mutex);
-            if (impl_->closing) {
-                reject_all_locked(EC_ERROR);
+            if (const auto ec = impl_->CheckSubmissionLocked(observer); ec != EC_OK) {
+                return std::vector<ErrorCode>(keys.size(), ec);
+            }
+            if (eligible_count == 0) {
                 return results;
             }
             if (eligible_count > impl_->options.max_records - impl_->queued_records ||
-                bytes > impl_->options.max_bytes - impl_->queued_bytes) {
-                reject_all_locked(EC_TIMEOUT);
+                impl_->queued_bytes >= impl_->options.max_bytes || bytes > impl_->options.max_bytes - impl_->queued_bytes) {
+                if (replicate && impl_->rocks) {
+                    impl_->rocks->InvalidateCheckpoint();
+                }
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    if (eligible(i)) {
+                        if (replicate) {
+                            impl_->MarkGapLocked(HashKey(keys[i]) % impl_->options.lane_count);
+                        }
+                        results[i] = EC_TIMEOUT;
+                        ++impl_->dropped_records;
+                    }
+                }
                 return results;
             }
             impl_->queued_records += eligible_count;
             impl_->queued_bytes += bytes;
-            for (size_t i = 0; i < admissions.size(); ++i) {
+            for (size_t i = 0; i < impl_->workers.size(); ++i) {
                 impl_->workers[i].records += admissions[i].records;
             }
             ++impl_->pending_submissions;
             reservation.active = true;
         }
-        std::vector<std::unique_ptr<Impl::Job>> jobs(impl_->workers.size());
+        std::array<std::unique_ptr<Impl::Job>, Impl::kMaxWorkers> jobs;
         for (size_t i = 0; i < keys.size(); ++i) {
             if (!eligible(i)) {
                 continue;
@@ -553,16 +654,20 @@ std::vector<ErrorCode> MetadataEncodingPipeline::SubmitImpl(MetadataMutationKind
             auto &entry = job->entries.emplace_back();
             entry.key = keys[i];
             entry.index = i;
-            entry.must_persist = must_persist[i];
-            if (fields) {
+            entry.must_persist = !replicate || (!must_persist.empty() && must_persist[i]);
+            if (consume) {
+                entry.locations = std::move(consume->batch_locations[i]);
+                entry.properties = std::move(consume->batch_properties[i]);
+            } else if (fields) {
                 entry.locations = (*locations)[i];
                 entry.properties = (*properties)[i];
             } else if (erases) {
                 entry.erase_ids = (*location_ids)[i];
             }
         }
-        std::lock_guard lock(impl_->mutex);
-        for (size_t i = 0; i < jobs.size(); ++i) {
+        std::unique_lock lock(impl_->mutex);
+        uint32_t wake = 0;
+        for (size_t i = 0; i < impl_->workers.size(); ++i) {
             auto &job = jobs[i];
             if (!job) {
                 continue;
@@ -582,23 +687,26 @@ std::vector<ErrorCode> MetadataEncodingPipeline::SubmitImpl(MetadataMutationKind
                 for (const auto &entry : job->entries) {
                     results[entry.index] = EC_ERROR;
                 }
-                if (replicate) {
-                    impl_->CaptureFailedLocked();
-                }
                 continue;
             }
             worker.accepted = worker.queue.back()->ticket;
+            if (worker.queue.size() == 1) {
+                wake |= 1u << i;
+            }
             admissions[i] = {};
         }
-        impl_->changed.notify_all();
+        reservation.FinishLocked();
+        lock.unlock();
+        for (size_t i = 0; wake; ++i, wake >>= 1) {
+            if (wake & 1u) {
+                impl_->workers[i].ready.notify_one();
+            }
+        }
         return results;
     } catch (...) {
         {
             std::lock_guard lock(impl_->mutex);
-            if (replicate && !impl_->observer && observer) {
-                impl_->observer = std::move(observer);
-            }
-            if (replicate) {
+            if (replicate && impl_->CheckSubmissionLocked(observer) == EC_OK) {
                 impl_->CaptureFailedLocked();
             }
         }
@@ -625,7 +733,7 @@ bool MetadataEncodingPipeline::Drain() noexcept {
 bool MetadataEncodingPipeline::IsReplicationDrained() const noexcept {
     std::lock_guard lock(impl_->mutex);
     return impl_->started && !impl_->closing && impl_->failure == EC_OK && !impl_->capture_failed &&
-           impl_->queued_records == 0 && impl_->pending_submissions == 0;
+           impl_->queued_bytes == 0 && impl_->pending_submissions == 0;
 }
 
 bool MetadataEncodingPipeline::SyncAll() noexcept {

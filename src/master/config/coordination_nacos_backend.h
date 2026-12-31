@@ -21,6 +21,7 @@ public:
     std::shared_ptr<Lease> BindLease(const std::string &key) override;
     ErrorCode UpdateEpochLease(
         const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) override;
+    ErrorCode ReleaseRestartedEpochLease(const std::string &key, const std::string &owner, uint64_t epoch) override;
     bool SupportsDegradedTakeover() const override { return true; }
     ErrorCode ValidateEpochLease(const std::string &key, const std::string &owner, uint64_t epoch) override;
     ErrorCode PublishEpochReady(const std::string &key,
@@ -93,6 +94,12 @@ public:
     ErrorCode GetValue(const std::string &key, std::string &value) override;
 
 private:
+    ErrorCode UpdateLease(const std::string &key,
+                          const std::string &owner,
+                          LeaseAction action,
+                          int64_t ttl_ms,
+                          uint64_t &epoch,
+                          bool restart_release);
     static int64_t LeaseTimeMs();
     struct Observation {
         explicit Observation(const std::function<int64_t()> &clock) : lease(std::make_shared<Lease>(clock)) {}

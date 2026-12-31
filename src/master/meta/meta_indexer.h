@@ -391,6 +391,13 @@ private:
     // Immutable after successful manager publication; retained through Extract/Restore.
     bool manager_initialized_ = false;
     std::string initial_config_json_;
+    // A promoted legacy copy must keep its peers' exact stream identity within the same baseline.
+    struct LegacyRegistration {
+        std::string group_id;
+        std::string baseline_id;
+        std::string fingerprint;
+    };
+    std::unique_ptr<const LegacyRegistration> legacy_registration_;
     std::vector<double> initial_histogram_boundaries_;
     std::vector<std::unique_ptr<std::mutex>> mutex_shards_;
     // Replication sources track whole mutations, including all batches and capture.

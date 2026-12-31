@@ -556,12 +556,20 @@ bool CacheLocation::FromRapidValue(const rapidjson::Value &rapid_value) {
 }
 
 std::string CacheLocation::ToJsonString() const noexcept {
-    rapidjson::StringBuffer buffer;
-    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+    // Reuse the JSON scratch space across blocks, but release unusually large buffers.
+    thread_local rapidjson::StringBuffer buffer;
+    thread_local rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+    buffer.Clear();
+    writer.Reset(buffer);
     writer.StartObject();
     ToRapidWriter(writer);
     writer.EndObject();
-    return buffer.GetString();
+    std::string json(buffer.GetString(), buffer.GetSize());
+    if (json.size() > 64 * 1024) {
+        buffer.Clear();
+        buffer.ShrinkToFit();
+    }
+    return json;
 }
 
 bool CacheLocation::FromJsonString(const std::string &str) {

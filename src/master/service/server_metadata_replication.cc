@@ -7,6 +7,7 @@
 #include <map>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "src/master/common/loop_thread.h"
 #include "src/master/common/request_context.h"
@@ -34,6 +35,20 @@
 
 namespace kv_cache_manager {
 namespace {
+
+// A rebound copy can miss older writes, but must prove the same current-epoch barrier as any other target.
+std::vector<uint32_t> HandoffCandidates(const CoordinationBackend::ReplicaReady &roster, size_t count) {
+    std::vector<uint32_t> slots;
+    for (bool degraded : {false, true}) {
+        for (uint32_t slot = 0; slot < count; ++slot) {
+            const auto &member = roster.members[slot];
+            if (!member.owner.empty() && member.degraded == degraded) {
+                slots.push_back(slot);
+            }
+        }
+    }
+    return slots;
+}
 
 std::string EncodeHandoffPositions(std::vector<std::pair<std::string, std::vector<uint64_t>>> positions) {
     std::sort(positions.begin(), positions.end());
@@ -196,15 +211,29 @@ bool Server::InitMetadataReplication() {
     leadership_metrics_ = std::make_shared<LeadershipMetrics>(*metrics_registry_, config_.MetaReplicationGroupId());
     MetadataReplicaStore::Options store_options;
     store_options.storage_uri = config_.MetaReplicationStorageUri();
-    store_options.recovery_inbox.max_bytes = static_cast<size_t>(config_.MetaRecoveryInboxBytes());
+    store_options.recovery_inbox =
+        MetadataRecoveryInbox::Options::ForByteBudget(static_cast<size_t>(config_.MetaRecoveryInboxBytes()));
+    if (config_.MetaRecoverySpillBytes()) {
+        auto &inbox = store_options.recovery_inbox;
+        inbox.spill_directory = config_.MetaRecoveryWorkDirectory();
+        inbox.spill_bytes = config_.MetaRecoverySpillBytes();
+        inbox.min_free_bytes = config_.MetaRecoveryMinFreeBytes();
+        inbox.max_records += inbox.spill_bytes / 1024;
+    }
     store_options.recovery_inbox.max_batch_records = config_.MetaReplicationMaxBatchRecords();
     store_options.recovery_inbox.max_batch_bytes = config_.MetaReplicationMaxBatchBytes();
     store_options.recovery_scan_batch_size = config_.MetaRecoveryScanBatchSize();
+    store_options.recovery_scan_workers = config_.MetaRecoveryScanWorkers();
+    store_options.recovery_replay_workers = config_.MetaRecoveryReplayWorkers();
     store_options.recovery_cancelled = [this] { return stop_.load(); };
     metadata_replica_store_ = std::make_shared<MetadataReplicaStore>(std::move(store_options));
-    cache_manager_->SetReplicaStore(metadata_replica_store_,
-                                    StandardUri::FromUri(config_.GetRegistryStorageUri()).GetProtocol() == "nacos");
+    const bool nacos_registry = StandardUri::FromUri(config_.GetRegistryStorageUri()).GetProtocol() == "nacos";
+    cache_manager_->SetReplicaStore(metadata_replica_store_, nacos_registry);
+    if (nacos_registry && config_.MetaReplicationMulti()) {
+        registry_manager_->TrackReplicaRetirements();
+    }
     MetadataReplicationBuffer::Options buffer_options;
+    buffer_options.max_records = config_.MetaReplicationBufferRecords();
     buffer_options.max_bytes = static_cast<size_t>(config_.MetaReplicationBufferBytes());
     buffer_options.max_batch_bytes = config_.MetaReplicationMaxBatchBytes();
     std::atomic_store(&metadata_replication_buffer_, std::make_shared<MetadataReplicationBuffer>(buffer_options));
@@ -240,10 +269,10 @@ bool Server::InitMetadataReplication() {
     callbacks.open_instance = [store = metadata_replica_store_](const auto &origin, const auto &admitted) {
         return store->OpenInstance(origin, admitted);
     };
-    callbacks.apply_batch = [store = metadata_replica_store_](
-                                const auto &instance_id, uint32_t lane, uint64_t first, const auto &mutations) {
-        return store->ApplyBatch(instance_id, lane, first, mutations);
-    };
+    callbacks.apply_batch =
+        [store = metadata_replica_store_](const auto &instance_id, uint32_t lane, uint64_t first, auto mutations) {
+            return store->ApplyBatch(instance_id, lane, first, std::move(mutations));
+        };
     callbacks.get_progress = [store = metadata_replica_store_](const auto &instance_id) {
         return store->GetProgress(instance_id);
     };
@@ -379,6 +408,7 @@ bool Server::StartMetadataReplication() {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     MetadataReplicationBuffer::Options buffer_options;
+    buffer_options.max_records = config_.MetaReplicationBufferRecords();
     buffer_options.max_bytes = static_cast<size_t>(config_.MetaReplicationBufferBytes());
     buffer_options.max_batch_bytes = config_.MetaReplicationMaxBatchBytes();
     if (config_.MetaReplicationMulti()) {
@@ -459,17 +489,32 @@ bool HasFreshMetadataDirectory(const InstanceGroup &group) {
 }
 } // namespace
 
-bool Server::CheckMetadataBootstrap(StartupConfig &startup) const {
+bool Server::CheckMetadataBootstrap(StartupConfig &startup, bool &resume) {
+    const auto &key = replication_lock_key_;
+    const auto &baseline = config_.MetaReplicationBaselineId();
+    std::string owner, payload;
+    uint64_t epoch = 0;
+    const auto claim = coordination_backend_->GetEpochBootstrap(key, baseline, owner, epoch);
+    resume = claim == EC_OK;
+    if ((claim != EC_NOENT && !resume) ||
+        (resume && (StandardUri::FromUri(config_.GetCoordinationUri()).GetProtocol() != "nacos" ||
+                    StandardUri::FromUri(config_.GetRegistryStorageUri()).GetProtocol() != "nacos" ||
+                    ReadMetadataReady(false, owner, epoch, payload) != EC_NOENT)) ||
+        coordination_backend_->GetValue(key + ".replication-bootstrap/" + baseline, payload) != EC_NOENT) {
+        return false;
+    }
     RegistryManager::InstanceCatalog instances;
     RegistryManager::GroupCatalog groups;
     std::map<std::string, StorageConfig> storages;
     std::vector<std::string> retired;
-    if (registry_manager_->ReadPersistentInstanceCatalog(instances, groups, &storages, &retired) != EC_OK ||
-        !retired.empty()) {
+    const auto catalog = registry_manager_->ReadPersistentInstanceCatalog(instances, groups, &storages, &retired);
+    if ((catalog != EC_OK && (!resume || catalog != EC_MISMATCH)) || !retired.empty()) {
         return false;
     }
-    if (!groups.empty()) {
-        return !instances.empty() && std::all_of(groups.begin(), groups.end(), [](const auto &entry) {
+    if (!groups.empty() && !instances.empty()) {
+        // A fully pre-provisioned catalog uses the normal adoption path, without replaying a seed.
+        resume = false;
+        return registry_manager_->IsRecoverComplete() && std::all_of(groups.begin(), groups.end(), [](const auto &entry) {
             return HasFreshMetadataDirectory(*entry.second);
         });
     }
@@ -478,7 +523,7 @@ bool Server::CheckMetadataBootstrap(StartupConfig &startup) const {
     // Read the explicit seed without writing to the shared registry or opening a database.
     std::error_code error;
     const auto registry = StandardUri::FromUri(config_.GetRegistryStorageUri()).GetProtocol();
-    if (!storages.empty() || (registry != "redis" && registry != "nacos") ||
+    if ((!resume && (!groups.empty() || !storages.empty())) || (registry != "redis" && registry != "nacos") ||
         !std::filesystem::is_regular_file(config_.startup_config(), error) || !startup.Load(config_.startup_config())) {
         KVCM_INTERVAL_LOG_WARN(100, "empty metadata registry requires shared storage and explicit startup config");
         return false;
@@ -508,7 +553,7 @@ bool Server::CheckMetadataBootstrap(StartupConfig &startup) const {
             100, "Invalid startup group budget=[%s] error=[%s]", group.name().c_str(), invalid.c_str());
         return false;
     }
-    if (!registry_manager_->ValidateReplicaSeed(startup)) {
+    if (!registry_manager_->ValidateReplicaSeed(startup) || (resume && !registry_manager_->CanResumeReplicaSeed(startup))) {
         return false;
     }
     MetaRocksBackend probe;
@@ -542,49 +587,51 @@ void Server::CheckStalledPrimary(uint64_t epoch, const CoordinationBackend::Repl
     // A normal handoff drains the very requests which are stuck. Probe the live
     // standby directly, and keep the incumbent if the peer cannot take over.
     std::unique_lock handoff_lock(metadata_handoff_mutex_, std::try_to_lock);
-    MetadataReplicationController::HandoffTarget target;
     if (!handoff_lock.owns_lock()) {
         return;
     }
-    if (config_.MetaReplicationMulti()) {
-        if (roster.epoch != epoch || roster.owner != leader_elector_->GetSelfNodeID() || roster.handoff) {
-            return;
-        }
-        for (uint32_t slot = 0; slot < config_.MetaReplicationMembers().size(); ++slot) {
-            const auto &member = roster.members[slot];
-            if (member.owner.empty() || member.degraded ||
-                metadata_replication_->CaptureHandoffTarget(epoch, target, slot) != EC_OK) {
-                continue;
-            }
-            if (target.PeerOwner() == member.owner && target.ReplicaCopyId() == member.copy_id) {
-                break;
-            }
-            metadata_replication_->CancelHandoffTarget(target);
-            target = {};
-        }
-        if (!target.PeerSlot()) {
-            return;
-        }
-    } else if (metadata_replication_->CaptureHandoffTarget(epoch, target) != EC_OK) {
+    const bool multi = config_.MetaReplicationMulti();
+    if (multi && (roster.epoch != epoch || roster.owner != leader_elector_->GetSelfNodeID() || roster.handoff)) {
         return;
     }
-    struct CancelProbe {
-        MetadataReplicationController &controller;
-        MetadataReplicationController::HandoffTarget &target;
-        ~CancelProbe() { controller.CancelHandoffTarget(target); }
-    } cancel{*metadata_replication_, target};
+    const auto slots = multi ? HandoffCandidates(roster, config_.MetaReplicationMembers().size())
+                             : std::vector<uint32_t>{0};
     const auto deadline = Clock::now() + std::min(timeout, std::chrono::milliseconds(500));
-    while (!stop_.load() && leader_elector_->IsServingEpoch(epoch) && Clock::now() < deadline) {
-        const auto result = metadata_replication_->CheckHandoffTarget(target);
-        if (result == EC_OK && request_executor_->IsStalled(timeout)) {
-            KVCM_LOG_WARN("request pool stalled for a full lease, yielding metadata epoch=%" PRIu64, epoch);
-            LeadershipMetrics::ReleaseScope release(leadership_metrics_->stalled);
-            leader_elector_->HandoffRelease(epoch);
-        }
-        if (result != EC_NOENT) {
+    for (size_t i = 0; i < slots.size(); ++i) {
+        if (stop_.load() || !leader_elector_->IsServingEpoch(epoch) || !request_executor_->IsStalled(timeout)) {
             return;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const auto slot = slots[i];
+        MetadataReplicationController::HandoffTarget target;
+        if (metadata_replication_->CaptureHandoffTarget(epoch, target, multi ? std::optional{slot} : std::nullopt) !=
+            EC_OK) {
+            continue;
+        }
+        struct CancelProbe {
+            MetadataReplicationController &controller;
+            MetadataReplicationController::HandoffTarget &target;
+            ~CancelProbe() { controller.CancelHandoffTarget(target); }
+        } cancel{*metadata_replication_, target};
+        const auto &member = roster.members[slot];
+        if (multi && (target.PeerOwner() != member.owner || target.ReplicaCopyId() != member.copy_id)) {
+            continue;
+        }
+        // A slow first peer must not consume the entire monitor tick.
+        const auto now = Clock::now();
+        const auto until = now + (deadline - now) / static_cast<int>(slots.size() - i);
+        while (!stop_.load() && leader_elector_->IsServingEpoch(epoch) && Clock::now() < until) {
+            const auto result = metadata_replication_->CheckHandoffTarget(target);
+            if (result == EC_OK && request_executor_->IsStalled(timeout)) {
+                KVCM_LOG_WARN("request pool stalled for a full lease, yielding metadata epoch=%" PRIu64, epoch);
+                LeadershipMetrics::ReleaseScope release(leadership_metrics_->stalled);
+                leader_elector_->HandoffRelease(epoch);
+                return;
+            }
+            if (result != EC_NOENT) {
+                break;
+            }
+            std::this_thread::sleep_until(std::min(until, Clock::now() + std::chrono::milliseconds(10)));
+        }
     }
 }
 
@@ -714,7 +761,13 @@ void Server::RefreshReplicaRoster(uint64_t epoch, const CoordinationBackend::Rep
     if (ready.owner != owner || ready.epoch != epoch || !leader_elector_->IsServingEpoch(epoch)) {
         return;
     }
+    const auto term = leader_elector_->CurrentTerm();
     const auto snapshot = metadata_replication_->GetSnapshot();
+    if (!ready.fallback && leader_elector_->IsServingEpoch(epoch)) {
+        registry_manager_->DrainReplicaRetirement(term, [&](const auto &id) {
+            return std::any_of(snapshot.begin(), snapshot.end(), [&](const auto &s) { return s.instance_id == id; });
+        });
+    }
     for (uint32_t slot = 0; slot < config_.MetaReplicationMembers().size(); ++slot) {
         if (slot == config_.MetaReplicationLocalSlot()) {
             continue;
@@ -904,15 +957,27 @@ void Server::RefreshMetadataRole() {
         if (metadata_role_.load() != role) {
             return;
         }
-        if (metadata_recovery_loading_.load() || metadata_replication_->RecoveryRunning()) {
+        const bool recovering = metadata_replication_->RecoveryRunning();
+        if (metadata_capacity_blocked_ || metadata_recovery_loading_.load() || recovering ||
+            metadata_replica_store_->HasParkedReplica()) {
+            if (recovering && config_.MetaReplicationMulti() && metadata_recovery_attempt_active_.load() &&
+                (ready == EC_NOENT || (ready == EC_OK && epoch != metadata_recovery_source_epoch_.load()))) {
+                metadata_replication_->CancelRecovery();
+            }
             metadata_campaign_eligible_.store(false);
             leader_elector_->SetCampaignEnabled(false);
             return;
         }
         if (!registry_manager_->IsRecoverComplete() &&
             (registry_manager_->LoadStandbyRegistry() != EC_OK || !registry_manager_->IsRecoverComplete())) {
-            metadata_campaign_eligible_.store(false);
-            leader_elector_->SetCampaignEnabled(false);
+            // A pending seed cannot be loaded as a serving catalog. Only a fenced bootstrap may complete it.
+            StartupConfig startup;
+            bool resume = false;
+            const bool eligible = role == MetadataRole::kPreparing && !metadata_ever_served_.load() &&
+                                  !metadata_bound_source_.load() && ready == EC_NOENT &&
+                                  CheckMetadataBootstrap(startup, resume) && resume;
+            metadata_campaign_eligible_.store(eligible);
+            leader_elector_->SetCampaignEnabled(eligible);
             return;
         }
         if (metadata_ever_served_.load()) {
@@ -924,11 +989,16 @@ void Server::RefreshMetadataRole() {
         std::vector<MetadataReplicationOrigin> origins;
         const auto adopted = std::atomic_load(&metadata_adopted_replica_);
         bool hot = false;
+        bool fallback_only = false;
         if (adopted && !metadata_ever_served_.load()) {
             hot = cache_manager_->ValidateHotReplica(adopted->origins) == EC_OK;
         } else {
-            hot = metadata_replica_store_->GetHotOrigins(origins) == EC_OK &&
-                  (metadata_replication_->HasHealthyReceiverStreams(origins) || metadata_local_recovered_.load());
+            hot = metadata_replica_store_->GetHotOrigins(origins) == EC_OK && !origins.empty();
+            if (hot && !metadata_local_recovered_.load() &&
+                (metadata_frozen_fallback_.load() || !metadata_replication_->HasHealthyReceiverStreams(origins))) {
+                fallback_only = true;
+                hot = ready == EC_NOENT && CanRetainMetadataReplica(origins);
+            }
             if (hot && !origins.empty() && role == MetadataRole::kPreparing) {
                 // Both processes may have read the empty registry before the winner registered the first instance.
                 RequestContext context("metadata-bootstrap-standby");
@@ -952,7 +1022,8 @@ void Server::RefreshMetadataRole() {
                                       return IsSelectedCopy(copy, standby, local);
                                   });
             hot = have_history && (!local || ready == EC_NOENT) &&
-                  (own_retry || selected || (ready == EC_NOENT && MatchesReplicaFallback(copies, roster, adopted.get())));
+                  ((!fallback_only && (own_retry || selected)) ||
+                   (ready == EC_NOENT && MatchesReplicaFallback(copies, roster, adopted.get())));
         }
         if (config_.MetaReplicationMulti() && roster.handoff && roster.handoff->slot != config_.MetaReplicationLocalSlot()) {
             hot = false;
@@ -962,9 +1033,7 @@ void Server::RefreshMetadataRole() {
             if (metadata_role_.compare_exchange_strong(expected_role, MetadataRole::kHotStandby)) {
                 // A local or adopted copy can campaign but cannot serve standby reads.
                 // Reuse the role monitor's verified source, copy selection and lease deadline.
-                const bool degraded =
-                    config_.MetaReplicationMulti() && roster.members[*config_.MetaReplicationLocalSlot()].degraded;
-                const bool readable = authority && !degraded && !adopted && !metadata_local_recovered_.load() &&
+                const bool readable = authority && !adopted && !metadata_local_recovered_.load() &&
                                       generation && metadata_replication_->HasRecentReceiverContact();
                 metadata_read_authority_ = readable ? authority : nullptr;
                 metadata_read_deadline_us_.store(readable ? authority->deadline_us : 0);
@@ -978,14 +1047,9 @@ void Server::RefreshMetadataRole() {
         // Do not revoke an in-flight first election on every monitor tick. The
         // bootstrap marker is checked again under the acquired lease.
         if (role == MetadataRole::kPreparing && !metadata_bound_source_.load() && ready == EC_NOENT) {
-            std::string bootstrap_owner, legacy;
-            uint64_t bootstrap_epoch = 0;
             StartupConfig startup;
-            if (coordination_backend_->GetEpochBootstrap(key, config_.MetaReplicationBaselineId(),
-                                                         bootstrap_owner, bootstrap_epoch) == EC_NOENT &&
-                coordination_backend_->GetValue(key + ".replication-bootstrap/" + config_.MetaReplicationBaselineId(),
-                                                legacy) == EC_NOENT &&
-                CheckMetadataBootstrap(startup) && metadata_role_.load() == MetadataRole::kPreparing &&
+            bool resume = false;
+            if (CheckMetadataBootstrap(startup, resume) && metadata_role_.load() == MetadataRole::kPreparing &&
                 !metadata_bound_source_.load()) {
                 metadata_campaign_eligible_.store(true);
                 leader_elector_->SetCampaignEnabled(true);
@@ -1024,9 +1088,7 @@ bool Server::ValidateMetadataHandoff(const MetadataReplicationOrigin &origin) {
     const auto &key = replication_lock_key_;
     std::string owner, payload, standby;
     uint64_t epoch = 0;
-    CoordinationBackend::ReplicaReady roster;
-    return !key.empty() && ReadMetadataReady(true, owner, epoch, payload, nullptr, &standby, &roster) == EC_OK &&
-           (!config_.MetaReplicationMulti() || !roster.members[*config_.MetaReplicationLocalSlot()].degraded) &&
+    return !key.empty() && ReadMetadataReady(true, owner, epoch, payload, nullptr, &standby) == EC_OK &&
            IsSelectedCopy(origin, standby, false) && owner == origin.source_id && epoch == origin.leader_epoch &&
            payload == origin.history_id + "\n" + origin.baseline_id &&
            metadata_role_.load() == MetadataRole::kHotStandby && metadata_campaign_eligible_.load() &&
@@ -1089,8 +1151,7 @@ bool Server::PromoteMetadataPrimary() {
                 return fail();
             }
             origins = adopted->origins;
-        } else if (metadata_replica_store_->GetHotOrigins(origins) != EC_OK ||
-                   (!metadata_local_recovered_.load() && !metadata_replication_->HasHealthyReceiverStreams(origins))) {
+        } else if (metadata_replica_store_->GetHotOrigins(origins) != EC_OK) {
             return fail();
         }
         std::string last_owner, last_payload, standby;
@@ -1099,11 +1160,16 @@ bool Server::PromoteMetadataPrimary() {
         if (origins.empty() ||
             ReadMetadataReady(false, last_owner, last_epoch, last_payload, nullptr, &standby, &roster,
                               metadata_local_recovered_.load()) != EC_OK ||
-            leader_elector_->CurrentLeaseEpoch() != epoch) {
+            !leader_elector_->AdvancePromotion(epoch)) {
             return fail();
         }
         // A replacement may have completed after the last campaign check.
         const bool fallback = last_epoch < epoch && MatchesReplicaFallback(origins, roster, adopted.get());
+        if (!adopted && !metadata_local_recovered_.load() &&
+            (metadata_frozen_fallback_.load() || !metadata_replication_->HasHealthyReceiverStreams(origins)) &&
+            !(fallback && CanRetainMetadataReplica(origins))) {
+            return fail();
+        }
         if (!fallback &&
             (!IsHotActivationHistoryCompatible(origins.front(), last_owner, last_epoch, last_payload, epoch) ||
              (last_owner != leader_elector_->GetSelfNodeID() &&
@@ -1150,15 +1216,28 @@ bool Server::PromoteMetadataPrimary() {
                 activation.handoff_id = roster.handoff->id;
             }
         }
-        if (registry_manager_->ActivateReplica(term, nullptr, &retired) != EC_OK ||
-            leader_elector_->CurrentLeaseEpoch() != epoch) {
-            return fail();
-        }
-        if (!retired.empty() && !adopted) {
+        RegistryManager::ReplicaActivation catalog;
+        const auto activated = registry_manager_->ActivateReplica(term, nullptr, &retired, false, &catalog);
+        metadata_replica_store_->ReleaseMissingDeletes(catalog.MissingDeletes());
+        if (adopted) {
+            catalog.Commit();
+        } else {
+            // A failed promotion can restore the stream registration, never its read permission.
+            auto excluded = retired;
             origins.erase(std::remove_if(origins.begin(), origins.end(), [&](const auto &origin) {
+                              if (registry_manager_->GetRemovingInstanceInfo(origin.instance_id)) {
+                                  excluded.push_back(origin.instance_id);
+                                  return true;
+                              }
                               return std::find(retired.begin(), retired.end(), origin.instance_id) != retired.end();
                           }),
                           origins.end());
+            if (!excluded.empty()) {
+                metadata_replica_store_->DisableRetiredReads(excluded);
+            }
+        }
+        if (activated != EC_OK || !leader_elector_->AdvancePromotion(epoch)) {
+            return fail();
         }
         if (adopted) {
             const auto validation = cache_manager_->ValidateHotReplica(origins, true);
@@ -1174,6 +1253,7 @@ bool Server::PromoteMetadataPrimary() {
             const auto adoption =
                 cache_manager_->AdoptHotReplica(*metadata_replica_store_, origins, &fully_adopted, retired);
             if (fully_adopted) {
+                catalog.Commit();
                 std::atomic_store(&metadata_adopted_replica_, std::move(identity));
                 metadata_retry_adopted_.store(adoption != EC_MISMATCH && adoption != EC_CONFIG_ERROR);
             }
@@ -1184,14 +1264,16 @@ bool Server::PromoteMetadataPrimary() {
     } else {
         // Only the first explicit empty baseline may initialize a cold process.
         StartupConfig startup;
-        if (!CheckMetadataBootstrap(startup) ||
+        bool resume = false;
+        if (!CheckMetadataBootstrap(startup, resume) ||
+            (startup.bootstrap_instance() && registry_manager_->PreflightReplicaStorage(startup) != EC_OK) ||
             AuthorizeReplicationBootstrap(leader_elector_->GetSelfNodeID(), epoch) != EC_OK) {
             return fail();
         }
         const auto *instance = startup.bootstrap_instance();
-        if (leader_elector_->CurrentLeaseEpoch() != epoch ||
-            registry_manager_->ActivateReplica(term, instance ? &startup : nullptr) != EC_OK ||
-            leader_elector_->CurrentLeaseEpoch() != epoch) {
+        if (!leader_elector_->AdvancePromotion(epoch) ||
+            registry_manager_->ActivateReplica(term, instance ? &startup : nullptr, nullptr, resume) != EC_OK ||
+            !leader_elector_->AdvancePromotion(epoch)) {
             return fail();
         }
         if (instance) {
@@ -1207,12 +1289,12 @@ bool Server::PromoteMetadataPrimary() {
                 return fail();
             }
         }
-        if (cache_manager_->DoRecoverOnce() != EC_OK) {
+        if (!leader_elector_->AdvancePromotion(epoch) || cache_manager_->DoRecoverOnce() != EC_OK) {
             return fail();
         }
     }
-    if (leader_elector_->CurrentLeaseEpoch() != epoch || !StartMetadataReplication() ||
-        cache_manager_->ResumePrimaryCallbacks() != EC_OK) {
+    if (!leader_elector_->AdvancePromotion(epoch) || !StartMetadataReplication() ||
+        !leader_elector_->AdvancePromotion(epoch) || cache_manager_->ResumePrimaryCallbacks() != EC_OK) {
         return fail();
     }
     const auto &key = replication_lock_key_;
@@ -1220,6 +1302,9 @@ bool Server::PromoteMetadataPrimary() {
     const auto payload = metadata_history_id_ + "\n" + config_.MetaReplicationBaselineId();
     if (restart_lease_file_.IsOpen() && !restart_lease_file_.Write(key, owner, epoch)) {
         KVCM_LOG_WARN("could not record metadata lease for crash restart");
+    }
+    if (!leader_elector_->AdvancePromotion(epoch)) {
+        return fail();
     }
     auto published = config_.MetaReplicationMulti()
                          ? coordination_backend_->PublishReplicaReady(key, owner, epoch, payload,
@@ -1235,9 +1320,13 @@ bool Server::PromoteMetadataPrimary() {
         }
     }
     if (published == EC_OK) {
+        if (!leader_elector_->AdvancePromotion(epoch)) {
+            return fail();
+        }
         cache_manager_->meta_indexer_manager()->RecordReplicationRecoveryOrigins();
-        // Keep the marker for other candidates until this primary has published Ready.
-        if (!retired.empty() && registry_manager_->FinishReplicaRetirements(term, retired) != EC_OK) {
+        // In multi-standby mode the roster monitor waits for all inherited copies to be replaced.
+        if (!config_.MetaReplicationMulti() && !retired.empty() &&
+            registry_manager_->FinishReplicaRetirements(term, retired) != EC_OK) {
             return fail();
         }
     }
@@ -1301,6 +1390,11 @@ ErrorCode Server::HandoffMetadataPrimary(std::string &message) {
             return EC_MISMATCH;
         }
     }
+    const auto candidates = HandoffCandidates(roster, config_.MetaReplicationMembers().size());
+    if (multi && candidates.empty()) {
+        message = "No registered metadata standby";
+        return EC_NOENT;
+    }
     meta_impl_->PauseLeaderOnlyAdmission(true);
     admin_impl_->PauseLeaderOnlyAdmission(true);
     const char *pending = "active leader requests";
@@ -1333,16 +1427,15 @@ ErrorCode Server::HandoffMetadataPrimary(std::string &message) {
                             return capture != EC_NOENT;
                         }
                         const auto snapshot = metadata_replication_->GetSnapshot();
-                        for (uint32_t slot = 0; slot < config_.MetaReplicationMembers().size(); ++slot) {
+                        for (const auto slot : candidates) {
                             const auto &member = roster.members[slot];
-                            if (member.owner.empty() || member.degraded) {
-                                continue;
-                            }
-                            const auto ready_streams = std::count_if(snapshot.begin(), snapshot.end(), [&](const auto &stream) {
-                                return stream.peer_slot == slot && stream.peer_owner == member.owner &&
-                                       stream.copy_id == member.copy_id && stream.confirmed &&
-                                       stream.state == MetadataReplicationState::kStreaming && stream.memory == stream.published;
-                            });
+                            const auto ready_streams =
+                                std::count_if(snapshot.begin(), snapshot.end(), [&](const auto &stream) {
+                                    return stream.peer_slot == slot && indexers.count(stream.instance_id) &&
+                                           stream.peer_owner == member.owner && stream.copy_id == member.copy_id &&
+                                           stream.confirmed && stream.state == MetadataReplicationState::kStreaming &&
+                                           stream.memory == stream.published;
+                                });
                             if (static_cast<size_t>(ready_streams) != indexers.size()) {
                                 continue;
                             }
@@ -1457,8 +1550,7 @@ void Server::ReleaseRestartedMetadataLease(const std::string &lock_key) {
     if (key != lock_key) {
         return;
     }
-    const auto released =
-        coordination_backend_->UpdateEpochLease(key, owner, CoordinationBackend::LeaseAction::Release, 0, epoch);
+    const auto released = coordination_backend_->ReleaseRestartedEpochLease(key, owner, epoch);
     if (released == EC_OK) {
         const auto now = leader_elector_->GetLeaseClockTimeUs();
         if (now >= 0) {

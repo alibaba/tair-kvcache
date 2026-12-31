@@ -14,6 +14,8 @@ namespace kv_cache_manager {
 
 namespace {
 constexpr std::string_view kNodePrefix = "_TAIR_KVCM_NODE_INFO_";
+constexpr int64_t kDiscoveryIntervalMs = 1000;
+constexpr int64_t kElectionPollMs = 100;
 }
 
 int64_t CoordinationNacosBackend::LeaseTimeMs() {
@@ -78,6 +80,10 @@ ErrorCode CoordinationNacosBackend::ReadLease(const std::string &key, LeaseRecor
         seen.owner = lease.owner;
         seen.endpoint = lease.endpoint;
         seen.deadline_ms = observed + lease.ttl_ms + lease.ttl_ms / 10;
+        seen.voting_epoch = 0;
+        if (!lease.ready.topology.empty()) {
+            seen.next_poll_ms = std::min(seen.next_poll_ms, seen.deadline_ms);
+        }
         seen.waiting_handoff.clear();
     }
     return EC_OK;
@@ -93,7 +99,7 @@ ErrorCode CoordinationNacosBackend::GetLockHolder(const std::string &key, std::s
     if (now < seen.next_poll_ms) {
         return EC_PARTIAL_OK;
     }
-    seen.next_poll_ms = now + 1000;
+    seen.next_poll_ms = now + kDiscoveryIntervalMs;
     LeaseRecord lease;
     auto ec = ReadLease(key, lease, seen);
     if (ec != EC_OK) {
@@ -108,6 +114,15 @@ ErrorCode CoordinationNacosBackend::GetLockHolder(const std::string &key, std::s
         return EC_IO_ERROR;
     }
     const auto remaining = deadline - after;
+    if (!lease.ready.topology.empty()) {
+        // The role monitor may grant campaign eligibility one tick after expiry.
+        // Do not sleep through a peer's entire candidate collection window.
+        if (remaining > 0) {
+            seen.next_poll_ms = std::min(seen.next_poll_ms, deadline);
+        } else if (after - deadline < kDiscoveryIntervalMs) {
+            seen.next_poll_ms = after + kElectionPollMs;
+        }
+    }
     if (lease.owner.empty() || remaining <= 0) {
         return EC_NOENT;
     }
@@ -118,6 +133,21 @@ ErrorCode CoordinationNacosBackend::GetLockHolder(const std::string &key, std::s
 
 ErrorCode CoordinationNacosBackend::UpdateEpochLease(
     const std::string &key, const std::string &owner, LeaseAction action, int64_t ttl_ms, uint64_t &epoch) {
+    return UpdateLease(key, owner, action, ttl_ms, epoch, false);
+}
+
+ErrorCode CoordinationNacosBackend::ReleaseRestartedEpochLease(const std::string &key,
+                                                              const std::string &owner,
+                                                              uint64_t epoch) {
+    return UpdateLease(key, owner, LeaseAction::Release, 0, epoch, true);
+}
+
+ErrorCode CoordinationNacosBackend::UpdateLease(const std::string &key,
+                                               const std::string &owner,
+                                               LeaseAction action,
+                                               int64_t ttl_ms,
+                                               uint64_t &epoch,
+                                               bool restart_release) {
     if (key.empty() || owner.empty() || (action != LeaseAction::Release && (ttl_ms <= 0 || ttl_ms > 86400000))) {
         return EC_BADARGS;
     }
@@ -165,7 +195,10 @@ ErrorCode CoordinationNacosBackend::UpdateEpochLease(
         if (lease.owner.empty()) {
             return EC_NOENT;
         }
-        if (lease.owner != owner || lease.epoch != epoch || epoch != seen.local_epoch) {
+        // A fresh process cannot have the previous process's local Lease. Keep
+        // the same owner/epoch comparison and versioned CAS for both releases.
+        const bool local_match = restart_release ? seen.local_epoch == 0 : epoch == seen.local_epoch;
+        if (!epoch || lease.owner != owner || lease.epoch != epoch || !local_match) {
             return EC_MISMATCH;
         }
         if (action == LeaseAction::Renew && !seen.lease->IsValid()) {
@@ -217,6 +250,7 @@ ErrorCode CoordinationNacosBackend::UpdateEpochLease(
     seen.epoch = epoch = lease.epoch;
     seen.sequence = lease.sequence;
     seen.deadline_ms = now + lease.ttl_ms + lease.ttl_ms / 10;
+    seen.voting_epoch = 0;
     seen.waiting_handoff.clear();
     seen.owner = lease.owner;
     seen.endpoint = lease.endpoint;
@@ -319,12 +353,11 @@ ErrorCode CoordinationNacosBackend::ClaimEpochBootstrap(const std::string &key,
         return EC_BADARGS;
     }
     return Mutate(key, owner, epoch, [&](LeaseRecord &row) {
-        if (row.bootstrap_epoch) {
-            return row.bootstrap_owner == owner && row.bootstrap_epoch == epoch && row.baseline == baseline
-                       ? EC_OK
-                       : EC_MISMATCH;
+        if (row.bootstrap_epoch == epoch && row.bootstrap_owner == owner && row.baseline == baseline) {
+            return EC_OK;
         }
-        if (row.ready.epoch) {
+        // The lease CAS fences the first publisher. Once any Ready was published, never reseed this group.
+        if (row.ready.epoch || (row.bootstrap_epoch && (row.baseline != baseline || row.bootstrap_epoch >= epoch))) {
             return EC_MISMATCH;
         }
         row.baseline = baseline;
@@ -654,7 +687,8 @@ ErrorCode CoordinationNacosBackend::PreferReplicaCandidate(const std::string &ke
             return EC_OK;
         }
     }
-    preferred = !waiting || elapsed >= wait_ms;
+    // Allow a late observer to publish its score before treating it as unavailable.
+    preferred = !waiting || elapsed >= 2LL * wait_ms;
     return EC_OK;
 }
 

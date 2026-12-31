@@ -2,6 +2,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -9,6 +10,7 @@
 #include <rocksdb/db.h>
 #include <rocksdb/env.h>
 #include <rocksdb/perf_context.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 
@@ -123,6 +125,26 @@ void ChangeDatabaseFields(const std::string &root,
     for (const auto &key : removed) {
         ASSERT_TRUE(database->Delete(write, key).ok());
     }
+}
+
+TEST_F(MetaRocksBackendTest, ReadCompressedWALWithDefaultReaderAndValidateBufferBounds) {
+    for (auto invalid : {"&rocksdb_write_buffer_mib=513", "&rocksdb_write_buffer_mib=0", "&rocksdb_wal_zstd=on"}) {
+        MetaRocksBackend backend;
+        EXPECT_EQ(EC_BADARGS, backend.Init("instance", Config(root, invalid)));
+    }
+    {
+        MetaRocksBackend backend;
+        ASSERT_EQ(EC_OK, backend.Init("instance", Config(root, "&rocksdb_zstd=true&rocksdb_wal_zstd=true&rocksdb_write_buffer_mib=32")));
+        ASSERT_EQ(EC_OK, backend.Open());
+        ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), backend.Put(nullptr, {7}, {{}}, {{{"BP#value", "kept"}}}));
+        ASSERT_TRUE(backend.SyncAll());
+    }
+    MetaRocksBackend reader;
+    ASSERT_EQ(EC_OK, reader.Init("instance", Config(root)));
+    ASSERT_EQ(EC_OK, reader.Open());
+    PropertyMapVector properties;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK}), reader.GetProperties(nullptr, {7}, {"BP#value"}, properties));
+    EXPECT_EQ("kept", properties[0].at("BP#value"));
 }
 
 TEST_F(MetaRocksBackendTest, CloseRetainsDataAndKeepsInstancesIndependent) {
@@ -292,6 +314,28 @@ TEST_F(MetaRocksBackendTest, SharedBatchKeyLimitCombinesJobsAndAllowsOneOversize
     for (size_t i = 1; i < properties.size(); ++i) {
         EXPECT_EQ("oversized-job", properties[i].at("BP#field"));
     }
+}
+
+TEST_F(MetaRocksBackendTest, LargeJobGroupUsesOneWriteForAlreadyQueuedMutations) {
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root, "&async_max_batch_jobs=128")));
+    ASSERT_EQ(EC_OK, backend.Open());
+    const auto gate = std::make_shared<Gate>();
+    ReleaseOnExit release{gate};
+    backend.SetBeforeWriteHookForTesting([gate] { return gate->Wait(); });
+    ASSERT_EQ(EC_OK, backend.Put(nullptr, {1}, {{}}, {{{"BP#field", "first"}}})[0]);
+    ASSERT_TRUE(gate->Entered());
+    for (int value = 0; value < 128; ++value) {
+        ASSERT_EQ(EC_OK, backend.Upsert(nullptr, {1}, {{}}, {{{"BP#field", std::to_string(value)}}})[0]);
+    }
+    gate->Release();
+    ASSERT_TRUE(backend.SyncAll());
+    EXPECT_EQ(2u, backend.GetAsyncWriteStats().flush_batch_count);
+    ASSERT_EQ(EC_OK, backend.Close());
+    ASSERT_EQ(EC_OK, backend.Open());
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, backend.GetProperties(nullptr, {1}, {"BP#field"}, properties)[0]);
+    EXPECT_EQ("127", properties[0].at("BP#field"));
 }
 
 TEST_F(MetaRocksBackendTest, FieldUpdatesConditionsDeleteAndRestart) {
@@ -990,6 +1034,8 @@ TEST_F(MetaRocksBackendTest, QueueCountAndCapacityParametersMustBeValid) {
     for (const auto *parameters : {"&async_queue_count=0",
                                    "&async_queue_count=2049",
                                    "&async_queue_count=bad",
+                                   "&async_max_batch_jobs=0",
+                                   "&async_max_batch_jobs=1025",
                                    "&async_queue_count=4&async_max_size=0"}) {
         SCOPED_TRACE(parameters);
         MetaRocksBackend backend;
@@ -1209,6 +1255,37 @@ TEST_F(MetaRocksBackendTest, ReplicaAdmissionDoesNotWaitForWalAndBoundsRetainedB
     EXPECT_EQ((std::pair<ErrorCode, uint64_t>{EC_OK, 2}), fourth_done.get());
 }
 
+TEST_F(MetaRocksBackendTest, ReplicaQueueWaitIsBoundedAndDoesNotBlockClose) {
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root, "&async_max_size=1")));
+    ASSERT_EQ(EC_OK, backend.Open());
+    ASSERT_EQ(EC_OK, backend.InitializeReplication("history"));
+    std::atomic<bool> closed{false};
+    EXPECT_EQ(EC_BADARGS, backend.WaitForReplicationCapacity(1, 1, 1, closed));
+    EXPECT_EQ(EC_BADARGS, backend.WaitForReplicationCapacity(0, 0, 1, closed));
+    EXPECT_EQ(EC_BADARGS, backend.WaitForReplicationCapacity(0, 1, 5001, closed));
+    EXPECT_EQ(EC_OUT_OF_LIMIT, backend.WaitForReplicationCapacity(0, 2, 5000, closed));
+    EXPECT_EQ(EC_OK, backend.WaitForReplicationCapacity(0, 1, 1, closed));
+    auto gate = std::make_shared<Gate>();
+    backend.SetBeforeWriteHookForTesting([gate] { return gate->Wait(); });
+    ReleaseOnExit release{gate};
+    auto batch = std::make_shared<const std::vector<MetadataMutation>>(
+        std::vector<MetadataMutation>{{MetadataMutationKind::kDelete, 1}});
+    ASSERT_EQ(EC_OK, backend.SubmitReplicationBatch("history", 0, 1, batch, {}));
+    ASSERT_TRUE(gate->Entered());
+    EXPECT_EQ(EC_TIMEOUT, backend.WaitForReplicationCapacity(0, 1, 1, closed));
+    closed.store(true);
+    EXPECT_EQ(EC_MISMATCH, backend.WaitForReplicationCapacity(0, 1, 5000, closed));
+    closed.store(false);
+    auto pending = std::async(std::launch::async, [&] { return backend.WaitForReplicationCapacity(0, 1, 5000, closed); });
+    auto close = std::async(std::launch::async, [&] { return backend.Close(); });
+    const auto interrupted = pending.wait_for(2s);
+    gate->Release();
+    EXPECT_EQ(std::future_status::ready, interrupted);
+    EXPECT_EQ(EC_ERROR, pending.get());
+    EXPECT_EQ(EC_OK, close.get());
+}
+
 TEST_F(MetaRocksBackendTest, ReplicaAdmissionCountsKeysAndIgnoresTheLegacyByteLimit) {
     MetaRocksBackend backend;
     ASSERT_EQ(EC_OK, backend.Init("instance", Config(root, "&rocksdb_queue_bytes=1&async_max_size=1")));
@@ -1320,6 +1397,39 @@ MetadataReplicationOrigin RecoveryOrigin(const std::string &history = "history")
     return origin;
 }
 
+TEST_F(MetaRocksBackendTest, CheckpointGapSurvivesRestartUntilACompleteImageReplacesTheDatabase) {
+    const auto config = Config(root);
+    MetaRocksBackend source;
+    ASSERT_EQ(EC_OK, source.Init("instance", config));
+    ASSERT_EQ(EC_OK, source.Open());
+    ASSERT_EQ(EC_OK, source.SubmitRecoveryOrigin(RecoveryOrigin()));
+    ASSERT_TRUE(source.SyncAll());
+    MetadataCheckpoint clean;
+    ASSERT_EQ(EC_OK, source.CreateCheckpoint(root + "/clean", clean));
+    ASSERT_EQ(EC_OK, source.PersistCheckpointGap());
+    ASSERT_EQ(EC_OK, source.SubmitRecoveryOrigin(RecoveryOrigin("new-history")));
+    ASSERT_TRUE(source.SyncAll());
+    ASSERT_EQ(EC_OK, source.Close());
+
+    MetadataReplicationOrigin origin;
+    EXPECT_EQ(EC_MISMATCH, MetaRocksBackend::ProbeRecoveryOrigin("instance", config, origin));
+    MetaRocksBackend reopened;
+    ASSERT_EQ(EC_OK, reopened.Init("instance", config));
+    ASSERT_EQ(EC_OK, reopened.Open());
+    EXPECT_EQ(EC_MISMATCH, reopened.ReadRecoveryOrigin(origin));
+    MetadataCheckpoint checkpoint;
+    EXPECT_EQ(EC_MISMATCH, reopened.CreateCheckpoint(root + "/stale", checkpoint));
+    EXPECT_EQ(EC_MISMATCH, reopened.ScanRecoveryRecords(1, [](const auto &, const auto &, const auto &) {
+        return EC_OK;
+    }));
+    ASSERT_EQ(EC_OK, reopened.Close());
+    ASSERT_EQ(EC_OK, reopened.RestoreCheckpoint(clean));
+    ASSERT_EQ(EC_OK, reopened.Open());
+    ASSERT_EQ(EC_OK, reopened.ReadRecoveryOrigin(origin));
+    EXPECT_EQ("history", origin.history_id);
+    EXPECT_EQ(EC_OK, reopened.CreateCheckpoint(root + "/fresh", checkpoint));
+}
+
 TEST_F(MetaRocksBackendTest, RetirePrimaryWithOnlyARecoveryOriginAndAllowIdempotentCleanup) {
     auto config = Config(root);
     MetaRocksBackend backend;
@@ -1328,6 +1438,7 @@ TEST_F(MetaRocksBackendTest, RetirePrimaryWithOnlyARecoveryOriginAndAllowIdempot
     ASSERT_EQ(EC_OK, backend.SubmitRecoveryOrigin(RecoveryOrigin()));
     ASSERT_EQ(EC_OK, backend.Put(nullptr, {7}, {{}}, {{{"BP#value", "old"}}})[0]);
     ASSERT_EQ(EC_OK, backend.PutMetaData({{"count", "1"}}));
+    ASSERT_EQ(EC_OK, backend.PersistCheckpointGap());
     ASSERT_EQ(EC_OK, backend.Close());
     ASSERT_EQ(EC_OK, MetaRocksBackend::ClearRetiredInstance("instance", config));
     ASSERT_EQ(EC_OK, MetaRocksBackend::ClearRetiredInstance("instance", config));
@@ -1388,6 +1499,118 @@ TEST_F(MetaRocksBackendTest, InstalledReplicaCannotCampaignWithTheCheckpointOwne
     ASSERT_EQ(EC_OK, replica.Close());
     ASSERT_EQ(EC_OK, MetaRocksBackend::ProbeRecoveryOrigin("instance", config, observed));
     EXPECT_EQ("replacement", observed.local_copy_id);
+}
+
+namespace {
+MetadataCheckpoint CopyPrivateDownload(const MetadataCheckpoint &source, const std::string &directory) {
+    namespace fs = std::filesystem;
+    fs::create_directory(directory);
+    fs::permissions(directory, fs::perms::owner_all);
+    for (const auto &file : source.files) {
+        fs::copy_file(fs::path(source.directory) / file.name, fs::path(directory) / file.name);
+    }
+    return {directory, source.files};
+}
+} // namespace
+
+TEST_F(MetaRocksBackendTest, DownloadedCheckpointMovesOnceWithoutInheritingSourceIdentity) {
+    MetaRocksBackend source, destination, other;
+    ASSERT_EQ(EC_OK, source.Init("instance", Config(root + "/source")));
+    ASSERT_EQ(EC_OK, source.Open());
+    ASSERT_EQ(EC_OK, source.SubmitRecoveryOrigin(RecoveryOrigin()));
+    ASSERT_EQ(EC_OK, source.Put(nullptr, {1}, {{}}, {{{"BP#value", "new"}}})[0]);
+    ASSERT_TRUE(source.SyncAll());
+    MetadataCheckpoint exported;
+    ASSERT_EQ(EC_OK, source.CreateCheckpoint(root + "/checkpoint", exported));
+    auto download = CopyPrivateDownload(exported, root + "/download");
+    ASSERT_EQ(EC_OK, MetaRocksBackend::ValidateDownloadedCheckpoint(download, 0));
+    auto duplicate = download;
+    struct stat before {}, after {};
+    ASSERT_EQ(0, ::stat(download.directory.c_str(), &before));
+    const auto config = Config(root + "/target");
+    ASSERT_EQ(EC_OK, destination.Init("instance", config));
+    ASSERT_EQ(EC_OK, destination.Open());
+    ASSERT_EQ(EC_OK, destination.Close());
+    ASSERT_EQ(EC_OK, destination.RestoreCheckpoint(download, true));
+    ASSERT_EQ(0, ::stat(destination.GetDatabasePath().c_str(), &after));
+    EXPECT_EQ(before.st_dev, after.st_dev);
+    EXPECT_EQ(before.st_ino, after.st_ino);
+    EXPECT_FALSE(std::filesystem::exists(download.directory));
+    EXPECT_EQ(EC_OK, MetaRocksBackend::ValidateCheckpoint(exported));
+    MetadataReplicationOrigin observed;
+    EXPECT_EQ(EC_NOENT, MetaRocksBackend::ProbeRecoveryOrigin("instance", config, observed));
+    ASSERT_EQ(EC_OK, destination.Open());
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, destination.GetProperties(nullptr, {1}, {"BP#value"}, properties)[0]);
+    EXPECT_EQ("new", properties[0].at("BP#value"));
+    ASSERT_EQ(EC_OK, other.Init("instance", Config(root + "/other")));
+    EXPECT_EQ(EC_MISMATCH, other.RestoreCheckpoint(duplicate, true));
+}
+
+TEST_F(MetaRocksBackendTest, DownloadedCheckpointRevalidatesBytesAndOwnershipBeforeReplacingDataset) {
+    MetaRocksBackend source, destination;
+    ASSERT_EQ(EC_OK, source.Init("instance", Config(root + "/source")));
+    ASSERT_EQ(EC_OK, source.Open());
+    MetadataCheckpoint exported;
+    ASSERT_EQ(EC_OK, source.CreateCheckpoint(root + "/checkpoint", exported));
+    ASSERT_EQ(EC_OK, destination.Init("instance", Config(root + "/target")));
+    ASSERT_EQ(EC_OK, destination.Open());
+    ASSERT_EQ(EC_OK, destination.Put(nullptr, {1}, {{}}, {{{"BP#value", "retained"}}})[0]);
+    ASSERT_TRUE(destination.SyncAll());
+    ASSERT_EQ(EC_OK, destination.Close());
+    auto download = CopyPrivateDownload(exported, root + "/download");
+    ASSERT_EQ(EC_OK, MetaRocksBackend::ValidateDownloadedCheckpoint(download, 0));
+    auto altered = download;
+    ++altered.files.front().size;
+    EXPECT_EQ(EC_MISMATCH, destination.RestoreCheckpoint(altered, true));
+    std::filesystem::rename(download.directory, root + "/old");
+    auto replacement = CopyPrivateDownload(exported, download.directory);
+    EXPECT_EQ(EC_MISMATCH, destination.RestoreCheckpoint(download, true));
+    ASSERT_TRUE(std::filesystem::exists(replacement.directory));
+    const auto current = replacement.directory + "/CURRENT";
+    std::filesystem::create_hard_link(current, root + "/alias");
+    EXPECT_EQ(EC_CORRUPTION, MetaRocksBackend::ValidateDownloadedCheckpoint(replacement, 0));
+    std::filesystem::remove(root + "/alias");
+    ASSERT_EQ(EC_OK, MetaRocksBackend::ValidateDownloadedCheckpoint(replacement, 0));
+    std::ofstream(current, std::ios::binary) << std::string(std::filesystem::file_size(root + "/old/CURRENT"), 'x');
+    EXPECT_EQ(EC_CORRUPTION, destination.RestoreCheckpoint(replacement, true));
+    ASSERT_EQ(EC_OK, destination.Open());
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, destination.GetProperties(nullptr, {1}, {"BP#value"}, properties)[0]);
+    EXPECT_EQ("retained", properties[0].at("BP#value"));
+}
+
+TEST_F(MetaRocksBackendTest, DownloadedCheckpointCopiesAcrossVolumesAndRechecksTheReserve) {
+    MetaRocksBackend source, destination;
+    ASSERT_EQ(EC_OK, source.Init("instance", Config(root + "/source")));
+    ASSERT_EQ(EC_OK, source.Open());
+    struct stat local {}, remote {};
+    if (::stat(root.c_str(), &local) || ::stat("/dev/shm", &remote) || local.st_dev == remote.st_dev) {
+        GTEST_SKIP() << "no second filesystem";
+    }
+    char temporary[] = "/dev/shm/kvcm-download-XXXXXX";
+    if (!::mkdtemp(temporary)) {
+        GTEST_SKIP() << "second filesystem not writable in this sandbox";
+    }
+    struct Cleanup {
+        const char *path;
+        ~Cleanup() {
+            std::error_code ignored;
+            std::filesystem::remove_all(path, ignored);
+        }
+    } cleanup{temporary};
+    MetadataCheckpoint exported;
+    ASSERT_EQ(EC_OK, source.CreateCheckpoint(root + "/checkpoint", exported));
+    ASSERT_EQ(EC_OK, destination.Init("instance", Config(root + "/target")));
+    auto limited = CopyPrivateDownload(exported, std::string(temporary) + "/limited");
+    ASSERT_EQ(EC_OK, MetaRocksBackend::ValidateDownloadedCheckpoint(limited, UINT64_MAX));
+    EXPECT_EQ(EC_NOSPC, destination.RestoreCheckpoint(limited, true));
+    EXPECT_FALSE(std::filesystem::exists(destination.GetDatabasePath()));
+    auto download = CopyPrivateDownload(exported, std::string(temporary) + "/download");
+    ASSERT_EQ(EC_OK, MetaRocksBackend::ValidateDownloadedCheckpoint(download, 0));
+    EXPECT_EQ(EC_OK, destination.RestoreCheckpoint(download, true));
+    EXPECT_EQ(EC_OK, MetaRocksBackend::ValidateCheckpoint(download));
+    EXPECT_EQ(EC_OK, destination.Open());
 }
 
 TEST_F(MetaRocksBackendTest, CheckpointReplacesClosedDatasetAndRejectsWrongInstance) {
@@ -1452,6 +1675,23 @@ TEST_F(MetaRocksBackendTest, CheckpointReadIsBoundedAndRestrictedToManifestFiles
     ASSERT_EQ(EC_BADARGS, MetaRocksBackend::ReadCheckpointFile(checkpoint, "CURRENT", current->size + 1, 3, bytes));
 }
 
+TEST_F(MetaRocksBackendTest, RestoreCheckpointCopiesLargeRecordIncludingPartialLastChunk) {
+    MetaRocksBackend source, destination;
+    ASSERT_EQ(EC_OK, source.Init("instance", Config(root + "/source", "&rocksdb_async=false")));
+    ASSERT_EQ(EC_OK, source.Open());
+    std::string value((4u << 20) + 123, 'x');
+    value.back() = 'y';
+    ASSERT_EQ(EC_OK, source.Put(nullptr, {7}, {{}}, {{{"BP#value", value}}})[0]);
+    MetadataCheckpoint checkpoint;
+    ASSERT_EQ(EC_OK, source.CreateCheckpoint(root + "/checkpoint", checkpoint));
+    ASSERT_EQ(EC_OK, destination.Init("instance", Config(root + "/destination")));
+    ASSERT_EQ(EC_OK, destination.RestoreCheckpoint(checkpoint));
+    ASSERT_EQ(EC_OK, destination.Open());
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, destination.GetProperties(nullptr, {7}, {"BP#value"}, properties)[0]);
+    ASSERT_TRUE(properties[0].at("BP#value") == value);
+}
+
 TEST_F(MetaRocksBackendTest, InvalidCheckpointNeverReplacesExistingDataset) {
     MetaRocksBackend source, destination;
     ASSERT_EQ(EC_OK, source.Init("instance", Config(root + "/source")));
@@ -1463,20 +1703,49 @@ TEST_F(MetaRocksBackendTest, InvalidCheckpointNeverReplacesExistingDataset) {
     ASSERT_EQ(EC_OK, destination.Put(nullptr, {7}, {{}}, {{{"BP#value", "retained"}}})[0]);
     ASSERT_EQ(EC_OK, destination.Close());
     auto invalid = checkpoint;
+    ++invalid.files[0].size;
+    ASSERT_EQ(EC_CORRUPTION, destination.RestoreCheckpoint(invalid));
+    invalid = checkpoint;
     invalid.files[0].sha256 = std::string(64, '0');
     ASSERT_EQ(EC_CORRUPTION, destination.RestoreCheckpoint(invalid));
     invalid = checkpoint;
     invalid.files.push_back(checkpoint.files[0]);
     ASSERT_EQ(EC_BADARGS, MetaRocksBackend::ValidateCheckpoint(invalid));
+    ASSERT_EQ(EC_BADARGS, destination.RestoreCheckpoint(invalid));
     invalid = checkpoint;
     invalid.files[0].name = "../escape";
     ASSERT_EQ(EC_BADARGS, MetaRocksBackend::ValidateCheckpoint(invalid));
+    ASSERT_EQ(EC_BADARGS, destination.RestoreCheckpoint(invalid));
     std::ofstream(checkpoint.directory + "/unexpected") << "unexpected";
     ASSERT_EQ(EC_CORRUPTION, destination.RestoreCheckpoint(checkpoint));
     ASSERT_EQ(EC_OK, destination.Open());
     PropertyMapVector properties;
     ASSERT_EQ(EC_OK, destination.GetProperties(nullptr, {7}, {"BP#value"}, properties)[0]);
     ASSERT_EQ("retained", properties[0].at("BP#value"));
+}
+
+TEST_F(MetaRocksBackendTest, CheckpointValidationChecksLastFileAcrossMultipleWorkerRounds) {
+    MetaRocksBackend source;
+    ASSERT_EQ(EC_OK, source.Init("instance", Config(root + "/source")));
+    ASSERT_EQ(EC_OK, source.Open());
+    MetadataCheckpoint checkpoint;
+    ASSERT_EQ(EC_OK, source.CreateCheckpoint(root + "/checkpoint", checkpoint));
+    const auto current = std::find_if(checkpoint.files.begin(), checkpoint.files.end(), [](const auto &file) {
+        return file.name == "CURRENT";
+    });
+    ASSERT_NE(current, checkpoint.files.end());
+    const auto original = *current;
+    for (size_t i = 0; i < 32; ++i) {
+        auto file = original;
+        file.name = "copy-" + std::to_string(i);
+        ASSERT_TRUE(std::filesystem::copy_file(checkpoint.directory + "/CURRENT", checkpoint.directory + "/" + file.name));
+        checkpoint.files.push_back(file);
+    }
+    ASSERT_EQ(EC_OK, MetaRocksBackend::ValidateCheckpoint(checkpoint));
+    const auto &last = checkpoint.files.back();
+    ASSERT_GT(last.size, 0u);
+    std::ofstream(checkpoint.directory + "/" + last.name) << std::string(last.size, 'x');
+    EXPECT_EQ(EC_CORRUPTION, MetaRocksBackend::ValidateCheckpoint(checkpoint));
 }
 
 TEST_F(MetaRocksBackendTest, CheckpointSymlinkFilesAreRejected) {
@@ -1589,6 +1858,173 @@ TEST_F(MetaRocksBackendTest, RecoveryScanUsesFixedSnapshotAndSupportsCancellatio
         return EC_TIMEOUT;
     }));
     ASSERT_EQ(1, calls);
+}
+
+TEST_F(MetaRocksBackendTest, ParallelRecoveryScanKeepsOneSnapshotAndOrdersEachPartition) {
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root)));
+    ASSERT_EQ(EC_OK, backend.Open());
+    const KeyVector keys{1, 2, 3, 4, 5, 6, 7, 8, 9};
+    PropertyMapVector properties;
+    for (auto key : keys) {
+        properties.push_back({{"BP#value", std::to_string(key)}});
+    }
+    ASSERT_EQ(std::vector<ErrorCode>(keys.size(), EC_OK),
+              backend.Put(nullptr, keys, CacheLocationMapVector(keys.size()), properties));
+    ASSERT_TRUE(backend.SyncAll());
+    MetaRocksBackend::RecoveryScanOptions scan;
+    scan.workers = 2;
+    scan.partition = [](KeyType key) { return key % 2; };
+    std::vector<KeyVector> seen(scan.workers);
+    std::promise<void> second_partition;
+    auto started = second_partition.get_future();
+    const auto result = backend.ScanRecoveryRecords(
+        4, scan, [&](size_t id, const auto &batch, const auto &locations, const auto &values) {
+            if (batch.front() == 1) {
+                second_partition.set_value();
+            } else if (batch.front() == 2) {
+                // If the caller serializes both callbacks the peer cannot run.
+                EXPECT_EQ(std::future_status::ready, started.wait_for(5s));
+                std::thread writer([&] {
+                    EXPECT_EQ(EC_OK,
+                              backend.Upsert(nullptr, {9, 10}, {{}, {}},
+                                             {{{"BP#value", "changed"}}, {{"BP#value", "new"}}})[0]);
+                    EXPECT_TRUE(backend.SyncAll());
+                });
+                writer.join();
+            }
+            EXPECT_EQ(batch.size(), locations.size());
+            EXPECT_EQ(batch.size(), values.size());
+            for (size_t i = 0; i < batch.size(); ++i) {
+                EXPECT_EQ(std::to_string(batch[i]), values.at(i).at("BP#value"));
+            }
+            seen[id].insert(seen[id].end(), batch.begin(), batch.end());
+            return EC_OK;
+        });
+    ASSERT_EQ(EC_OK, result);
+    EXPECT_EQ(KeyVector({2, 4, 6, 8}), seen[0]);
+    EXPECT_EQ(KeyVector({1, 3, 5, 7, 9}), seen[1]);
+}
+
+TEST_F(MetaRocksBackendTest, ParallelRecoveryScanHandlesPrefetchedOversizeAndTailWithoutReordering) {
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root)));
+    ASSERT_EQ(EC_OK, backend.Open());
+    const std::string large((8u << 20) + 1, 'x');
+    for (const KeyType key : {1, 2, 3, 4, 5}) {
+        const auto &value = key == 3 ? large : std::to_string(key);
+        ASSERT_EQ(EC_OK, backend.Put(nullptr, {key}, {{}}, {{{"BP#value", value}}})[0]);
+    }
+    ASSERT_TRUE(backend.SyncAll());
+    MetaRocksBackend::RecoveryScanOptions scan;
+    scan.workers = 2;
+    const auto owner = std::this_thread::get_id();
+    scan.partition = [&](KeyType key) {
+        EXPECT_EQ(owner, std::this_thread::get_id());
+        return key % 2;
+    };
+    std::vector<KeyVector> seen(2);
+    const auto ec = backend.ScanRecoveryRecords(
+        2, scan, [&](size_t id, const auto &keys, const auto &, const auto &properties) {
+            for (size_t i = 0; i < keys.size(); ++i) {
+                const auto &value = properties.at(i).at("BP#value");
+                if (keys[i] == 3) {
+                    EXPECT_EQ(large.size(), value.size());
+                    EXPECT_TRUE(value == large);
+                } else {
+                    EXPECT_EQ(std::to_string(keys[i]), value);
+                }
+                seen[id].push_back(keys[i]);
+            }
+            return EC_OK;
+        });
+    EXPECT_EQ(EC_OK, ec);
+    EXPECT_EQ(KeyVector({2, 4}), seen[0]);
+    EXPECT_EQ(KeyVector({1, 3, 5}), seen[1]);
+}
+
+TEST_F(MetaRocksBackendTest, ParallelRecoveryScanDrainsFailuresAndStopsBeforeAnotherBatch) {
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root)));
+    ASSERT_EQ(EC_OK, backend.Open());
+    const KeyVector keys{1, 2, 3, 4, 5};
+    ASSERT_EQ(std::vector<ErrorCode>(keys.size(), EC_OK),
+              backend.Put(nullptr, keys, CacheLocationMapVector(keys.size()),
+                          PropertyMapVector(keys.size(), {{"BP#value", "value"}})));
+    ASSERT_TRUE(backend.SyncAll());
+    MetaRocksBackend::RecoveryScanOptions scan;
+    size_t staged = 0;
+    scan.workers = 2;
+    scan.partition = [&](KeyType key) {
+        ++staged;
+        return key % 2;
+    };
+    auto reject = [](size_t, const auto &, const auto &, const auto &) { return EC_TIMEOUT; };
+    EXPECT_EQ(EC_TIMEOUT, backend.ScanRecoveryRecords(2, scan, reject));
+    EXPECT_EQ(2u, staged);
+    staged = 0;
+    const auto throwing = [](size_t, const auto &, const auto &, const auto &) -> ErrorCode { throw EC_TIMEOUT; };
+    EXPECT_EQ(EC_ERROR, backend.ScanRecoveryRecords(2, scan, throwing));
+    EXPECT_EQ(2u, staged);
+    const auto owner = std::this_thread::get_id();
+    size_t waves = 0;
+    std::atomic<size_t> visited{0};
+    scan.cancelled = [&] {
+        EXPECT_EQ(owner, std::this_thread::get_id());
+        return ++waves == 2;
+    };
+    EXPECT_EQ(EC_MISMATCH, backend.ScanRecoveryRecords(2, scan, [&](size_t, const auto &batch, const auto &, const auto &) {
+        visited.fetch_add(batch.size());
+        return EC_OK;
+    }));
+    EXPECT_EQ(2u, visited.load());
+    scan.cancelled = {};
+    scan.partition = [](KeyType) { return 2u; };
+    EXPECT_EQ(EC_BADARGS, backend.ScanRecoveryRecords(2, scan, reject));
+    scan.workers = MetaRocksBackend::kMaxRecoveryScanWorkers + 1;
+    EXPECT_EQ(EC_BADARGS, backend.ScanRecoveryRecords(2, scan, reject));
+    EXPECT_EQ(EC_OK, backend.Close());
+}
+
+TEST_F(MetaRocksBackendTest, SerialRecoveryScanChecksCancellationEvenForEmptyFieldMaps) {
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root)));
+    ASSERT_EQ(EC_OK, backend.Open());
+    ASSERT_EQ(EC_OK, backend.Close());
+    std::string empty;
+    ASSERT_TRUE(rocks_meta_detail::EncodeFields({}, &empty));
+    ChangeDatabaseFields(root, {{std::string("K\x80\0\0\0\0\0\0\1", 9), empty}});
+    ASSERT_EQ(EC_OK, backend.Open());
+    MetaRocksBackend::RecoveryScanOptions scan;
+    scan.cancelled = [] { return true; };
+    EXPECT_EQ(EC_MISMATCH, backend.ScanRecoveryRecords(1, scan, [](size_t, const auto &, const auto &, const auto &) {
+        ADD_FAILURE() << "An empty record must never reach the index";
+        return EC_ERROR;
+    }));
+}
+
+TEST_F(MetaRocksBackendTest, ParallelRecoveryScanRejectsBrokenChecksumsAndMalformedLocations) {
+    MetaRocksBackend backend;
+    ASSERT_EQ(EC_OK, backend.Init("instance", Config(root)));
+    ASSERT_EQ(EC_OK, backend.Open());
+    ASSERT_EQ(EC_OK, backend.Close());
+    std::string malformed;
+    ASSERT_TRUE(rocks_meta_detail::EncodeFields({{"L#broken", "not-location-json"}}, &malformed));
+    std::string corrupt;
+    ASSERT_TRUE(rocks_meta_detail::EncodeFields({{"BP#value", "valid"}}, &corrupt));
+    corrupt.back() ^= 1;
+    MetaRocksBackend::RecoveryScanOptions scan;
+    scan.workers = 2;
+    scan.partition = [](KeyType key) { return key % 2; };
+    const std::string key("K\x80\0\0\0\0\0\0\1", 9);
+    for (const auto &raw : {corrupt, malformed}) {
+        ChangeDatabaseFields(root, {{key, raw}});
+        ASSERT_EQ(EC_OK, backend.Open());
+        EXPECT_EQ(EC_CORRUPTION, backend.ScanRecoveryRecords(8, scan, [](size_t, const auto &, const auto &, const auto &) {
+            return EC_OK;
+        }));
+        ASSERT_EQ(EC_OK, backend.Close());
+    }
 }
 
 TEST_F(MetaRocksBackendTest, RecoveryProbeDoesNotCreateOrMigrateDatabase) {

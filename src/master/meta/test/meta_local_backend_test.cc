@@ -104,6 +104,51 @@ TEST_F(MetaLocalBackendTest, TestSimple) {
     ASSERT_EQ(EC_OK, meta_storage_backend_->Close());
 }
 
+TEST_F(MetaLocalBackendTest, MutationDeltaReturnsOnlyDisplacedLocations) {
+    auto *backend = GetLocalBackend();
+    ASSERT_EQ(EC_OK, backend->Init("delta", meta_storage_backend_config_));
+    ASSERT_EQ(EC_OK, backend->Open());
+    const auto make_location = [](const std::string &id) {
+        auto location = std::make_shared<CacheLocation>();
+        location->set_id(id);
+        return location;
+    };
+    CacheLocationMap initial;
+    for (int i = 0; i < 20; ++i) {
+        const std::string id = "loc" + std::to_string(i);
+        initial.emplace(id, make_location(id));
+    }
+    MetaLocalBackend::MutationDelta delta;
+    ASSERT_EQ(EC_OK, backend->WriteWithDelta(1, initial, {}, false, delta));
+    EXPECT_FALSE(delta.existed);
+    EXPECT_TRUE(delta.retired.empty());
+
+    auto replacement = make_location("loc3");
+    const CacheLocationMap changes{{"loc3", replacement}, {"new", make_location("new")}};
+    ASSERT_EQ(EC_OK, backend->WriteWithDelta(1, changes, {}, false, delta));
+    EXPECT_TRUE(delta.existed);
+    EXPECT_EQ(CacheLocationVector{initial.at("loc3")}, delta.retired);
+    ASSERT_EQ(EC_OK, backend->WriteWithDelta(1, {}, {{"BP#prop", "v"}}, false, delta));
+    EXPECT_TRUE(delta.existed);
+    EXPECT_TRUE(delta.retired.empty());
+
+    const LocationIdVector ids{"loc3", "missing", "loc3"};
+    ASSERT_EQ(EC_OK, backend->DeleteWithDelta(1, &ids, delta));
+    EXPECT_EQ(CacheLocationVector{replacement}, delta.retired);
+    ASSERT_EQ(EC_OK, backend->DeleteWithDelta(1, &ids, delta));
+    EXPECT_TRUE(delta.existed);
+    EXPECT_TRUE(delta.retired.empty());
+    ASSERT_EQ(EC_OK, backend->WriteWithDelta(1, {{"loc3", replacement}}, {}, true, delta));
+    EXPECT_EQ(20u, delta.retired.size());
+    ASSERT_EQ(EC_OK, backend->DeleteWithDelta(1, &ids, delta));
+    EXPECT_EQ(CacheLocationVector{replacement}, delta.retired);
+    ASSERT_EQ(EC_OK, backend->DeleteWithDelta(1, nullptr, delta));
+    EXPECT_TRUE(delta.existed);
+    EXPECT_TRUE(delta.retired.empty());
+    EXPECT_EQ(EC_NOENT, backend->DeleteWithDelta(1, nullptr, delta));
+    EXPECT_FALSE(delta.existed);
+}
+
 TEST_F(MetaLocalBackendTest, TestTargetedLocationsPreserveKeyStatus) {
     ASSERT_EQ(EC_OK, meta_storage_backend_->Init("targeted_status", meta_storage_backend_config_));
     ASSERT_EQ(EC_OK, meta_storage_backend_->Open());
@@ -897,6 +942,62 @@ TEST_F(MetaLocalBackendTest, TestMaintenanceTargetReadAndDeleteDoNotTouchAccessT
     EXPECT_EQ(access_before, get_last_access_time());
 
     ASSERT_EQ(EC_OK, meta_storage_backend_->Close());
+}
+
+TEST_F(MetaLocalBackendTest, StandbyPrefixStopsAfterFirstMissWithoutTouchingLru) {
+    class CountingCache final : public CacheWrapper {
+    public:
+        using CacheWrapper::CacheWrapper;
+        const char *Name() const override { return "CountingCache"; }
+        bool ApplyToEntryNoTouch(
+            const std::string_view &key,
+            const std::function<ssize_t(ObjectPtr, size_t, const CacheItemHelper *)> &callback) override {
+            ++lookups;
+            return CacheWrapper::ApplyToEntryNoTouch(key, callback);
+        }
+        size_t lookups = 0;
+    };
+    auto *backend = GetLocalBackend();
+    meta_storage_backend_config_->SetStorageUri("local://?capacity=64&num_shard_bits=0");
+    ASSERT_EQ(EC_OK, backend->Init("standby_prefix", meta_storage_backend_config_));
+    ASSERT_EQ(EC_OK, backend->Open());
+    const auto serving = std::make_shared<CacheLocation>();
+    serving->set_id("ready");
+    serving->set_status(CLS_SERVING);
+    const auto writing = std::make_shared<CacheLocation>();
+    writing->set_id("new");
+    writing->set_status(CLS_WRITING);
+    const KeyVector keys{1, 2, 3};
+    const CacheLocationMapVector input{
+        {{"ready", serving}, {"new", writing}}, {{"new", writing}}, {{"ready", serving}}};
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK}), backend->Put(nullptr, keys, input, PropertyMapVector(3)));
+    auto cache = std::make_shared<CountingCache>(backend->cache_);
+    backend->cache_ = cache;
+    std::vector<std::string> before, after;
+    ASSERT_EQ(3u, cache->GetTarget()->GetOldestKeysInShard(0, 3, before));
+    CompactLocationsPerKey values;
+    const auto filter = [](const CacheLocation &location) { return location.status() == CLS_SERVING; };
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK, EC_NOENT}),
+              backend->PeekLocationValues({1, 1, 2, 3}, values, filter));
+    EXPECT_EQ(3u, cache->lookups);
+    EXPECT_EQ((std::vector<size_t>{0, 1, 2, 2, 2}), values.offsets);
+    EXPECT_EQ((CacheLocationVector{serving, serving}), values.values);
+
+    cache->lookups = 0;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_NOENT, EC_NOENT}), backend->PeekLocationValues({9, 1}, values, filter));
+    EXPECT_EQ(1u, cache->lookups);
+    EXPECT_TRUE(values.IsValid(2));
+    EXPECT_TRUE(values.values.empty());
+    ASSERT_EQ((std::vector<ErrorCode>{EC_NOENT, EC_OK, EC_OK}), backend->PeekLocationValues({9, 2, 1}, values));
+    EXPECT_EQ(4u, cache->lookups);
+    ASSERT_TRUE(values.IsValid(3));
+    EXPECT_EQ(1u, values[1].size());
+    EXPECT_EQ(2u, values[2].size());
+    ASSERT_EQ(3u, cache->GetTarget()->GetOldestKeysInShard(0, 3, after));
+    EXPECT_EQ(before, after);
+    EXPECT_TRUE(backend->PeekLocationValues({}, values, filter).empty());
+    EXPECT_TRUE(values.IsValid(0));
+    backend->cache_ = cache->GetTarget();
 }
 
 TEST_F(MetaLocalBackendTest, TestGroupLruMaintenanceSamplingReselectsColdestWithoutTouchingKeys) {

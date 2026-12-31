@@ -81,7 +81,15 @@ TEST_F(NacosReplicaStateTest, RebindingPreservesOtherSlotsAndRecordsTheirIndivid
     EXPECT_TRUE(State::Eligible(ready, 2, rebound));
     EXPECT_TRUE(State::Eligible(ready, 3, d));
     EXPECT_EQ(EC_MISMATCH, State::UpdateReplicaMember(ready, "B", 2, "group", 2, "r2", {"C", "copy-C", "r3"}));
-    EXPECT_EQ(EC_MISMATCH, State::PinReplicaHandoff(ready, "B", 2, "group", 0, {2, "pin", "42"}, rebound));
+    auto transfer = ready;
+    ASSERT_EQ(EC_OK, State::PinReplicaHandoff(transfer, "B", 2, "group", 0, {2, "pin", "42"}, rebound));
+    EXPECT_TRUE(State::Valid(transfer));
+    EXPECT_EQ(EC_MISMATCH,
+              State::PublishReplicaReady(
+                  transfer, "C", 3, "hc\nbase", "base", "group", {2, 2, "copy-C", "r2", "pin", "", "41"}));
+    EXPECT_EQ(EC_OK,
+              State::PublishReplicaReady(
+                  transfer, "C", 3, "hc\nbase", "base", "group", {2, 2, "copy-C", "r2", "pin", "", "42"}));
     EXPECT_EQ(EC_MISMATCH, State::UpdateReplicaMember(ready, "B", 2, "group", 4, "", d));
     ASSERT_EQ(EC_OK, State::UpdateReplicaMember(ready, "B", 2, "group", 4, "", {"E", "e", "ve"}));
     ASSERT_EQ(EC_OK, State::PublishReplicaReady(ready, "B", 2, "hb\nbase", "base", "group", promote_b));

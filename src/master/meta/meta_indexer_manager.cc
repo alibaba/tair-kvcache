@@ -32,7 +32,20 @@ std::string Fingerprint(const InstanceInfo &instance, const std::string &config)
 } // namespace
 
 std::string MetaIndexerManager::RegistrationFingerprint(const InstanceInfo &instance, const MetaIndexerConfig &config) {
+    return Fingerprint(instance, config.ReplicationConfigJson());
+}
+
+std::string MetaIndexerManager::LegacyRegistrationFingerprint(const InstanceInfo &instance,
+                                                              const MetaIndexerConfig &config) {
     return Fingerprint(instance, config.ToJsonString());
+}
+
+bool MetaIndexerManager::MatchesRegistration(const InstanceInfo &instance,
+                                             const MetaIndexerConfig &config,
+                                             const std::string &fingerprint) {
+    // Old disks include the capacity in their identity. Accept them only on an exact match.
+    return RegistrationFingerprint(instance, config) == fingerprint ||
+           LegacyRegistrationFingerprint(instance, config) == fingerprint;
 }
 
 void MetaIndexerManager::SetRevisitHistogramConfig(std::shared_ptr<MetricsRegistry> registry,
@@ -102,7 +115,7 @@ ErrorCode MetaIndexerManager::CreateMetaIndexer(const std::string &instance_id,
     }
     auto indexer = std::make_shared<MetaIndexer>(std::move(instance_info));
     const std::vector<double> &resolved = boundaries.empty() ? revisit_boundaries_ : boundaries;
-    indexer->initial_config_json_ = config->ToJsonString();
+    indexer->initial_config_json_ = config->ReplicationConfigJson();
     indexer->initial_histogram_boundaries_ = resolved;
     indexer->SetQueryExecutor(query_executor_);
     const ErrorCode ec = InitMetaIndexer(indexer, instance_id, config);
@@ -145,7 +158,16 @@ ErrorCode MetaIndexerManager::AdoptHotMetaIndexer(const std::shared_ptr<MetaInde
     }
     auto indexer = std::make_shared<MetaIndexer>(std::move(instance_info));
     const auto &resolved = boundaries.empty() ? revisit_boundaries_ : boundaries;
-    indexer->initial_config_json_ = config->ToJsonString();
+    indexer->initial_config_json_ = config->ReplicationConfigJson();
+    const auto &origin = runtime.origin;
+    if (indexer->instance_info_ &&
+        Fingerprint(*indexer->instance_info_, indexer->initial_config_json_) != origin.registration_fingerprint) {
+        if (LegacyRegistrationFingerprint(*indexer->instance_info_, *config) != origin.registration_fingerprint) {
+            return EC_MISMATCH;
+        }
+        indexer->legacy_registration_ = std::make_unique<MetaIndexer::LegacyRegistration>(
+            MetaIndexer::LegacyRegistration{origin.group_id, origin.baseline_id, origin.registration_fingerprint});
+    }
     indexer->initial_histogram_boundaries_ = resolved;
     indexer->SetQueryExecutor(query_executor_);
     std::shared_ptr<RevisitIntervalHistogram> histogram;
@@ -215,7 +237,7 @@ ErrorCode MetaIndexerManager::GetMetaIndexerForReuse(const std::string &instance
         return EC_MISMATCH;
     }
     const std::vector<double> &resolved = boundaries.empty() ? revisit_boundaries_ : boundaries;
-    if (indexer->initial_config_json_ != config->ToJsonString() || indexer->initial_histogram_boundaries_ != resolved) {
+    if (indexer->initial_config_json_ != config->ReplicationConfigJson() || indexer->initial_histogram_boundaries_ != resolved) {
         KVCM_LOG_ERROR("cannot reuse meta indexer, instance[%s]: configuration mismatch", instance_id.c_str());
         return EC_MISMATCH;
     }
@@ -241,7 +263,8 @@ std::shared_ptr<std::mutex> MetaIndexerManager::GetInstanceMutex(const std::stri
     return instance_mutex;
 }
 
-std::shared_ptr<MetaIndexer> MetaIndexerManager::ExtractMetaIndexer(const std::string &instance_id) {
+std::shared_ptr<MetaIndexer> MetaIndexerManager::ExtractMetaIndexer(const std::string &instance_id,
+                                                                    bool retain_history) {
     std::shared_lock lifecycle_guard(lifecycle_mutex_);
     auto instance_mutex = GetInstanceMutex(instance_id);
     std::unique_lock instance_guard(*instance_mutex);
@@ -250,17 +273,21 @@ std::shared_ptr<MetaIndexer> MetaIndexerManager::ExtractMetaIndexer(const std::s
         std::scoped_lock write_guard(mutex_);
         node = meta_indexers_.extract(instance_id);
     }
-    if (!node.empty()) {
+    if (!node.empty() && !retain_history) {
         InvalidateReplicationCatalog();
     }
     return node.empty() ? nullptr : std::move(node.mapped());
 }
 
-bool MetaIndexerManager::RestoreMetaIndexer(const std::string &instance_id, std::shared_ptr<MetaIndexer> indexer) {
+bool MetaIndexerManager::RestoreMetaIndexer(const std::string &instance_id,
+                                            std::shared_ptr<MetaIndexer> indexer,
+                                            bool retain_history) {
     std::shared_lock lifecycle_guard(lifecycle_mutex_);
     auto instance_mutex = GetInstanceMutex(instance_id);
     std::unique_lock instance_guard(*instance_mutex);
-    InvalidateReplicationCatalog();
+    if (!retain_history) {
+        InvalidateReplicationCatalog();
+    }
     std::scoped_lock write_guard(mutex_);
     // Retain the local owner so a rejected indexer's slow teardown runs after releasing the map lock.
     return meta_indexers_.emplace(instance_id, indexer).second;
@@ -378,7 +405,10 @@ ErrorCode MetaIndexerManager::PrepareHotReplicationSource(const MetadataReplicat
         auto origin = base;
         origin.instance_id = id;
         origin.instance_generation = base.history_id + ":" + id;
-        if (indexer->instance_info_) {
+        const auto &legacy = indexer->legacy_registration_;
+        if (legacy && legacy->group_id == base.group_id && legacy->baseline_id == base.baseline_id) {
+            origin.registration_fingerprint = legacy->fingerprint;
+        } else if (indexer->instance_info_) {
             origin.registration_fingerprint = Fingerprint(*indexer->instance_info_, indexer->initial_config_json_);
         }
         const auto ec = indexer->backend_manager_->GetReplicationLaneCount(origin.lane_count);

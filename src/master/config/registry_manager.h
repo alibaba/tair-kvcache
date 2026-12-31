@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -48,19 +50,47 @@ public:
     // Standby observation must not complete a pending seed or a retired deletion.
     ErrorCode LoadStandbyRegistry();
     bool ValidateReplicaSeed(const StartupConfig &seed) const;
+    bool CanResumeReplicaSeed(const StartupConfig &seed) const;
+    ErrorCode PreflightReplicaStorage(const StartupConfig &seed) const;
     bool ValidateStartupGroupBudget(const InstanceGroup &group, std::string &error) const;
+    // Keep the exact registrations of frozen streams until the store transfers them to the manager.
+    class ReplicaActivation {
+    public:
+        ReplicaActivation() = default;
+        ReplicaActivation(const ReplicaActivation &) = delete;
+        ReplicaActivation &operator=(const ReplicaActivation &) = delete;
+        ~ReplicaActivation();
+        void Commit() { registry_ = nullptr; }
+        const std::vector<std::string> &MissingDeletes() const { return missing_deletes_; }
+
+    private:
+        friend class RegistryManager;
+        RegistryManager *registry_ = nullptr;
+        std::unordered_map<std::string, std::shared_ptr<InstanceInfo>> removed_;
+        std::vector<std::string> missing_deletes_;
+    };
     ErrorCode ActivateReplica(LeaseTerm lease,
                               const StartupConfig *seed = nullptr,
-                              std::vector<std::string> *retired = nullptr);
+                              std::vector<std::string> *retired = nullptr,
+                              bool resume_seed = false,
+                              ReplicaActivation *activation = nullptr);
+    void TrackReplicaRetirements() { track_replica_retirements_ = true; }
+    bool CanRetainReplicaHistoryOnRemoval(const std::string &instance_id) const;
+    std::vector<std::string> ReplicaRetirements() const;
+    void DrainReplicaRetirement(LeaseTerm lease, const std::function<bool(const std::string &)> &has_stream);
     void DiscardRetired(const std::vector<std::string> &retired);
     ErrorCode FinishReplicaRetirements(LeaseTerm lease, const std::vector<std::string> &retired);
     using InstanceCatalog = std::map<std::string, std::shared_ptr<const InstanceInfo>>;
     using GroupCatalog = std::map<std::string, std::shared_ptr<const InstanceGroup>>;
+    void TrackReplicaDeletes(const InstanceCatalog &deleting);
+    // Validate the complete snapshot before resizing any live group budgets.
+    ErrorCode RefreshReplicaGroupCapacities(const GroupCatalog &groups);
     // Read current persisted configuration without changing loaded objects or running storage lifecycle.
     ErrorCode ReadPersistentInstanceCatalog(InstanceCatalog &instances,
                                             GroupCatalog &groups,
                                             std::map<std::string, StorageConfig> *storages = nullptr,
-                                            std::vector<std::string> *retired = nullptr) const;
+                                            std::vector<std::string> *retired = nullptr,
+                                            InstanceCatalog *deleting = nullptr) const;
     ErrorCode DoCleanup();
 
 public:
@@ -161,7 +191,7 @@ private:
                                    std::optional<MetaCacheSizing> &sizing,
                                    std::string &error,
                                    const InstanceGroup *current = nullptr,
-                                   std::optional<uint64_t> restored_bytes = std::nullopt) const;
+                                   std::optional<uint64_t> other_group_bytes = std::nullopt) const;
     bool PrepareInstanceBudgetUnsafe(const InstanceGroup &group, InstanceInfo &instance, std::string &error) const;
     bool RemovalBlocksGroupChangeUnsafe(const InstanceGroup &current, const InstanceGroup *updated = nullptr) const;
     ErrorCode BeginRemoveInstanceUnsafe(const std::string &instance_id, const std::string &idle_removal_id);
@@ -196,6 +226,10 @@ private:
     };
     // 需要清理 - DoRecover 从持久化删除意图中恢复。
     std::unordered_map<std::string, RemovingInstanceEntry> removing_instance_infos_;
+    // A multi-standby primary keeps terminal markers until the last inherited copy has been replaced.
+    // The setting survives role changes. Activation rebuilds the queue and DoCleanup clears it.
+    bool track_replica_retirements_ = false;
+    std::deque<std::string> pending_retirements_;
     // 需要清理 - 在DoCleanup()中clear()
     std::unordered_map<std::string, std::shared_ptr<Account>> accounts_;
     // 无需清理 - 主备切换不改变到registry后端存储的配置

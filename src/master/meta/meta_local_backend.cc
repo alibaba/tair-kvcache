@@ -231,7 +231,9 @@ void LocalLocationStore::CopyTo(CacheLocationMap &out, const LocalItemExtra *ext
     });
 }
 
-ssize_t LocalLocationStore::Merge(const CacheLocationMap &locations, std::unique_ptr<LocalItemExtra> &extra) {
+ssize_t LocalLocationStore::Merge(const CacheLocationMap &locations,
+                                  std::unique_ptr<LocalItemExtra> &extra,
+                                  CacheLocationVector *retired_locations) {
     if (Empty(extra.get()) && locations.size() > 1) {
         if (!extra) {
             extra = std::make_unique<LocalItemExtra>();
@@ -248,7 +250,7 @@ ssize_t LocalLocationStore::Merge(const CacheLocationMap &locations, std::unique
     }
     ssize_t delta = 0;
     for (const auto &[location_id, location] : locations) {
-        delta += UpsertImpl(location_id, location, extra, nullptr);
+        delta += UpsertImpl(location_id, location, extra, retired_locations);
     }
     return delta;
 }
@@ -332,13 +334,18 @@ ssize_t LocalLocationStore::NormalizeAfterErase(LocalItemExtra *extra) {
     return UsageDelta(before, after);
 }
 
-ssize_t LocalLocationStore::Erase(const LocationIdVector &location_ids, LocalItemExtra *extra) {
+ssize_t LocalLocationStore::Erase(const LocationIdVector &location_ids,
+                                  LocalItemExtra *extra,
+                                  CacheLocationVector *retired_locations) {
     ssize_t delta = 0;
     if (extra && extra->multiple_locations) {
         for (const auto &location_id : location_ids) {
             auto it = extra->multiple_locations->find(location_id);
             if (it != extra->multiple_locations->end()) {
                 delta -= static_cast<ssize_t>(EstimateMapEntryUsage(it->first, it->second));
+                if (retired_locations) {
+                    retired_locations->push_back(std::move(it->second));
+                }
                 extra->multiple_locations->erase(it);
             }
         }
@@ -347,6 +354,9 @@ ssize_t LocalLocationStore::Erase(const LocationIdVector &location_ids, LocalIte
         for (const auto &location_id : location_ids) {
             if (inline_location_->id() == location_id) {
                 delta -= static_cast<ssize_t>(inline_location_->EstimateMemUsage());
+                if (retired_locations) {
+                    retired_locations->push_back(std::move(inline_location_));
+                }
                 inline_location_.reset();
                 break;
             }
@@ -798,7 +808,8 @@ ErrorCode MetaLocalBackend::UpdateHandleInPlace(KeyType key,
                                                 Cache::Handle *handle,
                                                 const CacheLocationMap &locations,
                                                 const PropertyMap &properties,
-                                                bool check_capacity) {
+                                                bool check_capacity,
+                                                CacheLocationVector *retired_locations) {
     assert(handle != nullptr);
     MetaMemCacheItem *existing = static_cast<MetaMemCacheItem *>(cache_->Value(handle));
     const size_t available = check_capacity ? cache_->GetAvailableCapacity(KeyToView(key)) : 0;
@@ -809,7 +820,7 @@ ErrorCode MetaLocalBackend::UpdateHandleInPlace(KeyType key,
             return EC_NOSPC;
         }
         existing->TouchAccessTime();
-        charge_delta += existing->MergeLocations(locations);
+        charge_delta += existing->MergeLocations(locations, retired_locations);
         charge_delta += existing->MergeProperties(properties);
     }
     if (charge_delta != 0) {
@@ -839,19 +850,6 @@ ErrorCode MetaLocalBackend::UpdateHandleInPlaceSingleLocation(KeyType key,
         cache_->AdjustCharge(handle, charge_delta);
     }
     return EC_OK;
-}
-
-ErrorCode MetaLocalBackend::UpdateInPlace(std::string_view key_sv,
-                                          const CacheLocationMap &locations,
-                                          const PropertyMap &properties,
-                                          bool check_capacity) {
-    Cache::Handle *handle = cache_->Lookup(key_sv);
-    if (!handle) {
-        return EC_NOENT;
-    }
-    const ErrorCode ec = UpdateHandleInPlace(ViewToKey(key_sv), handle, locations, properties, check_capacity);
-    cache_->Release(handle);
-    return ec;
 }
 
 ErrorCode MetaLocalBackend::CreateAndInsertSingleLocation(std::string_view key_sv,
@@ -890,15 +888,21 @@ ErrorCode MetaLocalBackend::UpsertSingleLocationForOneKey(KeyType key,
 ErrorCode MetaLocalBackend::UpsertForOneKey(KeyType key,
                                             const CacheLocationMap &locations,
                                             const PropertyMap &properties,
-                                            bool check_capacity) {
-    std::string_view key_sv = KeyToView(key);
-    ErrorCode update_ec = UpdateInPlace(key_sv, locations, properties, check_capacity);
-    if (update_ec != EC_OK && update_ec != EC_NOENT) {
-        KVCM_LOG_ERROR("local backend fail to update key[%ld] in upsert, ec[%d]", key, update_ec);
+                                            bool check_capacity,
+                                            MutationDelta *delta) {
+    const std::string_view key_sv = KeyToView(key);
+    if (auto *handle = cache_->Lookup(key_sv)) {
+        const auto release = [this](Cache::Handle *held) { cache_->Release(held); };
+        std::unique_ptr<Cache::Handle, decltype(release)> guard(handle, release);
+        if (delta) {
+            delta->existed = true;
+        }
+        const auto update_ec =
+            UpdateHandleInPlace(key, handle, locations, properties, check_capacity, delta ? &delta->retired : nullptr);
+        if (update_ec != EC_OK) {
+            KVCM_LOG_ERROR("local backend fail to update key[%ld] in upsert, ec[%d]", key, update_ec);
+        }
         return update_ec;
-    }
-    if (update_ec == EC_OK) {
-        return EC_OK;
     }
     ErrorCode insert_ec = CreateAndInsert(key_sv, locations, properties);
     if (insert_ec != EC_OK) {
@@ -910,7 +914,9 @@ ErrorCode MetaLocalBackend::UpsertForOneKey(KeyType key,
 
 ErrorCode MetaLocalBackend::DeleteForOneKey(KeyType key) { return cache_->Erase(KeyToView(key)) ? EC_OK : EC_NOENT; }
 
-ErrorCode MetaLocalBackend::DeleteLocationsForOneKey(KeyType key, const std::vector<LocationId> &location_ids) {
+ErrorCode MetaLocalBackend::DeleteLocationsForOneKey(KeyType key,
+                                                     const LocationIdVector &location_ids,
+                                                     CacheLocationVector *retired_locations) {
     std::string_view key_sv = KeyToView(key);
     Cache::Handle *handle = cache_->Lookup(key_sv);
     if (!handle) {
@@ -921,13 +927,43 @@ ErrorCode MetaLocalBackend::DeleteLocationsForOneKey(KeyType key, const std::vec
     ssize_t charge_delta = 0;
     {
         std::unique_lock<std::shared_mutex> lock(ItemMutex(key));
-        charge_delta = item->EraseLocations(location_ids);
+        charge_delta = item->EraseLocations(location_ids, retired_locations);
     }
     if (charge_delta != 0) {
         cache_->AdjustCharge(handle, charge_delta);
     }
     cache_->Release(handle);
     return EC_OK;
+}
+
+ErrorCode MetaLocalBackend::WriteWithDelta(
+    KeyType key, const CacheLocationMap &locations, const PropertyMap &properties, bool replace, MutationDelta &delta) {
+    delta.retired.clear();
+    delta.existed = false;
+    if (!replace) {
+        delta.retired.reserve(locations.size());
+        return UpsertForOneKey(key, locations, properties, true, &delta);
+    }
+    const auto ec = GetForOneKeyForMaintenance(key, nullptr, nullptr, &delta.retired);
+    if (ec != EC_OK && ec != EC_NOENT) {
+        return ec;
+    }
+    delta.existed = ec == EC_OK;
+    const auto capacity = CheckWriteCapacity(key, locations, properties, true);
+    return capacity == EC_OK ? CreateAndInsert(KeyToView(key), locations, properties) : capacity;
+}
+
+ErrorCode MetaLocalBackend::DeleteWithDelta(KeyType key, const LocationIdVector *location_ids, MutationDelta &delta) {
+    delta.retired.clear();
+    if (location_ids) {
+        delta.retired.reserve(location_ids->size());
+        const auto ec = DeleteLocationsForOneKey(key, *location_ids, &delta.retired);
+        delta.existed = ec == EC_OK;
+        return ec;
+    }
+    const auto ec = GetForOneKeyForMaintenance(key, nullptr, nullptr, &delta.retired);
+    delta.existed = ec == EC_OK;
+    return ec == EC_OK ? DeleteForOneKey(key) : ec;
 }
 
 // ---------------------------------------------------------------------------
@@ -1359,12 +1395,40 @@ ErrorCode MetaLocalBackend::GetForOneKeyForMaintenance(KeyType key,
     return found ? result : EC_NOENT;
 }
 
-std::vector<ErrorCode> MetaLocalBackend::PeekLocationValues(const KeyTypeVec &keys,
-                                                            CompactLocationsPerKey &out_locations) noexcept {
+std::vector<ErrorCode>
+MetaLocalBackend::PeekLocationValues(const KeyTypeVec &keys,
+                                     CompactLocationsPerKey &out_locations,
+                                     const std::function<bool(const CacheLocation &)> &prefix_filter) {
     out_locations.Clear(keys.size(), keys.size());
-    std::vector<ErrorCode> results(keys.size());
-    for (size_t i = 0; i < keys.size(); ++i) {
-        results[i] = GetForOneKeyForMaintenance(keys[i], nullptr, nullptr, &out_locations.values);
+    std::vector<ErrorCode> results(keys.size(), EC_NOENT);
+    auto &values = out_locations.values;
+    size_t i = 0;
+    // Reuse one callback for the batch. A normal Lookup would promote the entry in the LRU.
+    const auto append = [&](Cache::ObjectPtr value, size_t, const Cache::CacheItemHelper *) -> ssize_t {
+        if (!value) {
+            results[i] = EC_ERROR;
+            return 0;
+        }
+        std::shared_lock lock(ItemMutex(keys[i]));
+        static_cast<const MetaMemCacheItem *>(value)->ForEachLocation(
+            [&values](const LocationId &, const CacheLocationConstPtr &location) { values.push_back(location); });
+        results[i] = EC_OK;
+        return 0;
+    };
+    const std::function<ssize_t(Cache::ObjectPtr, size_t, const Cache::CacheItemHelper *)> visit = std::cref(append);
+    for (; i < keys.size(); ++i) {
+        const size_t begin = values.size();
+        cache_->ApplyToEntryNoTouch(KeyToView(keys[i]), visit);
+        if (prefix_filter) {
+            const auto end = std::remove_if(values.begin() + begin, values.end(), [&](const auto &location) {
+                return !location || !prefix_filter(*location);
+            });
+            values.erase(end, values.end());
+            if (values.size() == begin) {
+                out_locations.offsets.resize(keys.size() + 1, begin);
+                break;
+            }
+        }
         out_locations.FinishKey();
     }
     return results;

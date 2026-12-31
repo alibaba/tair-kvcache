@@ -142,7 +142,7 @@ bool NacosReplicaState::Valid(const Ready &ready) {
     if (ready.handoff) {
         const auto &pin = *ready.handoff;
         if (!ValidHandoff(pin) || ready.handoff_version == 0 || ready.handoff_version == kMaxVersion ||
-            ready.members[pin.slot].owner.empty() || ready.members[pin.slot].degraded) {
+            ready.members[pin.slot].owner.empty()) {
             return false;
         }
     }
@@ -285,7 +285,7 @@ ErrorCode NacosReplicaState::PinReplicaHandoff(Ready &ready,
         expected_member.owner.empty()) {
         return EC_BADARGS;
     }
-    if (!MatchesReady(ready, owner, epoch, topology) || expected_member.degraded ||
+    if (!MatchesReady(ready, owner, epoch, topology) ||
         !SameMember(ready.members[pin.slot], expected_member)) {
         return EC_MISMATCH;
     }

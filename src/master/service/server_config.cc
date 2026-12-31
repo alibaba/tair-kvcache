@@ -186,6 +186,10 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->meta_replication_storage_uri_ = value;
          return true;
      }},
+    {"kvcm.meta_replication.buffer_records", [](const std::string &value, ServerConfig *config) {
+         return !value.empty() && value.find_first_not_of("0123456789") == std::string::npos &&
+                ParseUint32Setting(value, config->meta_replication_buffer_records_);
+     }},
     {"kvcm.meta_replication.buffer_bytes", [](const std::string &value, ServerConfig *config) {
          return ParseUint64Setting(value, config->meta_replication_buffer_bytes_);
      }},
@@ -226,6 +230,9 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
          config->meta_recovery_work_directory_ = value;
          return true;
      }},
+    {"kvcm.meta_recovery.spill_bytes", [](const std::string &value, ServerConfig *config) {
+         return ParseUint64Setting(value, config->meta_recovery_spill_bytes_);
+     }},
     {"kvcm.meta_recovery.inbox_bytes", [](const std::string &value, ServerConfig *config) {
          return ParseUint64Setting(value, config->meta_recovery_inbox_bytes_);
      }},
@@ -249,6 +256,12 @@ std::unordered_map<std::string, ServerConfig::SettingFunction> ServerConfig::kSe
      }},
     {"kvcm.meta_recovery.scan_batch_size", [](const std::string &value, ServerConfig *config) {
          return ParseUint32Setting(value, config->meta_recovery_scan_batch_size_);
+     }},
+    {"kvcm.meta_recovery.scan_workers", [](const std::string &value, ServerConfig *config) {
+         return ParseUint32Setting(value, config->meta_recovery_scan_workers_);
+     }},
+    {"kvcm.meta_recovery.replay_workers", [](const std::string &value, ServerConfig *config) {
+         return ParseUint32Setting(value, config->meta_recovery_replay_workers_);
      }},
     {"kvcm.registry_storage.uri",
      [](const std::string &value, ServerConfig *config) {
@@ -766,6 +779,7 @@ void ServerConfig::UpdateDefaultConfig() {
     meta_replication_group_id_.clear();
     meta_replication_baseline_id_.clear();
     meta_replication_storage_uri_.clear();
+    meta_replication_buffer_records_ = 102400;
     meta_replication_buffer_bytes_ = 64ULL * 1024 * 1024;
     meta_replication_max_batch_bytes_ = 4 * 1024 * 1024;
     meta_replication_max_batch_records_ = 4096;
@@ -776,6 +790,7 @@ void ServerConfig::UpdateDefaultConfig() {
     meta_replication_worker_count_ = 2;
     meta_recovery_enabled_ = true;
     meta_recovery_work_directory_.clear();
+    meta_recovery_spill_bytes_ = 0;
     meta_recovery_inbox_bytes_ = 256ULL * 1024 * 1024;
     meta_recovery_timeout_ms_ = 300000;
     meta_recovery_retry_interval_ms_ = 1000;
@@ -784,6 +799,8 @@ void ServerConfig::UpdateDefaultConfig() {
     meta_recovery_chunk_bytes_ = 1u << 20;
     meta_recovery_bytes_per_second_ = 64ULL * 1024 * 1024;
     meta_recovery_scan_batch_size_ = 1000;
+    meta_recovery_scan_workers_ = 4;
+    meta_recovery_replay_workers_ = 1;
     advertised_host_.clear();
     delete_limit_overrides_.clear();
     service_grpc_max_threads_ = 0;
@@ -988,10 +1005,15 @@ bool ServerConfig::Check() {
     }
     if (meta_recovery_enabled_ && meta_replication_enabled_ &&
         (meta_recovery_inbox_bytes_ == 0 || meta_recovery_inbox_bytes_ > std::numeric_limits<size_t>::max() ||
+         (meta_recovery_spill_bytes_ != 0 && (meta_recovery_work_directory_.empty() ||
+          meta_recovery_spill_bytes_ > std::numeric_limits<size_t>::max() - meta_recovery_inbox_bytes_ ||
+          meta_recovery_inbox_bytes_ < (64u << 20))) ||
          meta_recovery_timeout_ms_ == 0 || meta_recovery_retry_interval_ms_ == 0 ||
          meta_recovery_max_snapshot_bytes_ == 0 || meta_recovery_chunk_bytes_ == 0 ||
          meta_recovery_chunk_bytes_ > (4u << 20) || meta_recovery_bytes_per_second_ == 0 ||
-         meta_recovery_scan_batch_size_ == 0 || meta_recovery_scan_batch_size_ > 65536)) {
+         meta_recovery_scan_batch_size_ == 0 || meta_recovery_scan_batch_size_ > 65536 ||
+         meta_recovery_scan_workers_ == 0 || meta_recovery_scan_workers_ > 8 ||
+         meta_recovery_replay_workers_ == 0 || meta_recovery_replay_workers_ > 8)) {
         fprintf(stderr, "Invalid metadata recovery resource limits\n");
         return false;
     }
@@ -1028,7 +1050,7 @@ bool ServerConfig::Check() {
                     "explicit baseline and a local cached RocksDB replica URI\n");
             return false;
         }
-        if (meta_replication_buffer_bytes_ == 0 ||
+        if (meta_replication_buffer_records_ == 0 || meta_replication_buffer_bytes_ == 0 ||
             meta_replication_buffer_bytes_ > std::numeric_limits<size_t>::max() ||
             meta_replication_max_batch_bytes_ == 0 || meta_replication_max_batch_bytes_ > (8u << 20) ||
             meta_replication_max_batch_bytes_ > static_cast<uint32_t>(service_grpc_max_receive_message_bytes_) ||

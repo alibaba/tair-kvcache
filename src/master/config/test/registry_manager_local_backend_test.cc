@@ -1131,6 +1131,49 @@ TEST_F(RegistryManagerLocalBackendTest, GroupResizeReallocatesBudgetAfterSuccess
     EXPECT_EQ(EC_BADARGS, TryCreateGroup("extra", "local://?capacity=1"));
 }
 
+TEST_F(RegistryManagerLocalBackendTest, ReplicaResizesUseTheCompleteCatalogBudget) {
+    ASSERT_TRUE(InitRegistryManager("local://" + GetPrivateTestRuntimeDataPath() + "_replica_resize"));
+    registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 1000 * kCacheMiB; };
+    registry_manager_->SetMaxTotalIndexCapacityRatio(0.8);
+    CreateInstanceGroup("a", "local://?capacity=300");
+    CreateInstanceGroup("b", "local://?capacity=300");
+    CreateInstanceGroup("c", "local://?capacity=100");
+    const auto a = registry_manager_->GetInstanceGroupConfig("a");
+    const auto b = registry_manager_->GetInstanceGroupConfig("b");
+    const auto c = registry_manager_->GetInstanceGroupConfig("c");
+    ASSERT_TRUE(a && a->cache_budget() && b && b->cache_budget() && c);
+    auto resize = [&](const std::string &name, int capacity) {
+        const auto current = registry_manager_->GetInstanceGroupConfig(name);
+        auto next = std::make_shared<InstanceGroup>();
+        EXPECT_TRUE(next->FromJsonString(current->ToJsonString()));
+        next->set_version(current->version() + 1);
+        next->cache_config()->meta_indexer_config()->GetMetaStorageBackendConfig()->SetStorageUri(
+            "local://?capacity=" + std::to_string(capacity));
+        return next;
+    };
+
+    // The primary shrank b before growing a. The standby observes both changes in the opposite order.
+    RegistryManager::GroupCatalog groups{{"a", resize("a", 600)}, {"b", resize("b", 100)}, {"c", c}};
+    ASSERT_EQ(EC_OK, registry_manager_->RefreshReplicaGroupCapacities(groups));
+    const auto updated_a = registry_manager_->GetInstanceGroupConfig("a");
+    const auto updated_b = registry_manager_->GetInstanceGroupConfig("b");
+    EXPECT_EQ(a->cache_budget(), updated_a->cache_budget());
+    EXPECT_EQ(b->cache_budget(), updated_b->cache_budget());
+    EXPECT_EQ(600 * kCacheMiB, a->cache_budget()->CapacityBytes());
+    EXPECT_EQ(100 * kCacheMiB, b->cache_budget()->CapacityBytes());
+    EXPECT_EQ(c, registry_manager_->GetInstanceGroupConfig("c"));
+    EXPECT_EQ(EC_OK, registry_manager_->RefreshReplicaGroupCapacities(groups));
+
+    // The unchanged group still counts. A rejected expansion must not publish the earlier shrink.
+    groups["a"] = resize("a", 100);
+    groups["b"] = resize("b", 601);
+    EXPECT_EQ(EC_BADARGS, registry_manager_->RefreshReplicaGroupCapacities(groups));
+    EXPECT_EQ(updated_a, registry_manager_->GetInstanceGroupConfig("a"));
+    EXPECT_EQ(updated_b, registry_manager_->GetInstanceGroupConfig("b"));
+    EXPECT_EQ(600 * kCacheMiB, a->cache_budget()->CapacityBytes());
+    EXPECT_EQ(100 * kCacheMiB, b->cache_budget()->CapacityBytes());
+}
+
 TEST_F(RegistryManagerLocalBackendTest, RecoveryWaitsForGroupBeforeReservingCapacity) {
     const auto uri = "local://" + GetPrivateTestRuntimeDataPath() + "_missing_group";
     ASSERT_TRUE(InitRegistryManager(uri));

@@ -303,6 +303,20 @@ TEST_F(CacheLocationTest, JsonFieldOrderAndBinaryStringsAreStable) {
     EXPECT_EQ(&name, &location.SpecName(0));
 }
 
+TEST_F(CacheLocationTest, RepeatedSerializationIsIndependentOfPreviousPayloadSize) {
+    CacheLocation small;
+    ASSERT_TRUE(small.FromJsonString(R"({"id":"small"})"));
+    const auto expected = small.ToJsonString();
+    CacheLocation large;
+    large.set_id(std::string(128 * 1024, 'x'));
+    const auto encoded = large.ToJsonString();
+    EXPECT_EQ(expected, small.ToJsonString());
+    CacheLocation decoded;
+    ASSERT_TRUE(decoded.FromJsonString(encoded));
+    EXPECT_EQ(large.id(), decoded.id());
+    EXPECT_EQ(encoded, large.ToJsonString());
+}
+
 TEST_F(CacheLocationTest, InvalidJsonFieldsFail) {
     CacheLocation location;
     for (const char *json : {"[]",
