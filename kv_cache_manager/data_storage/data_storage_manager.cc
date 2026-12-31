@@ -258,7 +258,7 @@ std::vector<std::pair<ErrorCode, DataStorageUri>> DataStorageManager::Create(Req
     const auto dsmc = storage_backend->GetMetricsCollector();
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(dsmc, DataStorageCreate);
     std::vector<std::pair<ErrorCode, DataStorageUri>> create_result =
-        storage_backend->Create(keys, size_per_key, trace_id, cb);
+        storage_backend->CreateWithSession(keys, size_per_key, trace_id, cb, request_context->allocation_session_id());
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(dsmc, DataStorageCreate);
     KVCM_METRICS_COLLECTOR_SET_METRICS(dsmc, data_storage, create_keys_qps, keys.size());
     if (request_context) {
@@ -295,7 +295,8 @@ DataStorageBatchCreateResult DataStorageManager::CreateBatch(RequestContext *req
             const auto &storage_backend = iter->second;
             const auto dsmc = storage_backend->GetMetricsCollector();
             KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(dsmc, DataStorageCreate);
-            results = storage_backend->CreateBatch(requests, request_context->trace_id(), nullptr);
+            results = storage_backend->CreateBatchWithSession(
+                requests, request_context->trace_id(), nullptr, request_context->allocation_session_id());
             KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(dsmc, DataStorageCreate);
             KVCM_METRICS_COLLECTOR_SET_METRICS(dsmc, data_storage, create_keys_qps, key_count);
             if (request_context) {

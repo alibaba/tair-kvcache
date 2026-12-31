@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -85,6 +86,8 @@ struct DataStorageDeleteOptions {
 struct DataStorageCreateRequest {
     std::vector<std::string> keys;
     size_t size_per_key;
+    // Overrides the batch hint when copying locations from different writers.
+    std::string allocation_session_id = {};
 };
 
 using DataStorageCreateResult = std::vector<std::pair<ErrorCode, DataStorageUri>>;
@@ -228,24 +231,56 @@ public:
                                                                      size_t size_per_key,
                                                                      const std::string &trace_id,
                                                                      std::function<void()> cb) = 0;
-    // Preserve request/key order. The default keeps spec boundaries and stops
-    // after the first failed Create; unexecuted requests have empty results.
+    // Backends without a placement policy retain their existing allocation behavior.
+    virtual DataStorageCreateResult CreateWithSession(const std::vector<std::string> &keys,
+                                                      size_t size_per_key,
+                                                      const std::string &trace_id,
+                                                      std::function<void()> cb,
+                                                      const std::string & /*session_id*/) {
+        return Create(keys, size_per_key, trace_id, std::move(cb));
+    }
+    virtual DataStorageBatchCreateResult CreateBatchWithSession(const std::vector<DataStorageCreateRequest> &requests,
+                                                                const std::string &trace_id,
+                                                                std::function<void()> cb,
+                                                                const std::string &session_id) {
+        // Keep optimized CreateBatch overrides in the dispatch path. Only materialize
+        // a default when a non-empty group did not supply its own writer.
+        const auto needs_session = [](const DataStorageCreateRequest &request) {
+            return !request.keys.empty() && request.allocation_session_id.empty();
+        };
+        if (session_id.empty() || std::none_of(requests.begin(), requests.end(), needs_session)) {
+            return CreateBatch(requests, trace_id, std::move(cb));
+        }
+        auto routed = requests;
+        for (auto &request : routed) {
+            if (needs_session(request)) {
+                request.allocation_session_id = session_id;
+            }
+        }
+        return CreateBatch(routed, trace_id, std::move(cb));
+    }
+
+    // Preserve request/key order and spec boundaries. Stop only the failed writer's
+    // later groups. Untagged requests share one writer for legacy fail-fast behavior.
     // Keep returned allocations, including malformed responses, for caller rollback.
     // cb runs once on the calling thread after all backend work has completed.
     virtual DataStorageBatchCreateResult CreateBatch(const std::vector<DataStorageCreateRequest> &requests,
                                                      const std::string &trace_id,
                                                      std::function<void()> cb) {
         DataStorageBatchCreateResult results(requests.size());
+        // Views refer to the immutable request vector for the duration of this call.
+        std::unordered_set<std::string_view> failed_sessions;
         for (size_t i = 0; i < requests.size(); ++i) {
             const auto &request = requests[i];
-            if (request.keys.empty()) {
+            if (request.keys.empty() || failed_sessions.count(request.allocation_session_id)) {
                 continue;
             }
             auto &result = results[i];
-            result = Create(request.keys, request.size_per_key, trace_id, nullptr);
+            result =
+                CreateWithSession(request.keys, request.size_per_key, trace_id, nullptr, request.allocation_session_id);
             if (result.size() != request.keys.size() ||
                 std::any_of(result.begin(), result.end(), [](const auto &item) { return item.first != EC_OK; })) {
-                break;
+                failed_sessions.insert(request.allocation_session_id);
             }
         }
         if (cb) {

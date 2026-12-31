@@ -307,6 +307,26 @@ TEST_F(MetaServiceImplTest, FollowerRejectsStartWriteMetadataRefresh) {
     EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, response.header().status().code());
 }
 
+TEST_F(MetaServiceImplTest, StartWriteAllocationSessionBoundary) {
+    service_->EnableLeaderOnlyRequests();
+    Stub stub;
+    stub.set(ADDR(CacheManager, StartWriteCache), StartWriteCacheForMetrics);
+    proto::meta::StartWriteCacheRequest request;
+    request.set_instance_id("test-instance");
+    request.add_block_keys(1);
+    for (int bytes : {0, 1024, 1025}) {
+        SCOPED_TRACE(bytes);
+        RequestContext context("session-boundary");
+        proto::meta::StartWriteCacheResponse response;
+        if (bytes != 0) {
+            request.set_session_id(std::string(bytes, 'x'));
+        }
+        service_->StartWriteCache(&context, &request, &response);
+        EXPECT_EQ(bytes > 1024 ? proto::meta::INVALID_ARGUMENT : proto::meta::OK, response.header().status().code());
+        EXPECT_EQ(bytes > 1024 ? std::string{} : request.session_id(), context.allocation_session_id());
+    }
+}
+
 TEST_F(MetaServiceImplTest, StartWriteCacheErrorMetrics) {
     Stub stub;
     stub.set(ADDR(CacheManager, StartWriteCache), StartWriteCacheForMetrics);

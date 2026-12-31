@@ -3239,6 +3239,7 @@ ErrorCode MetaSearcher::BatchAddLocation(RequestContext *request_context,
         auto new_loc = std::make_shared<CacheLocation>(*locations[index]);
         if (metadata_source) {
             new_loc->set_cache_key_meta(metadata_source->cache_key_meta());
+            new_loc->set_allocation_session_id(metadata_source->allocation_session_id());
         }
         new_loc->set_id(location_id);
         new_loc->set_status(CLS_WRITING);
@@ -4067,6 +4068,7 @@ ErrorCode MetaSearcher::BatchReplaceLocationSpecsImpl(RequestContext *request_co
                 }
                 usage.has_old = true;
                 new_location->set_cache_key_meta(previous->cache_key_meta());
+                new_location->set_allocation_session_id(previous->allocation_session_id());
             }
             if (const InternedLocationId *interned_location_id = task.ResolvedInternedLocationId()) {
                 // New locations and legacy owned-id locations converge to the
@@ -4346,6 +4348,7 @@ ErrorCode MetaSearcher::BatchMergeLocationSpecsImpl(RequestContext *request_cont
                 // Replace the sole ReportEvent spec without materializing the old URI.
                 new_location = std::make_shared<CacheLocation>();
                 new_location->set_cache_key_meta(existing_location->cache_key_meta());
+                new_location->set_allocation_session_id(existing_location->allocation_session_id());
                 if (const InternedLocationId *interned_location_id = task.ResolvedInternedLocationId()) {
                     new_location->set_id(*interned_location_id, task.location_id_retained);
                 } else {

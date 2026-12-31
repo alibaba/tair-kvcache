@@ -25,6 +25,7 @@
 #include "kv_cache_manager/config/registry_manager.h"
 #include "kv_cache_manager/data_storage/data_storage_manager.h"
 #include "kv_cache_manager/data_storage/data_storage_uri.h"
+#include "kv_cache_manager/data_storage/dummy_backend.h"
 #include "kv_cache_manager/event/event_manager.h"
 #include "kv_cache_manager/event/event_publisher.h"
 #include "kv_cache_manager/manager/data_storage_selector.h"
@@ -689,6 +690,27 @@ public:
     std::vector<std::shared_ptr<BaseEvent>> events;
 };
 
+class RecordingAllocationBackend : public DummyBackend {
+public:
+    using DummyBackend::DummyBackend;
+    DataStorageType GetType() override { return reported_type; }
+    DataStorageCreateResult CreateWithSession(const std::vector<std::string> &keys,
+                                              size_t size_per_key,
+                                              const std::string &trace_id,
+                                              std::function<void()> cb,
+                                              const std::string &session_id) override {
+        sessions.push_back(session_id);
+        if (sessions.size() == fail_on_call) {
+            return DataStorageCreateResult(keys.size(), {EC_ERROR, DataStorageUri{}});
+        }
+        return Create(keys, size_per_key, trace_id, std::move(cb));
+    }
+
+    DataStorageType reported_type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    size_t fail_on_call = 0;
+    std::vector<std::string> sessions;
+};
+
 class MigrationManagerTest : public TESTBASE {
 public:
     void SetUp() override {
@@ -744,14 +766,23 @@ public:
         return backend_raw;
     }
 
-    bool CreateDummyStorage(const std::string &name, const std::string &root) {
+    bool CreateDummyStorage(const std::string &name,
+                            const std::string &root,
+                            std::shared_ptr<RecordingAllocationBackend> backend = nullptr,
+                            int keys_per_file = 1) {
         auto spec = std::make_shared<DummyStorageSpec>();
         spec->set_root_path(root);
-        spec->set_key_count_per_file(1);
+        spec->set_key_count_per_file(keys_per_file);
         StorageConfig config;
         config.set_type(DataStorageType::DATA_STORAGE_TYPE_DUMMY);
         config.set_global_unique_name(name);
         config.set_storage_spec(spec);
+        if (backend) {
+            if (backend->Open(config, "test_trace_id") != EC_OK) {
+                return false;
+            }
+            return data_storage_manager_->storage_map_.emplace(name, std::move(backend)).second;
+        }
         auto rc = std::make_shared<RequestContext>("test_trace_id");
         return data_storage_manager_->RegisterStorage(rc.get(), name, config) == ErrorCode::EC_OK;
     }
@@ -764,7 +795,8 @@ public:
                                                 const std::string &content,
                                                 int64_t create_time = 0,
                                                 std::optional<std::string> checksum = std::nullopt,
-                                                std::string_view key_meta = {}) {
+                                                std::string_view key_meta = {},
+                                                const std::string &session_id = {}) {
         auto rc = std::make_shared<RequestContext>("create_source");
         std::string key = instance_id + "/TP0/" + StringUtil::Uint64ToHex(block_key);
         auto results = data_storage_manager_->Create(rc.get(), hot_storage, {key}, content.size(), nullptr);
@@ -792,6 +824,7 @@ public:
             EXPECT_TRUE(loc->set_location_spec_checksum("TP0", *checksum));
         }
         loc->set_cache_key_meta(key_meta);
+        loc->set_allocation_session_id(session_id);
         std::vector<std::string> ids;
         EXPECT_EQ(ErrorCode::EC_OK, BatchAddLocationForTest(&meta_searcher, rc.get(), {block_key}, {loc}, ids));
         EXPECT_EQ(1u, ids.size());
@@ -931,8 +964,9 @@ public:
         return (it == maps[0].end()) ? nullptr : it->second;
     }
 
-    MigrationManager::MigrationRequest
-    MakePreparedAllocationRequest(int64_t block_key, const std::vector<size_t> &sizes) {
+    MigrationManager::MigrationRequest MakePreparedAllocationRequest(int64_t block_key,
+                                                                     const std::vector<size_t> &sizes,
+                                                                     const std::string &session = {}) {
         MigrationManager::MigrationRequest request;
         request.instance_id = kInstance;
         request.block_key = block_key;
@@ -950,6 +984,7 @@ public:
         MetaSearcher searcher(meta_manager_->GetMetaIndexer(kInstance));
         auto source = std::make_shared<CacheLocation>(
             DataStorageType::DATA_STORAGE_TYPE_DUMMY, sizes.size(), request.src_specs);
+        source->set_allocation_session_id(session);
         LocationIdVector ids;
         EXPECT_EQ(EC_OK, BatchAddLocationForTest(&searcher, &rc, {block_key}, {source}, ids));
         if (ids.size() != 1) {
@@ -962,6 +997,7 @@ public:
         request.src_location_id = ids.front();
         if (const auto persisted = GetLocation(block_key, request.src_location_id)) {
             request.src_create_time = persisted->create_time();
+            request.allocation_session_id = persisted->allocation_session_id();
         }
         return request;
     }
@@ -4646,6 +4682,143 @@ TEST_F(MigrationManagerTest, TestBatchSubmitPartialFailure) {
     ASSERT_EQ(2u, LocationCount(900));
     ASSERT_EQ(1u, LocationCount(901));
     ASSERT_EQ(2u, LocationCount(902));
+}
+
+TEST_F(MigrationManagerTest, MixedWritersShareFileButKeepIndividualSessionMetadata) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "packed/", nullptr, 8));
+    const std::vector<MigrationManager::MigrationRequest> requests = {
+        MakePreparedAllocationRequest(710, {111}, "writer-a"),
+        MakePreparedAllocationRequest(711, {111}, "writer-b"),
+        MakePreparedAllocationRequest(712, {111}, "writer-a")};
+    preparing_reservation_stub::Reset();
+    Stub stub;
+    stub.set(static_cast<preparing_reservation_stub::CopySubmitLocation>(ADDR(SchedulePlanExecutor, Submit)),
+             preparing_reservation_stub::CopySubmitPending_stub);
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    mgr.DebugEnableCopySubmissionsForTest();
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK}), mgr.BatchSubmit("packed", requests));
+
+    MetaSearcher searcher(meta_manager_->GetMetaIndexer(kInstance));
+    RequestContext rc("check_packing");
+    BlockMask mask;
+    std::vector<CacheLocationMap> maps;
+    ASSERT_EQ(EC_OK, searcher.BatchGetLocation(&rc, {710, 711, 712}, mask, maps));
+    ASSERT_EQ(requests.size(), maps.size());
+    std::string path;
+    for (size_t i = 0; i < requests.size(); ++i) {
+        ASSERT_EQ(1u, maps[i].erase(requests[i].src_location_id));
+        ASSERT_EQ(1u, maps[i].size());
+        const auto &dst = maps[i].begin()->second;
+        EXPECT_EQ(requests[i].allocation_session_id, dst->allocation_session_id());
+        DataStorageUri uri(dst->SpecUriString(0));
+        ASSERT_FALSE(uri.GetPath().empty());
+        EXPECT_EQ(std::to_string(i), uri.GetParam("blkid"));
+        if (i == 0) {
+            path = uri.GetPath();
+        }
+        EXPECT_EQ(path, uri.GetPath());
+    }
+}
+
+TEST_F(MigrationManagerTest, SourceSessionReachesAllocatorAcrossTwoMigrations) {
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    ASSERT_TRUE(CreateDummyStorage("hot_01", GetPrivateTestRuntimeDataPath() + "writer_hot/"));
+    auto cold = std::make_shared<RecordingAllocationBackend>(metrics_registry_);
+    auto warm = std::make_shared<RecordingAllocationBackend>(metrics_registry_);
+    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "writer_cold/", cold));
+    ASSERT_TRUE(CreateDummyStorage("warm_01", GetPrivateTestRuntimeDataPath() + "writer_warm/", warm));
+    const int64_t key = 720;
+    auto source_id =
+        CreateSourceLocationForInstance(kInstance, key, "hot_01", true, "payload", 0, std::nullopt, {}, "writer-a");
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    mgr.Start();
+    MetaSearcher searcher(meta_manager_->GetMetaIndexer(kInstance));
+    RequestContext rc("check_writer");
+    const std::vector<std::string> names = {"hot_01", "cold_01", "warm_01"};
+    for (size_t hop = 1; hop < names.size(); ++hop) {
+        // Supply only the source ID so every hop must read the stored writer.
+        MigrationManager::MigrationRequest req;
+        req.instance_id = kInstance;
+        req.block_key = key;
+        req.src_location_id = source_id;
+        req.src_storage_name = names[hop - 1];
+        req.dst_storage_name = names[hop];
+        req.retention = MigrationRetention::MIGRATION_RETENTION_DELETE_SOURCE;
+        ASSERT_EQ(EC_OK, mgr.Submit("writer", req));
+        ASSERT_TRUE(WaitFor([&] { return mgr.GetStats().copy_completed == hop && mgr.ActiveTaskCount() == 0; }));
+        ASSERT_TRUE(WaitFor([&] { return GetLocationStatus(key, source_id) == CLS_NOT_FOUND; }));
+        BlockMask mask;
+        std::vector<CacheLocationMap> maps;
+        ASSERT_EQ(EC_OK, searcher.BatchGetLocation(&rc, {key}, mask, maps));
+        ASSERT_EQ(1u, maps.size());
+        ASSERT_EQ(1u, maps[0].size());
+        source_id = maps[0].begin()->first;
+        const auto &dst = maps[0].begin()->second;
+        ASSERT_EQ(CLS_SERVING, dst->status());
+        EXPECT_EQ("writer-a", dst->allocation_session_id());
+    }
+    mgr.Stop();
+    EXPECT_EQ((std::vector<std::string>{"writer-a"}), cold->sessions);
+    EXPECT_EQ((std::vector<std::string>{"writer-a"}), warm->sessions);
+}
+
+TEST_F(MigrationManagerTest, BatchAllocationPreservesWritersForEqualSizedSpecs) {
+    using namespace prepared_batch_allocation_stub;
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    auto backend = std::make_shared<RecordingAllocationBackend>(metrics_registry_);
+    backend->reported_type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
+    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "writer_grouping/", backend));
+    auto first = MakePreparedAllocationRequest(710, {111}, "writer-a");
+    auto second = MakePreparedAllocationRequest(711, {111}, "writer-b");
+    auto third = MakePreparedAllocationRequest(712, {111}, "writer-a");
+    Reset([](auto &) {});
+    preparing_reservation_stub::Reset();
+    Stub stub;
+    stub.set(ADDR(DataStorageManager, CreateBatch), CreateBatch_stub);
+    stub.set(ADDR(DataStorageManager, Delete), Delete_stub);
+    stub.set(static_cast<preparing_reservation_stub::CopySubmitLocation>(ADDR(SchedulePlanExecutor, Submit)),
+             preparing_reservation_stub::CopySubmitPending_stub);
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    mgr.DebugEnableCopySubmissionsForTest();
+    EXPECT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK, EC_OK}), mgr.BatchSubmit("writers", {first, second, third}));
+    ASSERT_EQ(2u, g_requests.size());
+    EXPECT_EQ("writer-a", g_requests[0].allocation_session_id);
+    EXPECT_EQ(2u, g_requests[0].keys.size());
+    EXPECT_EQ("writer-b", g_requests[1].allocation_session_id);
+    EXPECT_EQ(1u, g_requests[1].keys.size());
+}
+
+TEST_F(MigrationManagerTest, DefaultBatchRollsBackFailedWriterAndSubmitsIndependentWriter) {
+    using namespace prepared_batch_allocation_stub;
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    auto backend = std::make_shared<RecordingAllocationBackend>(metrics_registry_);
+    backend->reported_type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
+    backend->fail_on_call = 2;
+    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "writer_failure/", backend));
+    const auto failed = MakePreparedAllocationRequest(710, {111, 222, 333}, "writer-a");
+    const auto kept = MakePreparedAllocationRequest(711, {222}, "writer-b");
+    Reset([](auto &) {});
+    preparing_reservation_stub::Reset();
+    Stub stub;
+    stub.set(ADDR(DataStorageManager, Delete), Delete_stub);
+    stub.set(static_cast<preparing_reservation_stub::CopySubmitLocation>(ADDR(SchedulePlanExecutor, Submit)),
+             preparing_reservation_stub::CopySubmitPending_stub);
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    mgr.DebugEnableCopySubmissionsForTest();
+
+    EXPECT_EQ((std::vector<ErrorCode>{EC_ERROR, EC_OK}), mgr.BatchSubmit("writer_failure", {failed, kept}));
+    EXPECT_EQ((std::vector<std::string>{"writer-a", "writer-a", "writer-b"}), backend->sessions);
+    ASSERT_EQ(1u, g_deleted_uris.size());
+    EXPECT_EQ("111", g_deleted_uris.front().GetParam("size"));
+    EXPECT_FALSE(mgr.HasMigrationTask(kInstance, failed.block_key));
+    EXPECT_EQ(1u, LocationCount(failed.block_key));
+    EXPECT_EQ(CLS_SERVING, GetLocationStatus(failed.block_key, failed.src_location_id));
+    ASSERT_EQ(1u, preparing_reservation_stub::g_pending_copy_promises.size());
+    const auto dst = GetLocation(kept.block_key, mgr.GetActiveTaskDstLocation(kInstance, kept.block_key));
+    ASSERT_NE(nullptr, dst);
+    EXPECT_EQ("writer-b", dst->allocation_session_id());
+    EXPECT_EQ(CLS_WRITING, dst->status());
 }
 
 TEST_F(MigrationManagerTest, TestBatchSubmitCreateBatchRollsBackOnlyFailedLocation) {

@@ -720,6 +720,12 @@ void MetaServiceImpl::StartWriteCache(RequestContext *request_context,
         SET_SPAN_TRACER_STR_IN_HEADER(request_context);
         return;
     }
+    if (request->session_id().size() > CacheLocation::kMaxAllocationSessionBytes) {
+        CHECK_REQUIRED_FIELDS_VALIDATION("StartWriteCache", "session_id", true);
+        SET_SPAN_TRACER_STR_IN_HEADER(request_context);
+        return;
+    }
+    request_context->set_allocation_session_id(request->session_id());
     // 调用Manager层开始写入缓存
     // 处理location_spec_group_names参数
     std::vector<std::string> location_spec_group_names;

@@ -598,6 +598,7 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
             return EC_ERROR;
         }
         request.src_specs = CopySourceSpecs(src_location);
+        request.allocation_session_id = src_location.allocation_session_id();
         request.src_create_time = src_location.create_time();
         src_specs_ptr = &request.src_specs;
         src_create_time = request.src_create_time;
@@ -623,6 +624,7 @@ ErrorCode MigrationManager::PrepareCopyTask(const std::string &trace_id,
     // 3. 逐 spec 在目标 storage 预分配空间，构建目标 location specs + src/dst uri 对。
     MetaSearcher meta_searcher(indexer);
     auto ctx = std::make_shared<RequestContext>(trace_id.empty() ? "migration_prepare" : trace_id);
+    ctx->set_allocation_session_id(request.allocation_session_id);
     std::vector<LocationSpec> dst_specs;
     dst_specs.reserve(src_specs.size());
     out_src_uris.clear();
@@ -1328,7 +1330,10 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         std::size_t spec_idx;
         DataStorageUri src_uri;
     };
-    std::unordered_map<std::uint64_t, std::size_t> create_group_indices;
+    // File backends pack equal-sized keys together regardless of their original writer.
+    const bool group_by_session = IsTairMempoolStorageType(dst_type);
+    const std::string no_session;
+    std::unordered_map<std::string, std::unordered_map<std::uint64_t, std::size_t>> create_group_indices;
     // Dispatch groups in first-seen order. Each request key and its entry share the same indexes.
     std::vector<DataStorageCreateRequest> create_requests;
     std::vector<std::vector<CreateEntry>> create_entries;
@@ -1345,6 +1350,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         // 正是这个重放场景。用 "_" 而非 "/" 连接：按路径派生地址的后端会把 "/" 当成目录层，
         // 既与写路径分配的同名文件冲突，又在 Delete 后留下无法回收的空目录。
         const std::string task_nonce = StringUtil::GenerateRandomString(8);
+        const auto &session = group_by_session ? req.allocation_session_id : no_session;
         item.dst_specs.reserve(req.src_specs.size());
         for (std::size_t s = 0; s < req.src_specs.size(); ++s) {
             DataStorageUri src_uri(req.src_specs[s].uri());
@@ -1358,9 +1364,9 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                 break;
             }
             const auto [group_it, inserted] =
-                create_group_indices.try_emplace(*spec_size_result, create_requests.size());
+                create_group_indices[session].try_emplace(*spec_size_result, create_requests.size());
             if (inserted) {
-                create_requests.push_back({{}, static_cast<std::size_t>(*spec_size_result)});
+                create_requests.push_back({{}, static_cast<std::size_t>(*spec_size_result), session});
                 create_entries.emplace_back();
             }
             const auto group_idx = group_it->second;
@@ -1423,6 +1429,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
     };
     if (create_requests.size() == 1) {
         const auto &request = create_requests.front();
+        batch_ctx->set_allocation_session_id(request.allocation_session_id);
         const auto results = data_storage_manager_->Create(
             batch_ctx.get(), first_req.dst_storage_name, request.keys, request.size_per_key, nullptr);
         apply_create_group(0, results);
@@ -3999,6 +4006,7 @@ MigrationManager::DispatchMigrationBatchWithLifecycleLockHeld(const std::string 
             req.copy_max_inflight_bytes = params.copy_max_inflight_bytes;
             req.async_copy_options = params.async_copy_options;
             req.src_specs = CopySourceSpecs(*admission.src_location);
+            req.allocation_session_id = admission.src_location->allocation_session_id();
             req.src_create_time = admission.src_location->create_time();
             copy_block_keys.push_back(block_key);
             copy_reqs.push_back(std::move(req));

@@ -430,6 +430,11 @@ message StorageReplicaRequirement {
 
 // 在每次写入 cache 前, 需要调用这个接口获得CacheLocation信息
 message StartWriteCacheRequest {
+    // Proxy placement. Independent of the instance namespace and of write_session_id.
+    oneof routing_key {
+        string session_id = 30;
+        string emb_key = 31;
+    }
     string trace_id = 1;
     string instance_id = 2;
     repeated int64 block_keys = 3;

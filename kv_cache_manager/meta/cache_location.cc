@@ -357,6 +357,7 @@ CacheLocation CacheLocation::CloneMetadataWithoutSpecs() const {
     copy.packed_sizes_ = packed_sizes_;
     copy.ClearValidatedTotalSize();
     copy.set_cache_key_meta(cache_key_meta());
+    copy.set_allocation_session_id(allocation_session_id());
     copy.status_ = status_;
     copy.type_ = type_;
     copy.id_is_interned_ = id_is_interned_;
@@ -425,6 +426,9 @@ void CacheLocation::ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &wr
     }
     writer.EndArray();
     WriteCacheKeyMeta(writer);
+    if (!allocation_session_id().empty()) {
+        PutString(writer, "allocation_session_id", allocation_session_id());
+    }
 }
 
 bool CacheLocation::Equals(const CacheLocation &other, bool ignore_status) const noexcept {
@@ -438,7 +442,7 @@ bool CacheLocation::Equals(const CacheLocation &other, bool ignore_status) const
     if (id_ != other.id_ && id() != other.id()) {
         return false;
     }
-    if (cache_key_meta() != other.cache_key_meta()) {
+    if (cache_key_meta() != other.cache_key_meta() || allocation_session_id() != other.allocation_session_id()) {
         return false;
     }
     const size_t count = SpecCount();
@@ -515,6 +519,13 @@ bool CacheLocation::FromRapidValue(const rapidjson::Value &rapid_value) {
     SetSpecChecksums(std::move(checksums));
     spec_storage_ = std::move(storage);
     set_spec_size(spec_size);
+    const auto session = rapid_value.FindMember("allocation_session_id");
+    if (session == rapid_value.MemberEnd()) {
+        set_allocation_session_id({});
+    } else if (!session->value.IsString() ||
+               !set_allocation_session_id({session->value.GetString(), session->value.GetStringLength()})) {
+        return false;
+    }
     return ParseCacheKeyMeta(rapid_value);
 }
 
