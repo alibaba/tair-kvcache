@@ -27,6 +27,7 @@
 #include "src/master/manager/schedule_plan_executor.h"
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/meta_indexer_manager.h"
+#include "src/master/meta/meta_rocks_backend.h"
 #include "src/master/meta/metadata_replica_store.h"
 #include "src/master/metrics/metrics_registry.h"
 #include "src/master/service/admin_service_impl.h"
@@ -376,8 +377,66 @@ protected:
         EXPECT_EQ("revision-B", backend_->last_activation.member_revision);
     }
 
+    void PrepareUnregisteredReplacement() {
+        auto &roster = backend_->roster;
+        roster.remaining_ttl_ms = 10000;
+        roster.members[1] = {};
+        server_->config_.leader_elector_lease_ms_ = 1;
+        server_->metadata_recovery_source_epoch_.store(roster.epoch);
+        auto &store = *server_->metadata_replica_store_;
+        ASSERT_TRUE(store.ParkForRecovery());
+        // The fixture starts with a memory-only copy. Make the disk available for the new baseline.
+        ASSERT_TRUE(std::filesystem::remove(root_));
+        ASSERT_TRUE(std::filesystem::create_directory(root_));
+        auto config = std::make_shared<MetaStorageBackendConfig>("rocksdb");
+        config->SetStorageUri("rocksdb://" + root_ + "/source?async_queue_count=1");
+        MetaRocksBackend source;
+        ASSERT_EQ(EC_OK, source.Init(origin_.instance_id, config));
+        ASSERT_EQ(EC_OK, source.Open());
+        MetadataCheckpoint checkpoint;
+        ASSERT_EQ(EC_OK, source.CreateCheckpoint(root_ + "/checkpoint", checkpoint));
+        auto replacement = origin_;
+        replacement.local_copy_id = "replacement-B";
+        const auto &id = origin_.instance_id;
+        ASSERT_EQ(EC_OK, store.BeginRecovery(replacement, {0}, "attempt"));
+        ASSERT_EQ(EC_OK, store.LoadRecoveryBaseline(id, "attempt", &checkpoint));
+        ASSERT_EQ(EC_OK,
+                  store.ReceiveRecoveryBatch(
+                      id, "attempt", 0, 1, {{MetadataMutationKind::kUpsert, 7, {{"BP#value", "replacement"}}}}));
+        ASSERT_EQ(EC_OK, store.CompleteRecovery(id, "attempt", {1}));
+        ASSERT_TRUE(server_->metadata_replication_->RebindReceiver({replacement}, [] { return true; }));
+        ASSERT_FALSE(server_->ResolveParkedReplica(true));
+    }
+
     std::string barrier_;
 };
+
+TEST_F(MultiStandbyHotRetryTest, LateRegistrationKeepsCompletedReplacementWhileSourceIsLive) {
+    PrepareUnregisteredReplacement();
+    ASSERT_FALSE(HasFatalFailure());
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_FALSE(server_->ResolveParkedReplica(true));
+    ASSERT_TRUE(server_->metadata_replica_store_->HasParkedReplica());
+    backend_->roster.members[1] = {"candidate-B", "replacement-B", "replacement-revision"};
+    ASSERT_TRUE(server_->ResolveParkedReplica(true));
+    EXPECT_FALSE(server_->metadata_replica_store_->HasParkedReplica());
+    EXPECT_FALSE(server_->metadata_frozen_fallback_.load());
+    CacheLocationMapVector locations;
+    PropertyMapVector properties;
+    ASSERT_EQ(EC_OK, server_->metadata_replica_store_->Get(origin_.instance_id, {7}, locations, properties));
+    ASSERT_EQ(1u, properties.size());
+    EXPECT_EQ("replacement", properties.front().at("BP#value"));
+}
+
+TEST_F(MultiStandbyHotRetryTest, ExpiredSourceRestoresUnregisteredFallback) {
+    PrepareUnregisteredReplacement();
+    ASSERT_FALSE(HasFatalFailure());
+    backend_->roster.remaining_ttl_ms = 0;
+    ASSERT_TRUE(server_->ResolveParkedReplica(true));
+    EXPECT_FALSE(server_->metadata_replica_store_->HasParkedReplica());
+    EXPECT_TRUE(server_->metadata_frozen_fallback_.load());
+    ExpectRetainedMemory();
+}
 
 TEST_F(MultiStandbyHotRetryTest, CapacityOnlyRefreshPreservesHotMemoryAndReplicationIdentity) {
     auto &registry = *server_->registry_manager_;

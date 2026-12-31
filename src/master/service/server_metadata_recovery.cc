@@ -360,14 +360,9 @@ bool Server::ResolveParkedReplica(bool complete) {
             metadata_frozen_fallback_.store(false);
             return true;
         }
+        // A live source can still register this copy after our roster read and clear the old fallback.
         if (epoch == metadata_recovery_source_epoch_.load() && roster.remaining_ttl_ms > 0) {
-            const auto now = std::chrono::steady_clock::now();
-            if (metadata_registration_deadline_ == std::chrono::steady_clock::time_point{}) {
-                metadata_registration_deadline_ = now + std::chrono::milliseconds(config_.GetLeaderElectorLeaseMs());
-            }
-            if (now < metadata_registration_deadline_) {
-                return false;
-            }
+            return false;
         }
     }
     metadata_replication_->FreezeReceiver();
@@ -556,7 +551,6 @@ void Server::TryRecoverMetadata() {
                 metadata_replica_store_->ResetForRecovery();
             }
             metadata_local_recovered_.store(false);
-            metadata_registration_deadline_ = {};
             metadata_recovery_source_epoch_.store(epoch);
             if (metadata_replication_->StartRecovery(source_endpoint, receiver_endpoint, std::move(before_begin))) {
                 metadata_recovery_attempt_active_.store(true);

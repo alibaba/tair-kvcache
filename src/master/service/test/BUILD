@@ -17,6 +17,7 @@ cc_test(
         "//src/master/manager:schedule_plan_executor",
         "//src/master/meta:meta_indexer",
         "//src/master/meta:meta_indexer_manager",
+        "//src/master/meta:meta_rocks_backend",
         "//src/master/meta:metadata_replica_store",
         "//src/master/metrics:metrics_registry",
         "//src/master/protocol/protobuf:metadata_replication_grpc",

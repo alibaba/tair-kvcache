@@ -267,7 +267,6 @@ private:
     std::atomic<bool> metadata_local_recovered_{false};
     // A restored fallback can only campaign against its original roster. It has no live receiver.
     std::atomic<bool> metadata_frozen_fallback_{false};
-    std::chrono::steady_clock::time_point metadata_registration_deadline_;
     std::atomic<bool> metadata_recovery_attempt_active_{false};
     std::atomic<uint64_t> metadata_recovery_source_epoch_{0};
     std::atomic<bool> metadata_cleanup_required_{false};
