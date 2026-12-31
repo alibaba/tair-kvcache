@@ -59,6 +59,8 @@ public:
 
     // Call done when all access to the request and response has ended.
     // It may run on any thread. Only the first completion takes effect.
+    // A handoff keeps the borrowed messages alive even if the worker throws.
+    // Dropping the last uncalled callback completes the request with HTTP 500.
     using AsyncDispatchDone = std::function<void(CachedJsonResponse cached_response, bool failed)>;
     using AsyncDispatchFn = std::function<void(AsyncDispatchDone)>;
 
@@ -77,6 +79,7 @@ public:
         std::string body;
     };
 
+    // The same completion and drop rules apply as for AsyncDispatchDone.
     using RawAsyncDone = std::function<void(RawHttpReply)>;
     using RawAsyncWork = std::function<void(RawAsyncDone)>;
 

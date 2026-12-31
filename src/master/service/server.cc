@@ -78,10 +78,17 @@ Server::~Server() {
     }
 }
 
-void Server::AddServiceExtension(std::unique_ptr<ServiceExtension> extension) {
-    if (extension) {
-        service_extensions_.push_back(std::move(extension));
+bool Server::AddServiceExtension(std::unique_ptr<ServiceExtension> extension) {
+    if (!extension) {
+        KVCM_LOG_ERROR("Cannot add a null service extension");
+        return false;
     }
+    if (metrics_registry_ || stop_) {
+        KVCM_LOG_ERROR("Cannot add a service extension after server initialization or shutdown");
+        return false;
+    }
+    service_extensions_.push_back(std::move(extension));
+    return true;
 }
 
 uint16_t Server::GetHttpListeningPort() const {
@@ -478,8 +485,6 @@ bool Server::Start() {
     extensions_ready_->store(true, std::memory_order_release);
     if (grpc_dispatcher_) {
         grpc_dispatcher_->StartAccepting();
-    } else {
-        meta_service_->StartAccepting();
     }
 
     // Install invalidation for every registered transport before promotion.
@@ -1071,7 +1076,6 @@ void Server::BeginShutdown() {
     if (stop_.exchange(true)) {
         return;
     }
-    extensions_ready_->store(false, std::memory_order_release);
     if (metadata_replication_) {
         meta_impl_->DisableLeaderOnlyRequests();
         admin_impl_->DisableLeaderOnlyRequests();
@@ -1111,6 +1115,7 @@ void Server::BeginShutdown() {
     if (report_event_body_budget_thread_) {
         report_event_body_budget_thread_->Stop();
     }
+    extensions_ready_->store(false, std::memory_order_release);
     for (size_t i = started_extension_count_; i > 0; --i) {
         try {
             service_extensions_[i - 1]->StopAccepting();
@@ -1123,6 +1128,7 @@ void Server::BeginShutdown() {
     if (grpc_dispatcher_) {
         grpc_dispatcher_->StopAccepting();
     } else if (meta_service_) {
+        // Tests can inject MetaServiceGRpc directly without registering the shared dispatcher.
         meta_service_->StopAccepting();
     }
     if (optimizer_event_service_) {
@@ -1159,6 +1165,7 @@ void Server::Stop() {
         grpc_dispatcher_->WaitForCalls();
         grpc_dispatcher_->ShutdownCompletionQueueAndJoin();
     } else if (meta_service_) {
+        // A directly injected test service owns its dispatcher and completion queues.
         meta_service_->WaitForCalls();
         meta_service_->ShutdownCompletionQueueAndJoin();
     }
@@ -1181,13 +1188,7 @@ void Server::Stop() {
         request_executor_->Join();
     }
     for (size_t i = initialized_extension_count_; i > 0; --i) {
-        try {
-            service_extensions_[i - 1]->Stop();
-        } catch (const std::exception &error) {
-            KVCM_LOG_ERROR("service extension Stop failed: %s", error.what());
-        } catch (...) {
-            KVCM_LOG_ERROR("service extension Stop failed");
-        }
+        service_extensions_[i - 1]->Stop();
     }
     if (metrics_report_thread_) {
         metrics_report_thread_->Stop();

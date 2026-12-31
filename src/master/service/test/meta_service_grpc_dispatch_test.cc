@@ -838,6 +838,7 @@ TEST_P(MetaServiceGrpcDispatchTest, StopKeepsLeaderErrorsAndDiscoveryDuringLeade
     Server coordinator;
     coordinator.request_executor_ = executor_;
     coordinator.meta_service_ = service_;
+    coordinator.extensions_ready_->store(true);
     coordinator.rpc_server_ = std::move(server_);
     coordinator.leader_elector_ = elector;
 
@@ -872,6 +873,7 @@ TEST_P(MetaServiceGrpcDispatchTest, StopKeepsLeaderErrorsAndDiscoveryDuringLeade
     EXPECT_TRUE(WaitUntil([this] { return executor_->GetSnapshot().queued == 1; }));
     auto stopped = std::async(std::launch::async, [&] { coordinator.Stop(); });
     EXPECT_EQ(std::future_status::ready, cleanup_entered.get_future().wait_for(5s));
+    EXPECT_TRUE(coordinator.extensions_ready_->load());
     ReleaseWorker();
     EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, queued.get());
     EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, leader_request());
@@ -886,6 +888,7 @@ TEST_P(MetaServiceGrpcDispatchTest, StopKeepsLeaderErrorsAndDiscoveryDuringLeade
     release_cleanup.set_value();
     EXPECT_EQ(std::future_status::ready, stopped.wait_for(5s));
     stopped.get();
+    EXPECT_FALSE(coordinator.extensions_ready_->load());
 }
 
 TEST_P(MetaServiceGrpcDispatchTest, BusinessExceptionPreservesSynchronousGrpcStatus) {

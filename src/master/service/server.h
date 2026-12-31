@@ -84,7 +84,8 @@ public:
     // Withdraw leadership before the host shuts down its listeners, then call Stop() to drain.
     void BeginShutdown();
 
-    void AddServiceExtension(std::unique_ptr<ServiceExtension> extension);
+    // Register non-null extensions before Init(), serialized with other startup calls.
+    bool AddServiceExtension(std::unique_ptr<ServiceExtension> extension);
     int GetRpcListeningPort() const { return rpc_listening_port_; }
     uint16_t GetHttpListeningPort() const;
 

@@ -127,7 +127,9 @@ bool MetaServiceGRpc::RegisterMethods(grpc::ServerBuilder &builder, AsyncGrpcDis
         options.run = [this](auto &, auto *context, const auto *req, auto *resp) {                                     \
             meta_service_impl_->method(context, req, resp);                                                            \
         };                                                                                                             \
-        dispatcher.RegisterUnaryMethod<Request, Response, kUseArena<Response>>(options);                               \
+        if (!dispatcher.RegisterUnaryMethod<Request, Response, kUseArena<Response>>(options)) {                        \
+            return false;                                                                                              \
+        }                                                                                                              \
     }
     KVCM_META_METHODS(ADD_METHOD)
 #undef ADD_METHOD

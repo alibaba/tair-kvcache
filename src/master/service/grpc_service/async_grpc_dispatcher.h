@@ -1,7 +1,6 @@
 #pragma once
 
 #include <atomic>
-#include <cassert>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -75,12 +74,15 @@ public:
     using UnaryMethodOptions = kv_cache_manager::UnaryMethodOptions<Request, Response>;
 
     template <typename Request, typename Response, bool UseArena = false>
-    void RegisterUnaryMethod(const UnaryMethodOptions<Request, Response> &options) {
-        assert(!cqs_.empty() && pollers_.empty());
-        assert(options.request && (options.run || options.async_run));
+    bool RegisterUnaryMethod(const UnaryMethodOptions<Request, Response> &options) {
+        if (cqs_.empty() || !pollers_.empty() || !options.request || (!options.run && !options.async_run)) {
+            KVCM_LOG_ERROR("Invalid gRPC method registration: method=%s", options.name.c_str());
+            return false;
+        }
         for (const auto &state : cqs_) {
             methods_.push_back(std::make_unique<Method<Request, Response, UseArena>>(this, state.get(), options));
         }
+        return true;
     }
 
     bool StartPollers();
@@ -333,12 +335,12 @@ private:
                     Response &response = call->response.value;
                     const bool prepared =
                         !options_.prepare || options_.prepare(call->context, context, &call->request, &response);
-                    if (prepared && options_.async_run) {
-                        RunAsync(call, std::move(completion));
-                        return;
-                    }
                     reason = StopReason(*call);
                     if (prepared && !reason) {
+                        if (options_.async_run) {
+                            RunAsync(call, std::move(completion));
+                            return;
+                        }
                         options_.run(call->context, context, &call->request, &response);
                     }
                 } catch (...) {

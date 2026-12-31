@@ -61,7 +61,9 @@ bool KvMetaServiceGRpc::RegisterMethods(grpc::ServerBuilder &builder, AsyncGrpcD
         options.run = [this](auto &, auto *context, const auto *req, auto *resp) { method(context, req, resp); };      \
         options.reject = reject;                                                                                       \
         options.admission = policy;                                                                                    \
-        dispatcher.RegisterUnaryMethod(options);                                                                       \
+        if (!dispatcher.RegisterUnaryMethod(options)) {                                                                \
+            return false;                                                                                              \
+        }                                                                                                              \
     } while (0)
     ADD_KV_META_METHOD(RegisterInstance, RegisterInstanceRequest, RegisterInstanceResponse, Admission::kRegular);
     ADD_KV_META_METHOD(GetInstanceInfo, GetInstanceInfoRequest, GetInstanceInfoResponse, Admission::kRegular);

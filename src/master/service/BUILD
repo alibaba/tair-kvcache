@@ -134,7 +134,6 @@ cc_library(
     deps = [
         ":command_line_api",
         ":server_config",
-        ":service_extension",
         ":worker_api",
         "//src/master/common:build_version",
         "//src/master/common:crash_handler",

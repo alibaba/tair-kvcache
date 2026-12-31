@@ -58,6 +58,8 @@ public:
 
     // Called during Server::Start after listeners are bound and before
     // extension traffic (gRPC StartAccepting and HTTP readiness gate) opens.
+    // Keep this fast and bounded. The shared AsyncGrpcDispatcher::StartAccepting()
+    // waits for every hook. Do heavy initialization in ProcessExtension::Start().
     virtual bool Start() { return true; }
 
     // Called during Server::BeginShutdown in reverse order for extensions whose
@@ -67,7 +69,7 @@ public:
 
     // Called during Server::Stop in reverse order for extensions whose Init()
     // succeeded, after executor Drain/Join and HTTP Stop. Must be idempotent
-    // and should not throw.
+    // and must not throw.
     virtual void Stop() noexcept {}
 };
 

@@ -24,8 +24,8 @@ public:
         }
         server_ = CreateServer(config);
         for (auto &service_extension : extension_->CreateServiceExtensions()) {
-            if (service_extension) {
-                server_->AddServiceExtension(std::move(service_extension));
+            if (!server_->AddServiceExtension(std::move(service_extension))) {
+                return false;
             }
         }
         if (!server_->Init(config)) {

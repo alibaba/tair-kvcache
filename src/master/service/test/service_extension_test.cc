@@ -169,8 +169,7 @@ public:
                     done(grpc::Status::OK);
                 }).detach();
             };
-        dispatcher.RegisterUnaryMethod<proto::test_ext::EchoRequest, proto::test_ext::EchoResponse>(options);
-        return true;
+        return dispatcher.RegisterUnaryMethod(options);
     }
 
     bool RegisterHttpHandlers(CoroHttpService &meta_http,
@@ -289,10 +288,89 @@ std::string RawHttpRequest(uint16_t port,
     return response;
 }
 
+TEST(ServiceExtensionTest, RejectsNullAndLateExtensionsWithoutRunningHooks) {
+    std::vector<std::string> events;
+    Server server;
+    EXPECT_FALSE(server.AddServiceExtension(nullptr));
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("", {{"kvcm.coordination.uri", "memory://"}, {"kvcm.service.worker_thread_num", "1"}}));
+    ASSERT_TRUE(server.Init(config));
+    EXPECT_FALSE(server.AddServiceExtension(std::make_unique<EchoServiceExtension>(&events)));
+    EXPECT_EQ(events, std::vector<std::string>{"svc_destroy"});
+    server.Stop();
+    server.Wait();
+    EXPECT_FALSE(server.AddServiceExtension(std::make_unique<ServiceExtension>()));
+    EXPECT_EQ(events, std::vector<std::string>{"svc_destroy"});
+}
+
+TEST(ServiceExtensionTest, UnaryRegistrationRequiresPreparedQueuesAndValidCallbacks) {
+    grpc::ServerBuilder builder;
+    AsyncGrpcDispatcher dispatcher(std::make_shared<ServiceRequestExecutor>(), nullptr);
+    UnaryMethodOptions<proto::test_ext::EchoRequest, proto::test_ext::EchoResponse> options;
+    const auto request = [](auto *, auto *, auto *, auto *, void *) {};
+    const auto run = [](auto &, auto *, auto *, auto *) {};
+    options.request = request;
+    options.run = run;
+    EXPECT_FALSE(dispatcher.RegisterUnaryMethod(options));
+    ASSERT_TRUE(dispatcher.Prepare(builder, 1));
+    options.run = nullptr;
+    EXPECT_FALSE(dispatcher.RegisterUnaryMethod(options));
+    options.run = run;
+    options.request = nullptr;
+    EXPECT_FALSE(dispatcher.RegisterUnaryMethod(options));
+    options.request = request;
+    ASSERT_TRUE(dispatcher.StartPollers());
+    EXPECT_FALSE(dispatcher.RegisterUnaryMethod(options));
+}
+
+TEST(ServiceExtensionTest, ExpiryDuringPrepareSkipsAsyncRun) {
+    auto executor = std::make_shared<ServiceRequestExecutor>();
+    ASSERT_TRUE(executor->Init(1));
+    proto::test_ext::ExtensionEchoService::AsyncService service;
+    grpc::ServerBuilder builder;
+    int port = 0;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&service);
+    AsyncGrpcDispatcher dispatcher(executor, nullptr);
+    ASSERT_TRUE(dispatcher.Prepare(builder, 1));
+    std::atomic<bool> prepared{false}, ran{false};
+    UnaryMethodOptions<proto::test_ext::EchoRequest, proto::test_ext::EchoResponse> options;
+    options.request = [&](auto *ctx, auto *req, auto *writer, auto *cq, void *tag) {
+        service.RequestEcho(ctx, req, writer, cq, cq, tag);
+    };
+    options.prepare = [&](grpc::ServerContext &ctx, auto *, auto *, auto *) {
+        std::this_thread::sleep_until(ctx.deadline());
+        prepared = true;
+        return true;
+    };
+    options.async_run = [&](auto &, auto *, const auto &, auto &, auto done) {
+        ran = true;
+        done(grpc::Status::OK);
+    };
+    ASSERT_TRUE(dispatcher.RegisterUnaryMethod(options));
+    ASSERT_TRUE(dispatcher.StartPollers());
+    auto server = builder.BuildAndStart();
+    ASSERT_NE(nullptr, server);
+    dispatcher.StartAccepting();
+
+    auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(port), grpc::InsecureChannelCredentials());
+    auto stub = proto::test_ext::ExtensionEchoService::NewStub(channel);
+    grpc::ClientContext ctx;
+    ctx.set_deadline(std::chrono::system_clock::now() + 500ms);
+    proto::test_ext::EchoResponse response;
+    EXPECT_EQ(grpc::StatusCode::DEADLINE_EXCEEDED, stub->Echo(&ctx, {}, &response).error_code());
+    dispatcher.StopAccepting();
+    server->Shutdown();
+    executor->Drain();
+    dispatcher.WaitForCalls();
+    EXPECT_TRUE(prepared);
+    EXPECT_FALSE(ran);
+}
+
 TEST(ServiceExtensionTest, SharesPortsAndExecutorWithBuiltInMetaService) {
     std::vector<std::string> events;
     Server server;
-    server.AddServiceExtension(std::make_unique<EchoServiceExtension>(&events));
+    ASSERT_TRUE(server.AddServiceExtension(std::make_unique<EchoServiceExtension>(&events)));
 
     ServerConfig config;
     ASSERT_TRUE(config.Parse("",
@@ -374,7 +452,7 @@ TEST(ServiceExtensionTest, SharesPortsAndExecutorWithBuiltInMetaService) {
 
 TEST(ServiceExtensionTest, HttpRouteCollisionFailsServerStart) {
     Server server;
-    server.AddServiceExtension(std::make_unique<EchoServiceExtension>(nullptr, /*conflict_http=*/true));
+    ASSERT_TRUE(server.AddServiceExtension(std::make_unique<EchoServiceExtension>(nullptr, /*conflict_http=*/true)));
 
     ServerConfig config;
     ASSERT_TRUE(config.Parse("",
@@ -485,7 +563,7 @@ TEST(ServiceExtensionTest, DirectHttpRouteRegistrationCollisionIsRejected) {
     // Direct registration colliding with a built-in MetaServiceHttp route must fail.
     {
         Server server;
-        server.AddServiceExtension(std::make_unique<DirectRouteExtension>("/api/getClusterInfo"));
+        ASSERT_TRUE(server.AddServiceExtension(std::make_unique<DirectRouteExtension>("/api/getClusterInfo")));
         ASSERT_TRUE(server.Init(config));
         EXPECT_FALSE(server.Start());
         server.Stop();
@@ -495,8 +573,8 @@ TEST(ServiceExtensionTest, DirectHttpRouteRegistrationCollisionIsRejected) {
     // Direct registration colliding with an earlier extension's route must also fail.
     {
         Server server;
-        server.AddServiceExtension(std::make_unique<DirectRouteExtension>("/ext/shared"));
-        server.AddServiceExtension(std::make_unique<DirectRouteExtension>("/ext/shared"));
+        ASSERT_TRUE(server.AddServiceExtension(std::make_unique<DirectRouteExtension>("/ext/shared")));
+        ASSERT_TRUE(server.AddServiceExtension(std::make_unique<DirectRouteExtension>("/ext/shared")));
         ASSERT_TRUE(server.Init(config));
         EXPECT_FALSE(server.Start());
         server.Stop();
@@ -535,8 +613,7 @@ public:
             grpc_calls_.fetch_add(1);
             resp->set_payload("gated:" + req->payload());
         };
-        dispatcher.RegisterUnaryMethod<proto::test_ext::EchoRequest, proto::test_ext::EchoResponse>(options);
-        return true;
+        return dispatcher.RegisterUnaryMethod(options);
     }
 
     bool RegisterHttpHandlers(CoroHttpService &meta_http,
@@ -574,8 +651,8 @@ TEST(ServiceExtensionTest, ExtensionTrafficIsGatedUntilAllStartHooksSucceed) {
     std::atomic<int> grpc_calls{0};
 
     Server server;
-    server.AddServiceExtension(std::make_unique<GatedStartExtension>(
-        start_entered, allow_finish.get_future().share(), http_calls, grpc_calls));
+    ASSERT_TRUE(server.AddServiceExtension(std::make_unique<GatedStartExtension>(
+        start_entered, allow_finish.get_future().share(), http_calls, grpc_calls)));
 
     ServerConfig config;
     ASSERT_TRUE(config.Parse("",
@@ -687,9 +764,9 @@ TEST(ServiceExtensionTest, PartialInitAndStartRollbackAndThrowingStopAcceptingCo
     {
         std::vector<std::string> events;
         Server server;
-        server.AddServiceExtension(std::make_unique<RollbackExtension>("e0", events, false, false, false));
-        server.AddServiceExtension(std::make_unique<RollbackExtension>("e1", events, true, false, false));
-        server.AddServiceExtension(std::make_unique<RollbackExtension>("e2", events, false, false, false));
+        ASSERT_TRUE(server.AddServiceExtension(std::make_unique<RollbackExtension>("e0", events, false, false, false)));
+        ASSERT_TRUE(server.AddServiceExtension(std::make_unique<RollbackExtension>("e1", events, true, false, false)));
+        ASSERT_TRUE(server.AddServiceExtension(std::make_unique<RollbackExtension>("e2", events, false, false, false)));
         EXPECT_FALSE(server.Init(config));
         server.Stop();
         server.Wait();
@@ -702,9 +779,9 @@ TEST(ServiceExtensionTest, PartialInitAndStartRollbackAndThrowingStopAcceptingCo
     {
         std::vector<std::string> events;
         Server server;
-        server.AddServiceExtension(std::make_unique<RollbackExtension>("e0", events, false, false, true));
-        server.AddServiceExtension(std::make_unique<RollbackExtension>("e1", events, false, false, true));
-        server.AddServiceExtension(std::make_unique<RollbackExtension>("e2", events, false, true, false));
+        ASSERT_TRUE(server.AddServiceExtension(std::make_unique<RollbackExtension>("e0", events, false, false, true)));
+        ASSERT_TRUE(server.AddServiceExtension(std::make_unique<RollbackExtension>("e1", events, false, false, true)));
+        ASSERT_TRUE(server.AddServiceExtension(std::make_unique<RollbackExtension>("e2", events, false, true, false)));
         ASSERT_TRUE(server.Init(config));
         EXPECT_FALSE(server.Start());
         server.Stop();
@@ -795,8 +872,7 @@ public:
                 resp.set_payload("ok:" + req.payload());
                 done(grpc::Status::OK);
             };
-        dispatcher.RegisterUnaryMethod<proto::test_ext::EchoRequest, proto::test_ext::EchoResponse>(options);
-        return true;
+        return dispatcher.RegisterUnaryMethod(options);
     }
 
 private:
@@ -809,7 +885,7 @@ TEST(ServiceExtensionTest, AsyncGrpcThrowAfterHandoffAndShutdownWithInflightCall
     AsyncHandoffExtension::Gate handoff_gate;
     AsyncHandoffExtension::Gate shutdown_gate;
     Server server;
-    server.AddServiceExtension(std::make_unique<AsyncHandoffExtension>(handoff_gate, shutdown_gate));
+    ASSERT_TRUE(server.AddServiceExtension(std::make_unique<AsyncHandoffExtension>(handoff_gate, shutdown_gate)));
 
     ServerConfig config;
     ASSERT_TRUE(config.Parse("",
@@ -884,7 +960,7 @@ TEST(ServiceExtensionTest, AsyncGrpcThrowAfterHandoffAndShutdownWithInflightCall
 TEST(ServiceExtensionTest, HostOwnedGrpcServerWorksWithServiceExtension) {
     std::vector<std::string> events;
     Server server;
-    server.AddServiceExtension(std::make_unique<EchoServiceExtension>(&events));
+    ASSERT_TRUE(server.AddServiceExtension(std::make_unique<EchoServiceExtension>(&events)));
 
     ServerConfig config;
     ASSERT_TRUE(config.Parse("",

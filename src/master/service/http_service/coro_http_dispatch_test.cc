@@ -133,6 +133,17 @@ public:
     HandlerType SynchronousHandler() {
         return GetHandler<DispatchService, StringMessage, StringMessage>(&DispatchService::SynchronousCall);
     }
+    HandlerType BorrowingHandler(std::function<void(StringMessage *, StringMessage *, AsyncDone)> run, bool arena) {
+        auto call = [run = std::move(run)](DispatchService *self,
+                                           coro_http::coro_http_connection *,
+                                           StringMessage *req,
+                                           StringMessage *res) {
+            return DispatchAsyncHttpRequest(
+                self->executor_, [run, req, res](AsyncDone done) { run(req, res, std::move(done)); }, nullptr, nullptr);
+        };
+        return arena ? GetArenaHandler<DispatchService, StringMessage, StringMessage>(call)
+                     : GetHandler<DispatchService, StringMessage, StringMessage>(call);
+    }
     HandlerType AsyncHandler(AsyncDispatchFn run, Admission admission = Admission::kRegular) {
         return GetHandler<DispatchService, StringMessage, StringMessage>(
             [run = std::move(run), admission](
@@ -244,7 +255,7 @@ TEST(CoroHttpDispatchTest, MergeIsAtomicAndListenerServesAllMethodsOnTheSamePath
     listener.WaitForExit();
 }
 
-TEST(CoroHttpDispatchTest, AsyncCallbacksReleaseWorkerAndKeepDrainPendingUntilIoResumes) {
+void CheckAsyncDrainUntilIoResumes(bool drop_callbacks) {
     auto executor = std::make_shared<ServiceRequestExecutor>();
     ASSERT_TRUE(executor->Init(1));
     IoLoop io;
@@ -273,24 +284,40 @@ TEST(CoroHttpDispatchTest, AsyncCallbacksReleaseWorkerAndKeepDrainPendingUntilIo
     executor->Join();
     EXPECT_EQ(executor->GetSnapshot().completion_tokens, 2u);
     auto drain = std::async(std::launch::async, [&] { executor->Drain(); });
-    finish_json(R"("first")", false);
-    finish_json(std::nullopt, true);
-    finish_raw({Status::conflict, "text/plain", {}, "conflict"});
-    finish_raw({});
+    if (drop_callbacks) {
+        finish_json = nullptr;
+        finish_raw = nullptr;
+    } else {
+        finish_json(R"("first")", false);
+        finish_json(std::nullopt, true);
+        finish_raw({Status::conflict, "text/plain", {}, "conflict"});
+        finish_raw({});
+    }
     EXPECT_EQ(executor->GetSnapshot().completion_tokens, 2u);
     EXPECT_EQ(drain.wait_for(50ms), std::future_status::timeout);
     resume->Open();
+    ASSERT_EQ(json.wait_for(5s), std::future_status::ready);
+    ASSERT_EQ(raw.wait_for(5s), std::future_status::ready);
     auto json_reply = json.get();
     auto raw_reply = raw.get();
-    EXPECT_EQ(json_reply.body, R"("first")");
+    EXPECT_EQ(json_reply.status, drop_callbacks ? Status::internal_server_error : Status::ok);
+    EXPECT_EQ(json_reply.body, drop_callbacks ? "{}" : R"("first")");
     EXPECT_EQ(json_reply.thread, io.thread_id());
-    EXPECT_EQ(raw_reply.status, Status::conflict);
-    EXPECT_EQ(raw_reply.body, "conflict");
+    EXPECT_EQ(raw_reply.status, drop_callbacks ? Status::internal_server_error : Status::conflict);
+    EXPECT_EQ(raw_reply.body, drop_callbacks ? "{}" : "conflict");
     EXPECT_EQ(raw_reply.thread, io.thread_id());
     // Keeping the spent callbacks alive must not retain either token.
     EXPECT_EQ(drain.wait_for(5s), std::future_status::ready);
     finish_json = nullptr;
     finish_raw = nullptr;
+}
+
+TEST(CoroHttpDispatchTest, AsyncCallbacksReleaseWorkerAndKeepDrainPendingUntilIoResumes) {
+    CheckAsyncDrainUntilIoResumes(/*drop_callbacks=*/false);
+}
+
+TEST(CoroHttpDispatchTest, DroppedJsonAndRawCallbacksReturn500AndKeepDrainPendingUntilIoResumes) {
+    CheckAsyncDrainUntilIoResumes(/*drop_callbacks=*/true);
 }
 
 TEST(CoroHttpDispatchTest, RawDrainWaitsForSlowSocketWrite) {
@@ -339,15 +366,10 @@ TEST(CoroHttpDispatchTest, AsyncWorkerExceptionCompletesOnceEvenIfCallbackEscape
     ASSERT_TRUE(executor.Init(1));
     IoLoop io;
     DispatchService service(executor, {});
-    AsyncDone late;
-    auto throw_before = service.AsyncHandler([&](AsyncDone done) {
-        late = std::move(done);
-        throw std::runtime_error("before completion");
-    });
+    auto throw_before = service.AsyncHandler([](AsyncDone) { throw std::runtime_error("before handoff"); });
     auto failed = io.Start(throw_before, R"("input")");
     ASSERT_EQ(failed.wait_for(5s), std::future_status::ready);
     EXPECT_EQ(failed.get().status, Status::internal_server_error);
-    late("ignored", false);
     auto throw_after = service.AsyncHandler([](AsyncDone done) {
         done("success", false);
         throw std::runtime_error("after completion");
@@ -355,8 +377,104 @@ TEST(CoroHttpDispatchTest, AsyncWorkerExceptionCompletesOnceEvenIfCallbackEscape
     auto completed = io.Start(throw_after, R"("input")");
     ASSERT_EQ(completed.wait_for(5s), std::future_status::ready);
     EXPECT_EQ(completed.get().body, "success");
-    executor.CloseAdmission();
+
+    std::promise<AsyncDone> handoff;
+    auto late = handoff.get_future();
+    auto throw_after_handoff = service.AsyncHandler([&](AsyncDone done) {
+        handoff.set_value(std::move(done));
+        throw std::runtime_error("after handoff");
+    });
+    auto escaped = io.Start(throw_after_handoff, R"("input")");
+    ASSERT_EQ(late.wait_for(5s), std::future_status::ready);
+    auto dropped = late.get();
+    executor.Join();
+    EXPECT_EQ(escaped.wait_for(50ms), std::future_status::timeout);
+    dropped = nullptr;
+    ASSERT_EQ(escaped.wait_for(5s), std::future_status::ready);
+    EXPECT_EQ(escaped.get().status, Status::internal_server_error);
     executor.Drain();
+}
+
+TEST(CoroHttpDispatchTest, ThrowAfterHandoffKeepsBorrowedMessagesAliveUntilCallback) {
+    for (bool arena : {false, true}) {
+        ServiceRequestExecutor executor;
+        ASSERT_TRUE(executor.Init(1));
+        IoLoop io;
+        DispatchService service(executor, {});
+        std::promise<std::function<void()>> handoff;
+        auto late = handoff.get_future();
+        auto handler = service.BorrowingHandler(
+            [&](StringMessage *req, StringMessage *res, AsyncDone done) {
+                handoff.set_value([req, res, done = std::move(done)] {
+                    res->set_value("echo:" + req->value());
+                    done(std::nullopt, false);
+                });
+                throw std::runtime_error("after handoff");
+            },
+            arena);
+        auto reply = io.Start(handler, R"("input")");
+        ASSERT_EQ(late.wait_for(5s), std::future_status::ready);
+        executor.Join(); // The throwing worker has unwound and released its own callback.
+        ASSERT_EQ(reply.wait_for(50ms), std::future_status::timeout);
+        auto drain = std::async(std::launch::async, [&] { executor.Drain(); });
+        EXPECT_EQ(drain.wait_for(50ms), std::future_status::timeout);
+        std::async(std::launch::async, late.get()).get();
+        ASSERT_EQ(reply.wait_for(5s), std::future_status::ready);
+        EXPECT_EQ(reply.get().body, R"("echo:input")");
+        EXPECT_EQ(drain.wait_for(5s), std::future_status::ready);
+    }
+}
+
+TEST(CoroHttpDispatchTest, NullDispatchArgumentsAreSafe) {
+    auto executor = std::make_shared<ServiceRequestExecutor>();
+    ASSERT_TRUE(executor->Init(1));
+    IoLoop io;
+    auto prepare = [](auto &) {
+        return Prepared{std::nullopt, [](RawDone done) { done({Status::ok, "", {}, "ok"}); }};
+    };
+    auto missing_executor = CoroHttpService::MakeRawAsyncHandler(nullptr, prepare, nullptr);
+    auto missing_prepare = CoroHttpService::MakeRawAsyncHandler(executor, nullptr, nullptr);
+    EXPECT_EQ(io.Start(missing_executor, "").get().status, Status::internal_server_error);
+    EXPECT_EQ(io.Start(missing_prepare, "").get().status, Status::internal_server_error);
+    auto unnamed = CoroHttpService::MakeRawAsyncHandler(executor, prepare, nullptr, nullptr);
+    EXPECT_EQ(io.Start(unnamed, "").get().body, "ok");
+    executor->CloseAdmission();
+    auto rejected = CoroHttpService::DispatchAsyncHttpRequest(
+        *executor, [](AsyncDone) { ADD_FAILURE() << "unexpected work"; }, nullptr, nullptr);
+    EXPECT_FALSE(async_simple::coro::syncAwait(std::move(rejected)).completion);
+}
+
+TEST(CoroHttpDispatchTest, RawResponseOmitsEmptyAndDuplicateContentType) {
+    auto executor = std::make_shared<ServiceRequestExecutor>();
+    ASSERT_TRUE(executor->Init(1));
+    DispatchService service(*executor, {});
+    auto prepare = [](auto &req) {
+        RawReply reply;
+        if (req.get_body().empty()) {
+            reply.content_type.clear();
+        } else {
+            reply.headers.emplace_back("cOnTeNt-TyPe", "text/plain");
+        }
+        return Prepared{std::move(reply), {}};
+    };
+    service.RegisterPostHandler("/headers", CoroHttpService::MakeRawAsyncHandler(executor, prepare, nullptr));
+    ASSERT_TRUE(service.StartListening(0, 1));
+    const auto url = "http://127.0.0.1:" + std::to_string(service.ListeningPort()) + "/headers";
+    coro_http::coro_http_client client;
+    for (bool custom : {false, true}) {
+        auto reply = client.post(url, custom ? "custom" : "", coro_http::req_content_type::none);
+        EXPECT_EQ(reply.status, 200);
+        int count = 0;
+        for (const auto &field : reply.resp_headers) {
+            if (field.name == "Content-Type" || field.name == "cOnTeNt-TyPe") {
+                ++count;
+                EXPECT_EQ(field.value, "text/plain");
+            }
+        }
+        EXPECT_EQ(count, custom ? 1 : 0);
+    }
+    service.Stop();
+    service.WaitForExit();
 }
 
 TEST(CoroHttpDispatchTest, AsyncQueueFullAndDiscardKeepBothTokensUntilIoResumes) {

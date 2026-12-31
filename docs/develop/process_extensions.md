@@ -18,7 +18,8 @@ per-`Server` `ServiceExtension` instances (`src/master/service/service_extension
 that attach additional gRPC/HTTP services sharing the Server's primary ports,
 `AsyncGrpcDispatcher` completion-queue pollers, and `ServiceRequestExecutor`.
 An embedding application can also provide an extension to the `CommandLine`
-constructor, or attach a `ServiceExtension` directly via `Server::AddServiceExtension`.
+constructor, or call `Server::AddServiceExtension` before `Server::Init`. Registration
+returns `false` for a null extension or once initialization or shutdown has begun.
 
 Two optional callbacks expose the Server's metrics registry to the extension:
 `OnServerReady(std::shared_ptr<MetricsRegistry>)` is called after successful
@@ -39,12 +40,21 @@ and worker factory. The master entry point supplies the extension when it constr
 
 The master follows this lifecycle.
 
-1. Parse the normal arguments/configuration, daemonize if requested, initialize logging.
-2. Construct `MasterWorker` with the supplied extension or the one returned by `CreateProcessExtension()`, then start the extension.
-3. Create and initialize the Server. After initialization succeeds, pass its metrics registry to the extension via `OnServerReady` and start the Server. The runner then waits for a termination signal.
-4. Stop and join the Server, call `OnServerShutdown` so the extension releases
+1. `CommandLine::Run` uses the supplied extension or calls `CreateProcessExtension()`,
+   then calls `RegisterConfigSettings(config)`. Keep the factory, constructor and
+   registration lightweight and fork-safe. Avoid logging and all side effects
+   beyond declaring settings.
+2. `RunWorker` calls `ParseCmdLine` (which exits early for `-h` or `-v`), calls
+   `ServerConfig::Parse`, optionally forks via `daemon(1, 1)`, then calls `InitLogger`
+   and installs signal handlers.
+3. `RunWorker` constructs `MasterWorker`, whose `Init` calls `ProcessExtension::Start()`.
+   After it succeeds, the worker creates the Server, calls `CreateServiceExtensions()`
+   and registers each extension before calling `Server::Init()`.
+4. After successful initialization, pass the metrics registry to `OnServerReady`
+   and start the Server. The runner then waits for a termination signal.
+5. Stop and join the Server, call `OnServerShutdown` so the extension releases
    registry references, then destroy the Server, including active election callbacks.
-5. Stop and destroy the extension, then destroy logging.
+6. Stop and destroy the extension, then destroy logging.
 
 Failed or throwing extension startup prevents Server initialization and still
 calls `Stop`. Server initialization/start failure uses the same cleanup order.
