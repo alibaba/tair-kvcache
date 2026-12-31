@@ -6,8 +6,14 @@ label_flag(
 )
 
 cc_library(
+    name = "service_extension",
+    hdrs = ["service_extension.h"],
+)
+
+cc_library(
     name = "process_extension",
     hdrs = ["process_extension.h"],
+    deps = [":service_extension"],
 )
 
 config_setting(
@@ -75,6 +81,7 @@ cc_library(
         ":command_line_api",
         ":grpc_wrapper",
         ":server_config",
+        ":service_extension",
         ":service_request_executor",
         ":worker_api",
         "//src/master/common",
@@ -105,6 +112,7 @@ cc_library(
         "//src/master/metrics:prometheus_exporter",
         "//src/master/metrics:redis_health_metrics",
         "//src/master/service/grpc_service",
+        "//src/master/service/grpc_service:async_grpc_dispatcher",
         "//src/master/service/grpc_service:grpc_server_options",
         "//src/master/service/grpc_service:optimizer_event_service_grpc",
         "//src/master/service/http_service",

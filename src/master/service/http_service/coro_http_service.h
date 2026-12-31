@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -26,6 +27,7 @@ class CoroHttpService {
 public:
     using HandlerType =
         std::function<async_simple::coro::Lazy<void>(coro_http::coro_http_request &, coro_http::coro_http_response &)>;
+    using HandlerWrapper = std::function<HandlerType(HandlerType)>;
     using CachedJsonResponse = std::optional<std::string>;
 
     struct HttpDispatchResult {
@@ -42,17 +44,39 @@ public:
 
     bool Start(int32_t port, size_t thread_num = std::thread::hardware_concurrency());
     bool StartListening(int32_t port, size_t thread_num);
+    uint16_t ListeningPort() const { return server_ ? server_->port() : 0; }
     bool WaitForExit();
     void Stop();
 
-    void MergeFrom(const CoroHttpService &other);
+    // Register only nonempty static paths before starting the listener.
+    // StartListening rejects paths containing ':', '{' or ')'.
+    void RegisterPostHandler(const std::string &api, HandlerType handler);
+    // Copy handlers and their captures. An invalid static path or a duplicate
+    // method/path pair rejects the entire merge without changing the listener.
+    bool MergeFrom(const CoroHttpService &other, HandlerWrapper wrapper = {});
+
+    // Call done when all access to the request and response has ended.
+    // It may run on any thread. Only the first completion takes effect.
+    // A handoff keeps the borrowed messages alive even if the worker throws.
+    // Dropping the last uncalled callback completes the request with HTTP 500.
+    using AsyncDispatchDone = std::function<void(CachedJsonResponse cached_response, bool failed)>;
+    using AsyncDispatchFn = std::function<void(AsyncDispatchDone)>;
+
+    static async_simple::coro::Lazy<HttpDispatchResult>
+    DispatchAsyncHttpRequest(ServiceRequestExecutor &executor,
+                             AsyncDispatchFn async_run,
+                             std::function<void(ServiceRequestExecutor::SubmitResult, const char *)> reject,
+                             const char *request_type = "",
+                             std::shared_ptr<const RequestContext> context = nullptr,
+                             ServiceRequestExecutor::Admission admission = ServiceRequestExecutor::Admission::kRegular);
 
     static std::string GetHttpClientIp(const coro_http::coro_http_connection *http_conn);
 
 protected:
     virtual CachedJsonResponse TryRejectRequest() { return std::nullopt; }
+    // Keep GET handlers synchronous. Cinatra batches pipelined GET/HEAD
+    // responses and connection.reply() cannot write an individual batch entry.
     void RegisterGetHandler(const std::string &api, HandlerType handler);
-    void RegisterPostHandler(const std::string &api, HandlerType handler);
     HandlerType WrapWithLogger(const std::string &api, HandlerType handler);
 
     static async_simple::coro::Lazy<HttpDispatchResult>
@@ -62,6 +86,8 @@ protected:
                         const char *request_type = "",
                         std::shared_ptr<const RequestContext> context = nullptr);
 
+    // Dispatching handlers require a POST with a nonempty JSON body. Cinatra
+    // supplies only headers for subsequent requests in a pipeline.
     template <typename ServiceType, typename PbRequestMessage, typename PbResponseMessage, typename Callback>
     HandlerType GetHandler(Callback callback);
     template <typename ServiceType, typename PbRequestMessage, typename PbResponseMessage, typename Callback>
@@ -69,6 +95,7 @@ protected:
                                 bool (*request_parser)(char *, size_t, PbRequestMessage *) = nullptr);
 
 private:
+    bool HasValidStaticRoutes() const;
     static void SetJsonResponse(coro_http::coro_http_response &res,
                                 const google::protobuf::Message &message,
                                 CachedJsonResponse cached,
@@ -78,6 +105,7 @@ private:
 
     std::unordered_map<std::string, HandlerType> get_handlers_{};
     std::unordered_map<std::string, HandlerType> post_handlers_{};
+    bool has_duplicate_route_ = false;
     std::unique_ptr<coro_http::coro_http_server> server_{};
     std::optional<async_simple::Future<std::error_code>> exit_result_;
 };

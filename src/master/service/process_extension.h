@@ -3,6 +3,9 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
+
+#include "src/master/service/service_extension.h"
 
 namespace kv_cache_manager {
 
@@ -24,6 +27,11 @@ public:
     virtual ~ProcessExtension() = default;
     virtual bool Start(const ProcessExtensionContext &context) = 0;
     virtual void Stop() noexcept = 0;
+
+    // Optional per-Server service extensions created after Start succeeds and
+    // before Server::Init runs. Each returned extension is owned by Server and
+    // shares its gRPC/HTTP listeners and ServiceRequestExecutor. Default empty.
+    virtual std::vector<std::unique_ptr<ServiceExtension>> CreateServiceExtensions() { return {}; }
 
     // Post-hoc registry injection: the host calls this after Server::Init has
     // built the shared metrics_registry, so process-scoped services (e.g. the

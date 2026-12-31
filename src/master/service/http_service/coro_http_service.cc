@@ -1,12 +1,13 @@
 #include "src/master/service/http_service/coro_http_service.h"
 
+#include <atomic>
 #include <chrono>
+#include <coroutine>
 #include <memory>
 #include <string>
 #include <utility>
 
 #include "async_simple/Promise.h"
-#include "async_simple/coro/FutureAwaiter.h"
 #include "src/master/common/logger.h"
 #include "src/master/common/request_context.h"
 #include "ylt/coro_http/coro_http_server.hpp"
@@ -16,6 +17,18 @@ namespace kv_cache_manager {
 namespace {
 
 constexpr size_t kHttpBodyShrinkThreshold = 8 * 1024 * 1024;
+using SubmitResult = ServiceRequestExecutor::SubmitResult;
+using CompletionToken = ServiceRequestExecutor::CompletionToken;
+using HttpDispatchResult = CoroHttpService::HttpDispatchResult;
+
+bool IsValidStaticRoute(const std::string &path) {
+    // YLT interprets these characters as parameter or regex routes.
+    return !path.empty() && path.find_first_of(":{)") == std::string::npos;
+}
+
+const char *RejectionMessage(SubmitResult reason) {
+    return reason == SubmitResult::kFull ? "service request queue is full" : "service is stopping";
+}
 
 void LogDebugHttpRequest(coro_http::coro_http_request &req) {
     KVCM_LOG_DEBUG("[REQ] method=%.*s path=%.*s body=%.*s",
@@ -33,11 +46,120 @@ void LogDebugHttpResponse(coro_http::coro_http_response &res) {
 }
 
 void LogDispatchException(const char *phase, const char *type, const RequestContext *context) {
-    KVCM_LOG_ERROR("Meta HTTP exception: request_type=%s phase=%s request_id=%s",
-                   type, phase, context ? context->request_id().c_str() : "");
+    KVCM_LOG_ERROR("HTTP exception: request_type=%s phase=%s request_id=%s",
+                   type,
+                   phase,
+                   context ? context->request_id().c_str() : "");
+}
+
+// A worker may still borrow the handler's protobuf messages when a cancellation
+// signal arrives. Resume only on completion, without installing FutureAwaiter's
+// cancellation callback or disabling cancellation for the rest of the IO task.
+struct DispatchAwaiter {
+    async_simple::Future<HttpDispatchResult> &future;
+    async_simple::Executor *executor = nullptr;
+
+    DispatchAwaiter coAwait(async_simple::Executor *ex) const { return {future, ex}; }
+    bool await_ready() const { return future.hasResult(); }
+    void await_suspend(std::coroutine_handle<> continuation) const {
+        auto ctx = executor ? executor->checkout() : async_simple::Executor::NULLCTX;
+        future.setContinuation([continuation, ex = executor, ctx](auto &&) {
+            if (ex) {
+                ex->checkin(continuation, ctx);
+            } else {
+                continuation.resume();
+            }
+        });
+    }
+    HttpDispatchResult await_resume() const { return std::move(future.value()); }
+};
+
+// A callback can outlive the worker, race a synchronous exception, or
+// remain stored after invocation. Transfer the lease only to the first result.
+class AsyncCompletion {
+public:
+    AsyncCompletion(async_simple::Promise<HttpDispatchResult> promise, CompletionToken token)
+        : promise_(std::move(promise)), token_(std::move(token)) {}
+
+    ~AsyncCompletion() noexcept { Finish(std::nullopt, true); }
+
+    void Finish(CoroHttpService::CachedJsonResponse cached, bool failed) {
+        if (!finished_.test_and_set()) {
+            promise_.setValue(HttpDispatchResult{std::move(cached), failed, std::move(token_)});
+        }
+    }
+
+private:
+    std::atomic_flag finished_ = ATOMIC_FLAG_INIT;
+    async_simple::Promise<HttpDispatchResult> promise_;
+    CompletionToken token_;
+};
+
+async_simple::coro::Lazy<HttpDispatchResult> DispatchAsync(ServiceRequestExecutor &executor,
+                                                           CoroHttpService::AsyncDispatchFn work,
+                                                           std::function<void(SubmitResult, const char *)> reject,
+                                                           std::string request_type,
+                                                           std::shared_ptr<const RequestContext> context,
+                                                           ServiceRequestExecutor::Admission admission) {
+    auto on_reject = [reject = std::move(reject), request_type, context](SubmitResult reason) {
+        HttpDispatchResult result;
+        if (!reject) {
+            result.failed = true;
+            return result;
+        }
+        try {
+            reject(reason, RejectionMessage(reason));
+        } catch (...) {
+            LogDispatchException("rejection", request_type.c_str(), context.get());
+            result.failed = true;
+        }
+        return result;
+    };
+    ServiceRequestExecutor::Request task;
+    auto future = [&] {
+        // Only the submitted task and its callbacks may retain the promise while we await the reply.
+        async_simple::Promise<HttpDispatchResult> promise;
+        task.run = [promise, work = std::move(work), request_type, context](CompletionToken token) {
+            auto completion = std::make_shared<AsyncCompletion>(promise, std::move(token));
+            try {
+                work([completion](CoroHttpService::CachedJsonResponse cached, bool failed) {
+                    completion->Finish(std::move(cached), failed);
+                });
+            } catch (...) {
+                // A handed-off callback may still borrow the coroutine's request and response.
+                LogDispatchException("worker", request_type.c_str(), context.get());
+            }
+        };
+        task.on_discard = [promise, on_reject](CompletionToken token) mutable {
+            auto result = on_reject(SubmitResult::kClosed);
+            result.completion = std::move(token);
+            promise.setValue(std::move(result));
+        };
+        return promise.getFuture();
+    }();
+    const auto submitted = executor.TrySubmit(std::move(task), admission);
+    if (submitted != SubmitResult::kAccepted) {
+        co_return on_reject(submitted);
+    }
+    co_return co_await DispatchAwaiter{future};
 }
 
 } // namespace
+
+async_simple::coro::Lazy<CoroHttpService::HttpDispatchResult>
+CoroHttpService::DispatchAsyncHttpRequest(ServiceRequestExecutor &executor,
+                                          AsyncDispatchFn async_run,
+                                          std::function<void(SubmitResult, const char *)> reject,
+                                          const char *request_type,
+                                          std::shared_ptr<const RequestContext> context,
+                                          ServiceRequestExecutor::Admission admission) {
+    return DispatchAsync(executor,
+                         std::move(async_run),
+                         std::move(reject),
+                         request_type ? request_type : "",
+                         std::move(context),
+                         admission);
+}
 
 async_simple::coro::Lazy<CoroHttpService::HttpDispatchResult>
 CoroHttpService::DispatchHttpRequest(ServiceRequestExecutor &executor,
@@ -74,15 +196,12 @@ CoroHttpService::DispatchHttpRequest(ServiceRequestExecutor &executor,
     };
     const auto submitted = executor.TrySubmit(std::move(task));
     if (submitted != ServiceRequestExecutor::SubmitResult::kAccepted) {
-        reject(submitted,
-               submitted == ServiceRequestExecutor::SubmitResult::kFull ? "service request queue is full"
-                                                                        : "service is stopping");
+        reject(submitted, RejectionMessage(submitted));
         co_return HttpDispatchResult{};
     }
-    // FutureAwaiter checks this Lazy back into its original IO executor.
     // The result (including failures) retains its token until the HTTP handler
     // has resumed; Promise::setException would release that token too early.
-    co_return co_await std::move(future);
+    co_return co_await DispatchAwaiter{future};
 }
 
 void CoroHttpService::SetJsonResponse(coro_http::coro_http_response &res,
@@ -119,9 +238,18 @@ async_simple::coro::Lazy<void> CoroHttpService::WriteAcceptedReply(coro_http::co
 }
 
 void CoroHttpService::RegisterGetHandler(const std::string &api, HandlerType handler) {
+    if (get_handlers_.contains(api)) {
+        KVCM_LOG_ERROR("Duplicate HTTP route: GET %s", api.c_str());
+        has_duplicate_route_ = true;
+    }
     get_handlers_[api] = std::move(handler);
 }
+
 void CoroHttpService::RegisterPostHandler(const std::string &api, HandlerType handler) {
+    if (post_handlers_.contains(api)) {
+        KVCM_LOG_ERROR("Duplicate HTTP route: POST %s", api.c_str());
+        has_duplicate_route_ = true;
+    }
     post_handlers_[api] = std::move(handler);
 }
 
@@ -129,10 +257,24 @@ bool CoroHttpService::Start(int32_t port, size_t thread_num) {
     return StartListening(port, thread_num) && WaitForExit();
 }
 
+bool CoroHttpService::HasValidStaticRoutes() const {
+    for (const auto *routes : {&get_handlers_, &post_handlers_}) {
+        for (const auto &[path, handler] : *routes) {
+            if (!IsValidStaticRoute(path)) {
+                KVCM_LOG_ERROR("Expected a nonempty static HTTP route, got [%s]", path.c_str());
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool CoroHttpService::StartListening(int32_t port, size_t thread_num) {
+    if (!HasValidStaticRoutes()) {
+        return false;
+    }
     server_ = std::make_unique<coro_http::coro_http_server>(thread_num, static_cast<unsigned short>(port), "0.0.0.0");
 
-    // 注册所有 GET/POST handler
     for (const auto &[path, handler] : get_handlers_) {
         server_->set_http_handler<coro_http::GET>(path, WrapWithLogger(path, handler));
     }
@@ -159,13 +301,35 @@ bool CoroHttpService::WaitForExit() {
     return !std::move(result).get();
 }
 
-void CoroHttpService::MergeFrom(const CoroHttpService &other) {
-    for (const auto &[path, handler] : other.get_handlers_) {
-        get_handlers_[path] = handler;
+bool CoroHttpService::MergeFrom(const CoroHttpService &other, HandlerWrapper wrapper) {
+    if (!other.HasValidStaticRoutes()) {
+        return false;
     }
-    for (const auto &[path, handler] : other.post_handlers_) {
-        post_handlers_[path] = handler;
+    if (other.has_duplicate_route_) {
+        KVCM_LOG_ERROR("Rejecting HTTP route merge from source with duplicate route registrations");
+        return false;
     }
+    const auto conflicts = [](const char *method, const auto &routes, const auto &incoming) {
+        for (const auto &[path, handler] : incoming) {
+            if (routes.contains(path)) {
+                KVCM_LOG_ERROR("Duplicate HTTP route: %s %s", method, path.c_str());
+                return true;
+            }
+        }
+        return false;
+    };
+    if (conflicts("GET", get_handlers_, other.get_handlers_) ||
+        conflicts("POST", post_handlers_, other.post_handlers_)) {
+        return false;
+    }
+    const auto copy_routes = [&wrapper](auto &dst, const auto &src) {
+        for (const auto &[path, handler] : src) {
+            dst.emplace(path, wrapper ? wrapper(handler) : handler);
+        }
+    };
+    copy_routes(get_handlers_, other.get_handlers_);
+    copy_routes(post_handlers_, other.post_handlers_);
+    return true;
 }
 
 void CoroHttpService::Stop() {

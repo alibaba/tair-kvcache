@@ -1,3 +1,4 @@
+#include <asio/ip/tcp.hpp>
 #include <chrono>
 #include <grpcpp/grpcpp.h>
 #include <string>
@@ -129,6 +130,43 @@ TEST_F(ServerLifecycleTest, HostControlsTheSharedMetaAndAdminListener) {
     grpc::ClientContext admin_context;
     admin_context.set_deadline(deadline);
     EXPECT_TRUE(admin->CheckHealth(&admin_context, {}, &health).ok());
+}
+
+TEST(ServerStandaloneTest, HostBindingConfiguredPortPublishesItWithoutSetBoundGrpcPorts) {
+    asio::io_context io;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        asio::ip::tcp::acceptor reservation(io, {asio::ip::address_v4::loopback(), 0});
+        const auto port = reservation.local_endpoint().port();
+        ServerConfig config;
+        ASSERT_TRUE(config.Parse("",
+                                 {{"kvcm.coordination.uri", "memory://"},
+                                  {"kvcm.service.worker_thread_num", "1"},
+                                  {"kvcm.service.grpc_cq_thread_num", "1"},
+                                  {"kvcm.service.rpc_port", std::to_string(port)}}));
+        Server server;
+        ASSERT_TRUE(server.Init(config));
+        grpc::ServerBuilder builder;
+        builder.AddListeningPort("127.0.0.1:" + std::to_string(port), grpc::InsecureServerCredentials());
+        ASSERT_TRUE(server.RegisterGrpcServices(builder));
+        // Hold the port until gRPC is ready to bind, retrying if another listener wins the race.
+        reservation.close();
+        auto host = builder.BuildAndStart();
+        if (!host) {
+            continue;
+        }
+        EXPECT_TRUE(server.Start());
+        EXPECT_EQ(port, server.GetRpcListeningPort());
+        NodeEndpointInfo node;
+        EXPECT_EQ(EC_OK, server.leader_elector_->GetSelfNodeInfo(node));
+        EXPECT_EQ(port, node.meta_rpc_port());
+        server.BeginShutdown();
+        host->Shutdown();
+        server.Stop();
+        host->Wait();
+        server.Wait();
+        return;
+    }
+    FAIL() << "Failed to bind the configured host port";
 }
 
 TEST_F(ServerLifecycleTest, AbandonedRegistrationDoesNotPublishPorts) {

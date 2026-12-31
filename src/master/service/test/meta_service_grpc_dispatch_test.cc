@@ -27,6 +27,7 @@
 #include "src/master/metrics/metrics_lifecycle.h"
 #include "src/master/metrics/metrics_registry.h"
 #include "src/master/protocol/protobuf/admin_service.grpc.pb.h"
+#include "src/master/service/grpc_service/async_grpc_dispatcher.h"
 #include "src/master/service/grpc_service/grpc_server_options.h"
 #include "src/master/service/grpc_service/kv_meta_service_grpc.h"
 #include "src/master/service/grpc_service/meta_service_grpc.h"
@@ -300,6 +301,47 @@ void ObserveQueuedRequestContext(MetaServiceImpl *,
     response->mutable_header()->set_request_id(context->request_id());
     response->set_self_node_id(std::to_string(context->request_begin_time_us()));
     response->set_leader_node_id(context->client_ip());
+}
+
+TEST(MetaServiceGrpcRegistrationTest, KvMetaCanOnlyBeRegisteredOnce) {
+    auto executor = std::make_shared<ServiceRequestExecutor>();
+    KvMetaServiceGRpc kv_meta(nullptr, nullptr);
+    grpc::ServerBuilder builder;
+    AsyncGrpcDispatcher dispatcher(executor, nullptr);
+    EXPECT_FALSE(kv_meta.RegisterMethods(builder, dispatcher));
+    ASSERT_TRUE(dispatcher.Prepare(builder, 1));
+    ASSERT_TRUE(kv_meta.RegisterMethods(builder, dispatcher));
+    EXPECT_FALSE(kv_meta.RegisterMethods(builder, dispatcher));
+
+    MetaServiceGRpc standalone(nullptr, nullptr, nullptr, executor);
+    grpc::ServerBuilder other_builder;
+    EXPECT_FALSE(standalone.RegisterAsyncServices(other_builder, 1, &kv_meta));
+}
+
+TEST(MetaServiceGrpcRegistrationTest, SharedAndStandaloneDispatchersAreMutuallyExclusive) {
+    auto executor = std::make_shared<ServiceRequestExecutor>();
+    MetaServiceGRpc shared(nullptr, nullptr, nullptr, executor);
+    MetaServiceGRpc standalone(nullptr, nullptr, nullptr, executor);
+    grpc::ServerBuilder shared_builder;
+    grpc::ServerBuilder standalone_builder;
+    AsyncGrpcDispatcher dispatcher(executor, nullptr);
+    ASSERT_FALSE(shared.RegisterMethods(shared_builder, dispatcher));
+    ASSERT_FALSE(shared.using_shared_dispatcher_);
+    shared.ShutdownCompletionQueueAndJoin();
+
+    ASSERT_TRUE(dispatcher.Prepare(shared_builder, 1));
+    ASSERT_TRUE(shared.RegisterMethods(shared_builder, dispatcher));
+    EXPECT_FALSE(shared.RegisterAsyncServices(standalone_builder, 1));
+    EXPECT_EQ(nullptr, shared.owned_dispatcher_);
+    EXPECT_DEBUG_DEATH(shared.ShutdownCompletionQueueAndJoin(), "using_shared_dispatcher_");
+
+    EXPECT_FALSE(standalone.RegisterAsyncServices(standalone_builder, 0));
+    EXPECT_EQ(nullptr, standalone.owned_dispatcher_);
+    standalone.ShutdownCompletionQueueAndJoin();
+    ASSERT_TRUE(standalone.RegisterAsyncServices(standalone_builder, 1));
+    EXPECT_FALSE(standalone.RegisterMethods(shared_builder, dispatcher));
+    EXPECT_FALSE(standalone.RegisterAsyncServices(standalone_builder, 1));
+    ASSERT_TRUE(dispatcher.StartPollers());
 }
 
 class MetaServiceGrpcDispatchTest : public TESTBASE, public ::testing::WithParamInterface<std::size_t> {
@@ -841,6 +883,7 @@ TEST_P(MetaServiceGrpcDispatchTest, StopKeepsLeaderErrorsAndDiscoveryDuringLeade
     Server coordinator;
     coordinator.request_executor_ = executor_;
     coordinator.meta_service_ = service_;
+    coordinator.extensions_ready_->store(true);
     coordinator.rpc_server_ = std::move(server_);
     coordinator.leader_elector_ = elector;
 
@@ -875,6 +918,7 @@ TEST_P(MetaServiceGrpcDispatchTest, StopKeepsLeaderErrorsAndDiscoveryDuringLeade
     EXPECT_TRUE(WaitUntil([this] { return executor_->GetSnapshot().queued == 1; }));
     auto stopped = std::async(std::launch::async, [&] { coordinator.Stop(); });
     EXPECT_EQ(std::future_status::ready, cleanup_entered.get_future().wait_for(5s));
+    EXPECT_TRUE(coordinator.extensions_ready_->load());
     ReleaseWorker();
     EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, queued.get());
     EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, leader_request());
@@ -889,6 +933,7 @@ TEST_P(MetaServiceGrpcDispatchTest, StopKeepsLeaderErrorsAndDiscoveryDuringLeade
     release_cleanup.set_value();
     EXPECT_EQ(std::future_status::ready, stopped.wait_for(5s));
     stopped.get();
+    EXPECT_FALSE(coordinator.extensions_ready_->load());
 }
 
 TEST_P(MetaServiceGrpcDispatchTest, BusinessExceptionPreservesSynchronousGrpcStatus) {

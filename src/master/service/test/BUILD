@@ -1,4 +1,34 @@
+load("//bazel:tf_proto.bzl", "tf_proto_library_cc")
+
 package(default_visibility = ["//visibility:private"])
+
+tf_proto_library_cc(
+    name = "extension_echo_service",
+    srcs = ["extension_echo_service.proto"],
+    cc_grpc_version = True,
+)
+
+cc_test(
+    name = "ServiceExtensionTest",
+    srcs = ["service_extension_test.cc"],
+    copts = [
+        "-std=c++20",
+        "-fcoroutines",
+    ],
+    deps = [
+        ":extension_echo_service_cc",
+        "//src/master/protocol/protobuf:service_cc_grpc",
+        "//src/master/service",
+        "//src/master/service:process_extension",
+        "//src/master/service:service_extension",
+        "//src/master/service:service_request_executor",
+        "//src/master/service/grpc_service:async_grpc_dispatcher",
+        "//src/master/service/http_service",
+        "//src/master/service/util:proto_message_json_util",
+        "@com_google_googletest//:gtest",
+        "@yalantinglibs//:ylt",
+    ],
+)
 
 cc_test(
     name = "ServerHotRetryTest",
@@ -167,6 +197,7 @@ cc_test(
         "//src/master/service:server",
         "//src/master/service:service_request_executor",
         "//src/master/service/grpc_service",
+        "//src/master/service/grpc_service:async_grpc_dispatcher",
         "//src/master/service/grpc_service:grpc_server_options",
         "//src/master/service/util:common",
         "@cpp_stub",
@@ -440,6 +471,7 @@ cc_test(
         "//src/master/service",
         "//src/master/service:grpc_wrapper",
         "//src/master/service:kv_meta_service_impl",
+        "@yalantinglibs//:ylt",
     ],
 )
 
