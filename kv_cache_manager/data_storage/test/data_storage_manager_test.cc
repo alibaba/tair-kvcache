@@ -45,6 +45,22 @@ public:
     std::vector<DataStorageCreateResult> scripted_results;
 };
 
+class RecordingSessionBackend : public RecordingCreateBackend {
+public:
+    using RecordingCreateBackend::RecordingCreateBackend;
+
+    DataStorageCreateResult CreateWithSession(const std::vector<std::string> &keys,
+                                              size_t size_per_key,
+                                              const std::string &trace_id,
+                                              std::function<void()> cb,
+                                              const std::string &session_id) override {
+        sessions.push_back(session_id);
+        return Create(keys, size_per_key, trace_id, std::move(cb));
+    }
+
+    std::vector<std::string> sessions;
+};
+
 class CapacityBackend : public DummyBackend {
 public:
     using DummyBackend::DummyBackend;
@@ -473,6 +489,43 @@ TEST_F(DataStorageManagerTest, TestDefaultCreateBatchPreservesGroupsAndOrder) {
     EXPECT_EQ(3u, backend.requests.size());
 }
 
+TEST_F(DataStorageManagerTest, DefaultBatchInheritsSessionAndHonorsPerRequestOverrides) {
+    DataStorageManager manager(metrics_registry_);
+    auto backend = std::make_shared<RecordingSessionBackend>(metrics_registry_);
+    auto spec = std::make_shared<DummyStorageSpec>();
+    spec->set_root_path("memory://");
+    ASSERT_EQ(EC_OK, backend->Open(StorageConfig(DataStorageType::DATA_STORAGE_TYPE_DUMMY, "storage1", spec), "open"));
+    manager.storage_map_["storage1"] = backend;
+    RequestContext context("batch_trace");
+    context.set_allocation_session_id("writer-a");
+    const std::vector<DataStorageCreateRequest> requests = {
+        {{"first", "second"}, 128}, {{}, 256, "unused"}, {{"third"}, 256, "writer-b"}, {{"fourth"}, 128}};
+    size_t callbacks = 0;
+    const auto results = manager.CreateBatch(&context, "storage1", requests, [&] { ++callbacks; });
+
+    EXPECT_EQ(1u, callbacks);
+    EXPECT_EQ((std::vector<std::string>{"writer-a", "writer-b", "writer-a"}), backend->sessions);
+    EXPECT_TRUE(requests[0].allocation_session_id.empty());
+    ASSERT_EQ(requests.size(), results.size());
+    for (size_t i = 0; i < requests.size(); ++i) {
+        ASSERT_EQ(requests[i].keys.size(), results[i].size());
+        for (size_t j = 0; j < results[i].size(); ++j) {
+            EXPECT_EQ(EC_OK, results[i][j].first);
+            EXPECT_EQ("/" + requests[i].keys[j], results[i][j].second.GetPath());
+        }
+    }
+}
+
+TEST_F(DataStorageManagerTest, DefaultBatchWithoutContextSessionUsesRequestSession) {
+    RecordingSessionBackend backend(metrics_registry_);
+    size_t callbacks = 0;
+    const auto results = backend.CreateBatchWithSession(
+        {{{"first"}, 128, "writer-a"}, {{"second"}, 256, "writer-b"}}, "batch", [&] { ++callbacks; }, {});
+    EXPECT_EQ(1u, callbacks);
+    EXPECT_EQ(2u, results.size());
+    EXPECT_EQ((std::vector<std::string>{"writer-a", "writer-b"}), backend.sessions);
+}
+
 TEST_F(DataStorageManagerTest, TestDefaultCreateBatchStopsAndPreservesFailureResponses) {
     // Partial failure, short response and excess allocations all stop later
     // requests while preserving every returned URI for the caller's rollback.
@@ -514,8 +567,9 @@ TEST_F(DataStorageManagerTest, TestCreateBatchForwardsRequestsAndAnnotatesSucces
         {{EC_OK, DataStorageUri("file://backend/first")}, {EC_OK, DataStorageUri("file://backend/extra")}},
         {},
         {{EC_IO_ERROR, DataStorageUri("file://failed/second")}}};
-    const std::vector<DataStorageCreateRequest> requests = {{{"first"}, 128}, {{}, 256}, {{"second"}, 256}};
+    const std::vector<DataStorageCreateRequest> requests = {{{"first"}, 128}, {{}, 256}, {{"second"}, 256, "writer-b"}};
     RequestContext context("batch__kvcm_need_span_tracer");
+    context.set_allocation_session_id("writer-a");
     const auto caller = std::this_thread::get_id();
     size_t callbacks = 0;
     const auto results = manager.CreateBatch(&context, "storage1", requests, [&] {
@@ -528,6 +582,8 @@ TEST_F(DataStorageManagerTest, TestCreateBatchForwardsRequestsAndAnnotatesSucces
     EXPECT_TRUE(backend->requests.empty());
     EXPECT_EQ(context.trace_id(), backend->batch_trace_id);
     ASSERT_EQ(requests.size(), backend->batch_requests.size());
+    EXPECT_EQ("writer-a", backend->batch_requests[0].allocation_session_id);
+    EXPECT_EQ("writer-b", backend->batch_requests[2].allocation_session_id);
     ASSERT_EQ(backend->batch_result.size(), results.size());
     for (size_t group = 0; group < requests.size(); ++group) {
         EXPECT_EQ(requests[group].keys, backend->batch_requests[group].keys);
