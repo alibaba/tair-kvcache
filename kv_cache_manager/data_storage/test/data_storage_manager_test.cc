@@ -526,6 +526,34 @@ TEST_F(DataStorageManagerTest, DefaultBatchWithoutContextSessionUsesRequestSessi
     EXPECT_EQ((std::vector<std::string>{"writer-a", "writer-b"}), backend.sessions);
 }
 
+TEST_F(DataStorageManagerTest, DefaultBatchStopsOnlyTheFailedWriterAndRetainsPartialResults) {
+    for (size_t count : {1u, 2u, 3u}) {
+        SCOPED_TRACE(count);
+        RecordingSessionBackend backend(metrics_registry_);
+        backend.scripted_results = {
+            DataStorageCreateResult(count, {EC_OK, DataStorageUri("file://backend/allocated")})};
+        if (count == 2) {
+            backend.scripted_results[0][1] = {EC_IO_ERROR, DataStorageUri{}};
+        }
+        size_t callbacks = 0;
+        const auto results = backend.CreateBatchWithSession(
+            {{{"a1", "a2"}, 128}, {{"b"}, 128, "writer-b"}, {{"skip"}, 256, "writer-a"}, {{"c"}, 128, "writer-c"}},
+            "batch",
+            [&] { ++callbacks; },
+            "writer-a");
+        EXPECT_EQ(1u, callbacks);
+        EXPECT_EQ((std::vector<std::string>{"writer-a", "writer-b", "writer-c"}), backend.sessions);
+        ASSERT_EQ(4u, results.size());
+        ASSERT_EQ(count, results[0].size());
+        EXPECT_EQ("/allocated", results[0][0].second.GetPath());
+        ASSERT_EQ(1u, results[1].size());
+        EXPECT_EQ("/b", results[1][0].second.GetPath());
+        EXPECT_TRUE(results[2].empty());
+        ASSERT_EQ(1u, results[3].size());
+        EXPECT_EQ("/c", results[3][0].second.GetPath());
+    }
+}
+
 TEST_F(DataStorageManagerTest, TestDefaultCreateBatchStopsAndPreservesFailureResponses) {
     // Partial failure, short response and excess allocations all stop later
     // requests while preserving every returned URI for the caller's rollback.

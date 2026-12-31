@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -259,17 +260,19 @@ public:
         return CreateBatch(routed, trace_id, std::move(cb));
     }
 
-    // Preserve request/key order. The default keeps spec boundaries and stops
-    // after the first failed Create; unexecuted requests have empty results.
+    // Preserve request/key order and spec boundaries. Stop only the failed writer's
+    // later groups. Untagged requests share one writer for legacy fail-fast behavior.
     // Keep returned allocations, including malformed responses, for caller rollback.
     // cb runs once on the calling thread after all backend work has completed.
     virtual DataStorageBatchCreateResult CreateBatch(const std::vector<DataStorageCreateRequest> &requests,
                                                      const std::string &trace_id,
                                                      std::function<void()> cb) {
         DataStorageBatchCreateResult results(requests.size());
+        // Views refer to the immutable request vector for the duration of this call.
+        std::unordered_set<std::string_view> failed_sessions;
         for (size_t i = 0; i < requests.size(); ++i) {
             const auto &request = requests[i];
-            if (request.keys.empty()) {
+            if (request.keys.empty() || failed_sessions.count(request.allocation_session_id)) {
                 continue;
             }
             auto &result = results[i];
@@ -277,7 +280,7 @@ public:
                 CreateWithSession(request.keys, request.size_per_key, trace_id, nullptr, request.allocation_session_id);
             if (result.size() != request.keys.size() ||
                 std::any_of(result.begin(), result.end(), [](const auto &item) { return item.first != EC_OK; })) {
-                break;
+                failed_sessions.insert(request.allocation_session_id);
             }
         }
         if (cb) {

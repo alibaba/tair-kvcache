@@ -700,10 +700,14 @@ public:
                                               std::function<void()> cb,
                                               const std::string &session_id) override {
         sessions.push_back(session_id);
+        if (sessions.size() == fail_on_call) {
+            return DataStorageCreateResult(keys.size(), {EC_ERROR, DataStorageUri{}});
+        }
         return Create(keys, size_per_key, trace_id, std::move(cb));
     }
 
     DataStorageType reported_type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    size_t fail_on_call = 0;
     std::vector<std::string> sessions;
 };
 
@@ -4783,6 +4787,38 @@ TEST_F(MigrationManagerTest, BatchAllocationPreservesWritersForEqualSizedSpecs) 
     EXPECT_EQ(2u, g_requests[0].keys.size());
     EXPECT_EQ("writer-b", g_requests[1].allocation_session_id);
     EXPECT_EQ(1u, g_requests[1].keys.size());
+}
+
+TEST_F(MigrationManagerTest, DefaultBatchRollsBackFailedWriterAndSubmitsIndependentWriter) {
+    using namespace prepared_batch_allocation_stub;
+    ASSERT_TRUE(CreateMetaIndexer(kInstance));
+    auto backend = std::make_shared<RecordingAllocationBackend>(metrics_registry_);
+    backend->reported_type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
+    backend->fail_on_call = 2;
+    ASSERT_TRUE(CreateDummyStorage("cold_01", GetPrivateTestRuntimeDataPath() + "writer_failure/", backend));
+    const auto failed = MakePreparedAllocationRequest(710, {111, 222, 333}, "writer-a");
+    const auto kept = MakePreparedAllocationRequest(711, {222}, "writer-b");
+    Reset([](auto &) {});
+    preparing_reservation_stub::Reset();
+    Stub stub;
+    stub.set(ADDR(DataStorageManager, Delete), Delete_stub);
+    stub.set(static_cast<preparing_reservation_stub::CopySubmitLocation>(ADDR(SchedulePlanExecutor, Submit)),
+             preparing_reservation_stub::CopySubmitPending_stub);
+    MigrationManager mgr(schedule_plan_executor_, meta_manager_, data_storage_manager_);
+    mgr.DebugEnableCopySubmissionsForTest();
+
+    EXPECT_EQ((std::vector<ErrorCode>{EC_ERROR, EC_OK}), mgr.BatchSubmit("writer_failure", {failed, kept}));
+    EXPECT_EQ((std::vector<std::string>{"writer-a", "writer-a", "writer-b"}), backend->sessions);
+    ASSERT_EQ(1u, g_deleted_uris.size());
+    EXPECT_EQ("111", g_deleted_uris.front().GetParam("size"));
+    EXPECT_FALSE(mgr.HasMigrationTask(kInstance, failed.block_key));
+    EXPECT_EQ(1u, LocationCount(failed.block_key));
+    EXPECT_EQ(CLS_SERVING, GetLocationStatus(failed.block_key, failed.src_location_id));
+    ASSERT_EQ(1u, preparing_reservation_stub::g_pending_copy_promises.size());
+    const auto dst = GetLocation(kept.block_key, mgr.GetActiveTaskDstLocation(kInstance, kept.block_key));
+    ASSERT_NE(nullptr, dst);
+    EXPECT_EQ("writer-b", dst->allocation_session_id());
+    EXPECT_EQ(CLS_WRITING, dst->status());
 }
 
 TEST_F(MigrationManagerTest, TestBatchSubmitCreateBatchRollsBackOnlyFailedLocation) {
