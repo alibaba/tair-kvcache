@@ -14,7 +14,7 @@
 #include "src/master/config/coordination_backend.h"
 #include "src/master/service/restart_lease_file.h"
 #include "src/master/service/server_config.h"
-#include "src/master/service/service_request_executor.h"
+#include "src/master/service/service_request_pools.h"
 #include "src/master/service/worker.h"
 
 namespace grpc {
@@ -98,6 +98,7 @@ private:
     void CreateMetricsReporter();
     bool StartMetricsReportThread();
     void ReportMetrics(bool final_snapshot = false);
+    void ReportRequestMetrics(RequestPath queue, bool final_snapshot);
     void ReportMetadataRole();
     void ReportMetadataMetrics();
     void CreateAndRegisterEventPublisher();
@@ -200,7 +201,7 @@ private:
     bool separate_admin_ = false;
     std::string advertised_host_;
     ServerConfig config_;
-    std::shared_ptr<ServiceRequestExecutor> request_executor_;
+    ServiceRequestPools request_pools_;
     std::shared_ptr<ReportEventBodyBudget> report_event_body_budget_;
     std::shared_ptr<LoopThread> report_event_body_budget_thread_;
     std::shared_ptr<MetaServiceImpl> meta_impl_;
@@ -290,8 +291,7 @@ private:
     std::shared_ptr<LoopThread> coordination_redis_health_thread_;
     // Accessed by the report thread, then by Stop after that thread is joined.
     std::chrono::steady_clock::time_point last_body_budget_report_;
-    uint64_t last_request_rejected_ = 0;
-    uint64_t last_request_discarded_ = 0;
-    ServiceRequestExecutor::QueueWaitStats last_queue_wait_;
+    ServiceRequestExecutor::Snapshot last_normal_;
+    ServiceRequestExecutor::Snapshot last_fast_;
 };
 } // namespace kv_cache_manager

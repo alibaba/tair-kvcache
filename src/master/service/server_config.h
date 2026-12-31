@@ -76,8 +76,10 @@ public:
     uint32_t GetServiceGrpcCqThreadNum() const { return service_grpc_cq_thread_num_; }
     uint32_t ResolveServiceGrpcCqThreadNum(unsigned int hardware_threads) const;
     uint32_t GetServiceWorkerThreadNum() const { return service_worker_thread_num_; }
-    uint32_t ResolveServiceWorkerThreadNum(unsigned int hardware_threads) const;
+    uint32_t ResolveServiceWorkerThreadNum(double effective_cpus) const;
     uint32_t GetServiceWorkerQueueCapacity() const { return service_worker_queue_capacity_; }
+    uint32_t ResolveFastPathWorkerThreadNum(uint32_t total) const;
+    uint32_t GetFastPathWorkerQueueCapacity() const { return fast_path_worker_queue_capacity_; }
     const std::string &GetServiceWorkerShutdownMode() const { return service_worker_shutdown_mode_; }
     void SetServicePorts(int32_t rpc, int32_t http, int32_t admin_rpc, int32_t admin_http) {
         service_rpc_port_ = rpc;
@@ -177,6 +179,10 @@ private:
     void ResolveMetricsPrefix();
 
 private:
+    // At 10k four-block Match requests/s, a 6 ms burst is 60 arrivals. Round up to 64
+    // waiting slots, separate from running workers, to limit backlog for a 30 ms budget.
+    // This is a burst allowance, not a latency bound. Tune for the actual workload.
+    static constexpr uint32_t kDefaultFastQueueCapacity = 64;
     static constexpr int32_t kDefaultGrpcMaxReceiveMessageBytes = 64 * 1024 * 1024;
 
     std::string registry_storage_uri_;
@@ -224,6 +230,8 @@ private:
     uint32_t service_grpc_cq_thread_num_ = 0;
     uint32_t service_worker_thread_num_ = 0;
     uint32_t service_worker_queue_capacity_ = 2048;
+    double fast_path_ratio_ = 0.25;
+    uint32_t fast_path_worker_queue_capacity_ = kDefaultFastQueueCapacity;
     std::string service_worker_shutdown_mode_ = "discard_pending";
     int32_t service_rpc_port_ = 0;
     int32_t service_http_port_ = 0;

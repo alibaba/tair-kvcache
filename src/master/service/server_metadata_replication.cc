@@ -581,7 +581,10 @@ bool Server::StartMetadataRoleMonitor() {
 void Server::CheckStalledPrimary(uint64_t epoch, const CoordinationBackend::ReplicaReady &roster) {
     using Clock = std::chrono::steady_clock;
     const auto timeout = std::chrono::milliseconds(config_.GetLeaderElectorLeaseMs());
-    if (!request_executor_ || !request_executor_->IsStalled(timeout)) {
+    if (!request_pools_.PrimaryStalled(timeout)) {
+        if (request_pools_.HasFastQueue() && request_pools_.executor->IsStalled(timeout, RequestPath::kFast)) {
+            KVCM_PERIOD_LOG_WARN(30, "Match worker pool stalled for a full lease, retaining the current primary");
+        }
         return;
     }
     // A normal handoff drains the very requests which are stuck. Probe the live
@@ -598,7 +601,7 @@ void Server::CheckStalledPrimary(uint64_t epoch, const CoordinationBackend::Repl
                              : std::vector<uint32_t>{0};
     const auto deadline = Clock::now() + std::min(timeout, std::chrono::milliseconds(500));
     for (size_t i = 0; i < slots.size(); ++i) {
-        if (stop_.load() || !leader_elector_->IsServingEpoch(epoch) || !request_executor_->IsStalled(timeout)) {
+        if (stop_.load() || !leader_elector_->IsServingEpoch(epoch) || !request_pools_.PrimaryStalled(timeout)) {
             return;
         }
         const auto slot = slots[i];
@@ -621,8 +624,8 @@ void Server::CheckStalledPrimary(uint64_t epoch, const CoordinationBackend::Repl
         const auto until = now + (deadline - now) / static_cast<int>(slots.size() - i);
         while (!stop_.load() && leader_elector_->IsServingEpoch(epoch) && Clock::now() < until) {
             const auto result = metadata_replication_->CheckHandoffTarget(target);
-            if (result == EC_OK && request_executor_->IsStalled(timeout)) {
-                KVCM_LOG_WARN("request pool stalled for a full lease, yielding metadata epoch=%" PRIu64, epoch);
+            if (result == EC_OK && request_pools_.PrimaryStalled(timeout)) {
+                KVCM_LOG_WARN("normal request pool stalled for a full lease, yielding metadata epoch=%" PRIu64, epoch);
                 LeadershipMetrics::ReleaseScope release(leadership_metrics_->stalled);
                 leader_elector_->HandoffRelease(epoch);
                 return;

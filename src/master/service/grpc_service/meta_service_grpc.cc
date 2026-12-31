@@ -26,6 +26,7 @@
 #include "src/master/service/grpc_service/kv_meta_service_grpc.h"
 #include "src/master/service/meta_service_impl.h"
 #include "src/master/service/service_request_executor.h"
+#include "src/master/service/service_request_pools.h"
 #include "src/master/service/util/common.h"
 
 namespace kv_cache_manager {
@@ -51,14 +52,14 @@ public:
 
 // Next/AsyncNext also deserialize typed protobuf requests and drive network IO;
 // the last Call reference may release request/response storage on this thread.
-// Business code and potentially blocking preparation run on the shared executor.
+// Business code and potentially blocking preparation run on the selected executor.
 class MetaServiceGRpc::AsyncCalls {
 public:
     AsyncCalls(MetaServiceGRpc *service,
                std::shared_ptr<ServiceRequestExecutor> executor,
                std::shared_ptr<MetricsRegistry> metrics_registry)
-        : service_(service), executor_(std::move(executor)), metrics_registry_(std::move(metrics_registry)) {
-        assert(executor_);
+        : service_(service), pools_{std::move(executor)}, metrics_registry_(std::move(metrics_registry)) {
+        assert(pools_.executor);
     }
 
     ~AsyncCalls() {
@@ -341,7 +342,8 @@ private:
                 Finish(call, deadline_exceeded_);
                 return;
             }
-            if (const auto rejection = owner_->executor_->RejectIfUnavailable(false, admission_)) {
+            auto executor = owner_->pools_.Get<Request>();
+            if (const auto rejection = executor.RejectIfUnavailable(false, admission_)) {
                 Reject(call, *rejection);
                 return;
             }
@@ -381,7 +383,7 @@ private:
             task.on_discard = [this, call](ServiceRequestExecutor::CompletionToken) {
                 Reject(call, ServiceRequestExecutor::SubmitResult::kClosed);
             };
-            const auto result = owner_->executor_->TrySubmit(std::move(task), admission_);
+            const auto result = executor.TrySubmit(std::move(task), admission_);
             if (result != ServiceRequestExecutor::SubmitResult::kAccepted) {
                 Reject(call, result);
             }
@@ -497,7 +499,7 @@ private:
     }
 
     MetaServiceGRpc *const service_;
-    std::shared_ptr<ServiceRequestExecutor> executor_;
+    ServiceRequestPools pools_;
     std::shared_ptr<MetricsRegistry> metrics_registry_;
     std::vector<std::unique_ptr<CqState>> cqs_;
     std::vector<std::thread> pollers_;

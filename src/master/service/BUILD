@@ -79,6 +79,7 @@ cc_library(
         ":worker_api",
         "//src/master/common",
         "//src/master/common:build_version",
+        "//src/master/common:cpu_util",
         "//src/master/common:loop_thread",
         "//src/master/config",
         "//src/master/config:coordination_backend",
@@ -149,7 +150,10 @@ cc_library(
 cc_library(
     name = "service_request_executor",
     srcs = ["service_request_executor.cc"],
-    hdrs = ["service_request_executor.h"],
+    hdrs = [
+        "service_request_executor.h",
+        "service_request_pools.h",
+    ],
     # In-process gRPC stub test starts a local server executor.
     visibility = [
         "//kv_cache_manager/client/src/internal/stub/test:__pkg__",

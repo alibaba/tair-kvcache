@@ -152,16 +152,32 @@ kvcm.service.http_report_event_body_budget_bytes=0
 kvcm.service.grpc_cq_thread_num=0
 
 # Meta HTTP/gRPC 共享业务池。Admin、健康检查、Debug、Optimizer 保留原执行路径。
-# 正数为显式 worker 数。0 优先沿用正数 grpc_max_threads，否则使用 max(2, hardware_concurrency())。
-# 在 CPU 配额低于宿主机核数的容器上，建议显式设置 worker 数。
+# 正数显式指定业务线程总数。0 或省略时取 max(2, ceil(有效 CPU 核数 × 1.2))。
+# Linux 启动时按硬件并发数、CPU 亲和性、可见的 cgroup v1/v2 配额取较小值，保留小数核。
+# grpc_max_threads 不再为 Meta worker 提供回退值。若要沿用旧的正数预算，请显式设置相同的 worker_thread_num。
 # 环境变量形式：kvcm_service_worker_thread_num。
 kvcm.service.worker_thread_num=0
 
 # 普通请求等待上限默认 2048，不含正在执行的任务。0 表示无界。
-# 有界队列为 KVMeta PutFinish 额外预留每个 worker 一个等待位，达到各自上限时返回 SERVICE_BUSY。
+# 有界队列为 KVMeta PutFinish 额外预留每个可处理普通请求的线程一个等待位，达到各自上限时返回 SERVICE_BUSY。
 # gRPC 拒绝仍是 transport OK + 业务 SERVICE_BUSY，不等价于原 RESOURCE_EXHAUSTED。
 # 环境变量形式：kvcm_service_worker_queue_capacity。
 kvcm.service.worker_queue_capacity=2048
+
+# fast_path_ratio 取值 [0, 1)，默认 0.25。快速专属线程数为 ceil(总数 × 比例)，至少留 1 个普通线程。
+# 32 核自动分配 39 个业务线程，其中快速专属 10、普通专属 5、共享 24。比例为 0 或总数为 1 时共用单池。
+# 普通专属线程取剩余预算和 ceil(总数 / 8) 中的较小值。其余线程优先取快速请求，每次完成后重新选择。
+# GetCacheLocation、GetCacheLocationLen、GetCacheMeta 使用快速池。
+# StartWriteCache、FinishWriteCache、其他 Meta 和全部 KVMeta 请求留在普通池。两种协议共用相同分配，重启生效。
+# 试用版 fast_path_worker_thread_num 已移除，使用时启动报错，请迁移到比例。
+# 环境变量形式为 kvcm_service_fast_path_ratio。
+kvcm.service.fast_path_ratio=0.25
+
+# 快速池等待队列，启用分池时必须为正数。此时 worker_queue_capacity 只限制普通池。
+# 每秒 1 万次、每次 4 块的 Match 负载下，64 个等待位约对应 6.4 ms 的到达量。请按实际突发量和耗时调整。
+# 两池独立拒绝，队满返回 SERVICE_BUSY，不转投另一池。
+# 分池后 service.request_* 指标增加 path=fast/normal 标签，升级时请核对按这些指标聚合的监控和告警。
+kvcm.service.fast_path_worker_queue_capacity=64
 
 # discard_pending（默认）：停止提交，丢弃尚未被 worker 取出的任务并返回 SERVER_NOT_LEADER。
 # drain：停止提交，继续准备并检查已接收任务的业务门禁。两者都等待已领取任务及协议收尾。

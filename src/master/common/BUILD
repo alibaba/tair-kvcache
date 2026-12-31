@@ -428,8 +428,24 @@ cc_library(
 )
 
 cc_library(
+    name = "cgroup_mount",
+    srcs = ["cgroup_mount.cc"],
+    hdrs = ["cgroup_mount.h"],
+)
+
+cc_library(
+    name = "cpu_util",
+    srcs = ["cpu_util.cc"],
+    hdrs = ["cpu_util.h"],
+    deps = [":cgroup_mount"],
+)
+
+cc_library(
     name = "cgroup_memory",
     srcs = ["cgroup_memory.cc"],
     hdrs = ["cgroup_memory.h"],
-    deps = [":memory_util"],
+    deps = [
+        ":cgroup_mount",
+        ":memory_util",
+    ],
 )

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "src/master/common/build_version.h"
+#include "src/master/common/cpu_util.h"
 #include "src/master/common/loop_thread.h"
 #include "src/master/common/net_util.h"
 #include "src/master/common/string_util.h"
@@ -350,18 +351,30 @@ void Server::OnNoLongerLeader() {
 }
 
 bool Server::InitRequestExecutor() {
-    if (request_executor_) {
+    if (request_pools_.executor) {
         return true;
     }
-    const size_t worker_count = config_.ResolveServiceWorkerThreadNum(std::thread::hardware_concurrency());
+    const uint32_t worker_count = config_.ResolveServiceWorkerThreadNum(CpuUtil::EffectiveCpuCount());
+    const size_t fast_count = config_.ResolveFastPathWorkerThreadNum(worker_count);
+    const size_t normal_budget = worker_count - fast_count;
+    // Keep one eighth of the budget dedicated to writes under continuous
+    // Fast demand. With isolation disabled every worker serves Normal.
+    const size_t normal_count = fast_count ? std::min(normal_budget, (size_t(worker_count) + 7) / 8) : normal_budget;
+    const size_t shared = normal_budget - normal_count;
     auto executor = std::make_shared<ServiceRequestExecutor>();
-    if (!executor->Init(worker_count, config_.GetServiceWorkerQueueCapacity())) {
+    if (!executor->Init({normal_count, fast_count, shared},
+                        config_.GetServiceWorkerQueueCapacity(),
+                        fast_count ? config_.GetFastPathWorkerQueueCapacity() : 0)) {
         KVCM_LOG_ERROR("init Meta request executor failed");
         return false;
     }
-    request_executor_ = std::move(executor);
+    request_pools_ = {std::move(executor)};
+    if (fast_count) {
+        KVCM_LOG_INFO("Meta fast path workers=%zu, queue_capacity=%u, shared=%zu, normal_only=%zu",
+                      fast_count, config_.GetFastPathWorkerQueueCapacity(), shared, normal_count);
+    }
     KVCM_LOG_INFO("Meta request workers=%zu, queue_capacity=%u, shutdown_mode=%s",
-                  worker_count,
+                  worker_count - fast_count,
                   config_.GetServiceWorkerQueueCapacity(),
                   config_.GetServiceWorkerShutdownMode().c_str());
     return true;
@@ -527,7 +540,7 @@ bool Server::RegisterGrpcServices(grpc::ServerBuilder &builder, grpc::ServerBuil
         return false;
     }
     meta_service_ = std::make_shared<MetaServiceGRpc>(
-        metrics_registry_, meta_impl_, registry_manager_, request_executor_, metrics_lifecycle_);
+        metrics_registry_, meta_impl_, registry_manager_, request_pools_.executor, metrics_lifecycle_);
     meta_service_->SetLeaderGuardBeforeRegistryBinding(config_.MetaReplicationEnabled());
     ConfigureIngress(*meta_service_);
     admin_service_.reset(new AdminServiceGRpc(metrics_registry_, admin_impl_));
@@ -605,7 +618,7 @@ bool Server::StartHttpListeners() {
         metrics_registry_,
         meta_impl_,
         registry_manager_,
-        request_executor_,
+        request_pools_.executor,
         metrics_lifecycle_,
         report_event_body_budget_,
         [reporter = metrics_reporter_]() { reporter->ReportEventBodyBudgetRejections(1); });
@@ -919,61 +932,79 @@ void Server::ReportMetrics(bool final_snapshot) {
         metrics_registry_->GetGauge("service.report_event_body_budget_rejected") =
             static_cast<double>(rejected) / std::chrono::duration<double>(elapsed).count();
     }
-    if (request_executor_) {
-        const auto state = request_executor_->TakeMetricsSnapshot();
-        // Aggregate at most once per reporting interval, outside admission's
-        // hot-path lock. Stop also retains an unconditional final summary.
-        if (!final_snapshot && state.rejected != last_request_rejected_) {
-            KVCM_LOG_WARN("service request submissions rejected: total=%zu, queued=%zu, running=%zu",
-                          state.rejected,
-                          state.queued,
-                          state.running);
-        }
-        if (metrics_registry_) {
-            metrics_registry_->GetGauge("service.request_queue_length") = state.queued;
-            metrics_registry_->GetGauge("service.request_queue_length_max") = state.queue_length_max;
-            metrics_registry_->GetGauge("service.request_queue_length_avg") = state.queue_length_avg;
-            metrics_registry_->GetGauge("service.request_queue_capacity") = config_.GetServiceWorkerQueueCapacity();
-            metrics_registry_->GetGauge("service.request_wait_time_us_max") = state.wait_time.max_us;
-            metrics_registry_->GetGauge("service.request_wait_time_us_avg") = state.wait_time.AvgUs();
-            metrics_registry_->GetGauge("service.request_execution_time_us_max") = state.execution_time.max_us;
-            metrics_registry_->GetGauge("service.request_execution_time_us_avg") = state.execution_time.AvgUs();
-            metrics_registry_->GetCounter("service.request_completed") += state.execution_time.count;
-            metrics_registry_->GetGauge("service.request_running") = state.running;
-            metrics_registry_->GetCounter("service.request_rejected") += state.rejected - last_request_rejected_;
-            metrics_registry_->GetCounter("service.request_discarded") += state.discarded - last_request_discarded_;
-            last_request_rejected_ = state.rejected;
-            last_request_discarded_ = state.discarded;
-
-            // Publish cumulative histogram buckets from one consistent snapshot.
-            // The existing exporter stores sums in microseconds and emits seconds.
-            const std::string family = "service.request_queue_wait_seconds";
-            metrics_registry_->RegisterHistogramFamily(family);
-            for (const auto *suffix : {"_bucket", "_sum", "_count"}) {
-                metrics_registry_->MapMetricToFamily(family + suffix, family);
-            }
-            uint64_t cumulative_delta = 0;
-            for (std::size_t i = 0; i < state.queue_wait.buckets.size(); ++i) {
-                cumulative_delta += state.queue_wait.buckets[i] - last_queue_wait_.buckets[i];
-                const auto &bounds = ServiceRequestExecutor::kQueueWaitBoundsUs;
-                const auto le = i < bounds.size() ? std::to_string(static_cast<double>(bounds[i]) / 1e6) : "+Inf";
-                metrics_registry_->GetCounter(family + "_bucket", {{"le", le}}) += cumulative_delta;
-            }
-            metrics_registry_->GetCounter(family + "_sum") += state.queue_wait.sum_us - last_queue_wait_.sum_us;
-            metrics_registry_->GetCounter(family + "_count") += state.queue_wait.count - last_queue_wait_.count;
-            last_queue_wait_ = state.queue_wait;
-        }
-        if (final_snapshot) {
-            KVCM_LOG_INFO("service request executor stopped: queued=%zu, running=%zu, rejected=%zu, discarded=%zu",
-                          state.queued,
-                          state.running,
-                          state.rejected,
-                          state.discarded);
-        }
+    if (request_pools_.executor) {
+        ReportRequestMetrics(RequestPath::kNormal, final_snapshot);
+    }
+    if (request_pools_.HasFastQueue()) {
+        ReportRequestMetrics(RequestPath::kFast, final_snapshot);
     }
     if (metrics_reporter_) {
         metrics_reporter_->ReportInterval();
     }
+}
+
+void Server::ReportRequestMetrics(RequestPath queue, bool final_snapshot) {
+    const bool fast = queue == RequestPath::kFast;
+    const char *path = fast ? "fast" : "normal";
+    auto &previous = fast ? last_fast_ : last_normal_;
+    const auto state = request_pools_.executor->TakeMetricsSnapshot(queue);
+    // Aggregate at most once per reporting interval, outside admission's
+    // hot-path lock. Stop also retains an unconditional final summary.
+    if (!final_snapshot && state.rejected != previous.rejected) {
+        KVCM_LOG_WARN("service request submissions rejected: total=%zu, queued=%zu, running=%zu, path=%s",
+                      state.rejected,
+                      state.queued,
+                      state.running,
+                      path);
+    }
+    if (metrics_registry_) {
+        MetricsTags tags;
+        if (request_pools_.HasFastQueue()) {
+            tags["path"] = path;
+        }
+        metrics_registry_->GetGauge("service.request_queue_length", tags) = state.queued;
+        metrics_registry_->GetGauge("service.request_queue_length_max", tags) = state.queue_length_max;
+        metrics_registry_->GetGauge("service.request_queue_length_avg", tags) = state.queue_length_avg;
+        metrics_registry_->GetGauge("service.request_queue_capacity", tags) =
+            fast ? config_.GetFastPathWorkerQueueCapacity() : config_.GetServiceWorkerQueueCapacity();
+        metrics_registry_->GetGauge("service.request_wait_time_us_max", tags) = state.wait_time.max_us;
+        metrics_registry_->GetGauge("service.request_wait_time_us_avg", tags) = state.wait_time.AvgUs();
+        metrics_registry_->GetGauge("service.request_execution_time_us_max", tags) = state.execution_time.max_us;
+        metrics_registry_->GetGauge("service.request_execution_time_us_avg", tags) = state.execution_time.AvgUs();
+        metrics_registry_->GetGauge("service.request_completion_tokens", tags) = state.completion_tokens;
+        metrics_registry_->GetCounter("service.request_completed", tags) += state.execution_time.count;
+        metrics_registry_->GetGauge("service.request_running", tags) = state.running;
+        metrics_registry_->GetCounter("service.request_rejected", tags) += state.rejected - previous.rejected;
+        metrics_registry_->GetCounter("service.request_discarded", tags) += state.discarded - previous.discarded;
+
+        // Publish cumulative histogram buckets from one consistent snapshot.
+        // The existing exporter stores sums in microseconds and emits seconds.
+        const std::string family = "service.request_queue_wait_seconds";
+        metrics_registry_->RegisterHistogramFamily(family);
+        for (const auto *suffix : {"_bucket", "_sum", "_count"}) {
+            metrics_registry_->MapMetricToFamily(family + suffix, family);
+        }
+        auto bucket_tags = tags;
+        uint64_t cumulative_delta = 0;
+        for (std::size_t i = 0; i < state.queue_wait.buckets.size(); ++i) {
+            cumulative_delta += state.queue_wait.buckets[i] - previous.queue_wait.buckets[i];
+            const auto &bounds = ServiceRequestExecutor::kQueueWaitBoundsUs;
+            const auto le = i < bounds.size() ? std::to_string(static_cast<double>(bounds[i]) / 1e6) : "+Inf";
+            bucket_tags["le"] = le;
+            metrics_registry_->GetCounter(family + "_bucket", bucket_tags) += cumulative_delta;
+        }
+        metrics_registry_->GetCounter(family + "_sum", tags) += state.queue_wait.sum_us - previous.queue_wait.sum_us;
+        metrics_registry_->GetCounter(family + "_count", tags) += state.queue_wait.count - previous.queue_wait.count;
+    }
+    if (final_snapshot) {
+        KVCM_LOG_INFO("service request executor stopped: queued=%zu, running=%zu, rejected=%zu, discarded=%zu, path=%s",
+                      state.queued,
+                      state.running,
+                      state.rejected,
+                      state.discarded,
+                      path);
+    }
+    previous = state;
 }
 
 void Server::BeginShutdown() {
@@ -1011,10 +1042,11 @@ void Server::BeginShutdown() {
     if (metadata_replication_) {
         metadata_replication_->Stop();
     }
-    if (request_executor_) {
-        request_executor_->CloseAdmission(config_.GetServiceWorkerShutdownMode() == "drain"
-                                              ? ServiceRequestExecutor::ShutdownMode::kDrain
-                                              : ServiceRequestExecutor::ShutdownMode::kDiscardPending);
+    const auto mode = config_.GetServiceWorkerShutdownMode() == "drain"
+                          ? ServiceRequestExecutor::ShutdownMode::kDrain
+                          : ServiceRequestExecutor::ShutdownMode::kDiscardPending;
+    if (request_pools_.executor) {
+        request_pools_.executor->CloseAdmission(mode);
     }
     if (report_event_body_budget_thread_) {
         report_event_body_budget_thread_->Stop();
@@ -1046,8 +1078,8 @@ void Server::Stop() {
     KVCM_LOG_INFO("rpc server stopped.");
     // Workers and both network executors must stay alive until accepted requests
     // have finished handing their results back to the transport.
-    if (request_executor_) {
-        request_executor_->Drain();
+    if (request_pools_.executor) {
+        request_pools_.executor->Drain();
     }
     if (metadata_replica_store_) {
         metadata_replica_store_->Stop();
@@ -1071,8 +1103,8 @@ void Server::Stop() {
     if (role_state_metrics_thread_) {
         role_state_metrics_thread_->Stop();
     }
-    if (request_executor_) {
-        request_executor_->Join();
+    if (request_pools_.executor) {
+        request_pools_.executor->Join();
     }
     if (metrics_report_thread_) {
         metrics_report_thread_->Stop();

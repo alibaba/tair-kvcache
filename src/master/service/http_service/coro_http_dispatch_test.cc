@@ -116,7 +116,7 @@ public:
     async_simple::coro::Lazy<HttpDispatchResult>
     Call(coro_http::coro_http_connection *, StringMessage *request, StringMessage *response) {
         return DispatchHttpRequest(
-            executor_,
+            {executor_, RequestPath::kNormal},
             [work = work_, request, response] { return work(request, response); },
             [response](ServiceRequestExecutor::SubmitResult, const char *message) { response->set_value(message); });
     }
@@ -268,8 +268,16 @@ TEST(CoroHttpDispatchTest, FullDiscardAndClosedCompleteWithoutExecutingBusiness)
 
 class MetaDispatchService : public MetaServiceHttp {
 public:
-    using MetaServiceHttp::MetaServiceHttp;
     using MetaServiceHttp::LimitReportEventBodyBytes;
+    using MetaServiceHttp::MetaServiceHttp;
+    HandlerType FinishHandler(bool arena) {
+        using namespace proto::meta;
+        if (arena) {
+            return GetArenaHandler<MetaServiceHttp, FinishWriteCacheRequest, CommonResponse>(
+                &MetaServiceHttp::FinishWriteCache);
+        }
+        return GetHandler<MetaServiceHttp, FinishWriteCacheRequest, CommonResponse>(&MetaServiceHttp::FinishWriteCache);
+    }
     HandlerType MissingInstanceHandler(bool arena = false) {
         if (arena) {
             return GetArenaHandler<MetaServiceHttp,
@@ -476,7 +484,7 @@ TEST(CoroHttpDispatchTest, ReportEventBudgetRejectsBeforeQueueAndReleasesAfterRe
 class MetaSubmitRaceService : public MetaDispatchService {
 public:
     using MetaDispatchService::MetaDispatchService;
-    CachedJsonResponse TryRejectRequest() override { return std::nullopt; }
+    CachedJsonResponse TryRejectRequest(RequestPath) override { return std::nullopt; }
 };
 
 TEST(CoroHttpDispatchTest, OverloadedMetaRejectsBeforeParsingJson) {
@@ -520,6 +528,49 @@ TEST(CoroHttpDispatchTest, OverloadedMetaRejectsBeforeParsingJson) {
     EXPECT_NE(std::string::npos, closed.body.find("stopping"));
     gate->Open();
     executor->Drain();
+}
+
+TEST(CoroHttpDispatchTest, BothHandlerTypesIsolateMatchFromFinishWrite) {
+    auto normal = std::make_shared<ServiceRequestExecutor>();
+    ASSERT_TRUE(normal->Init({1, 1, 0}, 1, 1));
+    auto gate = std::make_shared<Gate>();
+    std::promise<void> entered;
+    auto ready = entered.get_future();
+    normal->TrySubmit({[&entered, gate](ServiceRequestExecutor::CompletionToken) {
+                           entered.set_value();
+                           gate->Wait();
+                       },
+                       [](ServiceRequestExecutor::CompletionToken) {}});
+    EXPECT_EQ(std::future_status::ready, ready.wait_for(5s));
+    normal->TrySubmit({[](ServiceRequestExecutor::CompletionToken) {}, [](ServiceRequestExecutor::CompletionToken) {}});
+    auto metrics = std::make_shared<MetricsRegistry>();
+    MetaDispatchService service(metrics,
+                                nullptr,
+                                std::make_shared<RegistryManager>("", metrics),
+                                normal,
+                                std::make_shared<MetricsLifecycle>(),
+                                std::make_shared<ReportEventBodyBudget>(1024),
+                                nullptr);
+    service.Init();
+    IoLoop io;
+    for (bool arena : {false, true}) {
+        auto reply = io.Start(service.MissingInstanceHandler(arena), R"({"instance_id":"missing"})").get();
+        EXPECT_NE(std::string::npos, reply.body.find("INSTANCE_NOT_EXIST"));
+        auto finish = io.Start(service.FinishHandler(arena), "not json").get();
+        EXPECT_NE(std::string::npos, finish.body.find("SERVICE_BUSY"));
+    }
+    EXPECT_EQ(2u, normal->GetSnapshot().rejected);
+    EXPECT_EQ(2u, normal->GetSnapshot(RequestPath::kFast).queue_wait.count);
+    normal->CloseAdmission();
+    gate->Open();
+    for (bool arena : {false, true}) {
+        auto reply = io.Start(service.MissingInstanceHandler(arena), "not json").get();
+        EXPECT_NE(std::string::npos, reply.body.find("SERVER_NOT_LEADER"));
+        auto finish = io.Start(service.FinishHandler(arena), "not json").get();
+        EXPECT_NE(std::string::npos, finish.body.find("SERVER_NOT_LEADER"));
+    }
+    EXPECT_EQ(4u, normal->GetSnapshot().rejected);
+    EXPECT_EQ(2u, normal->GetSnapshot(RequestPath::kFast).rejected);
 }
 
 TEST(CoroHttpDispatchTest, MetaCollectorLookupWaitsOnWorkerWithoutBlockingSingleIoThread) {

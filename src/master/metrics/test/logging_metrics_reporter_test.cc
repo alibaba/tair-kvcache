@@ -37,6 +37,8 @@ protected:
 
 TEST_F(LoggingMetricsReporterTest, ExecutorSummaryIsLoggedSeparatelyFromFullSnapshot) {
     metrics_registry_->GetGauge("service.request_queue_length") = 3;
+    metrics_registry_->GetGauge("service.request_running", {{"path", "fast"}}) = 1;
+    metrics_registry_->GetGauge("service.request_running", {{"path", "normal"}}) = 4;
     metrics_registry_->GetGauge("service.request_queue_capacity") = 2048;
     metrics_registry_->GetGauge("service.request_wait_time_us_max") = 24000;
     metrics_registry_->GetGauge("service.request_wait_time_us_avg") = 12000;
@@ -55,6 +57,8 @@ TEST_F(LoggingMetricsReporterTest, ExecutorSummaryIsLoggedSeparatelyFromFullSnap
     const auto &summary = captured_metrics_logs.front();
     EXPECT_EQ(0u, summary.find("[Report_Request_Executor_Metrics_By_Print]|"));
     EXPECT_NE(std::string::npos, summary.find("[service.request_queue_capacity]:2048|"));
+    EXPECT_NE(std::string::npos, summary.find("[service.request_running]:[{path:fast}]:1|"));
+    EXPECT_NE(std::string::npos, summary.find("[service.request_running]:[{path:normal}]:4|"));
     EXPECT_NE(std::string::npos, summary.find("[service.request_wait_time_us_max]:24000|"));
     EXPECT_NE(std::string::npos, summary.find("[service.request_wait_time_us_avg]:12000|"));
     EXPECT_NE(std::string::npos, summary.find("[service.request_execution_time_us_max]:8000|"));
