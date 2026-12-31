@@ -6,7 +6,6 @@
 #include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -23,6 +22,7 @@
 #include "src/master/service/service_extension.h"
 #include "src/master/service/service_request_executor.h"
 #include "src/master/service/test/extension_echo_service.grpc.pb.h"
+#include "src/master/service/util/proto_message_json_util.h"
 #include "ylt/coro_http/coro_http_client.hpp"
 
 namespace kv_cache_manager {
@@ -39,74 +39,29 @@ public:
     void Init() override {}
 
     void RegisterHandler() override {
-        if (register_conflicting_route_) {
-            RegisterPostHandler("/api/getClusterInfo",
-                                [](coro_http::coro_http_request &,
-                                   coro_http::coro_http_response &res) -> async_simple::coro::Lazy<void> {
-                                    res.set_status_and_content(coro_http::status_type::ok, "{}");
-                                    co_return;
-                                });
-            return;
-        }
+        RegisterPostHandler(register_conflicting_route_ ? "/api/getClusterInfo" : "/ext/echo",
+                            GetHandler<EchoHttpAdapter, proto::test_ext::EchoRequest, proto::test_ext::EchoResponse>(
+                                &EchoHttpAdapter::Echo));
         RegisterPostHandler(
-            "/ext/echo",
-            MakeRawAsyncHandler(
-                executor_,
-                [](coro_http::coro_http_request &req) -> PreparedRawHttpRequest {
-                    std::string body(req.get_body());
-                    std::string auth(req.get_header_value("Authorization"));
-                    return {std::nullopt, [body = std::move(body), auth = std::move(auth)](RawAsyncDone done) {
-                                // Complete asynchronously on a detached helper thread to prove
-                                // worker threads are not required to stay blocked until reply.
-                                std::thread([body = std::move(body), auth = std::move(auth), done = std::move(done)]() {
-                                    done({coro_http::status_type::ok,
-                                          "application/json",
-                                          {{"X-Ext-Auth", auth}},
-                                          R"({"echo":")" + body + R"("})"});
-                                }).detach();
-                            }};
-                },
-                nullptr,
-                "ExtEcho"));
-
-        RegisterGetHandler(
-            "/ext/ping",
-            MakeRawAsyncHandler(
-                executor_,
-                [](coro_http::coro_http_request &req) -> PreparedRawHttpRequest {
-                    std::string name(req.get_decode_query_value("name"));
-                    return {
-                        std::nullopt, [name = std::move(name)](RawAsyncDone done) {
-                            done({coro_http::status_type::ok, "application/json", {}, R"({"pong":")" + name + R"("})"});
-                        }};
-                },
-                nullptr,
-                "ExtPing"));
-
-        RegisterDeleteHandler("/ext/item",
-                              MakeRawAsyncHandler(
-                                  executor_,
-                                  [](coro_http::coro_http_request &req) -> PreparedRawHttpRequest {
-                                      std::string id(req.get_decode_query_value("id"));
-                                      if (id.empty()) {
-                                          return {RawHttpReply{coro_http::status_type::bad_request,
-                                                               "application/json",
-                                                               {},
-                                                               R"({"error":"missing id"})"},
-                                                  {}};
-                                      }
-                                      return {std::nullopt, [id = std::move(id)](RawAsyncDone done) {
-                                                  done({coro_http::status_type::accepted,
-                                                        "application/json",
-                                                        {},
-                                                        R"({"deleted":")" + id + R"("})"});
-                                              }};
-                                  },
-                                  nullptr,
-                                  "ExtDelete"));
+            "/ext/echoArena",
+            GetArenaHandler<EchoHttpAdapter, proto::test_ext::EchoRequest, proto::test_ext::EchoResponse>(
+                &EchoHttpAdapter::Echo));
     }
 
 private:
+    async_simple::coro::Lazy<HttpDispatchResult>
+    Echo(coro_http::coro_http_connection *, proto::test_ext::EchoRequest *req, proto::test_ext::EchoResponse *res) {
+        return DispatchAsyncHttpRequest(
+            *executor_,
+            [req, res](AsyncDispatchDone done) {
+                res->set_request_id(req->trace_id());
+                res->set_payload("echo:" + req->payload());
+                done(std::nullopt, false);
+            },
+            nullptr,
+            "ExtensionEchoService.Echo");
+    }
+
     std::shared_ptr<ServiceRequestExecutor> executor_;
     bool register_conflicting_route_ = false;
 };
@@ -120,13 +75,7 @@ public:
 
     bool Init(const ServiceExtensionContext &context) override {
         Record("svc_init");
-        if (!context.metrics_registry) {
-            return false;
-        }
-        if (context.config.HasWorkerSetting("test.ext.mode")) {
-            observed_setting_ = context.config.WorkerSetting("test.ext.mode");
-        }
-        return true;
+        return context.metrics_registry != nullptr;
     }
 
     bool RegisterGrpcServices(grpc::ServerBuilder &builder,
@@ -172,6 +121,7 @@ public:
                               CoroHttpService &,
                               std::shared_ptr<ServiceRequestExecutor> executor) override {
         Record("svc_reg_http");
+        EXPECT_EQ(executor_, executor);
         http_adapter_ = std::make_unique<EchoHttpAdapter>(std::move(executor), conflict_http_);
         http_adapter_->Init();
         http_adapter_->RegisterHandler();
@@ -186,8 +136,6 @@ public:
     void StopAccepting() override { Record("svc_stop_accepting"); }
     void Stop() noexcept override { Record("svc_stop"); }
 
-    const std::string &observed_setting() const { return observed_setting_; }
-
 private:
     void Record(const std::string &event) {
         if (events_) {
@@ -197,7 +145,6 @@ private:
 
     std::vector<std::string> *events_;
     bool conflict_http_ = false;
-    std::string observed_setting_;
     std::shared_ptr<ServiceRequestExecutor> executor_;
     std::unique_ptr<EchoAsyncService> grpc_service_;
     std::unique_ptr<EchoHttpAdapter> http_adapter_;
@@ -205,48 +152,29 @@ private:
 
 class RecordingProcExtension final : public ProcessExtension {
 public:
-    RecordingProcExtension(std::vector<std::string> &events, std::string &observed_setting)
-        : events_(events), observed_setting_(observed_setting) {}
-
+    explicit RecordingProcExtension(std::vector<std::string> &events) : events_(events) {}
     ~RecordingProcExtension() override { events_.push_back("proc_destroy"); }
-
-    void RegisterConfigSettings(ServerConfig &config) override {
-        events_.push_back("proc_reg_config");
-        config.AddWorkerSetting("test.ext.mode");
-    }
 
     bool Start(const ProcessExtensionContext &) override {
         events_.push_back("proc_start");
-        return true;
+        // RunWorker has installed the signal handlers and retains this request
+        // until the server finishes starting.
+        return std::raise(SIGTERM) == 0;
     }
 
     std::vector<std::unique_ptr<ServiceExtension>> CreateServiceExtensions() override {
         events_.push_back("proc_create_svc");
-        auto ext = std::make_unique<EchoServiceExtension>(&events_);
-        ext_ptr_ = ext.get();
         std::vector<std::unique_ptr<ServiceExtension>> list;
-        list.push_back(std::move(ext));
+        list.push_back(std::make_unique<EchoServiceExtension>(&events_));
         return list;
     }
 
-    void OnServerReady(std::shared_ptr<MetricsRegistry>) override {
-        events_.push_back("proc_ready");
-        if (ext_ptr_) {
-            observed_setting_ = ext_ptr_->observed_setting();
-        }
-    }
-
-    void OnServerShutdown() override {
-        events_.push_back("proc_shutdown");
-        ext_ptr_ = nullptr;
-    }
-
+    void OnServerReady(std::shared_ptr<MetricsRegistry>) override { events_.push_back("proc_ready"); }
+    void OnServerShutdown() override { events_.push_back("proc_shutdown"); }
     void Stop() noexcept override { events_.push_back("proc_stop"); }
 
 private:
     std::vector<std::string> &events_;
-    std::string &observed_setting_;
-    EchoServiceExtension *ext_ptr_ = nullptr;
 };
 
 template <typename Predicate>
@@ -261,27 +189,24 @@ bool WaitUntil(Predicate predicate, std::chrono::milliseconds timeout = 5s) {
     return true;
 }
 
-std::string RawHttpRequest(uint16_t port,
-                           const std::string &method,
-                           const std::string &path,
-                           const std::string &body = {},
-                           const std::vector<std::pair<std::string, std::string>> &headers = {}) {
-    asio::io_context io;
-    asio::ip::tcp::socket socket(io);
-    socket.connect(asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), port));
-    std::string req = method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n";
-    for (const auto &[k, v] : headers) {
-        req += k + ": " + v + "\r\n";
-    }
-    if (!body.empty() || method == "POST") {
-        req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
-    }
-    req += "\r\n" + body;
-    asio::write(socket, asio::buffer(req));
-    std::string response;
-    std::error_code ec;
-    asio::read(socket, asio::dynamic_buffer(response), ec);
-    return response;
+std::string HttpUrl(uint16_t port, const std::string &path) {
+    return "http://127.0.0.1:" + std::to_string(port) + path;
+}
+
+void CheckHttpEcho(uint16_t port, const std::string &path) {
+    SCOPED_TRACE(path);
+    coro_http::coro_http_client client;
+    const auto url = HttpUrl(port, path);
+    // Cinatra passes an empty body for requests after the first in a pipeline.
+    EXPECT_EQ(400, client.post(url, "", coro_http::req_content_type::json).status);
+    const auto result =
+        client.post(url, R"({"trace_id":"http-ext","payload":"world"})", coro_http::req_content_type::json);
+    ASSERT_FALSE(result.net_err) << result.net_err.message();
+    ASSERT_EQ(200, result.status);
+    proto::test_ext::EchoResponse echo;
+    ASSERT_TRUE(ProtoMessageJsonUtil::FromJson(result.resp_body, &echo));
+    EXPECT_EQ("http-ext", echo.request_id());
+    EXPECT_EQ("echo:world", echo.payload());
 }
 
 TEST(ServiceExtensionTest, RejectsNullAndLateExtensionsWithoutRunningHooks) {
@@ -415,32 +340,18 @@ TEST(ServiceExtensionTest, SharesPortsAndExecutorWithBuiltInMetaService) {
         EXPECT_NE(std::string::npos, resp.request_id().find("ext-t1"));
     }
 
-    // 2. Built-in MetaServiceHttp and extension POST/GET/DEL routes share the same HTTP port.
+    // The same protobuf service also accepts JSON on the Meta HTTP port.
     {
-        const std::string resp =
-            RawHttpRequest(http_port, "POST", "/api/getClusterInfo", R"({"trace_id":"http-meta"})");
-        EXPECT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
+        coro_http::coro_http_client client;
+        const auto meta = client.post(HttpUrl(http_port, "/api/getClusterInfo"),
+                                      R"({"trace_id":"http-meta"})",
+                                      coro_http::req_content_type::json);
+        EXPECT_EQ(200, meta.status);
+        const auto invalid = client.post(HttpUrl(http_port, "/ext/echo"), "invalid", coro_http::req_content_type::json);
+        EXPECT_EQ(400, invalid.status);
     }
-    {
-        const std::string resp =
-            RawHttpRequest(http_port, "POST", "/ext/echo", "world", {{"Authorization", "Basic dGVzdA=="}});
-        EXPECT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
-        EXPECT_NE(std::string::npos, resp.find("X-Ext-Auth: Basic dGVzdA==")) << resp;
-        EXPECT_NE(std::string::npos, resp.find(R"({"echo":"world"})")) << resp;
-    }
-    {
-        const std::string resp = RawHttpRequest(http_port, "GET", "/ext/ping?name=alice");
-        EXPECT_TRUE(resp.starts_with("HTTP/1.1 200")) << resp;
-        EXPECT_NE(std::string::npos, resp.find(R"({"pong":"alice"})")) << resp;
-    }
-    {
-        const std::string bad = RawHttpRequest(http_port, "DELETE", "/ext/item");
-        EXPECT_TRUE(bad.starts_with("HTTP/1.1 400")) << bad;
-
-        const std::string ok = RawHttpRequest(http_port, "DELETE", "/ext/item?id=42");
-        EXPECT_TRUE(ok.starts_with("HTTP/1.1 202")) << ok;
-        EXPECT_NE(std::string::npos, ok.find(R"({"deleted":"42"})")) << ok;
-    }
+    CheckHttpEcho(http_port, "/ext/echo");
+    CheckHttpEcho(http_port, "/ext/echoArena");
 
     server.Stop();
     server.Wait();
@@ -472,12 +383,9 @@ TEST(ServiceExtensionTest, HttpRouteCollisionFailsServerStart) {
 
 void RunProcessExtensionCommandLine() {
     std::vector<std::string> events;
-    std::string observed_setting;
     {
-        CommandLine command(std::make_unique<RecordingProcExtension>(events, observed_setting));
+        CommandLine command(std::make_unique<RecordingProcExtension>(events));
         const char *argv[] = {"test",
-                              "-e",
-                              "test.ext.mode=custom-enabled",
                               "-e",
                               "kvcm.coordination.uri=memory://",
                               "-e",
@@ -494,19 +402,13 @@ void RunProcessExtensionCommandLine() {
                               "kvcm.service.grpc_cq_thread_num=1",
                               "-e",
                               "kvcm.service.worker_thread_num=1"};
-        std::thread killer([] {
-            std::this_thread::sleep_for(300ms);
-            std::raise(SIGTERM);
-        });
         optind = 0;
         const int rc = command.Run(static_cast<int>(sizeof(argv) / sizeof(argv[0])), argv);
-        killer.join();
         if (rc != 0) {
             _exit(2);
         }
     }
     const std::vector<std::string> expected = {
-        "proc_reg_config",
         "proc_start",
         "proc_create_svc",
         "svc_init",
@@ -521,10 +423,10 @@ void RunProcessExtensionCommandLine() {
         "proc_stop",
         "proc_destroy",
     };
-    _exit(observed_setting == "custom-enabled" && events == expected ? 0 : 1);
+    _exit(events == expected ? 0 : 1);
 }
 
-TEST(ServiceExtensionTest, ProcessExtensionSuppliesConfigSettingsAndServiceExtensions) {
+TEST(ServiceExtensionTest, ProcessExtensionSuppliesServicesAndRetainsEarlyTerminationSignal) {
     EXPECT_EXIT(RunProcessExtensionCommandLine(), testing::ExitedWithCode(0), "");
 }
 
@@ -615,13 +517,13 @@ public:
     bool RegisterHttpHandlers(CoroHttpService &meta_http,
                               CoroHttpService &,
                               std::shared_ptr<ServiceRequestExecutor>) override {
-        meta_http.RegisterGetHandler("/ext/gated",
-                                     [this](coro_http::coro_http_request &,
-                                            coro_http::coro_http_response &res) -> async_simple::coro::Lazy<void> {
-                                         http_calls_.fetch_add(1);
-                                         res.set_status_and_content(coro_http::status_type::ok, R"({"ready":true})");
-                                         co_return;
-                                     });
+        meta_http.RegisterPostHandler("/ext/gated",
+                                      [this](coro_http::coro_http_request &,
+                                             coro_http::coro_http_response &res) -> async_simple::coro::Lazy<void> {
+                                          http_calls_.fetch_add(1);
+                                          res.set_status_and_content(coro_http::status_type::ok, R"({"ready":true})");
+                                          co_return;
+                                      });
         return true;
     }
 
@@ -685,8 +587,9 @@ TEST(ServiceExtensionTest, ExtensionTrafficIsGatedUntilAllStartHooksSucceed) {
     ASSERT_GT(http_port, 0);
 
     // HTTP extension route must return 503 while extension Start() is still running.
-    const std::string early_http = RawHttpRequest(http_port, "GET", "/ext/gated");
-    EXPECT_TRUE(early_http.starts_with("HTTP/1.1 503")) << early_http;
+    coro_http::coro_http_client client;
+    const auto url = HttpUrl(http_port, "/ext/gated");
+    EXPECT_EQ(503, client.post(url, "{}", coro_http::req_content_type::json).status);
     EXPECT_EQ(0, http_calls.load());
 
     // gRPC extension call must remain unaccepted until Start() completes.
@@ -713,8 +616,7 @@ TEST(ServiceExtensionTest, ExtensionTrafficIsGatedUntilAllStartHooksSucceed) {
     EXPECT_EQ("gated:ping", grpc_payload);
     EXPECT_EQ(1, grpc_calls.load());
 
-    const std::string ready_http = RawHttpRequest(http_port, "GET", "/ext/gated");
-    EXPECT_TRUE(ready_http.starts_with("HTTP/1.1 200")) << ready_http;
+    EXPECT_EQ(200, client.post(url, "{}", coro_http::req_content_type::json).status);
     EXPECT_EQ(1, http_calls.load());
 
     server.Stop();
@@ -811,20 +713,6 @@ TEST(ServiceExtensionTest, PartialInitAndStartRollbackAndThrowingStopAcceptingCo
         };
         EXPECT_EQ(expected, events);
     }
-}
-
-class ThrowingConfigProcExtension final : public ProcessExtension {
-public:
-    void RegisterConfigSettings(ServerConfig &) override { throw std::runtime_error("config registration failed"); }
-    bool Start(const ProcessExtensionContext &) override { return true; }
-    void Stop() noexcept override {}
-};
-
-TEST(ServiceExtensionTest, CommandLineContainsRegisterConfigSettingsException) {
-    CommandLine command(std::make_unique<ThrowingConfigProcExtension>());
-    const char *argv[] = {"test"};
-    optind = 0;
-    EXPECT_EQ(-1, command.Run(1, argv));
 }
 
 class AsyncHandoffExtension final : public ServiceExtension {
@@ -1001,11 +889,7 @@ TEST(ServiceExtensionTest, HostOwnedGrpcServerWorksWithServiceExtension) {
         ASSERT_TRUE(ext_stub->Echo(&ctx, req, &resp).ok());
         EXPECT_EQ("echo:hi", resp.payload());
     }
-    {
-        const std::string reply = RawHttpRequest(server.GetHttpListeningPort(), "GET", "/ext/ping?name=host");
-        EXPECT_TRUE(reply.starts_with("HTTP/1.1 200")) << reply;
-        EXPECT_NE(std::string::npos, reply.find(R"({"pong":"host"})")) << reply;
-    }
+    CheckHttpEcho(server.GetHttpListeningPort(), "/ext/echo");
 
     server.BeginShutdown();
     host_rpc->Shutdown();

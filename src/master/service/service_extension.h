@@ -37,8 +37,11 @@ public:
 
     // Called during Server::RegisterGrpcServices after AsyncGrpcDispatcher::Prepare
     // and before AsyncGrpcDispatcher::StartPollers / ServerBuilder::BuildAndStart.
-    // gRPC requests registered on dispatcher are not accepted until all
-    // ServiceExtension::Start() hooks succeed.
+    // Use a generated AsyncService with AsyncGrpcDispatcher to accept calls
+    // only after all Start() hooks succeed and drain them during shutdown.
+    // Native synchronous or callback services registered directly on builder
+    // can receive calls as soon as BuildAndStart() runs, before Start(). They
+    // must gate readiness and drain their own in-flight work on shutdown.
     virtual bool RegisterGrpcServices(grpc::ServerBuilder & /*builder*/,
                                       AsyncGrpcDispatcher & /*dispatcher*/,
                                       std::shared_ptr<ServiceRequestExecutor> /*executor*/) {
@@ -57,7 +60,7 @@ public:
     }
 
     // Called during Server::Start after listeners are bound and before
-    // extension traffic (gRPC StartAccepting and HTTP readiness gate) opens.
+    // the dispatcher and extension HTTP routes begin accepting requests.
     // Keep this fast and bounded. The shared AsyncGrpcDispatcher::StartAccepting()
     // waits for every hook. Do heavy initialization in ProcessExtension::Start().
     virtual bool Start() { return true; }

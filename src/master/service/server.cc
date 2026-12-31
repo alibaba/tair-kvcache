@@ -91,9 +91,7 @@ bool Server::AddServiceExtension(std::unique_ptr<ServiceExtension> extension) {
     return true;
 }
 
-uint16_t Server::GetHttpListeningPort() const {
-    return meta_http_service_ ? meta_http_service_->ListeningPort() : 0;
-}
+uint16_t Server::GetHttpListeningPort() const { return meta_http_service_ ? meta_http_service_->ListeningPort() : 0; }
 
 bool Server::Init(const ServerConfig &config) {
     if (metrics_registry_ || stop_) {
@@ -236,8 +234,7 @@ bool Server::Init(const ServerConfig &config) {
         return false;
     }
 
-    const ServiceExtensionContext extension_context{
-        config_, metrics_registry_, metrics_reporter_, metrics_lifecycle_};
+    const ServiceExtensionContext extension_context{config_, metrics_registry_, metrics_reporter_, metrics_lifecycle_};
     for (size_t i = 0; i < service_extensions_.size(); ++i) {
         if (!service_extensions_[i]->Init(extension_context)) {
             KVCM_LOG_ERROR("service extension init failed");
@@ -697,11 +694,11 @@ bool Server::StartHttpListeners() {
     }
 
     if (initialized_extension_count_ > 0) {
-        auto gate_wrapper = [ready = extensions_ready_](
-                                CoroHttpService::HandlerType inner) -> CoroHttpService::HandlerType {
-            return [ready = std::move(ready), inner = std::move(inner)](
-                       coro_http::coro_http_request &req,
-                       coro_http::coro_http_response &res) -> async_simple::coro::Lazy<void> {
+        auto gate_wrapper =
+            [ready = extensions_ready_](CoroHttpService::HandlerType inner) -> CoroHttpService::HandlerType {
+            return [ready = std::move(ready),
+                    inner = std::move(inner)](coro_http::coro_http_request &req,
+                                              coro_http::coro_http_response &res) -> async_simple::coro::Lazy<void> {
                 if (!ready->load(std::memory_order_acquire)) {
                     res.add_header("Content-Type", "application/json");
                     res.set_status_and_content(coro_http::status_type::service_unavailable,

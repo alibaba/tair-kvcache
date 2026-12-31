@@ -3,6 +3,7 @@ syntax = "proto3";
 package kv_cache_manager.proto.test_ext;
 
 option cc_generic_services = false;
+option cc_enable_arenas = true;
 
 message EchoRequest {
     string trace_id = 1;

@@ -1,6 +1,5 @@
 #include "src/master/service/command_line.h"
 
-#include <cstdio>
 #include <exception>
 #include <utility>
 
@@ -72,22 +71,8 @@ CommandLine::~CommandLine() = default;
 int CommandLine::Run(int argc, const char *argv[]) {
     ServerConfig config;
     RegisterWorkerSettings(config);
-    std::unique_ptr<ProcessExtension> extension;
-    try {
-        extension = extension_ ? std::move(extension_) : CreateProcessExtension();
-        if (extension) {
-            extension->RegisterConfigSettings(config);
-        }
-    } catch (const std::exception &error) {
-        fprintf(stderr, "Process extension setup failed: %s\n", error.what());
-        return -1;
-    } catch (...) {
-        fprintf(stderr, "Process extension setup failed.\n");
-        return -1;
-    }
-    auto pending = std::make_shared<std::unique_ptr<ProcessExtension>>(std::move(extension));
-    return RunWorker(argc, argv, config, [pending](const CommandArgs &args) {
-        return std::make_unique<MasterWorker>(std::move(*pending), args);
+    return RunWorker(argc, argv, config, [this](const CommandArgs &args) {
+        return std::make_unique<MasterWorker>(extension_ ? std::move(extension_) : CreateProcessExtension(), args);
     });
 }
 } // namespace kv_cache_manager

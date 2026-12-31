@@ -24,6 +24,7 @@ cc_test(
         "//src/master/service:service_request_executor",
         "//src/master/service/grpc_service:async_grpc_dispatcher",
         "//src/master/service/http_service",
+        "//src/master/service/util:proto_message_json_util",
         "@com_google_googletest//:gtest",
         "@yalantinglibs//:ylt",
     ],

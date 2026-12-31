@@ -10,7 +10,6 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
-#include <vector>
 
 #include "google/protobuf/arena.h"
 #include "google/protobuf/message.h"
@@ -51,10 +50,7 @@ public:
 
     // Register only nonempty static paths before starting the listener.
     // StartListening rejects paths containing ':', '{' or ')'.
-    void RegisterGetHandler(const std::string &api, HandlerType handler);
     void RegisterPostHandler(const std::string &api, HandlerType handler);
-    void RegisterDeleteHandler(const std::string &api, HandlerType handler);
-    void RegisterPutHandler(const std::string &api, HandlerType handler);
     // Copy handlers and their captures. An invalid static path or a duplicate
     // method/path pair rejects the entire merge without changing the listener.
     bool MergeFrom(const CoroHttpService &other, HandlerWrapper wrapper = {});
@@ -74,38 +70,13 @@ public:
                              std::shared_ptr<const RequestContext> context = nullptr,
                              ServiceRequestExecutor::Admission admission = ServiceRequestExecutor::Admission::kRegular);
 
-    struct RawHttpReply {
-        coro_http::status_type status = coro_http::status_type::ok;
-        std::string content_type = "application/json";
-        std::vector<std::pair<std::string, std::string>> headers;
-        std::string body;
-    };
-
-    // The same completion and drop rules apply as for AsyncDispatchDone.
-    using RawAsyncDone = std::function<void(RawHttpReply)>;
-    using RawAsyncWork = std::function<void(RawAsyncDone)>;
-
-    struct PreparedRawHttpRequest {
-        std::optional<RawHttpReply> immediate_reply;
-        RawAsyncWork async_work;
-    };
-
-    // Prepare on IO and return either an immediate reply or work that owns
-    // its inputs. Never carry request views or the connection into a worker.
-    using RawPrepareFn = std::function<PreparedRawHttpRequest(coro_http::coro_http_request &)>;
-    using RawRejectFn = std::function<RawHttpReply(ServiceRequestExecutor::SubmitResult, const char *)>;
-
-    static HandlerType
-    MakeRawAsyncHandler(std::shared_ptr<ServiceRequestExecutor> executor,
-                        RawPrepareFn prepare_on_io,
-                        RawRejectFn reject,
-                        const char *request_type = "",
-                        ServiceRequestExecutor::Admission admission = ServiceRequestExecutor::Admission::kRegular);
-
     static std::string GetHttpClientIp(const coro_http::coro_http_connection *http_conn);
 
 protected:
     virtual CachedJsonResponse TryRejectRequest() { return std::nullopt; }
+    // Keep GET handlers synchronous. Cinatra batches pipelined GET/HEAD
+    // responses and connection.reply() cannot write an individual batch entry.
+    void RegisterGetHandler(const std::string &api, HandlerType handler);
     HandlerType WrapWithLogger(const std::string &api, HandlerType handler);
 
     static async_simple::coro::Lazy<HttpDispatchResult>
@@ -115,6 +86,8 @@ protected:
                         const char *request_type = "",
                         std::shared_ptr<const RequestContext> context = nullptr);
 
+    // Dispatching handlers require a POST with a nonempty JSON body. Cinatra
+    // supplies only headers for subsequent requests in a pipeline.
     template <typename ServiceType, typename PbRequestMessage, typename PbResponseMessage, typename Callback>
     HandlerType GetHandler(Callback callback);
     template <typename ServiceType, typename PbRequestMessage, typename PbResponseMessage, typename Callback>
@@ -132,8 +105,6 @@ private:
 
     std::unordered_map<std::string, HandlerType> get_handlers_{};
     std::unordered_map<std::string, HandlerType> post_handlers_{};
-    std::unordered_map<std::string, HandlerType> delete_handlers_{};
-    std::unordered_map<std::string, HandlerType> put_handlers_{};
     bool has_duplicate_route_ = false;
     std::unique_ptr<coro_http::coro_http_server> server_{};
     std::optional<async_simple::Future<std::error_code>> exit_result_;

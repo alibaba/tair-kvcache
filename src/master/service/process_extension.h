@@ -10,7 +10,6 @@
 namespace kv_cache_manager {
 
 class MetricsRegistry;
-class ServerConfig;
 
 struct ProcessExtensionContext {
     std::string config_file;
@@ -18,11 +17,6 @@ struct ProcessExtensionContext {
 };
 
 // Process-scoped services, independent of storage and shard leadership.
-// CommandLine::Run creates the extension and calls RegisterConfigSettings
-// before RunWorker parses arguments (including -h/-v exits) and configuration,
-// optionally forks via daemon(1, 1), and calls InitLogger. Construction and
-// registration must be lightweight, fork-safe and free of logging or other
-// side effects beyond registering settings.
 // The host calls Start after daemonization/logger setup and before Server::Init.
 // Stop is called even when Start fails or throws, after the Server is destroyed
 // and before logger teardown. It must drain work, be idempotent and not throw.
@@ -34,19 +28,16 @@ public:
     virtual bool Start(const ProcessExtensionContext &context) = 0;
     virtual void Stop() noexcept = 0;
 
-    // CommandLine::Run calls this before RunWorker, even for -h/-v. Only
-    // declare settings here. Defer logging, threads and resource setup to Start.
-    virtual void RegisterConfigSettings(ServerConfig & /*config*/) {}
-
     // Optional per-Server service extensions created after Start succeeds and
     // before Server::Init runs. Each returned extension is owned by Server and
     // shares its gRPC/HTTP listeners and ServiceRequestExecutor. Default empty.
     virtual std::vector<std::unique_ptr<ServiceExtension>> CreateServiceExtensions() { return {}; }
 
     // Post-hoc registry injection: the host calls this after Server::Init has
-    // built the shared metrics_registry, so process-scoped services can write
-    // into it. Start runs before the Server exists, hence the registry arrives
-    // through this hook, not Start. Default no-op.
+    // built the shared metrics_registry, so process-scoped services (e.g. the
+    // MempoolMeta metrics bridge) can write into it. Start runs before the
+    // Server exists, hence the registry arrives through this hook, not Start.
+    // Default no-op; the open-source extension does not consume it.
     virtual void OnServerReady(std::shared_ptr<MetricsRegistry> /*metrics_registry*/) {}
     // Called after Server::Stop/Wait and before the Server is destroyed, so
     // extensions can release registry references and stop writing. Default
@@ -54,9 +45,8 @@ public:
     virtual void OnServerShutdown() {}
 };
 
-// CommandLine::Run calls this before RunWorker and its optional fork.
-// Like the constructor, keep the factory lightweight, side-effect-free,
-// fork-safe and independent of logging. The default extension is a no-op.
+// Selected by the existing extension repository boundary. The open-source
+// implementation is a no-op and has no deployment-specific dependencies.
 std::unique_ptr<ProcessExtension> CreateProcessExtension();
 
 } // namespace kv_cache_manager

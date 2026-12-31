@@ -12,14 +12,27 @@ implements `Start(context)` and `Stop() noexcept`. The context contains the
 configuration filename and command-line overrides. Extension-specific parsing,
 dependencies and configuration semantics belong to the selected implementation,
 not to `ServerConfig` or the storage manager. An extension may also override
-`RegisterConfigSettings(ServerConfig &)` to register extension-owned keys before
-`ServerConfig::Parse`, and `CreateServiceExtensions()` to return one or more
+`CreateServiceExtensions()` to return one or more
 per-`Server` `ServiceExtension` instances (`src/master/service/service_extension.h`)
 that attach additional gRPC/HTTP services sharing the Server's primary ports,
 `AsyncGrpcDispatcher` completion-queue pollers, and `ServiceRequestExecutor`.
 An embedding application can also provide an extension to the `CommandLine`
 constructor, or call `Server::AddServiceExtension` before `Server::Init`. Registration
 returns `false` for a null extension or once initialization or shutdown has begun.
+
+For gRPC, register a generated `AsyncService` on the builder and its unary
+methods on `AsyncGrpcDispatcher`. The dispatcher waits for all service extensions
+to start and drains calls during shutdown. Native synchronous and callback
+services can receive calls at `BuildAndStart()` and must handle their own
+readiness and draining.
+
+For HTTP, follow `MetaServiceHttp`. Register static POST routes with
+`GetHandler` or `GetArenaHandler` to decode JSON into the same protobuf messages.
+Keep the adapter alive for the Server's lifetime and merge its routes with
+`MergeFrom` in `RegisterHttpHandlers`. Extension routes return HTTP 503 until
+all service extensions have started. When using `DispatchAsyncHttpRequest`,
+finish accessing both messages before invoking or releasing the last copy of
+the completion callback.
 
 Two optional callbacks expose the Server's metrics registry to the extension:
 `OnServerReady(std::shared_ptr<MetricsRegistry>)` is called after successful
@@ -40,15 +53,12 @@ and worker factory. The master entry point supplies the extension when it constr
 
 The master follows this lifecycle.
 
-1. `CommandLine::Run` uses the supplied extension or calls `CreateProcessExtension()`,
-   then calls `RegisterConfigSettings(config)`. Keep the factory, constructor and
-   registration lightweight and fork-safe. Avoid logging and all side effects
-   beyond declaring settings.
-2. `RunWorker` calls `ParseCmdLine` (which exits early for `-h` or `-v`), calls
-   `ServerConfig::Parse`, optionally forks via `daemon(1, 1)`, then calls `InitLogger`
+1. `RunWorker` parses arguments, exiting early for `-h` or `-v`. It then calls
+   `ServerConfig::Parse`, optionally forks via `daemon(1, 1)`, initializes logging
    and installs signal handlers.
-3. `RunWorker` constructs `MasterWorker`, whose `Init` calls `ProcessExtension::Start()`.
-   After it succeeds, the worker creates the Server, calls `CreateServiceExtensions()`
+2. The worker factory uses the supplied extension or calls `CreateProcessExtension()`
+   to construct `MasterWorker`. Its `Init` calls `ProcessExtension::Start()`.
+3. After startup succeeds, the worker creates the Server, calls `CreateServiceExtensions()`
    and registers each extension before calling `Server::Init()`.
 4. After successful initialization, pass the metrics registry to `OnServerReady`
    and start the Server. The runner then waits for a termination signal.
