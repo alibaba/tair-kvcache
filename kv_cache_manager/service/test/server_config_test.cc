@@ -1,3 +1,7 @@
+#include <filesystem>
+#include <fstream>
+
+#include "kv_cache_manager/common/cpu_util.h"
 #include "kv_cache_manager/common/env_util.h"
 #include "kv_cache_manager/common/unittest.h"
 #include "kv_cache_manager/config/registry_manager.h"
@@ -379,10 +383,10 @@ TEST_F(ServerConfigTest, ServiceRequestExecutorConfig) {
     ServerConfig config;
     ASSERT_TRUE(config.Parse("", {}));
     EXPECT_EQ(0u, config.GetServiceWorkerThreadNum());
-    EXPECT_EQ(64u, config.ResolveServiceWorkerThreadNum(64));
+    EXPECT_EQ(77u, config.ResolveServiceWorkerThreadNum(64));
     EXPECT_EQ(2u, config.ResolveServiceWorkerThreadNum(0));
     ASSERT_TRUE(config.Parse("", {{"kvcm.service.grpc_max_threads", "8"}}));
-    EXPECT_EQ(8u, config.ResolveServiceWorkerThreadNum(64));
+    EXPECT_EQ(77u, config.ResolveServiceWorkerThreadNum(64));
     EXPECT_EQ(2048u, config.GetServiceWorkerQueueCapacity());
     EXPECT_EQ("discard_pending", config.GetServiceWorkerShutdownMode());
     ASSERT_TRUE(config.Parse("",
@@ -412,6 +416,88 @@ TEST_F(ServerConfigTest, ServiceRequestExecutorConfig) {
         ASSERT_TRUE(config.Parse("", {{"kvcm.service.worker_queue_capacity", "9"}}));
         EXPECT_EQ(37u, config.GetServiceWorkerQueueCapacity());
     }
+}
+
+TEST_F(ServerConfigTest, WorkerBudgetAndFastPathRatio) {
+    ServerConfig config;
+    const char *workers = "kvcm.service.worker_thread_num";
+    const char *ratio = "kvcm.service.fast_path_ratio";
+    const char *capacity = "kvcm.service.fast_path_worker_queue_capacity";
+    ASSERT_TRUE(config.Parse("", {}));
+    ASSERT_TRUE(config.Check());
+    EXPECT_EQ(39u, config.ResolveServiceWorkerThreadNum(32));
+    EXPECT_EQ(10u, config.ResolveFastPathWorkerThreadNum(39));
+    EXPECT_EQ(1u, config.ResolveFastPathWorkerThreadNum(2));
+    EXPECT_EQ(3u, config.ResolveServiceWorkerThreadNum(2.5));
+    EXPECT_EQ(2u, config.ResolveServiceWorkerThreadNum(0.25));
+    EXPECT_EQ(64u, config.GetFastPathWorkerQueueCapacity());
+    ASSERT_TRUE(config.Parse("", {{workers, "0"}, {"kvcm.service.grpc_max_threads", "8"}}));
+    EXPECT_EQ(39u, config.ResolveServiceWorkerThreadNum(32));
+    ASSERT_TRUE(config.Parse("", {{workers, "1"}, {capacity, "0"}}));
+    ASSERT_TRUE(config.Check());
+    EXPECT_EQ(1u, config.ResolveServiceWorkerThreadNum(32));
+    EXPECT_EQ(0u, config.ResolveFastPathWorkerThreadNum(1));
+    ASSERT_TRUE(config.Parse("", {{workers, "4"}, {ratio, "0.99"}, {capacity, "7"}}));
+    EXPECT_EQ(3u, config.ResolveFastPathWorkerThreadNum(4));
+    EXPECT_EQ(7u, config.GetFastPathWorkerQueueCapacity());
+    ASSERT_TRUE(config.Parse("", {{ratio, "0.14"}}));
+    EXPECT_EQ(7u, config.ResolveFastPathWorkerThreadNum(50));
+    ASSERT_TRUE(config.Parse("", {{ratio, "0.14000000000000004"}}));
+    EXPECT_EQ(8u, config.ResolveFastPathWorkerThreadNum(50));
+    ASSERT_TRUE(config.Parse("", {{ratio, "0"}, {capacity, "0"}}));
+    EXPECT_TRUE(config.Check());
+    EXPECT_EQ(0u, config.ResolveFastPathWorkerThreadNum(39));
+    ASSERT_TRUE(config.Parse("", {{capacity, "0"}}));
+    EXPECT_FALSE(config.Check());
+    for (const auto *value : {"-1", "1", "1.1", "0.2x", "0,25", "", "nan", "inf", "1e999"}) {
+        EXPECT_FALSE(config.Parse("", {{ratio, value}})) << value;
+    }
+    for (const auto *value : {"-1", "12x", "", "4294967296"}) {
+        EXPECT_FALSE(config.Parse("", {{capacity, value}})) << value;
+    }
+    EXPECT_FALSE(config.Parse("", {{"kvcm.service.fast_path_worker_thread_num", "1"}}));
+    ScopedEnv override_ratio("kvcm_service_fast_path_ratio", "0.5");
+    ASSERT_TRUE(config.Parse("", {{ratio, "0.2"}}));
+    EXPECT_EQ(3u, config.ResolveFastPathWorkerThreadNum(5));
+}
+
+TEST_F(ServerConfigTest, WorkerCpuQuotaHonorsAffinityAncestorsAndFractionalLimits) {
+    namespace fs = std::filesystem;
+    const auto root = fs::path(testing::TempDir()) / "worker-quota";
+    fs::create_directories(root / "proc/self");
+    fs::create_directories(root / "cg/pod/child");
+    std::ofstream(root / "proc/self/mountinfo") << "1 2 0:3 / /cg rw - cgroup2 none rw\n"
+                                                << "2 3 0:4 /pod /cpu\\040legacy rw - cgroup cpu rw,cpu,cpuacct";
+    std::ofstream(root / "cg/cpu.max") << "max 100000";
+    std::ofstream(root / "cg/pod/cpu.max") << "3200000 100000";
+    std::ofstream(root / "cg/pod/child/cpu.max") << "max 100000";
+    auto limit = [&](double allowed, const char *groups) {
+        std::ofstream(root / "proc/self/cgroup") << groups;
+        return CpuUtil::LimitByQuota(allowed, root);
+    };
+    EXPECT_EQ(32, limit(128, "0::/pod/child"));
+    EXPECT_EQ(8, limit(8, "0::/pod/child"));
+    EXPECT_EQ(128, limit(128, "0::/"));
+    std::ofstream(root / "cg/pod/child/cpu.max") << "250000 100000";
+    EXPECT_EQ(2.5, limit(128, "0::/pod/child"));
+
+    // Hybrid host with a v1 CPU controller mounted at a subtree with an escaped space.
+    fs::create_directories(root / "cpu legacy/child");
+    std::ofstream(root / "cpu legacy/child/cpu.cfs_quota_us") << "150000";
+    std::ofstream(root / "cpu legacy/child/cpu.cfs_period_us") << "100000";
+    EXPECT_EQ(1.5, limit(128, "0::/pod/child\n4:cpu,cpuacct:/pod/child"));
+    std::ofstream(root / "cpu legacy/child/cpu.cfs_quota_us") << "-1";
+    EXPECT_EQ(8, limit(8, "0::/pod/child\n4:cpu,cpuacct:/pod/child"));
+    EXPECT_EQ(8, limit(8, "malformed"));
+
+    std::ofstream(root / "proc/self/mountinfo") << "1 2 0:3 /pod /cg rw - cgroup2 none rw";
+    fs::create_directories(root / "cg/worker");
+    std::ofstream(root / "cg/worker/cpu.max") << "150000 100000";
+    EXPECT_EQ(1.5, limit(128, "0::/pod/worker"));
+    EXPECT_EQ(128, limit(128, "0::/pod2/worker"));
+    std::ofstream(root / "cg/cpu.max") << "100000 100000";
+    EXPECT_EQ(1, limit(128, "0::/pod/worker"));
+    fs::remove_all(root);
 }
 
 TEST_F(ServerConfigTest, MetricsEnvTagsResolveAtStartup) {

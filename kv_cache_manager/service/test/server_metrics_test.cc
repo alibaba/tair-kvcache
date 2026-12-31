@@ -102,8 +102,8 @@ class ServerMetricsTest : public TESTBASE {
 public:
     void SetUp() override {
         server_.metrics_registry_ = std::make_shared<MetricsRegistry>();
-        server_.request_executor_ = std::make_shared<Executor>();
-        ASSERT_TRUE(server_.request_executor_->Init(1, 1));
+        server_.request_pools_.executor = std::make_shared<Executor>();
+        ASSERT_TRUE(server_.request_pools_.executor->Init(1, 1));
         reporter_ = std::make_shared<RecordingReporter>(server_.metrics_registry_);
         server_.metrics_reporter_ = reporter_;
         server_.config_.metrics_report_interval_ms_ = 60000;
@@ -119,7 +119,7 @@ public:
 
     void BlockWorker() {
         ASSERT_EQ(Result::kAccepted,
-                  server_.request_executor_->TrySubmit(
+                  server_.request_pools_.executor->TrySubmit(
                       {[this](Token) { gate_.Enter(); }, [](Token) { ADD_FAILURE() << "blocker was discarded"; }}));
         ASSERT_TRUE(gate_.WaitForEntry());
     }
@@ -129,17 +129,53 @@ public:
     std::shared_ptr<RecordingReporter> reporter_;
 };
 
+TEST_F(ServerMetricsTest, SplitPoolsReportIndependentDeltasAndStopTogether) {
+    auto executor = std::make_shared<Executor>();
+    server_.config_.service_worker_queue_capacity_ = 2;
+    server_.config_.fast_path_worker_queue_capacity_ = 1;
+    ASSERT_TRUE(executor->Init({1, 1, 0}, 2, 1));
+    server_.request_pools_ = {executor};
+    server_.metrics_reporter_.reset();
+    ASSERT_EQ(Result::kAccepted, executor->TrySubmit({[](Token) {}, [](Token) { ADD_FAILURE(); }}, RequestPath::kFast));
+    executor->Drain();
+    ASSERT_NO_FATAL_FAILURE(BlockWorker());
+    EXPECT_TRUE(executor->RejectIfUnavailable(true, RequestPath::kFast).has_value());
+    server_.ReportMetrics();
+    server_.ReportMetrics();
+    auto &registry = *server_.metrics_registry_;
+    const MetricsTags normal_tags{{"path", "normal"}};
+    const MetricsTags fast_tags{{"path", "fast"}};
+    EXPECT_EQ(2, registry.GetGauge("service.request_queue_capacity", normal_tags).Get());
+    EXPECT_EQ(1, registry.GetGauge("service.request_queue_capacity", fast_tags).Get());
+    EXPECT_EQ(1, registry.GetGauge("service.request_running", normal_tags).Get());
+    EXPECT_EQ(0, registry.GetGauge("service.request_running", fast_tags).Get());
+    EXPECT_EQ(0u, registry.GetCounter("service.request_rejected", normal_tags).Get());
+    EXPECT_EQ(1u, registry.GetCounter("service.request_rejected", fast_tags).Get());
+    EXPECT_EQ(1u, registry.GetCounter("service.request_queue_wait_seconds_count", fast_tags).Get());
+    EXPECT_EQ(1u, registry.GetCounter("service.request_completed", fast_tags).Get());
+    const auto output = PrometheusExporter::Expose(registry, "kvcm", {});
+    EXPECT_NE(std::string::npos, output.find("# TYPE kvcm_service_request_queue_wait_seconds histogram\n"));
+    EXPECT_NE(std::string::npos, output.find("kvcm_service_request_queue_wait_seconds_count{path=\"fast\"} 1\n"));
+    EXPECT_NE(std::string::npos, output.find("kvcm_service_request_queue_wait_seconds_count{path=\"normal\"} 1\n"));
+    gate_.Open();
+    server_.Stop();
+    for (const auto path : {RequestPath::kNormal, RequestPath::kFast}) {
+        EXPECT_EQ(0u, executor->GetSnapshot(path).completion_tokens);
+        EXPECT_EQ(Result::kClosed, executor->TrySubmit(UnexpectedTask(), path));
+    }
+}
+
 TEST_F(ServerMetricsTest, StopReportsDiscardsBeforeNextIntervalAndIsIdempotent) {
     ASSERT_NO_FATAL_FAILURE(BlockWorker());
     ASSERT_EQ(Result::kAccepted,
-              server_.request_executor_->TrySubmit(
+              server_.request_pools_.executor->TrySubmit(
                   {[](Token) { ADD_FAILURE() << "pending task ran during shutdown"; },
                    [this](Token) {
                        // A rejection after the periodic sample must also appear in the final report.
-                       EXPECT_EQ(Result::kClosed, server_.request_executor_->TrySubmit(UnexpectedTask()));
+                       EXPECT_EQ(Result::kClosed, server_.request_pools_.executor->TrySubmit(UnexpectedTask()));
                        gate_.Open();
                    }}));
-    EXPECT_EQ(Result::kFull, server_.request_executor_->TrySubmit(UnexpectedTask()));
+    EXPECT_EQ(Result::kFull, server_.request_pools_.executor->TrySubmit(UnexpectedTask()));
     ASSERT_TRUE(server_.StartMetricsReportThread());
     ASSERT_TRUE(reporter_->WaitForReport());
 
@@ -157,7 +193,7 @@ TEST_F(ServerMetricsTest, StopReportsDiscardsBeforeNextIntervalAndIsIdempotent) 
     EXPECT_EQ(2u, reports.back().rejected);
     EXPECT_EQ(1u, reports.back().discarded);
     EXPECT_EQ(1u, server_.metrics_registry_->GetCounter("service.request_discarded").Get());
-    const auto wait = server_.request_executor_->GetSnapshot().queue_wait;
+    const auto wait = server_.request_pools_.executor->GetSnapshot().queue_wait;
     EXPECT_EQ(1u, wait.count); // Rejection and pending discard do not add wait samples.
     EXPECT_EQ(wait.count, server_.metrics_registry_->GetCounter("service.request_queue_wait_seconds_count").Get());
     EXPECT_EQ(wait.sum_us, server_.metrics_registry_->GetCounter("service.request_queue_wait_seconds_sum").Get());
@@ -170,7 +206,7 @@ TEST_F(ServerMetricsTest, QueueWaitHistogramExportsSecondsAndDoesNotCountRepeate
     server_.ReportMetrics();
     EXPECT_EQ(0u, server_.metrics_registry_->GetCounter("service.request_queue_wait_seconds_count").Get());
     ASSERT_NO_FATAL_FAILURE(BlockWorker());
-    const auto wait = server_.request_executor_->GetSnapshot().queue_wait;
+    const auto wait = server_.request_pools_.executor->GetSnapshot().queue_wait;
     server_.ReportMetrics();
     server_.ReportMetrics();
     const auto output = PrometheusExporter::Expose(*server_.metrics_registry_, "kvcm", {});
@@ -191,7 +227,8 @@ TEST_F(ServerMetricsTest, QueueWaitHistogramExportsSecondsAndDoesNotCountRepeate
 TEST_F(ServerMetricsTest, WindowMetricsArePublishedBeforeReporterAndResetWhileIdle) {
     ASSERT_NO_FATAL_FAILURE(BlockWorker());
     server_.ReportMetrics();
-    ASSERT_EQ(Result::kAccepted, server_.request_executor_->TrySubmit({[](Token) {}, [](Token) { ADD_FAILURE(); }}));
+    ASSERT_EQ(Result::kAccepted,
+              server_.request_pools_.executor->TrySubmit({[](Token) {}, [](Token) { ADD_FAILURE(); }}));
     std::this_thread::sleep_for(20ms);
     server_.ReportMetrics();
     auto registry = server_.metrics_registry_;
@@ -200,8 +237,8 @@ TEST_F(ServerMetricsTest, WindowMetricsArePublishedBeforeReporterAndResetWhileId
     EXPECT_GT(registry->GetGauge("service.request_queue_length_avg").Get(), 0.0);
     EXPECT_EQ(2048, registry->GetGauge("service.request_queue_capacity").Get());
     gate_.Open();
-    server_.request_executor_->CloseAdmission(Executor::ShutdownMode::kDrain);
-    server_.request_executor_->Drain();
+    server_.request_pools_.executor->CloseAdmission(Executor::ShutdownMode::kDrain);
+    server_.request_pools_.executor->Drain();
     server_.ReportMetrics();
     EXPECT_EQ(2u, registry->GetCounter("service.request_completed").Get());
     EXPECT_GE(registry->GetGauge("service.request_wait_time_us_max").Get(), 20000);
@@ -238,17 +275,18 @@ TEST_F(ServerMetricsTest, BodyBudgetRejectionQpsResetsWhileIdle) {
 
 TEST_F(ServerMetricsTest, RepeatedSamplesAccumulateOnlyNewCounts) {
     ASSERT_NO_FATAL_FAILURE(BlockWorker());
-    ASSERT_EQ(Result::kAccepted,
-              server_.request_executor_->TrySubmit({[](Token) { ADD_FAILURE() << "pending task ran during shutdown"; },
-                                                    [this](Token) { gate_.Open(); }}));
-    EXPECT_EQ(Result::kFull, server_.request_executor_->TrySubmit(UnexpectedTask()));
+    ASSERT_EQ(
+        Result::kAccepted,
+        server_.request_pools_.executor->TrySubmit(
+            {[](Token) { ADD_FAILURE() << "pending task ran during shutdown"; }, [this](Token) { gate_.Open(); }}));
+    EXPECT_EQ(Result::kFull, server_.request_pools_.executor->TrySubmit(UnexpectedTask()));
     server_.ReportMetrics();
     server_.ReportMetrics();
     EXPECT_EQ(1u, server_.metrics_registry_->GetCounter("service.request_rejected").Get());
 
-    server_.request_executor_->CloseAdmission();
-    EXPECT_EQ(Result::kClosed, server_.request_executor_->TrySubmit(UnexpectedTask()));
-    server_.request_executor_->Drain();
+    server_.request_pools_.executor->CloseAdmission();
+    EXPECT_EQ(Result::kClosed, server_.request_pools_.executor->TrySubmit(UnexpectedTask()));
+    server_.request_pools_.executor->Drain();
     server_.ReportMetrics();
     server_.ReportMetrics();
     server_.Stop();
@@ -270,8 +308,8 @@ TEST(ServerMetricsPartialStartupTest, StopWithoutReporterOrExecutorIsSafe) {
     empty_server.Stop();
 
     Server executor_only_server;
-    executor_only_server.request_executor_ = std::make_shared<Executor>();
-    ASSERT_TRUE(executor_only_server.request_executor_->Init(1));
+    executor_only_server.request_pools_.executor = std::make_shared<Executor>();
+    ASSERT_TRUE(executor_only_server.request_pools_.executor->Init(1));
     executor_only_server.Stop();
     executor_only_server.Stop();
 

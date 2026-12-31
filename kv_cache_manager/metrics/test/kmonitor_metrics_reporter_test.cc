@@ -329,6 +329,7 @@ TEST_F(KmonitorMetricsReporterTest, ExecutorWindowMetricsAndCumulativeCountersRe
                                                {"service.request_queue_length_avg", 2.5},
                                                {"service.request_queue_capacity", 2048},
                                                {"service.request_running", 2},
+                                               {"service.request_completion_tokens", 4},
                                                {"service.request_wait_time_us_max", 12500},
                                                {"service.request_wait_time_us_avg", 3400},
                                                {"service.request_execution_time_us_max", 8000},

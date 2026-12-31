@@ -514,9 +514,9 @@ void MetaServiceImpl::GetCacheLocation(RequestContext *request_context,
         status->set_code(proto::meta::OK);
         request_context->set_status_code(status->code());
         status->set_message("Cache locations retrieved successfully");
-        KVCM_LOG_INFO("[traceId: %s] GetCacheLocation succeeded, returned %d locations",
-                      request->trace_id().c_str(),
-                      response->locations_size());
+        KVCM_LOG_DEBUG("[traceId: %s] GetCacheLocation succeeded, returned %d locations",
+                       request->trace_id().c_str(),
+                       response->locations_size());
     }
     SET_SPAN_TRACER_STR_IN_HEADER(request_context);
 }
@@ -635,9 +635,9 @@ void MetaServiceImpl::GetCacheLocationLen(RequestContext *request_context,
         status->set_code(proto::meta::OK);
         request_context->set_status_code(status->code());
         status->set_message("Cache location length retrieved successfully");
-        KVCM_LOG_INFO("[traceId: %s] GetCacheLocationLen succeeded, returned length %ld",
-                      request->trace_id().c_str(),
-                      cache_location_len);
+        KVCM_LOG_DEBUG("[traceId: %s] GetCacheLocationLen succeeded, returned length %ld",
+                       request->trace_id().c_str(),
+                       cache_location_len);
     }
     SET_SPAN_TRACER_STR_IN_HEADER(request_context);
 }
@@ -693,10 +693,10 @@ void MetaServiceImpl::GetCacheMeta(RequestContext *request_context,
         status->set_code(proto::meta::OK);
         request_context->set_status_code(status->code());
         status->set_message("Cache metadata retrieved successfully");
-        KVCM_LOG_INFO("[traceId: %s] GetCacheMeta succeeded, returned %d locations and %d metas",
-                      request->trace_id().c_str(),
-                      response->locations_size(),
-                      response->metas_size());
+        KVCM_LOG_DEBUG("[traceId: %s] GetCacheMeta succeeded, returned %d locations and %d metas",
+                       request->trace_id().c_str(),
+                       response->locations_size(),
+                       response->metas_size());
     }
     SET_SPAN_TRACER_STR_IN_HEADER(request_context);
 }

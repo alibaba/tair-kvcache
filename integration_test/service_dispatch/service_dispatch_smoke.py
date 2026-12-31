@@ -135,7 +135,8 @@ def check_mixed_concurrency(ports, bounded):
         return outcomes.count("OK")
 
 
-def check_logging_metrics(workdir, capacity, minimum_completed, timeout):
+def check_logging_metrics(workdir, capacity, minimum_completed, timeout, path=None):
+    tag = re.escape(f"[{{path:{path}}}]:") if path else ""
     deadline = time.monotonic() + timeout
     required = ["queue_length", "queue_length_max", "queue_length_avg", "queue_capacity", "running",
                 "wait_time_us_max", "wait_time_us_avg", "execution_time_us_max", "execution_time_us_avg",
@@ -149,7 +150,7 @@ def check_logging_metrics(workdir, capacity, minimum_completed, timeout):
         for line in content.splitlines():
             if "[Report_Request_Executor_Metrics_By_Print]" in line:
                 values = {name: float(value) for name, value in
-                          re.findall(r"\[service\.request_([a-z_]+)\]:([0-9.eE+-]+)\|", line)}
+                          re.findall(r"\[service\.request_([a-z_]+)\]:" + tag + r"([0-9.eE+-]+)\|", line)}
                 if all(name in values for name in required):
                     samples.append(values)
         if samples and samples[-1]["completed"] >= minimum_completed:
@@ -219,6 +220,7 @@ def run_case(binary, name, timeout, *, exit_timeout, mode=None, conflict=None, s
             }
             if capacity is not None:
                 config["kvcm.service.worker_queue_capacity"] = capacity
+                config["kvcm.service.fast_path_ratio"] = 0  # Exercise rollback and the untagged metrics.
             if mode is not None:
                 config["kvcm.service.worker_shutdown_mode"] = mode
             config_path = workdir / "server.conf"
@@ -239,7 +241,13 @@ def run_case(binary, name, timeout, *, exit_timeout, mode=None, conflict=None, s
                         check_http_keepalive(ports[1])
                     minimum = check_all_meta_methods(ports)
                     minimum += check_mixed_concurrency(ports, bounded=capacity is not None)
-                    check_logging_metrics(workdir, 2048 if capacity is None else capacity, minimum, timeout)
+                    if capacity is None:
+                        # check_all_meta_methods calls the three Match methods over HTTP and gRPC.
+                        minimum_fast = 3 * 2
+                        check_logging_metrics(workdir, 64, minimum_fast, timeout, "fast")
+                        check_logging_metrics(workdir, 2048, minimum - minimum_fast, timeout, "normal")
+                    else:
+                        check_logging_metrics(workdir, capacity, minimum, timeout)
                     process.send_signal(signal.SIGTERM)
                     code = process.wait(timeout=exit_timeout)
                     check(code == 0, f"SIGTERM exit code={code}, expected 0")

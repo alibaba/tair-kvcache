@@ -301,9 +301,10 @@ protected:
                bool mixed_admin = true,
                std::size_t worker_count = 1,
                std::shared_ptr<LeaderElector> elector = nullptr,
-               bool start_accepting = true) {
+               bool start_accepting = true,
+               bool split = false) {
         executor_ = std::make_shared<ServiceRequestExecutor>();
-        ASSERT_TRUE(executor_->Init(worker_count, capacity));
+        ASSERT_TRUE(executor_->Init({worker_count, split ? 1u : 0u, 0}, capacity, split ? 1 : 0));
         metrics_ = std::make_shared<MetricsRegistry>();
         metrics_lifecycle_ = std::make_shared<MetricsLifecycle>();
         registry_ = std::make_shared<RegistryManager>("", metrics_);
@@ -334,7 +335,7 @@ protected:
         ASSERT_TRUE(channel_->WaitForConnected(std::chrono::system_clock::now() + 5s));
     }
 
-    void BlockWorker() {
+    void BlockWorker(RequestPath path = RequestPath::kNormal) {
         release_worker_ = std::make_shared<std::promise<void>>();
         auto release = release_worker_->get_future().share();
         auto entered = std::make_shared<std::promise<void>>();
@@ -345,7 +346,8 @@ protected:
             release.wait();
         };
         task.on_discard = [](ServiceRequestExecutor::CompletionToken) {};
-        ASSERT_EQ(ServiceRequestExecutor::SubmitResult::kAccepted, executor_->TrySubmit(std::move(task)));
+        ASSERT_EQ(ServiceRequestExecutor::SubmitResult::kAccepted,
+                  executor_->TrySubmit(std::move(task), path));
         ASSERT_EQ(std::future_status::ready, entered_future.wait_for(5s));
     }
 
@@ -486,6 +488,70 @@ TEST_P(MetaServiceGrpcDispatchTest, ReadCallsUseExpectedArenaThroughFinish) {
     ASSERT_NO_FATAL_FAILURE(CheckResponseArena(&MetaService::Stub::GetHostCacheState, "heap"));
 }
 
+TEST_P(MetaServiceGrpcDispatchTest, OnlyMatchBypassesFullNormalQueue) {
+    using namespace proto::meta;
+    ASSERT_NO_FATAL_FAILURE(Start(1, true, 1, nullptr, true, true));
+    ASSERT_NO_FATAL_FAILURE(BlockWorker());
+    auto start_write = [this] {
+        grpc::ClientContext context;
+        context.set_deadline(std::chrono::system_clock::now() + 5s);
+        StartWriteCacheRequest request;
+        request.set_instance_id("uncached-instance");
+        request.add_block_keys(1);
+        StartWriteCacheResponse response;
+        auto status = MetaService::NewStub(channel_)->StartWriteCache(&context, request, &response);
+        EXPECT_TRUE(status.ok());
+        return response.header().status().code();
+    };
+    auto pending = std::async(std::launch::async, start_write);
+    const bool queued = WaitUntil([this] { return executor_->GetSnapshot().queued == 1; });
+    if (queued) {
+        EXPECT_EQ(SERVICE_BUSY, start_write());
+        auto [status, response] = GetMissingInstance();
+        EXPECT_TRUE(status.ok());
+        EXPECT_EQ(INSTANCE_NOT_EXIST, response.header().status().code());
+        grpc::ClientContext context;
+        context.set_deadline(std::chrono::system_clock::now() + 5s);
+        FinishWriteCacheRequest finish;
+        finish.set_instance_id("uncached-instance");
+        CommonResponse result;
+        EXPECT_TRUE(MetaService::NewStub(channel_)->FinishWriteCache(&context, finish, &result).ok());
+        EXPECT_EQ(SERVICE_BUSY, result.header().status().code());
+
+        grpc::ClientContext backend_context;
+        backend_context.set_deadline(std::chrono::system_clock::now() + 5s);
+        GetCacheLocationsByBackendRequest by_backend;
+        by_backend.set_instance_id("uncached-instance");
+        by_backend.add_block_keys(1);
+        GetCacheLocationsByBackendResponse backend_result;
+        EXPECT_TRUE(MetaService::NewStub(channel_)->GetCacheLocationsByBackend(&backend_context, by_backend, &backend_result).ok());
+        EXPECT_EQ(SERVICE_BUSY, backend_result.header().status().code());
+        EXPECT_EQ(1u, executor_->GetSnapshot(RequestPath::kFast).queue_wait.count);
+        EXPECT_EQ(1u, executor_->GetSnapshot().queued);
+    }
+    ReleaseWorker();
+    EXPECT_TRUE(queued);
+    EXPECT_EQ(INSTANCE_NOT_EXIST, pending.get());
+}
+
+TEST_P(MetaServiceGrpcDispatchTest, FullFastQueueRejectsWithoutBorrowingNormalWorkers) {
+    ASSERT_NO_FATAL_FAILURE(Start(1, true, 1, nullptr, true, true));
+    ASSERT_NO_FATAL_FAILURE(BlockWorker(RequestPath::kFast));
+    auto pending = std::async(std::launch::async, [this] { return GetMissingInstance(5s); });
+    const bool queued = WaitUntil([&] { return executor_->GetSnapshot(RequestPath::kFast).queued == 1; });
+    if (queued) {
+        auto [status, response] = GetMissingInstance();
+        EXPECT_TRUE(status.ok());
+        EXPECT_EQ(proto::meta::SERVICE_BUSY, response.header().status().code());
+        EXPECT_TRUE(GetClusterInfo().status.ok());
+        EXPECT_EQ(1u, executor_->GetSnapshot().queue_wait.count);
+        EXPECT_EQ(0u, executor_->GetSnapshot().rejected);
+    }
+    ReleaseWorker();
+    EXPECT_TRUE(queued);
+    EXPECT_EQ(proto::meta::INSTANCE_NOT_EXIST, pending.get().second.header().status().code());
+}
+
 TEST_P(MetaServiceGrpcDispatchTest, QueuedMetaDoesNotBlockSharedOrIndependentAdmin) {
     Start();
     BlockWorker();
@@ -606,7 +672,7 @@ TEST_P(MetaServiceGrpcDispatchTest, StopKeepsLeaderErrorsAndDiscoveryDuringLeade
     auto elector = std::make_shared<LeaderElector>(backend, "stop-test", "leader-node", 10000, 20);
     Start(0, true, 1, elector);
     Server coordinator;
-    coordinator.request_executor_ = executor_;
+    coordinator.request_pools_.executor = executor_;
     coordinator.meta_service_ = service_;
     coordinator.rpc_server_ = std::move(server_);
     coordinator.leader_elector_ = elector;

@@ -189,6 +189,7 @@ kvcm_data_storage_storage_usage_ratio{type="nfs",unique_name="store_02"} 0.3
 Meta 工作池另提供 `service.request_queue_capacity`、`request_queue_length`、
 `request_queue_length_max`、`request_queue_length_avg`、`request_running`，以及
 `service.request_wait_time_us_max/avg`、`service.request_execution_time_us_max/avg`。
+`service.request_completion_tokens` 统计尚未释放完成令牌的请求。双池模式为各池指标增加 `path=fast` 或 `path=normal` 标签，单池模式不加该标签。
 MAX/AVG 按上报窗口计算，队列平均值按时间加权；无样本窗口为 0。
 `service.request_completed`、`request_rejected`、`request_discarded` 是累计计数；
 `service.request_queue_wait_seconds` 是累计 histogram。详见[请求分发指标口径](design/service_request_dispatch.md)。

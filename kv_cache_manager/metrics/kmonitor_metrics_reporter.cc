@@ -124,6 +124,7 @@ struct KmonitorMetricsReporter::Context {
     DECLARE_METRICS(service, request_execution_time_us_avg);
     DECLARE_METRICS(service, request_completed);
     DECLARE_METRICS(service, request_running);
+    DECLARE_METRICS(service, request_completion_tokens);
     DECLARE_METRICS(service, request_rejected);
     DECLARE_METRICS(service, request_discarded);
     DECLARE_METRICS(service, request_queue_wait_seconds_bucket);
@@ -468,6 +469,7 @@ bool KmonitorMetricsReporter::InitMetrics() {
     REGISTER_GAUGE_METRIC(service, request_execution_time_us_avg);
     REGISTER_GAUGE_METRIC(service, request_completed);
     REGISTER_GAUGE_METRIC(service, request_running);
+    REGISTER_GAUGE_METRIC(service, request_completion_tokens);
     REGISTER_GAUGE_METRIC(service, request_rejected);
     REGISTER_GAUGE_METRIC(service, request_discarded);
     REGISTER_GAUGE_METRIC(service, request_queue_wait_seconds_bucket);
@@ -1178,6 +1180,8 @@ void KmonitorMetricsReporter::ReportInterval() {
                                "service.request_execution_time_us_avg");
         report_registry_metric(ctx_->service_request_completed_metrics.get(), "service.request_completed");
         report_registry_metric(ctx_->service_request_running_metrics.get(), "service.request_running");
+        report_registry_metric(ctx_->service_request_completion_tokens_metrics.get(),
+                               "service.request_completion_tokens");
         report_registry_metric(ctx_->service_request_rejected_metrics.get(), "service.request_rejected");
         report_registry_metric(ctx_->service_request_discarded_metrics.get(), "service.request_discarded");
         report_registry_metric(ctx_->service_request_queue_wait_seconds_bucket_metrics.get(),

@@ -25,6 +25,7 @@
 #include "kv_cache_manager/protocol/protobuf/meta_service.grpc.pb.h"
 #include "kv_cache_manager/service/meta_service_impl.h"
 #include "kv_cache_manager/service/service_request_executor.h"
+#include "kv_cache_manager/service/service_request_pools.h"
 #include "kv_cache_manager/service/util/common.h"
 
 namespace kv_cache_manager {
@@ -58,8 +59,8 @@ using CallResponse = std::conditional_t<std::is_same_v<Response, proto::meta::Ge
 class MetaServiceGRpc::AsyncCalls {
 public:
     AsyncCalls(MetaServiceGRpc *service, std::shared_ptr<ServiceRequestExecutor> executor)
-        : service_(service), executor_(std::move(executor)) {
-        assert(executor_);
+        : service_(service), pools_{std::move(executor)} {
+        assert(pools_.executor);
     }
 
     ~AsyncCalls() {
@@ -311,7 +312,8 @@ private:
                 Finish(call, deadline_exceeded_);
                 return;
             }
-            if (const auto rejection = owner_->executor_->RejectIfUnavailable()) {
+            auto executor = owner_->pools_.Get<Request>();
+            if (const auto rejection = executor.RejectIfUnavailable()) {
                 Reject(call, *rejection);
                 return;
             }
@@ -346,7 +348,7 @@ private:
             task.on_discard = [this, call](ServiceRequestExecutor::CompletionToken) {
                 Reject(call, ServiceRequestExecutor::SubmitResult::kClosed);
             };
-            const auto result = owner_->executor_->TrySubmit(std::move(task));
+            const auto result = executor.TrySubmit(std::move(task));
             if (result != ServiceRequestExecutor::SubmitResult::kAccepted) {
                 Reject(call, result);
             }
@@ -400,7 +402,7 @@ private:
     }
 
     MetaServiceGRpc *const service_;
-    std::shared_ptr<ServiceRequestExecutor> executor_;
+    ServiceRequestPools pools_;
     std::vector<std::unique_ptr<CqState>> cqs_;
     std::vector<std::thread> pollers_;
     std::mutex calls_mutex_;

@@ -387,3 +387,16 @@ cc_library(
         "//stub_source/kv_cache_manager/common:vipserver_service_discovery",
     ],
 )
+
+cc_library(
+    name = "cgroup_mount",
+    srcs = ["cgroup_mount.cc"],
+    hdrs = ["cgroup_mount.h"],
+)
+
+cc_library(
+    name = "cpu_util",
+    srcs = ["cpu_util.cc"],
+    hdrs = ["cpu_util.h"],
+    deps = [":cgroup_mount"],
+)

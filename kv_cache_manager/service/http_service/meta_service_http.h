@@ -81,8 +81,8 @@ protected:
     HandlerType LimitReportEventBodyBytes(HandlerType handler);
 
 private:
-    CachedJsonResponse TryRejectRequest() override;
-    CachedJsonResponse TryRejectRequest(bool over_body_budget);
+    CachedJsonResponse TryRejectRequest(RequestPath path) override;
+    CachedJsonResponse TryRejectRequest(RequestPath path, bool over_body_budget);
 
     template <typename Request, typename Response, typename Callback>
     async_simple::coro::Lazy<HttpDispatchResult> DispatchRequest(coro_http::coro_http_connection *http_conn,
@@ -91,7 +91,7 @@ private:
                                                                  Callback prepare_and_run);
 
     std::shared_ptr<MetaServiceImpl> meta_service_impl_;
-    std::shared_ptr<ServiceRequestExecutor> executor_;
+    ServiceRequestPools pools_;
     std::shared_ptr<ReportEventBodyBudget> report_event_body_budget_;
     std::function<void()> report_body_budget_rejection_;
 };

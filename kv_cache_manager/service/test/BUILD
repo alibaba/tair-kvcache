@@ -172,6 +172,7 @@ cc_test(
         "testdata/server_config_simple.conf",
     ],
     deps = [
+        "//kv_cache_manager/common:cpu_util",
         "//kv_cache_manager/common:unittest",
         "//kv_cache_manager/service",
     ],

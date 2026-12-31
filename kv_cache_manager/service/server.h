@@ -8,7 +8,7 @@
 
 #include "kv_cache_manager/common/logger.h"
 #include "kv_cache_manager/service/server_config.h"
-#include "kv_cache_manager/service/service_request_executor.h"
+#include "kv_cache_manager/service/service_request_pools.h"
 
 namespace grpc {
 class Server;
@@ -67,7 +67,7 @@ private:
     std::atomic<bool> stop_{false};
     bool is_startup_loaded_ = false;
     ServerConfig config_;
-    std::shared_ptr<ServiceRequestExecutor> request_executor_;
+    ServiceRequestPools request_pools_;
     std::shared_ptr<ReportEventBodyBudget> report_event_body_budget_;
     std::shared_ptr<LoopThread> report_event_body_budget_thread_;
     std::shared_ptr<MetaServiceImpl> meta_impl_;
@@ -104,8 +104,7 @@ private:
     std::shared_ptr<LoopThread> coordination_redis_health_thread_;
     // Accessed by the report thread, then by Stop after that thread is joined.
     std::chrono::steady_clock::time_point last_body_budget_report_;
-    uint64_t last_request_rejected_ = 0;
-    uint64_t last_request_discarded_ = 0;
-    ServiceRequestExecutor::QueueWaitStats last_queue_wait_;
+    ServiceRequestExecutor::Snapshot last_normal_;
+    ServiceRequestExecutor::Snapshot last_fast_;
 };
 } // namespace kv_cache_manager

@@ -74,6 +74,9 @@ void LoggingMetricsReporter::ReportInterval() {
             (name.rfind("service.request_", 0) == 0 && name.rfind("service.request_queue_wait_seconds_", 0) != 0)) {
             has_executor_metrics = true;
             executor << "[" << name << "]:";
+            if (auto path = tags.find("path"); path != tags.end()) {
+                executor << "[{path:" << path->second << "}]:";
+            }
             if (std::holds_alternative<CounterValue>(val->value)) {
                 executor << std::get<CounterValue>(val->value).load();
             } else if (std::holds_alternative<GaugeValue>(val->value)) {

@@ -26,6 +26,7 @@ cc_library(
         "//kv_cache_manager/common:build_version",
         ":grpc_wrapper",
         "//kv_cache_manager/common",
+        "//kv_cache_manager/common:cpu_util",
         "//kv_cache_manager/common:crash_handler",
         "//kv_cache_manager/common:loop_thread",
         "//kv_cache_manager/config:coordination_backend",
@@ -58,7 +59,10 @@ cc_library(
 cc_library(
     name = "service_request_executor",
     srcs = ["service_request_executor.cc"],
-    hdrs = ["service_request_executor.h"],
+    hdrs = [
+        "service_request_executor.h",
+        "service_request_pools.h",
+    ],
     deps = ["//kv_cache_manager/common"],
 )
 

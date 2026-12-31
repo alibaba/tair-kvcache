@@ -202,6 +202,8 @@ The Meta request pool exports queue capacity, current depth, window maximum and 
 running requests, queue wait MAX/AVG and execution time MAX/AVG (microseconds). Names are
 `service.request_queue_capacity`, `service.request_queue_length`, `service.request_queue_length_max/avg`,
 `service.request_running`, `service.request_wait_time_us_max/avg`, and `service.request_execution_time_us_max/avg`.
+`service.request_completion_tokens` counts requests still holding a completion token. With the default split,
+each pool reports its metrics with `path=fast` or `path=normal`. Single-pool mode omits the label.
 `service.request_completed`, `service.request_rejected`, and `service.request_discarded` are cumulative counters;
 `service.request_queue_wait_seconds` is a cumulative histogram. Empty timing windows report zero.
 See [dispatch metric semantics](design/service_request_dispatch.md). Prometheus replaces dots with underscores

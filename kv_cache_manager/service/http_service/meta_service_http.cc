@@ -19,10 +19,12 @@
 
 namespace kv_cache_manager {
 
-CoroHttpService::CachedJsonResponse MetaServiceHttp::TryRejectRequest() { return TryRejectRequest(false); }
+CoroHttpService::CachedJsonResponse MetaServiceHttp::TryRejectRequest(RequestPath path) {
+    return TryRejectRequest(path, false);
+}
 
-CoroHttpService::CachedJsonResponse MetaServiceHttp::TryRejectRequest(bool over_body_budget) {
-    const auto rejection = executor_->RejectIfUnavailable(over_body_budget);
+CoroHttpService::CachedJsonResponse MetaServiceHttp::TryRejectRequest(RequestPath path, bool over_body_budget) {
+    const auto rejection = pools_.Get(path).RejectIfUnavailable(over_body_budget);
     if (!rejection) {
         return std::nullopt;
     }
@@ -57,7 +59,8 @@ CoroHttpService::HandlerType MetaServiceHttp::LimitReportEventBodyBytes(HandlerT
             if (report_body_budget_rejection_) {
                 report_body_budget_rejection_();
             }
-            CachedJsonResponse rejection = TryRejectRequest(true);
+            CachedJsonResponse rejection =
+                TryRejectRequest(ServiceRequestPools::PathFor<proto::meta::ReportEventRequest>(), true);
             assert(rejection);
             res.add_header("Content-Type", "application/json");
             res.set_status_and_content(coro_http::status_type::ok, std::move(*rejection));
@@ -136,10 +139,10 @@ MetaServiceHttp::MetaServiceHttp(std::shared_ptr<MetricsRegistry> metrics_regist
                                  std::function<void()> report_body_budget_rejection)
     : MetaServiceMetricsBase(std::move(metrics_registry), registry_manager, std::move(metrics_lifecycle))
     , meta_service_impl_(std::move(meta_service_impl))
-    , executor_(std::move(executor))
+    , pools_{std::move(executor)}
     , report_event_body_budget_(std::move(report_event_body_budget))
     , report_body_budget_rejection_(std::move(report_body_budget_rejection)) {
-    assert(executor_);
+    assert(pools_.executor);
     assert(report_event_body_budget_);
 }
 
@@ -152,7 +155,7 @@ async_simple::coro::Lazy<CoroHttpService::HttpDispatchResult> MetaServiceHttp::D
     auto context = std::make_shared<RequestContext>(request->trace_id());
     context->set_client_ip(GetHttpClientIp(http_conn));
     return DispatchHttpRequest(
-        *executor_,
+        pools_.Get<Request>(),
         [context, run = std::move(prepare_and_run)] { return run(context.get()); },
         [context, response](ServiceRequestExecutor::SubmitResult reason, const char *message) {
             auto *header = response->mutable_header();
@@ -289,13 +292,13 @@ MetaServiceHttp::GetCacheMeta(coro_http::coro_http_connection *http_conn,
         http_conn, request, response, [this, request, response](RequestContext *request_context) -> CachedJsonResponse {
             API_CONTEXT_GET_AND_INIT_COLLECTOR(GetCacheMeta, std::nullopt);
             request_context->InitMetricsCollector(std::move(metrics_collector));
-            KVCM_LOG_INFO("[traceId: %s] GetCacheMeta called with instance id: %s, block keys count: %d, "
-                          "token ids count: %d, detail level: %d",
-                          request->trace_id().c_str(),
-                          request->instance_id().c_str(),
-                          request->block_keys_size(),
-                          request->token_ids_size(),
-                          request->detail_level());
+            KVCM_LOG_DEBUG("[traceId: %s] GetCacheMeta called with instance id: %s, block keys count: %d, "
+                           "token ids count: %d, detail level: %d",
+                           request->trace_id().c_str(),
+                           request->instance_id().c_str(),
+                           request->block_keys_size(),
+                           request->token_ids_size(),
+                           request->detail_level());
             KVCM_LOG_DEBUG("[traceId: %s] GetCacheMeta request details: %s",
                            request->trace_id().c_str(),
                            request->ShortDebugString().c_str());
