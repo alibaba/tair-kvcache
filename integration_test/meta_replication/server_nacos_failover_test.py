@@ -499,13 +499,22 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
             self.assertNotEqual(standby["owner"], self._ready(1)["owner"])
         else:
             self.assertEqual(standby["owner"], self._ready(1)["owner"])
-        current = json.loads(self._nacos_get(key)["content"])
-        self.assertNotEqual(bucket["writer"], current["writer"])
-        self.assertNotIn(removed, current["table"].get("instance", {}))
-        self.assertNotIn(removed, current["table"])
+        # Promotion must fence the old writer and hide the instance immediately.
+        # The roster monitor clears the terminal marker on a later tick.
+        def retirement_drained():
+            current = json.loads(self._nacos_get(key)["content"])
+            self.assertNotEqual(bucket["writer"], current["writer"])
+            self.assertNotIn(removed, current["table"])
+            registrations = current["table"].get("instance", {})
+            if removed not in registrations:
+                return True
+            self.assertEqual(removed + ":retired", registrations[removed])
+            return False
+
         result = self._post(1, "listInstanceInfo", {"instance_group_name": self.GROUP})
         self.assertEqual("OK", self._status(result), result)
         self.assertEqual([self.INSTANCE], [info["instance_id"] for info in result["instance_info"]])
+        self._wait(retirement_drained)
         self._write(1, self.KEY + 2)
 
         # Registration opens the group database, which differs from the standby's replica directory.
