@@ -584,6 +584,9 @@ TEST_F(MetadataEncodingPipelineTest, QueueOverflowCreatesAnOrderedGapAndLeavesTh
     EXPECT_EQ(bytes, pipeline_->GetMemUsage());
     EXPECT_FALSE(pipeline_->IsReplicationDrained());
     EXPECT_EQ(0u, window->Stats("instance").lanes[0].published_sequence);
+    // The marker is still queued behind the first job. Export must already be fenced.
+    MetadataCheckpoint checkpoint;
+    EXPECT_EQ(EC_MISMATCH, rocks_.CreateCheckpoint(root_ + "/pending-gap", checkpoint));
     gate->Release();
     ASSERT_TRUE(pipeline_->Drain());
     const auto stats = window->Stats("instance");
@@ -606,6 +609,7 @@ TEST_F(MetadataEncodingPipelineTest, QueueOverflowCreatesAnOrderedGapAndLeavesTh
     EXPECT_EQ(3u, batch.records.front()->sequence);
     EXPECT_EQ("after", batch.records.front()->mutation.Fields().at("BP#value"));
     EXPECT_EQ("after", ReadProperties(key).at("BP#value"));
+    EXPECT_EQ(EC_MISMATCH, rocks_.CreateCheckpoint(root_ + "/published-gap", checkpoint));
 }
 
 TEST_F(MetadataEncodingPipelineTest, OversizedBatchMarksAllAndOnlyAffectedLanesEvenAfterEarlyBudgetExit) {

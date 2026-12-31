@@ -93,6 +93,7 @@ constexpr char kMultiQueueFormatVersion[] = "kvcm-fieldmap-v2";
 constexpr char kQueueCountKey[] = "Q";
 constexpr char kReplicationHistoryKey[] = "R";
 constexpr char kRecoveryOriginKey[] = "O";
+constexpr char kCheckpointGapKey[] = "G";
 constexpr size_t kMaxCheckpointReadBytes = 4u << 20;
 constexpr size_t kMaxCheckpointFiles = 100000;
 constexpr uint64_t kMaxQueueCount = 2048;
@@ -145,6 +146,12 @@ ErrorCode StatusCode(const rocksdb::Status &status) {
     }
     return EC_IO_ERROR;
 }
+ErrorCode CheckCheckpointBaseline(rocksdb::DB &database, const rocksdb::ReadOptions &read = {}) {
+    std::string marker;
+    const auto status = database.Get(read, kCheckpointGapKey, &marker);
+    return status.IsNotFound() ? EC_OK : status.ok() ? EC_MISMATCH : StatusCode(status);
+}
+
 std::string DiskKey(KeyType key) {
     const auto bits = static_cast<uint64_t>(key) ^ (uint64_t{1} << 63);
     std::string encoded(9, 'K');
@@ -458,6 +465,8 @@ struct MetaRocksBackend::Impl {
         std::atomic<ErrorCode> failure{EC_OK};
         std::atomic<bool> opened{false};
         std::atomic<bool> closing{false};
+        std::atomic<bool> checkpoint_incomplete{false};
+        std::atomic<bool> checkpoint_gap_persisted{false};
         std::atomic<int64_t> dropped_keys_sample{0};
         std::mutex drop_mutex;
         uint64_t dropped_keys_total = 0;
@@ -1206,6 +1215,12 @@ ErrorCode MetaRocksBackend::Open() noexcept {
         if (error != EC_OK) {
             return error;
         }
+        const auto baseline = CheckCheckpointBaseline(*database);
+        if (baseline != EC_OK && baseline != EC_MISMATCH) {
+            return baseline;
+        }
+        runtime.checkpoint_incomplete.store(baseline == EC_MISMATCH);
+        runtime.checkpoint_gap_persisted.store(baseline == EC_MISMATCH);
         runtime.database = std::move(database);
         runtime.closing.store(false);
         try {
@@ -1339,6 +1354,9 @@ ErrorCode MetaRocksBackend::ClearRetiredInstance(const std::string &instance_id,
         }
         if (status.ok()) {
             status = batch.Delete(kRecoveryOriginKey);
+        }
+        if (status.ok()) {
+            status = batch.Delete(kCheckpointGapKey);
         }
         if (status.ok()) {
             status = batch.DeleteRange(kReplicationHistoryKey, kSequenceKey);
@@ -2311,6 +2329,32 @@ MetaRocksBackend::GetReplicationProgress(uint32_t lane_id, std::string &history_
 
 std::string MetaRocksBackend::GetDatabasePath() const { return impl_->path; }
 
+void MetaRocksBackend::InvalidateCheckpoint() noexcept { impl_->state->checkpoint_incomplete.store(true); }
+
+ErrorCode MetaRocksBackend::PersistCheckpointGap() noexcept {
+    auto &runtime = *impl_->state;
+    InvalidateCheckpoint();
+    if (runtime.checkpoint_gap_persisted.load()) {
+        return EC_OK;
+    }
+    try {
+        std::shared_lock lock(runtime.lifecycle_mutex);
+        if (!runtime.opened.load() || runtime.pid != getpid()) {
+            return EC_ERROR;
+        }
+        rocksdb::WriteOptions write;
+        write.sync = true;
+        const auto status = runtime.database->Put(write, kCheckpointGapKey, "1");
+        if (!status.ok()) {
+            return StatusCode(status);
+        }
+        runtime.checkpoint_gap_persisted.store(true);
+        return EC_OK;
+    } catch (...) {
+        return EC_IO_ERROR;
+    }
+}
+
 ErrorCode MetaRocksBackend::CreateCheckpoint(const std::string &directory, MetadataCheckpoint &out) noexcept {
     out = {};
     try {
@@ -2325,6 +2369,9 @@ ErrorCode MetaRocksBackend::CreateCheckpoint(const std::string &directory, Metad
             std::shared_lock lock(runtime.lifecycle_mutex);
             if (const auto error = runtime.Health(); error != EC_OK) {
                 return error;
+            }
+            if (runtime.checkpoint_incomplete.load()) {
+                return EC_MISMATCH;
             }
             rocksdb::Checkpoint *raw = nullptr;
             auto status = rocksdb::Checkpoint::Create(runtime.database.get(), &raw);
@@ -2367,6 +2414,10 @@ ErrorCode MetaRocksBackend::CreateCheckpoint(const std::string &directory, Metad
         std::sort(result.files.begin(), result.files.end(), [](const auto &left, const auto &right) {
             return left.name < right.name;
         });
+        // A rejection may have raced file creation or hashing.
+        if (impl_->state->checkpoint_incomplete.load()) {
+            return EC_MISMATCH;
+        }
         out = std::move(result);
         cleanup.keep = true;
         return EC_OK;
@@ -2551,6 +2602,9 @@ ErrorCode MetaRocksBackend::RestoreCheckpoint(const MetadataCheckpoint &checkpoi
         if (!status.ok() || instance != runtime.instance) {
             return EC_MISMATCH;
         }
+        if (const auto error = CheckCheckpointBaseline(*database); error != EC_OK) {
+            return error;
+        }
         if (clear_source_identity) {
             // A crash after the directory swap must leave an ineligible copy until it has its own identity.
             rocksdb::WriteOptions write;
@@ -2623,6 +2677,9 @@ ErrorCode MetaRocksBackend::ProbeRecoveryOrigin(const std::string &instance_id,
         if (!status.ok() || instance != instance_id) {
             return EC_MISMATCH;
         }
+        if (const auto error = CheckCheckpointBaseline(*database, read); error != EC_OK) {
+            return error;
+        }
         status = database->Get(read, kRecoveryOriginKey, &encoded);
         if (!status.ok()) {
             return StatusCode(status);
@@ -2653,6 +2710,9 @@ ErrorCode MetaRocksBackend::ProbeRecoveryOrigin(const std::string &instance_id,
 
 ErrorCode MetaRocksBackend::ReadRecoveryOrigin(MetadataReplicationOrigin &out) noexcept {
     out = {};
+    if (impl_->state->checkpoint_incomplete.load()) {
+        return EC_MISMATCH;
+    }
     try {
         FieldMap fields;
         const auto error = impl_->Read(kRecoveryOriginKey, fields);
@@ -2804,6 +2864,9 @@ ErrorCode MetaRocksBackend::ScanRecoveryRecords(size_t batch_size,
         std::shared_lock lock(runtime.lifecycle_mutex);
         if (const auto error = runtime.Health(); error != EC_OK) {
             return error;
+        }
+        if (runtime.checkpoint_incomplete.load()) {
+            return EC_MISMATCH;
         }
         struct Snapshot {
             rocksdb::DB *database;

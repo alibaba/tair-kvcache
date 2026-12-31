@@ -182,6 +182,9 @@ struct MetadataEncodingPipeline::Impl {
 
     void CaptureFailedLocked() {
         if (!capture_failed && observer) {
+            if (rocks) {
+                rocks->InvalidateCheckpoint();
+            }
             capture_failed = true;
             failure_pending = true;
             WakeAllWorkers();
@@ -257,10 +260,14 @@ struct MetadataEncodingPipeline::Impl {
                                                        subset.empty() ? prepared : subset,
                                                        std::vector<ErrorCode>(keys.size(), EC_OK),
                                                        !job.replicate || (must_persist && options.force_enqueue));
-            if (must_persist) {
-                const auto error =
-                    std::find_if(results.begin(), results.end(), [](ErrorCode value) { return value != EC_OK; });
-                if (results.size() != keys.size() || error != results.end()) {
+            const auto error =
+                std::find_if(results.begin(), results.end(), [](ErrorCode value) { return value != EC_OK; });
+            if (results.size() != keys.size() || error != results.end()) {
+                if (job.replicate) {
+                    // Publication precedes disk admission. A rejected backup is absent even after SyncAll.
+                    (void)rocks->PersistCheckpointGap();
+                }
+                if (must_persist) {
                     if (rocks->HasPersistentFailure()) {
                         // Sync already rejects physical deletion. Keep the successful capture drainable.
                         std::lock_guard lock(mutex);
@@ -306,6 +313,9 @@ struct MetadataEncodingPipeline::Impl {
                 }
             }
             if (failed_observer) {
+                if (rocks) {
+                    (void)rocks->PersistCheckpointGap();
+                }
                 failed_observer->OnCaptureFailure(instance_id);
             }
             if (!job) {
@@ -313,9 +323,14 @@ struct MetadataEncodingPipeline::Impl {
             }
             try {
                 if (job->gap) {
-                    for (uint32_t lane = worker_index; lane < options.lane_count; lane += workers.size()) {
-                        if (job->gap->test(lane)) {
-                            job->observer->OnCaptureGap(instance_id, lane);
+                    // Never publish a cursor beyond the missing mutation before fencing its disk image.
+                    if (rocks && rocks->PersistCheckpointGap() != EC_OK) {
+                        Fail(EC_IO_ERROR);
+                    } else {
+                        for (uint32_t lane = worker_index; lane < options.lane_count; lane += workers.size()) {
+                            if (job->gap->test(lane)) {
+                                job->observer->OnCaptureGap(instance_id, lane);
+                            }
                         }
                     }
                 } else {
@@ -599,6 +614,9 @@ std::vector<ErrorCode> MetadataEncodingPipeline::SubmitImpl(MetadataMutationKind
             }
             if (eligible_count > impl_->options.max_records - impl_->queued_records ||
                 impl_->queued_bytes >= impl_->options.max_bytes || bytes > impl_->options.max_bytes - impl_->queued_bytes) {
+                if (replicate && impl_->rocks) {
+                    impl_->rocks->InvalidateCheckpoint();
+                }
                 for (size_t i = 0; i < keys.size(); ++i) {
                     if (eligible(i)) {
                         if (replicate) {

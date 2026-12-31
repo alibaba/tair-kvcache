@@ -1397,6 +1397,39 @@ MetadataReplicationOrigin RecoveryOrigin(const std::string &history = "history")
     return origin;
 }
 
+TEST_F(MetaRocksBackendTest, CheckpointGapSurvivesRestartUntilACompleteImageReplacesTheDatabase) {
+    const auto config = Config(root);
+    MetaRocksBackend source;
+    ASSERT_EQ(EC_OK, source.Init("instance", config));
+    ASSERT_EQ(EC_OK, source.Open());
+    ASSERT_EQ(EC_OK, source.SubmitRecoveryOrigin(RecoveryOrigin()));
+    ASSERT_TRUE(source.SyncAll());
+    MetadataCheckpoint clean;
+    ASSERT_EQ(EC_OK, source.CreateCheckpoint(root + "/clean", clean));
+    ASSERT_EQ(EC_OK, source.PersistCheckpointGap());
+    ASSERT_EQ(EC_OK, source.SubmitRecoveryOrigin(RecoveryOrigin("new-history")));
+    ASSERT_TRUE(source.SyncAll());
+    ASSERT_EQ(EC_OK, source.Close());
+
+    MetadataReplicationOrigin origin;
+    EXPECT_EQ(EC_MISMATCH, MetaRocksBackend::ProbeRecoveryOrigin("instance", config, origin));
+    MetaRocksBackend reopened;
+    ASSERT_EQ(EC_OK, reopened.Init("instance", config));
+    ASSERT_EQ(EC_OK, reopened.Open());
+    EXPECT_EQ(EC_MISMATCH, reopened.ReadRecoveryOrigin(origin));
+    MetadataCheckpoint checkpoint;
+    EXPECT_EQ(EC_MISMATCH, reopened.CreateCheckpoint(root + "/stale", checkpoint));
+    EXPECT_EQ(EC_MISMATCH, reopened.ScanRecoveryRecords(1, [](const auto &, const auto &, const auto &) {
+        return EC_OK;
+    }));
+    ASSERT_EQ(EC_OK, reopened.Close());
+    ASSERT_EQ(EC_OK, reopened.RestoreCheckpoint(clean));
+    ASSERT_EQ(EC_OK, reopened.Open());
+    ASSERT_EQ(EC_OK, reopened.ReadRecoveryOrigin(origin));
+    EXPECT_EQ("history", origin.history_id);
+    EXPECT_EQ(EC_OK, reopened.CreateCheckpoint(root + "/fresh", checkpoint));
+}
+
 TEST_F(MetaRocksBackendTest, RetirePrimaryWithOnlyARecoveryOriginAndAllowIdempotentCleanup) {
     auto config = Config(root);
     MetaRocksBackend backend;
@@ -1405,6 +1438,7 @@ TEST_F(MetaRocksBackendTest, RetirePrimaryWithOnlyARecoveryOriginAndAllowIdempot
     ASSERT_EQ(EC_OK, backend.SubmitRecoveryOrigin(RecoveryOrigin()));
     ASSERT_EQ(EC_OK, backend.Put(nullptr, {7}, {{}}, {{{"BP#value", "old"}}})[0]);
     ASSERT_EQ(EC_OK, backend.PutMetaData({{"count", "1"}}));
+    ASSERT_EQ(EC_OK, backend.PersistCheckpointGap());
     ASSERT_EQ(EC_OK, backend.Close());
     ASSERT_EQ(EC_OK, MetaRocksBackend::ClearRetiredInstance("instance", config));
     ASSERT_EQ(EC_OK, MetaRocksBackend::ClearRetiredInstance("instance", config));

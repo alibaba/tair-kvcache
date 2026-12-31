@@ -170,6 +170,9 @@ public:
     bool HasPersistentFailure() const noexcept;
     ErrorCode GetReplicationProgress(uint32_t lane_id, std::string &history_id, uint64_t &sequence) noexcept;
 
+    // Fence immediately on admission failure. Persist the fence from an encoder worker, outside index locks.
+    void InvalidateCheckpoint() noexcept;
+    ErrorCode PersistCheckpointGap() noexcept;
     // Checkpoints include only writes already accepted by RocksDB, without draining backup queues.
     std::string GetDatabasePath() const;
     ErrorCode CreateCheckpoint(const std::string &directory, MetadataCheckpoint &out) noexcept;

@@ -482,6 +482,9 @@ TEST_F(SharedMetadataEncodingTest, QueueDropStillPublishesEverySuccessfulLocalMu
     CacheLocationMapVector locations;
     PropertyMapVector properties;
     EXPECT_EQ((std::vector<ErrorCode>{EC_NOENT, EC_NOENT}), rocks_->Get(nullptr, {11, 12}, locations, properties));
+    MetadataCheckpoint checkpoint;
+    EXPECT_EQ(EC_MISMATCH, manager_.CreateCheckpoint(root_ + "/dropped-backup", checkpoint));
+    EXPECT_TRUE(checkpoint.files.empty());
 }
 
 TEST_F(SharedMetadataEncodingTest, ForcedDeletingSubsetReusesOriginalEncoding) {
@@ -499,6 +502,49 @@ TEST_F(SharedMetadataEncodingTest, ForcedDeletingSubsetReusesOriginalEncoding) {
     EXPECT_EQ("location-11", locations[0].begin()->first);
     EXPECT_EQ(CLS_DELETING, locations[0].begin()->second->status());
     EXPECT_FALSE(observer_->failed.load());
+}
+
+TEST_F(SharedMetadataEncodingTest, RejectedDeletesCannotReappearInABootstrapCheckpoint) {
+    auto window = std::make_shared<MetadataReplicationBuffer>();
+    MetadataReplicationOrigin origin{"group", "primary", "history", "instance", "generation", "baseline", 1, 1};
+    ASSERT_EQ(EC_OK, window->RegisterInstance("instance", origin));
+    ASSERT_EQ(EC_OK, manager_.SetMutationObserver(nullptr));
+    ASSERT_EQ(EC_OK, manager_.SetMutationObserver(window));
+    MetadataEncodingPipeline::Options limits;
+    limits.max_records = 1;
+    auto bounded = std::make_shared<MetadataEncodingPipeline>("instance", rocks_, limits);
+    ASSERT_EQ(EC_OK, bounded->Open());
+    auto previous = std::atomic_exchange(&manager_.encoding_pipeline_, bounded);
+    ASSERT_EQ(EC_OK, previous->Close());
+
+    for (const auto key : {11, 12}) {
+        auto batch = Batch({key});
+        ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager_.Upsert(nullptr, batch));
+        ASSERT_TRUE(manager_.SyncAll());
+    }
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}), manager_.Delete(nullptr, {11, 12}));
+    ASSERT_TRUE(manager_.SyncAll());
+    const auto stats = window->Stats("instance");
+    ASSERT_EQ(1u, stats.lanes.size());
+    EXPECT_EQ(3u, stats.lanes.front().published_sequence);
+    EXPECT_FALSE(stats.capture_failed);
+    std::vector<bool> exists;
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager_.cache_backend_->Exists(nullptr, {11}, exists));
+    EXPECT_EQ(std::vector<bool>{false}, exists);
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, rocks_->Exists(nullptr, {11}, exists));
+    EXPECT_EQ(std::vector<bool>{true}, exists);
+
+    MetadataCheckpoint checkpoint;
+    EXPECT_EQ(EC_MISMATCH, manager_.CreateCheckpoint(root_ + "/stale", checkpoint));
+    EXPECT_TRUE(checkpoint.files.empty());
+    EXPECT_FALSE(std::filesystem::exists(root_ + "/stale"));
+    auto next = Batch({13});
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, manager_.Upsert(nullptr, next));
+    ASSERT_TRUE(manager_.SyncAll());
+    EXPECT_EQ(4u, window->Stats("instance").lanes.front().published_sequence);
+    ASSERT_EQ(EC_OK, manager_.SetMutationObserver(nullptr));
+    ASSERT_EQ(EC_OK, manager_.SetMutationObserver(observer_));
+    EXPECT_EQ(EC_MISMATCH, manager_.CreateCheckpoint(root_ + "/reattached", checkpoint));
 }
 
 TEST_F(SharedMetadataEncodingTest, BootstrapCheckpointWaitsForPublishedEncodingAndQueuedWrite) {
