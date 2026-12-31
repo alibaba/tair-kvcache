@@ -132,6 +132,7 @@ cc_test(
     deps = [
         "//src/master/common:env_util",
         "//src/master/common:unittest",
+        "//src/master/data_storage",
         "//src/master/event:event_publisher",
         "//src/master/manager:data_storage_selector",
         "//src/master/manager:migration_manager",
