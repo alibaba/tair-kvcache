@@ -2,12 +2,16 @@
 #include <filesystem>
 #include <fstream>
 #include <gmock/gmock.h>
+#include <type_traits>
 
 #include "kv_cache_manager/client/src/internal/stub/stub.h"
 #include "kv_cache_manager/client/src/meta_client_impl.h"
 #include "kv_cache_manager/common/unittest.h"
 
 using namespace kv_cache_manager;
+
+// Legacy clients deduce the member pointer without specifying a signature.
+static_assert(std::is_member_function_pointer_v<decltype(&MetaClient::StartWrite)>);
 
 class MetaClientTest : public TESTBASE {
 public:
@@ -287,7 +291,7 @@ TEST_F(MetaClientTest, TestStartWriteMetadataAndStorageReplicaRequirement) {
         StartWriteCache(
             "plain", "test_instance", _, _, _, 60, 0, _, ::testing::IsEmpty(), ::testing::IsEmpty(), "writer-a"))
         .WillOnce(::testing::Return(std::make_pair(ER_OK, WriteLocation{})));
-    EXPECT_EQ(ER_OK, client->StartWrite("plain", {42}, {}, {}, 60, 0, std::nullopt, "writer-a").first);
+    EXPECT_EQ(ER_OK, client->StartWriteWithSession("plain", {42}, {}, {}, 60, 0, std::nullopt, "writer-a").first);
     EXPECT_CALL(
         *mock_stub,
         StartWriteCache("tagged", "test_instance", _, _, _, 60, 0, _, ::testing::ElementsAre("D"), "P", "writer-b"))

@@ -28,7 +28,6 @@ public:
                                                          const std::vector<int64_t> &tokens,
                                                          int32_t sw_size) override;
 
-    using MetaClient::StartWrite;
     std::pair<ClientErrorCode, WriteLocation>
     StartWrite(const std::string &trace_id,
                const std::vector<int64_t> &keys,

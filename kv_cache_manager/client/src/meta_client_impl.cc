@@ -360,14 +360,14 @@ MetaClient::StartWriteWithMeta(const std::string &trace_id,
 }
 
 std::pair<ClientErrorCode, WriteLocation>
-MetaClient::StartWrite(const std::string &trace_id,
-                       const std::vector<int64_t> &keys,
-                       const std::vector<int64_t> &tokens,
-                       const std::vector<std::string> &location_spec_group_names,
-                       int64_t write_timeout_seconds,
-                       int32_t min_replica_count,
-                       std::optional<StorageReplicaRequirement> storage_replica_requirement,
-                       const std::string &session_id) {
+MetaClient::StartWriteWithSession(const std::string &trace_id,
+                                  const std::vector<int64_t> &keys,
+                                  const std::vector<int64_t> &tokens,
+                                  const std::vector<std::string> &location_spec_group_names,
+                                  int64_t write_timeout_seconds,
+                                  int32_t min_replica_count,
+                                  std::optional<StorageReplicaRequirement> storage_replica_requirement,
+                                  const std::string &session_id) {
     return StartWriteWithMeta(trace_id,
                               keys,
                               tokens,
