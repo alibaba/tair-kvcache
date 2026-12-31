@@ -218,7 +218,7 @@ ClientErrorCode SdkWrapper::Get(const std::vector<DataStorageUri> &remote_uris,
                                 const TransferTraceInfo *trace_info,
                                 int64_t host_entry_deadline_ms) {
     if (!wrapper_config_) return ER_SDK_ERROR_BUFFER_SAFE;
-    if (!wait_for_completion_ && host_entry_deadline_ms <= 0) {
+    if (host_entry_deadline_ms <= 0) {
         host_entry_deadline_ms = GetDeadline(parent_deadline_ms);
     }
     const auto read_recovery_cancelled = trace_info ? trace_info->read_recovery_cancelled : nullptr;
@@ -240,8 +240,7 @@ ClientErrorCode SdkWrapper::Get(const std::vector<DataStorageUri> &remote_uris,
         recovery->queries = std::make_shared<std::vector<SdkInterface::ReadSafetyQuery>>(groups.size());
     }
 
-    // KVMeta relies on RunWithTimeoutParallel to bound completion waits and retire stalled SDKs.
-    if (!wait_for_completion_ && std::all_of(groups.begin(), groups.end(), [](const SdkGroup &group) {
+    if (std::all_of(groups.begin(), groups.end(), [](const SdkGroup &group) {
             return group.sdk->UsesSynchronousHostRead(group.buffers);
         })) {
         int grace_ms = 0;
@@ -251,9 +250,8 @@ ClientErrorCode SdkWrapper::Get(const std::vector<DataStorageUri> &remote_uris,
         ec = RunSynchronousHostIO(std::move(groups), io_deadline_ms, host_entry_deadline_ms,
                                    read_recovery_cancelled, recovery.get());
     } else {
-        // Preserve the ordinary SDK's stage budget after grouping. Only KVMeta
-        // and callers with an explicit deadline pass a deadline to these backends.
-        const int64_t deadline_ms = wait_for_completion_ || parent_deadline_ms > 0 ? GetDeadline(parent_deadline_ms) : 0;
+        // Preserve the ordinary SDK's stage budget after grouping.
+        const int64_t deadline_ms = parent_deadline_ms > 0 ? GetDeadline(parent_deadline_ms) : 0;
         std::vector<std::function<ClientErrorCode()>> tasks;
         tasks.reserve(groups.size());
         for (const auto &group : groups) {
@@ -302,7 +300,6 @@ ClientErrorCode SdkWrapper::RunSynchronousHostIO(std::vector<SdkGroup> groups, i
                                                  const std::shared_ptr<const std::atomic<bool>> &cancelled,
                                                  ReadRecovery *recovery,
                                                  std::vector<DataStorageUri> *write_results) const {
-    if (CompletionUnconfirmed()) return ER_SDK_ERROR_BUFFER_SAFE;
     if (DeadlineExpired(io_deadline_ms)) return ER_SDK_TIMEOUT_BUFFER_SAFE;
     if (wait_task_thread_pool_->isFull()) return ER_SDK_ERROR_BUFFER_SAFE;
 
@@ -538,7 +535,7 @@ ClientErrorCode SdkWrapper::Put(const std::vector<DataStorageUri> &remote_uris,
                                 int64_t parent_deadline_ms,
                                 int64_t host_entry_deadline_ms) {
     if (!wrapper_config_ || !actual_remote_uris) return ER_SDK_ERROR_BUFFER_SAFE;
-    if (!wait_for_completion_ && host_entry_deadline_ms <= 0) {
+    if (host_entry_deadline_ms <= 0) {
         host_entry_deadline_ms = PutDeadline(parent_deadline_ms);
     }
     auto ec = Valid(remote_uris, local_buffers);
@@ -551,37 +548,35 @@ ClientErrorCode SdkWrapper::Put(const std::vector<DataStorageUri> &remote_uris,
     if (ec != ER_OK) {
         return ER_SDK_ERROR_BUFFER_SAFE;
     }
-    if (!wait_for_completion_) {
-        int grace_ms = 0;
-        size_t host_groups = 0;
-        for (const auto &group : groups) {
-            if (group.sdk->UsesSynchronousHostWrite(group.buffers)) {
-                ++host_groups;
-                grace_ms = std::max(grace_ms, group.sdk->ReadDrainGraceMs());
-            }
-        }
-        // Never silently downgrade a protected write in a mixed batch.
-        if (host_groups != 0) {
-            if (host_groups != groups.size()) return ER_SDK_ERROR_BUFFER_SAFE;
-            const auto io_deadline_ms = host_entry_deadline_ms - grace_ms;
-            if (io_deadline_ms <= SteadyClockMs()) return ER_SDK_TIMEOUT_BUFFER_SAFE;
-            std::vector<DataStorageUri> results(remote_uris.size());
-            ec = RunSynchronousHostIO(std::move(groups), io_deadline_ms, host_entry_deadline_ms,
-                                     nullptr, nullptr, &results);
-            if (ec != ER_OK) {
-                KVCM_LOG_WARN("Synchronous PUT returned code=%d groups=%zu source_safe=%d",
-                              static_cast<int>(ec), host_groups, IsGroupBufferSafe(ec));
-                return ec;
-            }
-            *actual_remote_uris = std::move(results);
-            return ER_OK;
+    int grace_ms = 0;
+    size_t host_groups = 0;
+    for (const auto &group : groups) {
+        if (group.sdk->UsesSynchronousHostWrite(group.buffers)) {
+            ++host_groups;
+            grace_ms = std::max(grace_ms, group.sdk->ReadDrainGraceMs());
         }
     }
+    // Never silently downgrade a protected write in a mixed batch.
+    if (host_groups != 0) {
+        if (host_groups != groups.size()) return ER_SDK_ERROR_BUFFER_SAFE;
+        const auto io_deadline_ms = host_entry_deadline_ms - grace_ms;
+        if (io_deadline_ms <= SteadyClockMs()) return ER_SDK_TIMEOUT_BUFFER_SAFE;
+        std::vector<DataStorageUri> results(remote_uris.size());
+        ec = RunSynchronousHostIO(std::move(groups), io_deadline_ms, host_entry_deadline_ms,
+                                 nullptr, nullptr, &results);
+        if (ec != ER_OK) {
+            KVCM_LOG_WARN("Synchronous PUT returned code=%d groups=%zu source_safe=%d",
+                          static_cast<int>(ec), host_groups, IsGroupBufferSafe(ec));
+            return ec;
+        }
+        *actual_remote_uris = std::move(results);
+        return ER_OK;
+    }
     const bool transparent_host_put =
-        !wait_for_completion_ && std::all_of(groups.begin(), groups.end(), [](const SdkGroup &group) {
+        std::all_of(groups.begin(), groups.end(), [](const SdkGroup &group) {
             return group.sdk->Type() == SdkType::TAIR_MEMPOOL && group.sdk->IsTransparentHostWrite(group.buffers);
         });
-    const int64_t deadline_ms = wait_for_completion_ || parent_deadline_ms > 0 ? PutDeadline(parent_deadline_ms) : 0;
+    const int64_t deadline_ms = parent_deadline_ms > 0 ? PutDeadline(parent_deadline_ms) : 0;
     actual_remote_uris->resize(remote_uris.size());
 
     // Build task vector and result containers for parallel dispatch

@@ -33,7 +33,7 @@ SDK 与调用方需使用配套头文件、动态库重编译。
 在整批期限内排空时，按最早发生的失败或超时决定整批错误类型。
 到整批期限仍有分组未完成时，立即返回 `ER_SDK_TIMEOUT`，后台继续排空，调用方须隔离目标缓冲区。
 仅当返回 `ER_OK`、`ER_SDK_TIMEOUT_BUFFER_SAFE` 或 `ER_SDK_ERROR_BUFFER_SAFE`
-时才可复用目标缓冲区。普通 GET 和 KVMeta 沿用各自原有的等待规则。
+时才可复用目标缓冲区。普通 GET 沿用原有的等待规则。
 
 传入本次读取唯一的 `read_execution_id` 后，若同步 Host GET 返回普通超时或读错误，
 可用同一 ID 调用 `QueryReadBufferSafety`。仍有分组在运行时查询直接返回 `false`。
@@ -51,7 +51,7 @@ SDK 等待已运行分组完成，按 GET 的 `decision_ms` 规则合并结果�
 TairMempool、纯 CPU 且分层模式为 `TRANSPARENT` 时，整批 `ER_SDK_TIMEOUT` 和 `ER_SDKWRITE_ERROR`
 分别返回 `ER_SDK_TIMEOUT_BUFFER_SAFE` 和 `ER_SDK_ERROR_BUFFER_SAFE`。写入仍然失败，调用方必须丢弃此次写入。
 调用方须保证源来自固定 MR 池，迟到的 CPU 拷贝、RDMA READ 或 TCP 发送结束前一直保留映射和注册，不能提前销毁持有注册的 SDK。
-`BUFFER_SAFE` 仅允许复用池内空间，迟到的读取可能看到复用后的数据，不证明已排空。KVMeta 和 Range 接口不适用。
+`BUFFER_SAFE` 仅允许复用池内空间，迟到的读取可能看到复用后的数据，不证明已排空。
 KVCM SDK、PACE Client 和 Consumer Sidecar 在同一 Pod 内配套发布。部署须排除纯内存 push-only 及 SSD 初始化失败的降级场景，Consumer 的模式值无法识别这两种情况。
 
 ## 3. 后端履约矩阵
@@ -63,7 +63,7 @@ KVCM SDK、PACE Client 和 Consumer Sidecar 在同一 Pod 内配套发布。部�
 | Mooncake | 逐 key 前置检查 | 逐 key | soft | 上游无取消语义；超时路径输出可归因日志（key/buffer/elapsed） |
 | TairMempool (PACE) 普通路径 | 原有等待上限与调用方期限取较早者 | PACE 自管理 | 未确认完成时不保证安全 | 既有等待和重试消耗预算 |
 | TairMempool (PACE) 透明分层 CPU PUSH PUT | 普通并行等待上限 | 提交前整批检查 | 仅允许复用固定 MR 池内的源槽位 | 超时与写错误返回对应的 `BUFFER_SAFE` 失败码 |
-| TairMempool (PACE) 同步 Host PUT | SDK 最多等到 `B` | PACE 在 `D` 停止新提交与重试 | `BUFFER_SAFE` 只覆盖源缓冲区 | PACE 排空在途 I/O，必要时清退相关 QP 或关闭 TCP 连接 |
+| TairMempool (PACE) 同步 Host PUT | SDK 最多等到 `B` | PACE 在 `D` 停止新提交与重试 | `BUFFER_SAFE` 只覆盖源缓冲区 | PACE 排空在途 I/O |
 
 PACE 普通路径透传期限需支持 `PACE_HAS_TRANSFER_DEADLINE`。同步 Host PUT 适用于关闭分层的非 PUSH 纯 CPU 批次，
 要求 KVCM SDK、PACE Client 和 Sidecar 配套升级。

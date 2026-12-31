@@ -789,8 +789,6 @@ TEST_F(SdkWrapperTest, TransparentHostPutMapsOnlyEligibleBatchFailures) {
     other->transparent_ = false;
     wrapper.sdk_map_["b"] = other;
     EXPECT_EQ(ER_SDKWRITE_ERROR, wrapper.Put({a, b}, {host, host}, output));
-    wrapper.wait_for_completion_ = true;
-    EXPECT_EQ(ER_SDKWRITE_ERROR, wrapper.Put({a}, {host}, output));
 }
 
 TEST_F(SdkWrapperTest, SaveKvCachesBoundsDrainAndDoesNotPublishLatePut) {
@@ -829,25 +827,6 @@ TEST_F(SdkWrapperTest, SaveKvCachesBoundsDrainAndDoesNotPublishLatePut) {
     EXPECT_EQ(ER_SDK_TIMEOUT, response.first);
     EXPECT_TRUE(response.second.empty());
     wrapper.wait_task_thread_pool_->waitFinish();
-}
-
-TEST_F(SdkWrapperTest, SynchronousHostIoRejectsRetiredWrapper) {
-    SdkWrapper wrapper;
-    ASSERT_EQ(ER_OK, wrapper.Init(client_config_, init_params_));
-    auto ctrl = std::make_shared<FakeSdkControl>();
-    wrapper.sdk_map_["put"] = std::make_shared<SynchronousWriteFake>(ctrl);
-    wrapper.sdk_map_["get"] = std::make_shared<SynchronousFakeSdk>(ctrl, 0);
-    const DataStorageUri put("file://put/test?blkid=1&size=1024");
-    const DataStorageUri get("file://get/test?blkid=2&size=1024");
-    auto actual = std::make_shared<std::vector<DataStorageUri>>();
-
-    // A previous range transfer outlived its completion grace.
-    wrapper.completion_unconfirmed_.store(true);
-    EXPECT_EQ(ER_SDK_ERROR_BUFFER_SAFE, wrapper.Put({put}, BlockBuffers(1), actual));
-    EXPECT_EQ(ER_SDK_ERROR_BUFFER_SAFE, wrapper.Get({get}, BlockBuffers(1)));
-    EXPECT_TRUE(actual->empty());
-    EXPECT_EQ(0, ctrl->put_call_count.load());
-    EXPECT_EQ(0, ctrl->get_call_count.load());
 }
 
 TEST_F(SdkWrapperTest, SynchronousPutTimeoutLeavesSingleWorkerAvailableForPutAndGet) {
