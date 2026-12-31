@@ -196,7 +196,7 @@ std::string WithoutCapacityParams(const std::string &uri, std::string *capacity_
     char separator = '?';
     for (const auto &field : StringUtil::Split(uri.substr(query + 1), "&")) {
         const auto key = field.substr(0, field.find('='));
-        if (key != "capacity" && key != "index_capacity_ratio") {
+        if (key != "capacity" && key != "group_index_capacity_ratio" && key != "index_capacity_ratio") {
             result += separator;
             result += field;
             separator = '&';
@@ -345,8 +345,8 @@ bool RegistryManager::ValidateCacheSizingUnsafe(const InstanceGroup &group,
     if (!policy) {
         return false;
     }
-    const auto limit = memory_limit_probe_ ? memory_limit_probe_() : DetectCgroupMemoryLimit();
     const auto host_bytes = system_memory_probe_ ? system_memory_probe_() : ReadHostMemoryBytes();
+    const auto limit = memory_limit_probe_ ? memory_limit_probe_() : DetectContainerMemoryLimit(host_bytes);
     const auto memory = CacheMemoryLimitBytes(limit, host_bytes);
     sizing = CalculateSizing(*policy, memory, error);
     if (!sizing) {
@@ -374,7 +374,7 @@ bool RegistryManager::ValidateCacheSizingUnsafe(const InstanceGroup &group,
             message << ", MemTotal=" << host_bytes / kCacheMiB << " MiB";
         }
         message << ", max_total_index_capacity_ratio=" << max_total_index_capacity_ratio_
-                << ". Reduce group index_capacity_ratio or fixed capacity.";
+                << ". Reduce group_index_capacity_ratio or fixed capacity.";
         error = message.str();
         return false;
     }

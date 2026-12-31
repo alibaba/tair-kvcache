@@ -560,20 +560,24 @@ Redis 主备沿用原有注册表目录格式。注册表快照不完整时，�
 | --- | --- | --- |
 | Master 启动配置 | `kvcm.max_total_index_capacity_ratio=0.80` | 所有组预留的本地索引容量之和最多占内存基数的 80%。固定容量和自动容量都计入，每组只计一次。 |
 | 实例组存储 URI | `capacity=auto` | 自动计算组容量并向下取整到 MiB，不足 1 MiB 时拒绝。也可指定固定的正整数 MiB。 |
-| 实例组存储 URI | `index_capacity_ratio=0.75` | 自动组容量等于内存基数乘以此比例，计算时无需再乘总预算比例。固定容量时忽略此比例。 |
+| 实例组存储 URI | `group_index_capacity_ratio=0.75` | 自动组容量等于内存基数乘以此比例，计算时无需再乘总预算比例。固定容量时忽略此比例。 |
 | 实例组存储 URI | `num_shard_bits=auto` | 新建 LRU 时按每片至少 2 MiB 选择最大的分片位数，容量不足 2 MiB 时使用一片。可固定为 0～19。 |
 | 实例组存储 URI | `enable_index_watermarks=false` | 设为 `true` 时启用以下三个水位。组用量按组内各实例的 LRU 已用字节数求和。 |
 | 实例组存储 URI | `index_reclaim_ratio=0.60` | 组用量达到组容量的 60% 时触发回收。 |
 | 实例组存储 URI | `index_stop_write_ratio=0.90` | 组用量达到组容量的 90% 时暂停全组新增写入。 |
 | 实例组存储 URI | `index_resume_write_ratio=0.80` | 停写后，组用量降至组容量的 80% 或以下时恢复写入。此时仍可能继续回收。 |
 
+Master 恢复已保存的组时，会沿用旧参数 `index_capacity_ratio` 的值。新建组、修改存储 URI 或使用新版 `kvcm_ops` 从环境变量初始化时，请改用 `group_index_capacity_ratio`。这些入口会拒绝旧参数名。
+
 **容量计算**
 
 Master 总预算和自动组容量使用相同的内存基数，取 Linux cgroup v1/v2 的最小有限内存上限与 `/proc/meminfo` 中 `MemTotal` 的较小值。cgroup v1 同时检查 `memory.stat` 中的 `hierarchical_memory_limit`。各比例均为大于 0 且不超过 1 的十进制数，最多六位小数，须满足 `index_reclaim_ratio <= index_resume_write_ratio < index_stop_write_ratio`。容量和分片位数可独立省略，省略即自动计算。
 
-Master 通过非空的 `KUBERNETES_SERVICE_HOST` 识别 Kubernetes 环境。读不到有限的 cgroup 上限时，只有非 Kubernetes 环境使用 `MemTotal` 作为内存基数。没有可用基数时，每个自动容量组使用 64 GiB，显式容量保持不变。Master 记录告警并跳过总预算比例校验。小容器或多组部署请显式设置合适的容量，避免各组预算之和超过可用内存。
+Master 通过非空的 `KUBERNETES_SERVICE_HOST` 识别 Kubernetes 环境。读不到有限的 cgroup 上限时，非 Kubernetes 环境使用 `MemTotal`。在 Kubernetes 中，如果容器看不到内存控制器挂载，内核提供 `rich_container_enable` 接口（值为 1 或无读取权限），且 `MemTotal` 小于可见 NUMA 节点内存之和，Master 将 `MemTotal` 视为容器内存，按它计算自动容量并校验所有组的总预算。NUMA 节点的内存只用于比较。升级前请核对已有组的总额度，超出预算会导致恢复失败。
 
-例如内存基数为 100 GiB，总预算默认为 80 GiB。A 组使用 `local://?index_capacity_ratio=0.70`，建组时占用 70 GiB 预算。再创建 20 GiB 的 B 组会返回 `INVALID_ARGUMENT`。若 A 组两个实例合计只用了 20 GiB，可先将 A 组的 URI 更新为 `local://?index_capacity_ratio=0.60&enable_index_watermarks=true`，再创建 B 组。A 组此时的容量为 60 GiB，已启用索引水位。两个实例合计用到 36 GiB 时触发回收，达到 54 GiB 时停写，降至 48 GiB 或以下时恢复写入。
+没有可用基数时，每个自动容量组使用 64 GiB，显式容量保持不变。Master 记录告警并跳过总预算比例校验。小容器或多组部署请显式设置合适的容量，避免各组预算之和超过可用内存。
+
+例如内存基数为 100 GiB，总预算默认为 80 GiB。A 组使用 `local://?group_index_capacity_ratio=0.70`，建组时占用 70 GiB 预算。再创建 20 GiB 的 B 组会返回 `INVALID_ARGUMENT`。若 A 组两个实例合计只用了 20 GiB，可先将 A 组的 URI 更新为 `local://?group_index_capacity_ratio=0.60&enable_index_watermarks=true`，再创建 B 组。A 组此时的容量为 60 GiB，已启用索引水位。两个实例合计用到 36 GiB 时触发回收，达到 54 GiB 时停写，降至 48 GiB 或以下时恢复写入。
 
 **创建和更新**
 
@@ -607,7 +611,7 @@ Master 约每 5 秒采样各实例的 LRU 用量并按组汇总。新组和升�
 
 **重启和升级**
 
-在线改变容器限额不会自动重算。重启时按当时的内存基数重新核算各组。若各组容量之和超出总预算，注册表会拒绝整批恢复，Master 无法就绪。请在缩减内存前调小组容量，或先恢复足够的内存预算再启动。待删除实例会保留 ID，清理尚未绑定索引时可仅调小原组的 `capacity` 或 `index_capacity_ratio`。升级前请检查所有计入预算的组，包括空组和内置的 `default` 组。滚动升级时先升级所有 Master 再启用新参数。参见[环境变量初始化](design/kvcm_env_startup_bootstrap.md)。
+在线改变容器限额不会自动重算。重启时按当时的内存基数重新核算各组。若各组容量之和超出总预算，注册表会拒绝整批恢复，Master 无法就绪。请在缩减内存前调小组容量，或先恢复足够的内存预算再启动。待删除实例会保留 ID，清理尚未绑定索引时可仅调小原组的 `capacity` 或 `group_index_capacity_ratio`。升级前请检查所有计入预算的组，包括空组和内置的 `default` 组。滚动升级时先升级所有 Master 再启用新参数。参见[环境变量初始化](design/kvcm_env_startup_bootstrap.md)。
 
 新建组或修改存储类型、URI 时，上表各 URI 参数最多出现一次，参数名不可转义。恢复旧配置时忽略转义参数名，重复参数取最后一个值。旧记录中无法解析的容量或分片位数沿用旧默认值 65536 MiB 或 15，并告警。能解析但越界的值仍会阻止恢复。更新时保留 URI 中其余连接参数和后端选项。用 [get_instance_group](api/admin_service.md#get-instance-group) 查看组策略，用 [get_instance](api/admin_service.md#get-instance-info) 核对已有 LRU 的容量和分片位数。
 

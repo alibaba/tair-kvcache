@@ -1,10 +1,15 @@
 #include "src/master/common/cgroup_memory.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+
+#include "src/master/common/memory_util.h"
 
 namespace kv_cache_manager {
 namespace {
@@ -83,9 +88,35 @@ std::optional<uint64_t> ReadHierarchy(const fs::path &mount, const fs::path &rel
         current = current.parent_path();
     }
 }
+
+// A root-only sysctl advertises support, not whether the feature is active.
+// Require a separate check against physical memory even when it reads "1".
+bool MayHaveContainerView(const fs::path &control) {
+    std::error_code error;
+    if (!fs::is_regular_file(control, error)) {
+        return false;
+    }
+    std::FILE *file = std::fopen(control.c_str(), "r");
+    if (!file) {
+        return errno == EACCES;
+    }
+    char value[3] = {};
+    const bool enabled = std::fscanf(file, "%2s", value) == 1 && value[0] == '1' && !value[1];
+    std::fclose(file);
+    return enabled;
+}
 } // namespace
 
+bool IsKubernetesEnvironment() {
+    const auto *host = std::getenv("KUBERNETES_SERVICE_HOST");
+    return host && *host;
+}
+
 std::optional<uint64_t> DetectCgroupMemoryLimit(const std::string &root) {
+    return DetectContainerMemoryLimit(0, root);
+}
+
+std::optional<uint64_t> DetectContainerMemoryLimit(uint64_t mem_total_bytes, const std::string &root) {
     const fs::path base(root);
     std::ifstream membership(base / "proc/self/cgroup");
     std::string line, v1, v2;
@@ -112,6 +143,8 @@ std::optional<uint64_t> DetectCgroupMemoryLimit(const std::string &root) {
     }
 
     std::ifstream mounts(base / "proc/self/mountinfo");
+    bool has_mount_info = false;
+    bool controller_mounted = false;
     std::optional<uint64_t> limit;
     while (std::getline(mounts, line)) {
         const auto split = line.find(" - ");
@@ -120,10 +153,14 @@ std::optional<uint64_t> DetectCgroupMemoryLimit(const std::string &root) {
         }
         std::istringstream tail(line.substr(split + 3));
         std::string type, source, options;
-        if (!(tail >> type >> source >> options) ||
-            (unified ? type != "cgroup2" : type != "cgroup" || !ContainsMemory(options))) {
+        if (!(tail >> type >> source >> options)) {
             continue;
         }
+        has_mount_info = true;
+        if (unified ? type != "cgroup2" : type != "cgroup" || !ContainsMemory(options)) {
+            continue;
+        }
+        controller_mounted = true;
         std::istringstream head(line.substr(0, split));
         std::string id, parent, device, mount_root, path;
         if (!(head >> id >> parent >> device >> mount_root >> path)) {
@@ -138,6 +175,15 @@ std::optional<uint64_t> DetectCgroupMemoryLimit(const std::string &root) {
             limit = std::min(limit.value_or(*bytes), *bytes);
         }
     }
-    return limit;
+    if (controller_mounted || !mem_total_bytes || !has_mount_info || !mounts.eof() || mounts.bad()) {
+        return limit;
+    }
+
+    // A container-aware kernel can still scope MemTotal when the controller is hidden.
+    if (IsKubernetesEnvironment() && MayHaveContainerView(base / "proc/sys/kernel/rich_container_enable") &&
+        IsMemTotalBelowNodeMemory((base / "sys/devices/system/node").c_str(), mem_total_bytes)) {
+        return mem_total_bytes;
+    }
+    return std::nullopt;
 }
 } // namespace kv_cache_manager
