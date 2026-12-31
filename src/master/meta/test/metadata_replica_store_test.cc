@@ -183,6 +183,71 @@ TEST_F(MetadataReplicaStoreTest, ParkAndAbortDuringDownloadRetainsBothLocalAndTh
     EXPECT_EQ("after", properties[1].at("BP#value"));
 }
 
+TEST_F(MetadataReplicaStoreTest, CancelledBaselineRestoresMemoryWhilePreviousWriterIsBlocked) {
+    origin.registration_fingerprint = "schema";
+    origin.local_copy_id = "old-copy";
+    std::promise<void> entered;
+    MetadataReplicaStore store(Options());
+    ASSERT_EQ(EC_OK, store.OpenInstance(origin));
+    std::promise<void> release;
+    store.SetBeforeWriteHookForTesting("instance", 0, [&entered, released = release.get_future().share()] {
+        entered.set_value();
+        released.wait();
+        return EC_IO_ERROR;
+    });
+    ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 1, {Upsert(7, "kept")}));
+    ASSERT_EQ(std::future_status::ready, entered.get_future().wait_for(std::chrono::seconds(5)));
+    ASSERT_TRUE(store.ParkForRecovery());
+    auto replacement = origin;
+    replacement.history_id = "other";
+    replacement.leader_epoch = 2;
+    replacement.local_copy_id = "new-copy";
+    ASSERT_EQ(EC_OK, store.BeginRecovery(replacement, {42}, "attempt"));
+    auto loading = std::async(std::launch::async, [&] { return store.LoadRecoveryBaseline("instance", "attempt"); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!store.IsRetiring("instance") && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(store.IsRetiring("instance"));
+    EXPECT_EQ(std::future_status::timeout, loading.wait_for(std::chrono::milliseconds(0)));
+
+    MetadataStoreRuntime runtime;
+    auto takeover = std::async(std::launch::async, [&] {
+        store.CancelRecovery("instance", "attempt");
+        EXPECT_EQ(EC_MISMATCH, loading.get());
+        ASSERT_TRUE(store.RestoreParkedReplica());
+        EXPECT_TRUE(store.IsRetiring("instance"));
+        EXPECT_EQ(EC_MISMATCH, store.BeginRecovery(replacement, {42}, "retry"));
+        MetadataReplicationOrigin probed;
+        EXPECT_EQ(EC_MISMATCH, store.ReadLocalOrigin("instance", probed));
+        ASSERT_EQ(EC_OK, store.ApplyBatch("instance", 0, 2, {Upsert(8, "new")}));
+        ASSERT_EQ(EC_OK, store.TakeHotRuntime("instance", runtime));
+    });
+    const auto status = takeover.wait_for(std::chrono::seconds(5));
+    release.set_value();
+    takeover.get();
+    const auto closed = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (store.IsRetiring("instance") && std::chrono::steady_clock::now() < closed) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_FALSE(store.IsRetiring("instance"));
+    const auto backup = store.GetBackupStatus("instance");
+    EXPECT_EQ(MetadataBackupQuality::kUnavailable, backup.quality);
+    EXPECT_EQ(0u, backup.failed_batches);
+    store.Stop();
+    ASSERT_EQ(std::future_status::ready, status);
+    ASSERT_TRUE(runtime.local);
+    EXPECT_FALSE(runtime.rocks);
+    EXPECT_EQ("old-copy", runtime.origin.local_copy_id);
+    EXPECT_EQ((std::vector<uint64_t>{2}), runtime.memory_progress);
+    EXPECT_EQ((std::vector<uint64_t>{0}), runtime.durable_progress);
+    PropertyMapVector properties;
+    ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}),
+              runtime.local->GetProperties(nullptr, {7, 8}, {"BP#value"}, properties));
+    EXPECT_EQ("kept", properties[0].at("BP#value"));
+    EXPECT_EQ("new", properties[1].at("BP#value"));
+}
+
 TEST_F(MetadataReplicaStoreTest, RollbackAfterInstallingCheckpointDoesNotAttachTheReplacementDisk) {
     origin.registration_fingerprint = "schema";
     origin.local_copy_id = "old-copy";

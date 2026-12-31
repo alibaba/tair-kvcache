@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <limits>
@@ -142,6 +143,14 @@ struct MetadataReplicaStore::Impl {
         uint64_t key_count = 0;
         uint64_t location_count = 0;
         Usage usage{};
+
+        std::shared_ptr<Lane> CopyCounts() const {
+            auto copy = std::make_shared<Lane>();
+            copy->key_count = key_count;
+            copy->location_count = location_count;
+            copy->usage = usage;
+            return copy;
+        }
     };
     struct Backup {
         std::atomic<MetadataBackupQuality> quality{MetadataBackupQuality::kHealthy};
@@ -212,7 +221,7 @@ struct MetadataReplicaStore::Impl {
             }
             const auto found = instances.find(origin.instance_id);
             if (found == instances.end()) {
-                if (!parked.empty()) {
+                if (!parked.empty() || closing_writers.count(origin.instance_id)) {
                     return EC_MISMATCH;
                 }
                 return instances.size() + deleting.size() >= options.max_instances
@@ -281,23 +290,48 @@ struct MetadataReplicaStore::Impl {
         }
     }
 
-    // Keep the old writer through negotiation and download. Once its directory can be replaced,
-    // the parked image must never attach whatever RocksDB is found there on rollback.
-    void DetachParkedWriter(const std::string &id) {
-        std::shared_ptr<Instance> old;
-        {
-            std::lock_guard lock(mutex);
-            const auto it = parked.find(id);
-            if (it == parked.end()) {
-                return;
+    // Hold the path until Close has joined all writers. A cancelled load can return
+    // the parked Local to service while the cleanup worker still owns the old DB.
+    bool DetachParkedWriter(const std::string &id, const std::function<bool()> &cancelled) {
+        std::unique_lock lock(mutex);
+        const auto it = parked.find(id);
+        if (it != parked.end() && it->second->rocks && !stopped) {
+            auto &old = *it->second;
+            // Outstanding jobs retain their original progress and backup callbacks.
+            // They must not publish durable positions into the memory-only copy.
+            auto backup = std::make_shared<Backup>();
+            backup->quality.store(MetadataBackupQuality::kUnavailable);
+            backup->dropped.store(old.backup->dropped.load());
+            backup->failed.store(old.backup->failed.load());
+            std::vector<std::shared_ptr<Lane>> lanes;
+            lanes.reserve(old.lanes.size());
+            for (const auto &lane : old.lanes) {
+                auto copy = lane->CopyCounts();
+                copy->memory.store(lane->memory.load());
+                lanes.push_back(std::move(copy));
             }
-            old = it->second;
+            if (!cleanup.joinable()) {
+                cleanup = std::thread(&Impl::DrainRetired, this);
+            }
+            if (!closing_writers.try_emplace(id, std::move(old.rocks)).second) {
+                return false;
+            }
+            old.backup.swap(backup);
+            old.lanes.swap(lanes);
+            cleanup_ready.notify_one();
         }
-        old->rocks.reset();
-        old->backup->quality.store(MetadataBackupQuality::kUnavailable);
-        for (const auto &lane : old->lanes) {
-            lane->durable.store(0);
+        while (!stopped && closing_writers.count(id)) {
+            lock.unlock();
+            if (cancelled()) {
+                return false;
+            }
+            lock.lock();
+            // The external cancellation callback has no condition variable.
+            writer_closed.wait_for(lock, std::chrono::milliseconds(20), [&] {
+                return stopped || !closing_writers.count(id);
+            });
         }
+        return !stopped;
     }
 
     // Only this worker waits for retired RocksDB writers. Keep the name reserved
@@ -305,7 +339,17 @@ struct MetadataReplicaStore::Impl {
     void DrainRetired() {
         std::unique_lock lock(mutex);
         for (;;) {
-            cleanup_ready.wait(lock, [&] { return stopped || !retiring.empty(); });
+            cleanup_ready.wait(lock, [&] { return stopped || !retiring.empty() || !closing_writers.empty(); });
+            if (!closing_writers.empty()) {
+                auto entry = closing_writers.begin();
+                auto writer = std::move(entry->second);
+                lock.unlock();
+                writer.reset();
+                lock.lock();
+                closing_writers.erase(entry);
+                writer_closed.notify_all();
+                continue;
+            }
             if (retiring.empty()) {
                 return;
             }
@@ -342,6 +386,8 @@ struct MetadataReplicaStore::Impl {
     // Unlike retiring, these stores still contain the evidence needed to finish RemoveInstance.
     Instances deleting;
     Instances retiring;
+    std::map<std::string, std::unique_ptr<MetaRocksBackend>> closing_writers;
+    std::condition_variable writer_closed;
     std::condition_variable cleanup_ready;
     std::thread cleanup;
 };
@@ -440,6 +486,12 @@ ErrorCode MetadataReplicaStore::ReadLocalOrigin(const std::string &instance_id,
         if (instance_id.empty()) {
             return EC_BADARGS;
         }
+        {
+            std::lock_guard lock(impl_->mutex);
+            if (impl_->closing_writers.count(instance_id)) {
+                return EC_MISMATCH;
+            }
+        }
         return MetaRocksBackend::ProbeRecoveryOrigin(instance_id, impl_->replica_config, out);
     } catch (...) {
         return EC_ERROR;
@@ -497,11 +549,7 @@ ErrorCode MetadataReplicaStore::RebindHotReplica(const std::vector<MetadataRepli
             }
             next->config = old->config;
             for (const auto &lane : old->lanes) {
-                auto fresh = std::make_shared<Impl::Lane>();
-                fresh->key_count = lane->key_count;
-                fresh->location_count = lane->location_count;
-                fresh->usage = lane->usage;
-                next->lanes.push_back(std::move(fresh));
+                next->lanes.push_back(lane->CopyCounts());
             }
         }
         {
@@ -592,7 +640,7 @@ void MetadataReplicaStore::ReleaseMissingDeletes(const std::vector<std::string> 
 
 bool MetadataReplicaStore::IsRetiring(const std::string &id) const {
     std::lock_guard lock(impl_->mutex);
-    return impl_->retiring.count(id) || impl_->deleting.count(id);
+    return impl_->retiring.count(id) || impl_->deleting.count(id) || impl_->closing_writers.count(id);
 }
 
 bool MetadataReplicaStore::ParkForRecovery() noexcept {
@@ -851,8 +899,7 @@ ErrorCode MetadataReplicaStore::LoadRecoveryBaseline(const std::string &instance
         if (ec != EC_OK) {
             return ec;
         }
-        impl_->DetachParkedWriter(instance_id);
-        if (cancelled()) {
+        if (!impl_->DetachParkedWriter(instance_id, cancelled) || cancelled()) {
             return EC_MISMATCH;
         }
         if (checkpoint) {
@@ -1542,6 +1589,7 @@ void MetadataReplicaStore::Stop() noexcept {
         cleanup = std::move(impl_->cleanup);
     }
     impl_->cleanup_ready.notify_one();
+    impl_->writer_closed.notify_all();
     for (const auto &[id, instance] : retired) {
         instance->admission_closed.store(true);
         instance->failed.store(true);

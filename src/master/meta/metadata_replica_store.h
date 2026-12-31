@@ -52,6 +52,7 @@ public:
     void DiscardRetired(const std::vector<std::string> &ids);
     // A complete catalog no longer lists these pending deletes. Without a marker, preserve the disk copies.
     void ReleaseMissingDeletes(const std::vector<std::string> &ids);
+    // Includes a detached writer that still owns the path after Local has returned to service.
     bool IsRetiring(const std::string &id) const;
     // Called by the recovery worker with the receiver frozen. A reset clears the new attempt only.
     // Restore rolls it back. Discard commits to the new image and releases the parked one.
