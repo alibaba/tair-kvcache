@@ -12254,6 +12254,63 @@ TEST_F(CacheManagerTest, TestGetHostCacheStateDoesNotExposeStartWriteBeforeFinis
                   request_context_.get(), instance_id, write_info.write_session_id(), success_mask));
 }
 
+TEST_F(CacheManagerTest, GetHostCacheStateDoesNotWaitForAnotherInstanceRegistration) {
+    struct PausingRegistry : RegistryLocalBackend {
+        std::string pause_key;
+        std::promise<void> entered;
+        std::promise<void> release;
+
+        ErrorCode
+        UpsertField(const std::string &key, const std::string &field, const std::string &value) noexcept override {
+            if (key == pause_key) {
+                entered.set_value();
+                if (release.get_future().wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+                    return EC_TIMEOUT;
+                }
+            }
+            return RegistryLocalBackend::UpsertField(key, field, value);
+        }
+    };
+
+    ASSERT_TRUE(InstallEventReportBackend());
+    const std::string host = "10.0.9.1:8080";
+    InitializeEventReporter("test_instance", host, proto::meta::ST_EVENT_REPORT_L2);
+    ASSERT_EQ(EC_OK, CallReportEvent(MakeAddRequest(host, 9001, "seed"), "seed").first);
+
+    for (bool pause_index : {false, true}) {
+        const std::string id = pause_index ? "slow_index" : "slow_detail";
+        SCOPED_TRACE(id);
+        auto backend = std::make_unique<PausingRegistry>();
+        ASSERT_EQ(EC_OK, backend->Init(StandardUri::FromUri("local://?cluster_name=test")));
+        backend->pause_key = pause_index ? "instance" : id;
+        auto *gate = backend.get();
+        registry_manager_->storage_ = std::move(backend);
+
+        auto registering = std::async(std::launch::async, [&] { return RegisterIndexInstance(id); });
+        const auto entered = gate->entered.get_future().wait_for(std::chrono::seconds(3));
+        auto query = std::async(std::launch::async, [&] {
+            RequestContext context("lookup_during_registration");
+            return cache_manager_->GetHostCacheState(
+                &context, "test_instance", CacheManager::QueryType::QT_PREFIX_MATCH, {9001}, {"mem"});
+        });
+        const auto status = query.wait_for(std::chrono::seconds(3));
+        if (status == std::future_status::ready) {
+            EXPECT_FALSE(registry_manager_->GetInstanceInfo(request_context_.get(), id));
+        }
+        gate->release.set_value();
+        const auto registration = registering.get();
+        const auto result = query.get();
+        ASSERT_EQ(std::future_status::ready, entered);
+        EXPECT_EQ(std::future_status::ready, status);
+        ASSERT_EQ(EC_OK, result.first);
+        ASSERT_EQ(1u, result.second.size());
+        EXPECT_EQ(host, result.second.front().host_ip_port);
+        EXPECT_EQ(1, result.second.front().local);
+        ASSERT_EQ(EC_OK, registration);
+        EXPECT_TRUE(registry_manager_->GetInstanceInfo(request_context_.get(), id));
+    }
+}
+
 TEST_F(CacheManagerTest, TestGetHostCacheStateSnapshotsHostLivenessAfterMetadataRead) {
     auto event_backend = InstallEventReportBackend();
     ASSERT_TRUE(event_backend);

@@ -148,6 +148,9 @@ private:
     ErrorCode ReadReplicaSnapshot(RegistryStorageBackend::Snapshot &snapshot) const;
     ErrorCode Bootstrap(const RegistryStorageBackend::Snapshot &snapshot, const std::string &file);
     ErrorCode InstallSeed(const StartupConfig &config, bool resume);
+    ErrorCode
+    CreateInstanceGroupWithWriter(RequestContext *ctx, const InstanceGroup &group, std::string *validation_error);
+    ErrorCode CleanupWithWriter();
     ErrorCode CommitStorage(RequestContext *ctx, const StorageConfig &config, const StartupConfig *seed = nullptr);
     bool ValidateGroupStorages(const InstanceGroup &group,
                                std::string &invalid_fields,
@@ -200,7 +203,10 @@ private:
     std::unordered_map<std::string, std::shared_ptr<Account>> accounts_;
     // 无需清理 - 主备切换不改变到registry后端存储的配置
     std::unique_ptr<RegistryStorageBackend> storage_;
-    // 无需清理 - 不包含数据
+    // 无需清理 - 写操作先取 writer_mutex_，再独占 mutex_ 修改内存表。
+    // 注册只在发布时取 mutex_，持久化目录读取与写操作串行。
+    mutable std::mutex writer_mutex_;
+    // 无需清理 - 普通内存查询只取 mutex_ 的共享锁。
     mutable std::shared_mutex mutex_;
 
     // Reset at demotion, published only after startup completes.

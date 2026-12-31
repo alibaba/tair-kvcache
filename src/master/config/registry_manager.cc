@@ -440,6 +440,7 @@ ErrorCode RegistryManager::CommitStorage(RequestContext *ctx, const StorageConfi
 }
 
 ErrorCode RegistryManager::AddStorage(RequestContext *ctx, const StorageConfig &config) {
+    std::lock_guard writer(writer_mutex_);
     std::unique_lock lock(mutex_);
     const auto &trace_id = ctx->request_id();
     const auto &global_unique_name = config.global_unique_name();
@@ -453,6 +454,7 @@ ErrorCode RegistryManager::AddStorage(RequestContext *ctx, const StorageConfig &
 }
 
 ErrorCode RegistryManager::EnableStorage(RequestContext *request_context, const std::string &global_unique_name) {
+    std::lock_guard writer(writer_mutex_);
     std::unique_lock lock(mutex_);
     const auto &trace_id = request_context->request_id();
     auto ec = UpdateStorageAvailableStatus(global_unique_name, /*is_available*/ true);
@@ -464,6 +466,7 @@ ErrorCode RegistryManager::EnableStorage(RequestContext *request_context, const 
 }
 
 ErrorCode RegistryManager::DisableStorage(RequestContext *request_context, const std::string &global_unique_name) {
+    std::lock_guard writer(writer_mutex_);
     std::unique_lock lock(mutex_);
     const auto &trace_id = request_context->request_id();
     auto ec = UpdateStorageAvailableStatus(global_unique_name, /*is_available*/ false);
@@ -475,6 +478,7 @@ ErrorCode RegistryManager::DisableStorage(RequestContext *request_context, const
 }
 
 ErrorCode RegistryManager::RemoveStorage(RequestContext *request_context, const std::string &global_unique_name) {
+    std::lock_guard writer(writer_mutex_);
     std::unique_lock lock(mutex_);
     const auto &trace_id = request_context->request_id();
     auto ec = DeleteRegistryField(kRegistryStorageKey, global_unique_name);
@@ -488,6 +492,7 @@ ErrorCode RegistryManager::RemoveStorage(RequestContext *request_context, const 
 ErrorCode RegistryManager::UpdateStorage(RequestContext *request_context,
                                          const StorageConfig &storage_config,
                                          bool force_update) {
+    std::lock_guard writer(writer_mutex_);
     std::unique_lock<std::shared_mutex> lock(mutex_);
     const auto &trace_id = request_context->request_id();
     const auto &global_unique_name = storage_config.global_unique_name();
@@ -534,6 +539,13 @@ std::pair<ErrorCode, std::vector<StorageConfig>> RegistryManager::ListStorage(Re
 ErrorCode RegistryManager::CreateInstanceGroup(RequestContext *request_context,
                                                const InstanceGroup &instance_group,
                                                std::string *validation_error) {
+    std::lock_guard writer(writer_mutex_);
+    return CreateInstanceGroupWithWriter(request_context, instance_group, validation_error);
+}
+
+ErrorCode RegistryManager::CreateInstanceGroupWithWriter(RequestContext *request_context,
+                                                         const InstanceGroup &instance_group,
+                                                         std::string *validation_error) {
     const auto &trace_id = request_context->request_id();
     const auto &instance_group_name = instance_group.name();
     std::unique_lock lock(mutex_);
@@ -577,6 +589,7 @@ ErrorCode RegistryManager::UpdateInstanceGroup(RequestContext *request_context,
                                                std::string *validation_error) {
     const auto &trace_id = request_context->request_id();
     const auto &instance_group_name = instance_group.name();
+    std::lock_guard writer(writer_mutex_);
     std::unique_lock lock(mutex_);
     std::string invalid_fields;
     if (instance_group_name.empty() || !instance_group.cache_config() ||
@@ -628,6 +641,7 @@ ErrorCode RegistryManager::UpdateInstanceGroup(RequestContext *request_context,
 ErrorCode RegistryManager::RemoveInstanceGroup(RequestContext *request_context,
                                                const std::string &instance_group_name) {
     const auto &trace_id = request_context->request_id();
+    std::lock_guard writer(writer_mutex_);
     std::unique_lock<std::shared_mutex> lock(mutex_);
     const auto iter = instance_group_configs_.find(instance_group_name);
     if (iter == instance_group_configs_.end()) {
@@ -673,7 +687,8 @@ ErrorCode RegistryManager::RegisterInstance(RequestContext *request_context,
                                             int32_t default_query_type,
                                             const std::shared_ptr<const InstanceGroup> &prepared_group) {
     const auto &trace_id = request_context->trace_id();
-    std::unique_lock<std::shared_mutex> lock(mutex_);
+    // Keep the group and instance maps stable without blocking readers during persistence.
+    std::lock_guard writer(writer_mutex_);
     if (instance_id.empty() || instance_id == kRegistryStorageKey || instance_id == kRegistryAccountKey ||
         instance_id == kRegistryGroupKey || instance_id == kRegistryInstanceKey) {
         return EC_BADARGS;
@@ -755,8 +770,10 @@ ErrorCode RegistryManager::RegisterInstance(RequestContext *request_context,
             "register instance failed: failed to persist instance info or index to storage backend");
     }
     RETURN_IF_EC_NOT_OK_WITH_LOG_I(WARN, ec, "save instance info or index failed");
-    // TODO: add quota_group_name
-    instance_infos_[instance_id] = instance_info;
+    {
+        std::unique_lock lock(mutex_);
+        instance_infos_[instance_id] = std::move(instance_info);
+    }
     PREFIX_LOG_I(INFO, "register instance OK");
     return EC_OK;
 }
@@ -765,6 +782,7 @@ ErrorCode RegistryManager::RemoveInstance(RequestContext *request_context,
                                           const std::string &instance_group,
                                           const std::string &instance_id) {
     const auto &trace_id = request_context->trace_id();
+    std::lock_guard writer(writer_mutex_);
     std::unique_lock<std::shared_mutex> lock(mutex_);
     const auto active = instance_infos_.find(instance_id);
     if (active == instance_infos_.end()) {
@@ -783,6 +801,7 @@ ErrorCode RegistryManager::RemoveInstance(RequestContext *request_context,
 }
 
 ErrorCode RegistryManager::BeginRemoveInstance(RequestContext * /*request_context*/, const std::string &instance_id) {
+    std::lock_guard writer(writer_mutex_);
     std::unique_lock<std::shared_mutex> lock(mutex_);
     return BeginRemoveInstanceUnsafe(instance_id, {});
 }
@@ -790,6 +809,7 @@ ErrorCode RegistryManager::BeginRemoveInstance(RequestContext * /*request_contex
 ErrorCode RegistryManager::BeginIdleInstanceRemoval(const std::shared_ptr<const InstanceInfo> &expected_instance,
                                                     const std::shared_ptr<const InstanceGroup> &expected_group,
                                                     const std::string &removal_id) {
+    std::lock_guard writer(writer_mutex_);
     std::unique_lock lock(mutex_);
     const auto &id = expected_instance->instance_id();
     const auto instance = instance_infos_.find(id);
@@ -843,6 +863,7 @@ ErrorCode RegistryManager::BeginRemoveInstanceUnsafe(const std::string &instance
 }
 
 ErrorCode RegistryManager::CompleteRemoveInstance(const std::string &instance_id) {
+    std::lock_guard writer(writer_mutex_);
     std::unique_lock<std::shared_mutex> lock(mutex_);
     const auto pending = removing_instance_infos_.find(instance_id);
     if (pending == removing_instance_infos_.end()) {
@@ -922,6 +943,7 @@ ErrorCode RegistryManager::PrepareIndexCreation(RequestContext *request_context,
                                                 InstanceInfoConstPtr &instance,
                                                 std::shared_ptr<const InstanceGroup> &group,
                                                 bool removing) {
+    std::lock_guard writer(writer_mutex_);
     std::unique_lock lock(mutex_);
     const auto active = instance_infos_.find(instance_id);
     const auto pending = removing_instance_infos_.find(instance_id);
@@ -956,6 +978,7 @@ ErrorCode RegistryManager::PrepareIndexCreation(RequestContext *request_context,
 }
 
 void RegistryManager::ReleaseFailedIndex(const InstanceInfoConstPtr &instance) {
+    std::lock_guard writer(writer_mutex_);
     std::unique_lock lock(mutex_);
     const auto &id = instance->instance_id();
     const auto active = instance_infos_.find(id);
@@ -1001,6 +1024,7 @@ ErrorCode RegistryManager::AddAccount(RequestContext *request_context,
                                       const std::string &password,
                                       const AccountRole &role) {
     const auto &trace_id = request_context->request_id();
+    std::lock_guard writer(writer_mutex_);
     std::unique_lock<std::shared_mutex> lock(mutex_);
     if (user_name.empty() || (role != AccountRole::ROLE_USER && role != AccountRole::ROLE_ADMIN)) {
         return EC_BADARGS;
@@ -1018,6 +1042,7 @@ ErrorCode RegistryManager::AddAccount(RequestContext *request_context,
 
 ErrorCode RegistryManager::DeleteAccount(RequestContext *request_context, const std::string &user_name) {
     const auto &trace_id = request_context->request_id();
+    std::lock_guard writer(writer_mutex_);
     std::unique_lock<std::shared_mutex> lock(mutex_);
     if (accounts_.find(user_name) == accounts_.end()) {
         RETURN_IF_EC_NOT_OK_WITH_LOG_A(WARN, EC_NOENT, "delete account failed: account not found");
@@ -1201,6 +1226,7 @@ ErrorCode RegistryManager::ReadReplicaSnapshot(RegistryStorageBackend::Snapshot 
 }
 
 ErrorCode RegistryManager::LoadStandbyRegistry() {
+    std::lock_guard writer(writer_mutex_);
     std::unique_lock lock(mutex_);
     RegistryStorageBackend::Snapshot snapshot;
     auto ec = ReadReplicaSnapshot(snapshot);
@@ -1226,6 +1252,7 @@ ErrorCode RegistryManager::LoadStandbyRegistry() {
 ErrorCode RegistryManager::ActivateReplica(LeaseTerm lease,
                                            const StartupConfig *seed,
                                            std::vector<std::string> *retired) {
+    std::lock_guard writer(writer_mutex_);
     if (retired) {
         retired->clear();
     }
@@ -1267,6 +1294,7 @@ ErrorCode RegistryManager::ActivateReplica(LeaseTerm lease,
 }
 
 void RegistryManager::DiscardRetired(const std::vector<std::string> &retired) {
+    std::lock_guard writer(writer_mutex_);
     std::unique_lock lock(mutex_);
     for (const auto &id : retired) {
         instance_infos_.erase(id);
@@ -1274,6 +1302,7 @@ void RegistryManager::DiscardRetired(const std::vector<std::string> &retired) {
 }
 
 ErrorCode RegistryManager::FinishReplicaRetirements(LeaseTerm lease, const std::vector<std::string> &retired) {
+    std::lock_guard writer(writer_mutex_);
     auto *nacos = dynamic_cast<RegistryNacosBackend *>(storage_.get());
     if (!nacos || !lease.IsBound() || !lease.IsValid()) {
         return EC_MISMATCH;
@@ -1297,10 +1326,13 @@ ErrorCode RegistryManager::ReadPersistentInstanceCatalog(InstanceCatalog &instan
     if (storages) {
         storages->clear();
     }
-    std::shared_lock lock(mutex_);
     RegistryStorageBackend::Snapshot snapshot;
-    const auto ec = ReadReplicaSnapshot(snapshot);
-    RETURN_IF_EC_NOT_OK(ec);
+    {
+        // Do not read the catalog between a registration's detail and index writes.
+        std::lock_guard writer(writer_mutex_);
+        const auto ec = ReadReplicaSnapshot(snapshot);
+        RETURN_IF_EC_NOT_OK(ec);
+    }
     InstanceCatalog fresh_instances;
     GroupCatalog fresh_groups;
     std::map<std::string, StorageConfig> fresh_storages;
@@ -1422,7 +1454,7 @@ ErrorCode RegistryManager::InstallSeed(const StartupConfig &config, bool resume)
         }
     }
     if (!previous) {
-        auto ec = CreateInstanceGroup(&ctx, group);
+        auto ec = CreateInstanceGroupWithWriter(&ctx, group, nullptr);
         if (ec != EC_OK) {
             KVCM_LOG_ERROR("Create instance group failed, instance_group_name=[%s], error_code=[%d]",
                            group.name().c_str(),
@@ -1434,6 +1466,7 @@ ErrorCode RegistryManager::InstallSeed(const StartupConfig &config, bool resume)
 }
 
 ErrorCode RegistryManager::DoRecover(LeaseTerm lease, const std::optional<std::string> &startup_file) {
+    std::lock_guard writer(writer_mutex_);
     if (IsRecoverComplete()) {
         return EC_EXIST; // A new promotion requires cleanup of the previous term.
     }
@@ -1449,7 +1482,7 @@ ErrorCode RegistryManager::DoRecover(LeaseTerm lease, const std::optional<std::s
         ec = Bootstrap(snapshot, startup_file.value_or(""));
     }
     if (ec != EC_OK || !lease.IsValid()) {
-        DoCleanup();
+        CleanupWithWriter();
         return ec == EC_OK ? EC_ERROR : ec;
     }
     std::shared_lock lock(mutex_);
@@ -1464,6 +1497,11 @@ ErrorCode RegistryManager::DoRecover(LeaseTerm lease, const std::optional<std::s
 }
 
 ErrorCode RegistryManager::DoCleanup() {
+    std::lock_guard writer(writer_mutex_);
+    return CleanupWithWriter();
+}
+
+ErrorCode RegistryManager::CleanupWithWriter() {
     KVCM_LOG_INFO("registry manager start cleanup");
 
     recover_complete_.store(false);
