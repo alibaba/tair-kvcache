@@ -1,5 +1,3 @@
-#include <unistd.h>
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -16,6 +14,7 @@
 #include "kv_cache_manager/client/include/transfer_client.h"
 #include "kv_cache_manager/client/pybind/kv_meta_object_native_api.h"
 #include "kv_cache_manager/client/pybind/python_client_owner.h"
+#include "kv_cache_manager/client/src/kv_meta_object_client_impl.h"
 #include "kv_cache_manager/common/logger.h"
 
 namespace py = pybind11;
@@ -34,37 +33,6 @@ bool TraceSlowNativeGetEnabled() {
     return enabled;
 }
 
-bool MidTailTraceHostSelected() {
-    const char *configured = std::getenv("KVCM_TRACE_NATIVE_GET_MID_TAIL_HOSTS");
-    if (configured == nullptr) {
-        return true;
-    }
-    char hostname[256] = {};
-    if (gethostname(hostname, sizeof(hostname) - 1) != 0) {
-        return false;
-    }
-    std::string_view hosts(configured);
-    while (!hosts.empty()) {
-        const auto separator = hosts.find(',');
-        const auto host = hosts.substr(0, separator);
-        const auto start = host.find_first_not_of(" \t\r\n");
-        const auto end = host.find_last_not_of(" \t\r\n");
-        if (start != std::string_view::npos && host.substr(start, end - start + 1) == hostname) {
-            return true;
-        }
-        if (separator == std::string_view::npos) {
-            break;
-        }
-        hosts.remove_prefix(separator + 1);
-    }
-    return false;
-}
-
-bool TraceNativeGetMidTailEnabled() {
-    static const bool enabled = TraceFlag("KVCM_TRACE_NATIVE_GET_MID_TAIL") && MidTailTraceHostSelected();
-    return enabled;
-}
-
 bool TakeTraceSample(std::atomic<int64_t> &next_sample_ms, int64_t now_ms) {
     auto next_ms = next_sample_ms.load(std::memory_order_relaxed);
     return now_ms >= next_ms
@@ -77,24 +45,15 @@ void TraceNativeGet(const std::string &trace_id,
                     SteadyClock::time_point resumed,
                     kvcm::ClientErrorCode code) {
     using namespace std::chrono;
-    const auto wall = resumed - started;
-    const bool slow = wall >= milliseconds(100) && TraceSlowNativeGetEnabled();
-    const bool mid_tail = wall >= milliseconds(10) && wall < milliseconds(100) && TraceNativeGetMidTailEnabled();
-    const bool p99_tail = mid_tail && wall >= milliseconds(30);
-    if ((!slow && !mid_tail) || trace_id.size() != 32 || trace_id[12] != '4' ||
+    if (resumed - started < milliseconds(100) || trace_id.size() != 32 || trace_id[12] != '4' ||
         std::string_view("89ab").find(trace_id[16]) == std::string_view::npos ||
         !std::all_of(trace_id.begin(), trace_id.end(), [](char ch) {
             return ('0' <= ch && ch <= '9') || ('a' <= ch && ch <= 'f');
         })) {
         return;
     }
-    // Keep separate log budgets so spikes in one band cannot hide the others.
-    static std::atomic<int64_t> next_slow_sample_ms{std::numeric_limits<int64_t>::min()};
-    static std::atomic<int64_t> next_mid_tail_sample_ms{std::numeric_limits<int64_t>::min()};
-    static std::atomic<int64_t> next_p99_tail_sample_ms{std::numeric_limits<int64_t>::min()};
-    auto &budget = slow ? next_slow_sample_ms : (p99_tail ? next_p99_tail_sample_ms : next_mid_tail_sample_ms);
-    const char *band = slow ? "ge_100ms" : (p99_tail ? "30_to_lt_100ms" : "10_to_lt_30ms");
-    if (!TakeTraceSample(budget, duration_cast<milliseconds>(resumed.time_since_epoch()).count())) {
+    static std::atomic<int64_t> next_sample_ms{std::numeric_limits<int64_t>::min()};
+    if (!TakeTraceSample(next_sample_ms, duration_cast<milliseconds>(resumed.time_since_epoch()).count())) {
         return;
     }
     py::gil_scoped_release release;
@@ -103,7 +62,7 @@ void TraceNativeGet(const std::string &trace_id,
                   static_cast<long long>(duration_cast<microseconds>(returned - started).count()),
                   static_cast<long long>(duration_cast<microseconds>(resumed - returned).count()),
                   static_cast<int>(code),
-                  band);
+                  "ge_100ms");
 }
 
 struct ObjectNativeApiOwner {
@@ -111,8 +70,32 @@ struct ObjectNativeApiOwner {
     KvcmObjectNativeApiV2 api;
 };
 
-extern "C" KvcmObjectNativeResultV2 SaveNativeObject(void *context,
-                                                     const KvcmObjectNativeSaveRequestV2 *request) noexcept {
+// Preserve the existing C table and callback layout. Only pending copies
+// export an opaque owner. Neither transport internals nor Python are needed.
+int PollNativeFence(uint64_t, uint64_t cookie, int32_t, int abandon) noexcept {
+    std::unique_ptr<kvcm::ObjectTransferContext::Fence> fence(reinterpret_cast<kvcm::ObjectTransferContext::Fence *>(cookie));
+    if (abandon || !fence) return -1;
+    const int result = fence->Poll();
+    if (!result) fence.release(); // The same ticket still owns the pending notification.
+    return result;
+}
+
+struct NativeFenceOutput {
+    KvcmObjectNativeDrain *out;
+    kvcm::ObjectTransfer transfer;
+    explicit NativeFenceOutput(KvcmObjectNativeDrain *drain)
+        : out(drain), transfer(drain ? std::make_shared<kvcm::ObjectTransferContext>() : nullptr) {}
+    ~NativeFenceOutput() {
+        if (transfer && transfer->fence) {
+            *out = {0, reinterpret_cast<uintptr_t>(transfer->fence.release()), -1, PollNativeFence};
+        }
+    }
+};
+
+extern "C" KvcmObjectNativeResultV2 SaveNativeObjectTracked(
+    void *context, const KvcmObjectNativeSaveRequestV2 *request, KvcmObjectNativeDrain *drain) noexcept {
+    // A live output belongs to the previous operation. Never overwrite it.
+    if (drain && drain->poll) return {kvcm::ER_INVALID_PARAMS, true};
     if (context == nullptr || request == nullptr || request->key == nullptr || request->key_size == 0 ||
         request->key_size > 512 || request->trace_id == nullptr || request->trace_id_size == 0 ||
         request->buffer == nullptr || request->buffer_size == 0 ||
@@ -124,11 +107,13 @@ extern "C" KvcmObjectNativeResultV2 SaveNativeObject(void *context,
     }
     auto &client = *static_cast<kvcm::KvMetaObjectClient *>(context);
     try {
+        NativeFenceOutput output(drain);
         const std::string trace_id(request->trace_id, request->trace_id_size);
         const std::vector<std::string> keys{std::string(request->key, request->key_size)};
         const std::vector<uint64_t> sizes{request->buffer_size};
         const kvcm::MemoryType memory = request->memory_type == 0 ? kvcm::MemoryType::CPU : kvcm::MemoryType::GPU;
-        const kvcm::BlockBuffers buffers{{{{memory, request->buffer, static_cast<size_t>(request->buffer_size)}}}};
+        const kvcm::BlockBuffers buffers{
+            {{{memory, request->buffer, static_cast<size_t>(request->buffer_size), false}}}};
         std::vector<kvcm::KvMetaObjectUserData> user_data;
         if (request->has_userdata1 || request->has_userdata2) {
             auto &value = user_data.emplace_back();
@@ -140,28 +125,38 @@ extern "C" KvcmObjectNativeResultV2 SaveNativeObject(void *context,
             }
         }
         try {
-            const auto result = client.SaveObjectsWithUserData(trace_id, keys, sizes, buffers, user_data);
+            auto *impl = drain ? dynamic_cast<kvcm::KvMetaObjectClientImpl *>(&client) : nullptr;
+            const auto result = impl ? impl->SaveObject(trace_id, keys, sizes, buffers, user_data, output.transfer)
+                                     : client.SaveObjectsWithUserData(trace_id, keys, sizes, buffers, user_data);
             return {result.ec, result.data_transfer_may_be_inflight};
         } catch (...) { return {kvcm::ER_SDKWRITE_ERROR, true}; }
     } catch (...) { return {kvcm::ER_SDKWRITE_ERROR, false}; }
+}
+
+extern "C" KvcmObjectNativeResultV2 SaveNativeObject(void *context,
+                                                     const KvcmObjectNativeSaveRequestV2 *request) noexcept {
+    return SaveNativeObjectTracked(context, request, nullptr);
+}
+
+template <typename Owner>
+py::capsule ExportObjectCapability(std::unique_ptr<Owner> owner, const char *name) {
+    py::capsule capsule(&owner->api, name, static_cast<PyCapsule_Destructor>(nullptr));
+    if (PyCapsule_SetContext(capsule.ptr(), owner.get()) != 0 ||
+        PyCapsule_SetDestructor(capsule.ptr(), [](PyObject *object) {
+            delete static_cast<Owner *>(PyCapsule_GetContext(object));
+        }) != 0) {
+        throw py::error_already_set();
+    }
+    owner.release();
+    return capsule;
 }
 
 py::capsule ExportObjectNativeApi(std::shared_ptr<kvcm::KvMetaObjectClient> client) {
     auto owner = std::make_unique<ObjectNativeApiOwner>();
     owner->client = std::move(client);
     owner->api = {
-        KVCM_OBJECT_NATIVE_API_VERSION_2, sizeof(KvcmObjectNativeApiV2), owner->client.get(), SaveNativeObject};
-    // Expose the public table as the pointer and use capsule context for ownership.
-    // The capsule is returned to the caller, never attached back to the client.
-    py::capsule capsule(&owner->api, KVCM_OBJECT_NATIVE_API_CAPSULE_V2, static_cast<PyCapsule_Destructor>(nullptr));
-    if (PyCapsule_SetContext(capsule.ptr(), owner.get()) != 0 ||
-        PyCapsule_SetDestructor(capsule.ptr(), [](PyObject *capsule_object) {
-            delete static_cast<ObjectNativeApiOwner *>(PyCapsule_GetContext(capsule_object));
-        }) != 0) {
-        throw py::error_already_set();
-    }
-    owner.release();
-    return capsule;
+        KVCM_OBJECT_NATIVE_API_VERSION_2, sizeof(KvcmObjectNativeApiV2), owner->client.get(), SaveNativeObject, SaveNativeObjectTracked};
+    return ExportObjectCapability(std::move(owner), KVCM_OBJECT_NATIVE_API_CAPSULE_V2);
 }
 
 struct ObjectNativeLoadOwner {
@@ -170,8 +165,10 @@ struct ObjectNativeLoadOwner {
     KvcmObjectNativeLoadApiV1 api;
 };
 
-extern "C" KvcmObjectNativeResultV2 LoadNativeObject(void *context,
-                                                     const KvcmObjectNativeLoadRequestV1 *request) noexcept {
+extern "C" KvcmObjectNativeResultV2 LoadNativeObjectTracked(
+    void *context, const KvcmObjectNativeLoadRequestV1 *request, KvcmObjectNativeDrain *drain) noexcept {
+    // A live output belongs to the previous operation. Never overwrite it.
+    if (drain && drain->poll) return {kvcm::ER_INVALID_PARAMS, true};
     if (context == nullptr || request == nullptr || request->trace_id == nullptr ||
         request->trace_id_size == 0 || request->buffer == nullptr || request->buffer_size == 0 ||
         request->buffer_size > std::numeric_limits<size_t>::max() || request->memory_type > 1) {
@@ -182,18 +179,26 @@ extern "C" KvcmObjectNativeResultV2 LoadNativeObject(void *context,
         return {kvcm::ER_INVALID_LOCAL_BUFFERS, false};
     }
     try {
+        NativeFenceOutput output(drain);
         const std::string trace(request->trace_id, request->trace_id_size);
         const auto memory = request->memory_type == 0 ? kvcm::MemoryType::CPU : kvcm::MemoryType::GPU;
-        const kvcm::BlockBuffer buffer{{{memory, request->buffer, static_cast<size_t>(request->buffer_size)}}};
+        const kvcm::BlockBuffer buffer{{{memory, request->buffer, static_cast<size_t>(request->buffer_size), false}}};
         try {
-            const auto result = owner.client->LoadFromMeta(*owner.meta, buffer, trace);
+            auto *impl = drain ? dynamic_cast<kvcm::KvMetaObjectClientImpl *>(owner.client.get()) : nullptr;
+            const auto result = impl ? impl->LoadObject(*owner.meta, buffer, trace, output.transfer)
+                                     : owner.client->LoadFromMeta(*owner.meta, buffer, trace);
             return {result.ec, result.data_transfer_may_be_inflight};
         } catch (...) { return {kvcm::ER_SDKREAD_ERROR, true}; }
     } catch (...) { return {kvcm::ER_SDKREAD_ERROR, false}; }
 }
 
-py::capsule ExportObjectNativeLoad(std::shared_ptr<kvcm::KvMetaObjectClient> client,
-                                  std::shared_ptr<const kvcm::ObjectMeta> meta) {
+extern "C" KvcmObjectNativeResultV2 LoadNativeObject(void *context,
+                                                     const KvcmObjectNativeLoadRequestV1 *request) noexcept {
+    return LoadNativeObjectTracked(context, request, nullptr);
+}
+
+std::unique_ptr<ObjectNativeLoadOwner> MakeNativeLoadOwner(std::shared_ptr<kvcm::KvMetaObjectClient> client,
+                                                           std::shared_ptr<const kvcm::ObjectMeta> meta) {
     auto owner = std::make_unique<ObjectNativeLoadOwner>();
     owner->client = std::move(client);
     owner->meta = std::move(meta);
@@ -205,17 +210,108 @@ py::capsule ExportObjectNativeLoad(std::shared_ptr<kvcm::KvMetaObjectClient> cli
                   LoadNativeObject,
                   owner->meta->SizeBytes(),
                   static_cast<uint8_t>(hint.has_value()),
-                  hint.value_or(0)};
-    py::capsule capsule(&owner->api, KVCM_OBJECT_NATIVE_LOAD_CAPSULE_V1,
-                        static_cast<PyCapsule_Destructor>(nullptr));
-    if (PyCapsule_SetContext(capsule.ptr(), owner.get()) != 0 ||
-        PyCapsule_SetDestructor(capsule.ptr(), [](PyObject *object) {
-            delete static_cast<ObjectNativeLoadOwner *>(PyCapsule_GetContext(object));
-        }) != 0) {
-        throw py::error_already_set();
+                  hint.value_or(0),
+                  LoadNativeObjectTracked};
+    return owner;
+}
+
+py::capsule ExportObjectNativeLoad(std::shared_ptr<kvcm::KvMetaObjectClient> client,
+                                  std::shared_ptr<const kvcm::ObjectMeta> meta) {
+    return ExportObjectCapability(MakeNativeLoadOwner(std::move(client), std::move(meta)),
+                                KVCM_OBJECT_NATIVE_LOAD_CAPSULE_V1);
+}
+
+struct ObjectNativeGetOwner {
+    std::shared_ptr<kvcm::KvMetaObjectClient> client;
+    KvcmObjectNativeGetApiV1 api;
+};
+
+// Native callers pass UTF-8 byte spans instead of Python strings. Reject
+// truncated, overlong, surrogate and out-of-range sequences before the RPC.
+bool IsNativeGetText(const char *data, size_t size) noexcept {
+    if (!data || size == 0 || size > std::string().max_size()) {
+        return false;
     }
-    owner.release();
-    return capsule;
+    const auto *bytes = reinterpret_cast<const unsigned char *>(data);
+    for (size_t i = 0; i < size;) {
+        const auto lead = bytes[i++];
+        if (lead < 0x80) {
+            continue;
+        }
+        if (lead < 0xc2 || lead > 0xf4) {
+            return false;
+        }
+        const size_t tail = lead < 0xe0 ? 1 : (lead < 0xf0 ? 2 : 3);
+        if (size - i < tail || (lead == 0xe0 && bytes[i] < 0xa0) || (lead == 0xed && bytes[i] >= 0xa0) ||
+            (lead == 0xf0 && bytes[i] < 0x90) || (lead == 0xf4 && bytes[i] >= 0x90)) {
+            return false;
+        }
+        for (size_t j = 0; j < tail; ++j) {
+            if ((bytes[i++] & 0xc0) != 0x80) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+extern "C" void ReleaseNativeObjectLoad(const KvcmObjectNativeLoadApiV1 *load) noexcept {
+    if (load != nullptr) {
+        delete static_cast<ObjectNativeLoadOwner *>(load->context);
+    }
+}
+
+extern "C" KvcmObjectNativeGetResultV1 GetNativeObject(void *context,
+                                                       const KvcmObjectNativeGetRequestV1 *request) noexcept {
+    using namespace std::chrono;
+    if (!context || !request || request->key_size > kvcm::kKvMetaMaxKeyBytes ||
+        !IsNativeGetText(request->key, request->key_size) ||
+        !IsNativeGetText(request->trace_id, request->trace_id_size)) {
+        return {kvcm::ER_INVALID_PARAMS, false, nullptr, 0};
+    }
+    const auto &client = static_cast<ObjectNativeGetOwner *>(context)->client;
+    const auto deadline = nanoseconds(request->deadline_ns);
+    auto expired = [&] { return SteadyClock::now().time_since_epoch() >= deadline; };
+    int64_t native_ns = 0;
+    try {
+        const std::string key(request->key, request->key_size);
+        const std::string trace_id(request->trace_id, request->trace_id_size);
+        const auto started = SteadyClock::now();
+        const auto now = started.time_since_epoch();
+        if (deadline <= now || deadline - now < milliseconds(1)) {
+            return {kvcm::ER_SDK_TIMEOUT, true, nullptr, 0};
+        }
+        const auto timeout_ms = duration_cast<milliseconds>(deadline - now).count();
+        if (timeout_ms > 600000) {
+            return {kvcm::ER_INVALID_PARAMS, false, nullptr, 0};
+        }
+        auto result = client->GetObjectMeta(key, static_cast<uint32_t>(timeout_ms), trace_id);
+        const auto returned = SteadyClock::now();
+        native_ns = duration_cast<nanoseconds>(returned - started).count();
+        if (result.first != kvcm::ER_OK) {
+            return {result.first, result.first == kvcm::ER_SDK_TIMEOUT || expired(), nullptr, native_ns};
+        }
+        std::unique_ptr<ObjectNativeLoadOwner> load;
+        if (result.second && !expired()) {
+            load = MakeNativeLoadOwner(client, std::make_shared<kvcm::ObjectMeta>(std::move(*result.second)));
+        }
+        if (expired()) {
+            return {kvcm::ER_SDK_TIMEOUT, true, nullptr, native_ns};
+        }
+        return {kvcm::ER_OK, false, load ? &load.release()->api : nullptr, native_ns};
+    } catch (...) { return {kvcm::ER_SDKREAD_ERROR, expired(), nullptr, native_ns}; }
+}
+
+py::capsule ExportObjectNativeGet(std::shared_ptr<kvcm::KvMetaObjectClient> client) {
+    auto owner = std::make_unique<ObjectNativeGetOwner>();
+    owner->client = std::move(client);
+    owner->api = {KVCM_OBJECT_NATIVE_GET_VERSION_1,
+                  sizeof(KvcmObjectNativeGetApiV1),
+                  owner.get(),
+                  owner->client.get(),
+                  GetNativeObject,
+                  ReleaseNativeObjectLoad};
+    return ExportObjectCapability(std::move(owner), KVCM_OBJECT_NATIVE_GET_CAPSULE_V1);
 }
 
 struct OSException {
@@ -308,6 +404,7 @@ PYBIND11_MODULE(kvcm_py_client, module) {
     module.attr("KV_META_OBJECT_ADDRESS_UPDATE_VERSION") = kvcm::GetKvMetaObjectAddressUpdateVersion();
     module.attr("KV_META_OBJECT_METADATA_VERSION") = kvcm::GetKvMetaObjectMetadataVersion();
     module.attr("KV_META_OBJECT_NATIVE_LOAD_VERSION") = KVCM_OBJECT_NATIVE_LOAD_VERSION_1;
+    module.attr("KV_META_OBJECT_NATIVE_GET_VERSION") = KVCM_OBJECT_NATIVE_GET_VERSION_1;
 
     // 绑定枚举
     py::native_enum<kvcm::ClientErrorCode>(module, "ClientErrorCode", "enum.Enum")
@@ -546,6 +643,7 @@ PYBIND11_MODULE(kvcm_py_client, module) {
             py::arg("trace_id"),
             py::arg("config"))
         .def("native_object_api", &ExportObjectNativeApi)
+        .def("native_object_get_api", &ExportObjectNativeGet)
         .def("get_object_meta",
              &kvcm::KvMetaObjectClient::GetObjectMeta,
              py::arg("key"),
@@ -560,7 +658,7 @@ PYBIND11_MODULE(kvcm_py_client, module) {
                uint32_t timeout_ms,
                const std::string &trace_id) {
                 std::pair<kvcm::ClientErrorCode, std::optional<kvcm::ObjectMeta>> result;
-                const bool trace_get = TraceSlowNativeGetEnabled() || TraceNativeGetMidTailEnabled();
+                const bool trace_get = TraceSlowNativeGetEnabled();
                 SteadyClock::time_point started, returned;
                 {
                     py::gil_scoped_release release;

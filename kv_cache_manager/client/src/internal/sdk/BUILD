@@ -36,6 +36,7 @@ cc_library(
     name = "sdk_common",
     srcs = ["sdk_interface.cc"],
     hdrs = [
+        "object_transfer.h",
         "sdk_interface.h",
         "sdk_type.h",
     ],
@@ -70,6 +71,7 @@ cc_library(
         "deadline_util.h",
         "local_file_sdk.h",
         "sdk_factory.h",
+        "object_transfer.h",
         "sdk_interface.h",
         "sdk_type.h",
         "sdk_wrapper.h",
