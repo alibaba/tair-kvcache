@@ -3693,7 +3693,9 @@ ErrorCode CacheManager::CreateBySpec(RequestContext *request_context,
         if (block_keys.empty()) {
             continue;
         }
-        requests.push_back({std::move(block_keys), static_cast<size_t>(spec_info.size())});
+        // Set the writer while building the group so the batch adapter can reuse the key vectors.
+        requests.push_back(
+            {std::move(block_keys), static_cast<size_t>(spec_info.size()), request_context->allocation_session_id()});
         request_keys_idx.push_back(std::move(keys_idx));
         request_specs.push_back(&spec_info);
     }
