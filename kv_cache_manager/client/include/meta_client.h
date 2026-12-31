@@ -11,6 +11,8 @@
 
 // The matching client library exports the cache-key metadata methods.
 #define KVCM_HAS_CACHE_KEY_META 1
+#define KVCM_HAS_START_WRITE_WITH_SESSION 1
+#define KVCM_HAS_START_WRITE_WITH_META_SESSION 1
 #define KVCM_HAS_START_WRITE_EXISTING_KEY_META 1
 #define KVCM_HAS_START_WRITE_SKIPPED_KEY_META KVCM_HAS_START_WRITE_EXISTING_KEY_META
 
@@ -38,6 +40,18 @@ public:
                int64_t write_timeout_seconds,
                int32_t min_replica_count = 0,
                std::optional<StorageReplicaRequirement> storage_replica_requirement = std::nullopt) = 0;
+    // Optional placement hint for the initial allocation. This is independent
+    // of the server-issued write_session_id and of the cache key namespace.
+    std::pair<ClientErrorCode, WriteLocation>
+    StartWriteWithSession(const std::string &trace_id,
+                          const std::vector<int64_t> &keys,
+                          const std::vector<int64_t> &tokens,
+                          const std::vector<std::string> &location_spec_group_names,
+                          int64_t write_timeout_seconds,
+                          int32_t min_replica_count,
+                          std::optional<StorageReplicaRequirement> storage_replica_requirement,
+                          const std::string &session_id);
+
     // Empty metadata means legacy/unknown. Otherwise send one opaque byte string per key.
     // Legacy user-defined clients delegate these methods to their existing write and match
     // implementations and report empty metadata, as an older service does.
@@ -61,6 +75,18 @@ public:
                        const std::vector<std::string> &cache_key_metas,
                        std::optional<StorageReplicaRequirement> storage_replica_requirement,
                        const std::string &refresh_existing_key_meta);
+
+    std::pair<ClientErrorCode, WriteLocation>
+    StartWriteWithMeta(const std::string &trace_id,
+                       const std::vector<int64_t> &keys,
+                       const std::vector<int64_t> &tokens,
+                       const std::vector<std::string> &location_spec_group_names,
+                       int64_t write_timeout_seconds,
+                       int32_t min_replica_count,
+                       const std::vector<std::string> &cache_key_metas,
+                       std::optional<StorageReplicaRequirement> storage_replica_requirement,
+                       const std::string &refresh_existing_key_meta,
+                       const std::string &session_id);
 
     // Metadata follows the returned Locations (including empty slots).
     std::pair<ClientErrorCode, Locations>

@@ -3680,7 +3680,9 @@ ErrorCode CacheManager::CreateBySpec(RequestContext *request_context,
         if (block_keys.empty()) {
             continue;
         }
-        requests.push_back({std::move(block_keys), static_cast<size_t>(spec_info.size())});
+        // Set the writer while building the group so the batch adapter can reuse the key vectors.
+        requests.push_back(
+            {std::move(block_keys), static_cast<size_t>(spec_info.size()), request_context->allocation_session_id()});
         request_keys_idx.push_back(std::move(keys_idx));
         request_specs.push_back(&spec_info);
     }
@@ -3816,6 +3818,7 @@ ErrorCode CacheManager::GenWriteLocationOnStorage(RequestContext *request_contex
         if (!cache_key_metas.empty()) {
             cache_location->set_cache_key_meta(cache_key_metas[i]);
         }
+        cache_location->set_allocation_session_id(request_context->allocation_session_id());
         cache_location->set_type(storage_type);
         std::vector<LocationSpec> specs;
         specs.reserve(uris.size());

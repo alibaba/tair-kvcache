@@ -367,7 +367,8 @@ int64_t MetaAsyncRecoverer::EstimateBatchBytes(const KeyTypeVec &keys,
         for (const CacheLocationMap::value_type &entry : map) {
             bytes += kField + PROPERTY_LOCATION_PREFIX.size() + entry.first.size();
             if (const CacheLocationConstPtr &loc = entry.second) {
-                bytes += kLocation + loc->id().size() + 4 * ((loc->cache_key_meta().size() + 2) / 3);
+                bytes += kLocation + loc->id().size() + loc->allocation_session_id().size() +
+                         4 * ((loc->cache_key_meta().size() + 2) / 3);
                 const std::shared_ptr<const KvMetaObjectUserData> data = loc->object_user_data();
                 bytes += data && data->userdata2 ? data->userdata2->size() : 0;
                 for (size_t i = 0; i < loc->SpecCount(); ++i) {

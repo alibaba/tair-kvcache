@@ -63,6 +63,10 @@ public:
     }
     MetricsCollector *metrics_collector() { return metrics_collector_.get(); }
     const MetricsCollectors &GetMetricsCollectorsVehicle() const { return metrics_collectors_vehicle_; }
+    // A placement hint only. Never use it to match blocks or finish a write.
+    const std::string &allocation_session_id() const { return allocation_session_id_; }
+    void set_allocation_session_id(const std::string &id) { allocation_session_id_ = id; }
+
     const std::string &trace_id() const { return trace_id_; }
     const std::string &request_id() const { return request_id_; }
     const int64_t request_begin_time_us() const { return request_begin_time_us_; }
@@ -105,6 +109,7 @@ private:
     };
 
     bool need_span_tracer_ = false;
+    std::string allocation_session_id_;
     std::string trace_id_;   // 用户传递的trace_id
     std::string request_id_; // 为每一次请求生成的request_id
     int64_t request_begin_time_us_;

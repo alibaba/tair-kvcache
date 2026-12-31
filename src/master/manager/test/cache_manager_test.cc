@@ -16053,6 +16053,7 @@ protected:
 };
 
 TEST_F(BatchAllocationTest, MixedSizesForwardTwentySpecRequestsInOneBatchForEveryStorageType) {
+    request_context_->set_allocation_session_id("writer-a");
     std::vector<LocationSpecInfo> specs;
     for (int i = 0; i < 20; ++i) {
         specs.emplace_back("tp" + std::to_string(i), (i % 3 + 1) * 512);
@@ -16068,12 +16069,19 @@ TEST_F(BatchAllocationTest, MixedSizesForwardTwentySpecRequestsInOneBatchForEver
         EXPECT_CALL(*batch_backend_, CreateBatch(_, "fake_trace_id", _))
             .WillOnce([&](const auto &requests, const auto &, auto) {
                 CheckRequests(requests, specs, std::vector<CacheManager::KeyVector>(specs.size(), keys));
+                for (const auto &request : requests) {
+                    EXPECT_EQ("writer-a", request.allocation_session_id);
+                }
                 return SucceedBatch(requests);
             });
         EXPECT_CALL(*backend_, Delete(_, _, _)).Times(0);
         CacheLocationVector locations;
         ASSERT_EQ(EC_OK, Allocate(keys, {}, locations));
         CheckLocations(keys, locations, {specs, specs});
+        for (const auto &location : locations) {
+            ASSERT_NE(nullptr, location);
+            EXPECT_EQ("writer-a", location->allocation_session_id());
+        }
     }
 }
 

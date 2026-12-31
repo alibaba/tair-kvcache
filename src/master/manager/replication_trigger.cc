@@ -610,6 +610,7 @@ void ReplicationTrigger::MarkServedLocations(const std::string &instance_id,
         }
         task.src_create_time = candidate.location->create_time();
         task.src_cache_key_meta = candidate.location->cache_key_meta();
+        task.allocation_session_id = candidate.location->allocation_session_id();
     }
 
     // phase 4：认领。容量按批预留（每请求常数次原子操作，全局上限精确）；每个键的
@@ -868,6 +869,7 @@ bool ReplicationTrigger::SubmitBatch(std::vector<ReplicationTask> batch, Replica
         request.src_specs = task.src_specs;
         request.src_create_time = task.src_create_time;
         request.src_cache_key_meta = task.src_cache_key_meta;
+        request.allocation_session_id = task.allocation_session_id;
         if (trace_id.empty() && !task.trace_id.empty()) {
             trace_id = "replica_request/" + task.trace_id;
         }

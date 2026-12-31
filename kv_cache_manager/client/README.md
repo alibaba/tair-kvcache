@@ -2,6 +2,14 @@
 * include: 头文件
 * src: 源文件
 
+## C++ MetaClient 写入接口
+
+- 普通写入使用 `StartWrite`。保留原有的虚函数签名，调用方可以直接获取 `&MetaClient::StartWrite`。
+- 只需指定分配亲和性时，使用 `StartWriteWithSession`（`KVCM_HAS_START_WRITE_WITH_SESSION`）。
+- 同时传递每个键的元数据和会话时，使用 `StartWriteWithMeta` 的会话版本（`KVCM_HAS_START_WRITE_WITH_META_SESSION`）。
+
+分配提示 `session_id` 最多为 1,024 字节。完成写入时仍使用服务端返回的 `write_session_id`。
+
 ## 元数据接口
 
 C++ `MetaClient` 的 `address` 数组可以填写同一集群的多个 gRPC 地址。初始化时按首次出现的顺序逐个尝试不同地址，连接失败、非主或服务未就绪时尝试下一项。如果所有地址都返回这三类错误，只要其中有一次连接失败，初始化就返回 `ER_CONNECT_FAIL`。
