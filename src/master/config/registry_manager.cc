@@ -1331,13 +1331,25 @@ static bool MatchesReplicaDelete(const InstanceInfo &active, const InstanceInfo 
     return expected.ToJsonString() == intent.ToJsonString();
 }
 
+RegistryManager::ReplicaActivation::~ReplicaActivation() {
+    if (!registry_) {
+        return;
+    }
+    // Only undo local filtering. Persisted delete intents and previously quarantined copies stay intact.
+    std::unique_lock lock(registry_->mutex_);
+    for (const auto &[id, info] : removed_) {
+        registry_->removing_instance_infos_.erase(id);
+    }
+    registry_->instance_infos_.merge(removed_);
+}
+
 ErrorCode RegistryManager::ActivateReplica(LeaseTerm lease,
                                            const StartupConfig *seed,
                                            std::vector<std::string> *retired,
                                            bool resume_seed,
-                                           std::vector<std::string> *missing_deletes) {
-    if (missing_deletes) {
-        missing_deletes->clear();
+                                           ReplicaActivation *activation) {
+    if (activation && (activation->registry_ || !activation->removed_.empty())) {
+        return EC_BADARGS;
     }
     if (retired) {
         retired->clear();
@@ -1413,16 +1425,21 @@ ErrorCode RegistryManager::ActivateReplica(LeaseTerm lease,
             if (deleting.count(id) || std::find(markers.begin(), markers.end(), id) != markers.end()) {
                 continue;
             }
-            if (!missing_deletes || !retired || snapshot.instances.empty() || snapshot.instances.count(id)) {
+            if (!activation || !retired || snapshot.instances.empty() || snapshot.instances.count(id)) {
                 return EC_MISMATCH;
             }
             missing.push_back(id);
         }
-        if (missing_deletes) {
-            missing_deletes->swap(missing);
+        if (activation) {
+            activation->missing_deletes_.swap(missing);
+            activation->removed_.reserve(deleting.size());
+            activation->registry_ = this;
         }
         for (const auto &[id, entry] : deleting) {
-            instance_infos_.erase(id);
+            auto node = instance_infos_.extract(id);
+            if (activation && !node.empty()) {
+                activation->removed_.insert(std::move(node));
+            }
         }
         removing_instance_infos_.swap(deleting);
         if (track_replica_retirements_) {

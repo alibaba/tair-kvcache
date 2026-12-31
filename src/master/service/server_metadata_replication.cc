@@ -1216,18 +1216,28 @@ bool Server::PromoteMetadataPrimary() {
                 activation.handoff_id = roster.handoff->id;
             }
         }
-        std::vector<std::string> missing_deletes;
-        const auto activated = registry_manager_->ActivateReplica(term, nullptr, &retired, false, &missing_deletes);
-        metadata_replica_store_->ReleaseMissingDeletes(missing_deletes);
-        if (activated != EC_OK || !leader_elector_->AdvancePromotion(epoch)) {
-            return fail();
-        }
-        if (!adopted) {
+        RegistryManager::ReplicaActivation catalog;
+        const auto activated = registry_manager_->ActivateReplica(term, nullptr, &retired, false, &catalog);
+        metadata_replica_store_->ReleaseMissingDeletes(catalog.MissingDeletes());
+        if (adopted) {
+            catalog.Commit();
+        } else {
+            // A failed promotion can restore the stream registration, never its read permission.
+            auto excluded = retired;
             origins.erase(std::remove_if(origins.begin(), origins.end(), [&](const auto &origin) {
-                              return registry_manager_->GetRemovingInstanceInfo(origin.instance_id) ||
-                                     std::find(retired.begin(), retired.end(), origin.instance_id) != retired.end();
+                              if (registry_manager_->GetRemovingInstanceInfo(origin.instance_id)) {
+                                  excluded.push_back(origin.instance_id);
+                                  return true;
+                              }
+                              return std::find(retired.begin(), retired.end(), origin.instance_id) != retired.end();
                           }),
                           origins.end());
+            if (!excluded.empty()) {
+                metadata_replica_store_->DisableRetiredReads(excluded);
+            }
+        }
+        if (activated != EC_OK || !leader_elector_->AdvancePromotion(epoch)) {
+            return fail();
         }
         if (adopted) {
             const auto validation = cache_manager_->ValidateHotReplica(origins, true);
@@ -1243,6 +1253,7 @@ bool Server::PromoteMetadataPrimary() {
             const auto adoption =
                 cache_manager_->AdoptHotReplica(*metadata_replica_store_, origins, &fully_adopted, retired);
             if (fully_adopted) {
+                catalog.Commit();
                 std::atomic_store(&metadata_adopted_replica_, std::move(identity));
                 metadata_retry_adopted_.store(adoption != EC_MISMATCH && adoption != EC_CONFIG_ERROR);
             }

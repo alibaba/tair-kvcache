@@ -493,6 +493,53 @@ TEST_F(NacosBackendTest, InterruptedReplicaSeedResumesOnlyFromAnUnpublishedCompa
     }
 }
 
+TEST_F(NacosBackendTest, CatalogReadFailureBeforeAdoptionPreservesFrozenRegistrationsForRetry) {
+    RegistryManager primary(uri, std::make_shared<MetricsRegistry>());
+    RegistryManager standby(uri, std::make_shared<MetricsRegistry>());
+    ASSERT_TRUE(primary.Init());
+    ASSERT_TRUE(standby.Init());
+    ASSERT_EQ(EC_OK, primary.DoRecover());
+    RequestContext context("promotion-retry");
+    ASSERT_EQ(EC_OK, primary.CreateInstanceGroup(&context, Group(1)));
+    for (const auto *id : {"quarantined", "pending", "live"}) {
+        ASSERT_EQ(EC_OK, primary.RegisterInstance(&context, "group", id, 16, {}, {}, {}, 0));
+    }
+    ASSERT_EQ(EC_OK, standby.LoadStandbyRegistry());
+    const auto original = standby.GetInstanceInfo(&context, "pending");
+    ASSERT_TRUE(original);
+    RegistryManager::InstanceCatalog instances, deleting;
+    RegistryManager::GroupCatalog groups;
+    std::vector<std::string> retired;
+    ASSERT_EQ(EC_OK, primary.BeginRemoveInstance(&context, "quarantined"));
+    ASSERT_EQ(EC_OK, standby.ReadPersistentInstanceCatalog(instances, groups, nullptr, &retired, &deleting));
+    standby.TrackReplicaDeletes(deleting);
+    ASSERT_EQ(EC_OK, primary.BeginRemoveInstance(&context, "pending"));
+    auto lease = std::make_shared<Lease>([this] { return now.load(); });
+    lease->Grant(2, now + 1000);
+    {
+        RegistryManager::ReplicaActivation attempt;
+        ASSERT_EQ(EC_OK, standby.ActivateReplica(LeaseTerm(lease), nullptr, &retired, false, &attempt));
+        EXPECT_FALSE(standby.GetInstanceInfo(&context, "pending"));
+        fail_read = true;
+        EXPECT_NE(EC_OK, standby.ReadPersistentInstanceCatalog(instances, groups, nullptr, &retired));
+    }
+    EXPECT_EQ(original, standby.GetInstanceInfo(&context, "pending"));
+    EXPECT_FALSE(standby.GetRemovingInstanceInfo("pending"));
+    EXPECT_TRUE(standby.GetRemovingInstanceInfo("quarantined"));
+    ASSERT_EQ(EC_OK, standby.ReadPersistentInstanceCatalog(instances, groups, nullptr, &retired, &deleting));
+    EXPECT_EQ(2u, deleting.size());
+    lease->Grant(3, now + 1000);
+    {
+        RegistryManager::ReplicaActivation retry;
+        ASSERT_EQ(EC_OK, standby.ActivateReplica(LeaseTerm(lease), nullptr, &retired, false, &retry));
+        ASSERT_EQ(EC_OK, standby.ReadPersistentInstanceCatalog(instances, groups, nullptr, &retired));
+        retry.Commit();
+    }
+    EXPECT_TRUE(standby.GetRemovingInstanceInfo("pending"));
+    EXPECT_TRUE(standby.GetRemovingInstanceInfo("quarantined"));
+    EXPECT_TRUE(standby.GetInstanceInfo(&context, "live"));
+}
+
 TEST_F(NacosBackendTest, PromotionQuarantinesPendingDeleteAndPreservesRetirementForNextFallback) {
     RegistryManager primary(uri, std::make_shared<MetricsRegistry>());
     RegistryManager standby(uri, std::make_shared<MetricsRegistry>());
@@ -592,10 +639,12 @@ TEST_F(NacosBackendTest, OnlyMissingPendingDeletesCanBeReleasedOnPromotion) {
     ASSERT_EQ(EC_OK, primary.CompleteRemoveInstance("old"));
     auto lease = std::make_shared<Lease>([this] { return now.load(); });
     lease->Grant(2, now + 1000);
-    std::vector<std::string> retired, missing;
-    ASSERT_EQ(EC_OK, survivor.ActivateReplica(LeaseTerm(lease), nullptr, &retired, false, &missing));
+    std::vector<std::string> retired;
+    RegistryManager::ReplicaActivation activation;
+    ASSERT_EQ(EC_OK, survivor.ActivateReplica(LeaseTerm(lease), nullptr, &retired, false, &activation));
+    activation.Commit();
     EXPECT_TRUE(retired.empty());
-    EXPECT_EQ((std::vector<std::string>{"old"}), missing);
+    EXPECT_EQ((std::vector<std::string>{"old"}), activation.MissingDeletes());
     EXPECT_FALSE(survivor.GetRemovingInstanceInfo("old"));
     EXPECT_FALSE(survivor.GetInstanceInfo(&context, "old"));
     EXPECT_TRUE(survivor.GetInstanceInfo(&context, "live"));

@@ -53,11 +53,27 @@ public:
     bool CanResumeReplicaSeed(const StartupConfig &seed) const;
     ErrorCode PreflightReplicaStorage(const StartupConfig &seed) const;
     bool ValidateStartupGroupBudget(const InstanceGroup &group, std::string &error) const;
+    // Keep the exact registrations of frozen streams until the store transfers them to the manager.
+    class ReplicaActivation {
+    public:
+        ReplicaActivation() = default;
+        ReplicaActivation(const ReplicaActivation &) = delete;
+        ReplicaActivation &operator=(const ReplicaActivation &) = delete;
+        ~ReplicaActivation();
+        void Commit() { registry_ = nullptr; }
+        const std::vector<std::string> &MissingDeletes() const { return missing_deletes_; }
+
+    private:
+        friend class RegistryManager;
+        RegistryManager *registry_ = nullptr;
+        std::unordered_map<std::string, std::shared_ptr<InstanceInfo>> removed_;
+        std::vector<std::string> missing_deletes_;
+    };
     ErrorCode ActivateReplica(LeaseTerm lease,
                               const StartupConfig *seed = nullptr,
                               std::vector<std::string> *retired = nullptr,
                               bool resume_seed = false,
-                              std::vector<std::string> *missing_deletes = nullptr);
+                              ReplicaActivation *activation = nullptr);
     void TrackReplicaRetirements() { track_replica_retirements_ = true; }
     bool CanRetainReplicaHistoryOnRemoval(const std::string &instance_id) const;
     std::vector<std::string> ReplicaRetirements() const;
