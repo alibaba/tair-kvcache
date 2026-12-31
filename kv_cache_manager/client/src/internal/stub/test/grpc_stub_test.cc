@@ -1370,6 +1370,35 @@ TEST(GrpcStubPoolTest, PoolRoutingAndGlobalSubchannel) {
     EXPECT_TRUE(std::equal(defaults.begin() + 4, defaults.end(), defaults.begin() + 2));
 }
 
+TEST(GrpcStubPoolTest, MillisecondDeadlineIsNotShortenedByServiceConfig) {
+    for (uint32_t ms : {1u, 8u, 9u, 30u, 80u, 100u, 1030u}) {
+        SCOPED_TRACE(ms);
+        grpc::ClientContext context;
+        const auto duration = gpr_time_from_millis(ms, GPR_TIMESPAN);
+        const auto earliest = gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC), duration);
+        GrpcStub::SetCallDeadline(context, ms);
+        const auto latest = gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC), duration);
+        EXPECT_GE(gpr_time_cmp(context.raw_deadline(), earliest), 0);
+        EXPECT_LE(gpr_time_cmp(context.raw_deadline(), latest), 0);
+    }
+
+    for (bool split : {false, true}) {
+        GrpcStub stub(3, 30, 1030);
+        const auto args = stub.BuildChannelArguments(split);
+        const auto raw = args.c_channel_args();
+        std::string policy;
+        for (size_t i = 0; i < raw.num_args; ++i) {
+            if (std::string(raw.args[i].key) == GRPC_ARG_SERVICE_CONFIG) {
+                ASSERT_EQ(GRPC_ARG_STRING, raw.args[i].type);
+                policy = raw.args[i].value.string;
+            }
+        }
+        EXPECT_NE(std::string::npos, policy.find("waitForReady"));
+        EXPECT_NE(std::string::npos, policy.find("retryPolicy"));
+        EXPECT_EQ(std::string::npos, policy.find(R"("timeout")"));
+    }
+}
+
 TEST(GrpcStubPoolTest, MethodDeadlinesOnSplitAndSharedConnections) {
     for (bool split : {false, true}) {
         SCOPED_TRACE(split);

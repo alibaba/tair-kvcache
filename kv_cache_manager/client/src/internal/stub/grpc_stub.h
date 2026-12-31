@@ -124,6 +124,7 @@ private:
         mutable std::atomic<size_t> next_index{0};
     };
 
+    static void SetCallDeadline(grpc::ClientContext &context, uint32_t timeout_ms);
     grpc::ChannelArguments BuildChannelArguments(bool use_local_subchannel_pool) const;
     std::shared_ptr<proto::meta::MetaService::Stub> FindReadyInPoolLocked(const StubPool &pool,
                                                                           size_t &start_out) const;
