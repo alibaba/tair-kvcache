@@ -133,7 +133,9 @@ public:
 
 TEST_F(ServerMetricsTest, SplitPoolsReportIndependentDeltasAndStopTogether) {
     auto executor = std::make_shared<Executor>();
-    ASSERT_TRUE(executor->Init({1, 1, 0}, 1, 1));
+    server_.config_.service_worker_queue_capacity_ = 2;
+    server_.config_.fast_path_worker_queue_capacity_ = 1;
+    ASSERT_TRUE(executor->Init({1, 1, 0}, 2, 1));
     server_.request_pools_ = {executor};
     server_.metrics_reporter_.reset();
     ASSERT_EQ(Result::kAccepted, executor->TrySubmit({[](Token) {}, [](Token) { ADD_FAILURE(); }}, RequestPath::kFast));
@@ -145,12 +147,18 @@ TEST_F(ServerMetricsTest, SplitPoolsReportIndependentDeltasAndStopTogether) {
     auto &registry = *server_.metrics_registry_;
     const MetricsTags normal_tags{{"path", "normal"}};
     const MetricsTags fast_tags{{"path", "fast"}};
+    EXPECT_EQ(2, registry.GetGauge("service.request_queue_capacity", normal_tags).Get());
+    EXPECT_EQ(1, registry.GetGauge("service.request_queue_capacity", fast_tags).Get());
     EXPECT_EQ(1, registry.GetGauge("service.request_running", normal_tags).Get());
     EXPECT_EQ(0, registry.GetGauge("service.request_running", fast_tags).Get());
     EXPECT_EQ(0u, registry.GetCounter("service.request_rejected", normal_tags).Get());
     EXPECT_EQ(1u, registry.GetCounter("service.request_rejected", fast_tags).Get());
     EXPECT_EQ(1u, registry.GetCounter("service.request_queue_wait_seconds_count", fast_tags).Get());
     EXPECT_EQ(1u, registry.GetCounter("service.request_completed", fast_tags).Get());
+    const auto output = PrometheusExporter::Expose(registry, "kvcm", {});
+    EXPECT_NE(std::string::npos, output.find("# TYPE kvcm_service_request_queue_wait_seconds histogram\n"));
+    EXPECT_NE(std::string::npos, output.find("kvcm_service_request_queue_wait_seconds_count{path=\"fast\"} 1\n"));
+    EXPECT_NE(std::string::npos, output.find("kvcm_service_request_queue_wait_seconds_count{path=\"normal\"} 1\n"));
     gate_.Open();
     server_.Stop();
     for (const auto path : {RequestPath::kNormal, RequestPath::kFast}) {
