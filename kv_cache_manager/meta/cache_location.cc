@@ -522,11 +522,9 @@ bool CacheLocation::FromRapidValue(const rapidjson::Value &rapid_value) {
     const auto session = rapid_value.FindMember("allocation_session_id");
     if (session == rapid_value.MemberEnd()) {
         set_allocation_session_id({});
-    } else {
-        if (!session->value.IsString() || session->value.GetStringLength() > kMaxAllocationSessionBytes) {
-            return false;
-        }
-        set_allocation_session_id(std::string(session->value.GetString(), session->value.GetStringLength()));
+    } else if (!session->value.IsString() ||
+               !set_allocation_session_id({session->value.GetString(), session->value.GetStringLength()})) {
+        return false;
     }
     return ParseCacheKeyMeta(rapid_value);
 }

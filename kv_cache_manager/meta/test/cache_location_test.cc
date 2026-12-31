@@ -247,8 +247,26 @@ TEST_F(CacheLocationTest, AllocationSessionSurvivesCopyRefreshAndRecovery) {
     EXPECT_EQ(session, loc.allocation_session_id());
     ASSERT_TRUE(loc.FromJsonString(legacy));
     EXPECT_TRUE(loc.allocation_session_id().empty());
-    copy.set_allocation_session_id(std::string(CacheLocation::kMaxAllocationSessionBytes + 1, 'a'));
-    EXPECT_FALSE(loc.FromJsonString(copy.ToJsonString()));
+}
+
+TEST_F(CacheLocationTest, AllocationSessionLimitMatchesRecoveryLimit) {
+    const std::string limit(CacheLocation::kMaxAllocationSessionBytes, 'a');
+    const std::string oversized = limit + "b";
+    CacheLocation loc;
+    loc.set_location_specs({LocationSpec("TP0", "dummy://storage/file?size=128")});
+    loc.set_spec_size(1);
+    EXPECT_FALSE(loc.set_allocation_session_id(oversized));
+    EXPECT_TRUE(loc.allocation_session_id().empty());
+    ASSERT_TRUE(loc.set_allocation_session_id(limit));
+    EXPECT_FALSE(loc.set_allocation_session_id(oversized));
+    EXPECT_EQ(limit, loc.allocation_session_id());
+    auto json = loc.ToJsonString();
+    CacheLocation restored;
+    ASSERT_TRUE(restored.FromJsonString(json));
+    EXPECT_EQ(limit, restored.allocation_session_id());
+    ASSERT_NE(std::string::npos, json.find(limit));
+    json.replace(json.find(limit), limit.size(), oversized);
+    EXPECT_FALSE(restored.FromJsonString(json));
 }
 
 TEST_F(CacheLocationTest, OpaqueKeyMetaSurvivesCopyAndStorageRecovery) {
