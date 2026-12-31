@@ -202,13 +202,18 @@ public:
     void set_create_time(int64_t create_time) { create_time_ = create_time; }
     // Keep the original writer across replica creation without increasing the
     // fixed size of a location that carries no extended metadata.
-    void set_allocation_session_id(const std::string &id) {
+    // Reject oversize hints without replacing a previously valid writer.
+    bool set_allocation_session_id(std::string_view id) {
+        if (id.size() > kMaxAllocationSessionBytes) {
+            return false;
+        }
         if (!id.empty()) {
-            extended_key_meta_.Ensure().allocation_session_id = id;
+            extended_key_meta_.Ensure().allocation_session_id.assign(id);
         } else if (extended_key_meta_.value) {
             extended_key_meta_.value->allocation_session_id.clear();
             extended_key_meta_.DropIfEmpty();
         }
+        return true;
     }
     const std::string &allocation_session_id() const {
         static const std::string empty;
