@@ -235,7 +235,7 @@ TEST_F(AdminServiceImplTest, GroupCacheSizingReportsPolicyOnlyForLocalIndexes) {
     EXPECT_TRUE(defaults.cache_sizing().num_shard_bits_auto());
     EXPECT_EQ(64u, defaults.cache_sizing().capacity_mib());
     EXPECT_FALSE(defaults.cache_sizing().has_num_shard_bits());
-    EXPECT_FALSE(defaults.cache_sizing().has_index_capacity_ratio());
+    EXPECT_FALSE(defaults.cache_sizing().has_group_index_capacity_ratio());
     EXPECT_DOUBLE_EQ(0.90, defaults.cache_sizing().max_total_index_capacity_ratio());
 
     UpdateIndexPolicy("local", "local://?capacity=24&num_shard_bits=0");
@@ -246,7 +246,7 @@ TEST_F(AdminServiceImplTest, GroupCacheSizingReportsPolicyOnlyForLocalIndexes) {
     EXPECT_EQ(24u, fixed.cache_sizing().capacity_mib());
     EXPECT_TRUE(fixed.cache_sizing().has_num_shard_bits());
     EXPECT_EQ(0, fixed.cache_sizing().num_shard_bits());
-    EXPECT_FALSE(fixed.cache_sizing().has_index_capacity_ratio());
+    EXPECT_FALSE(fixed.cache_sizing().has_group_index_capacity_ratio());
 
     UpdateIndexPolicy("cached", "redis://host:6379?cache_type=local&capacity=auto&num_shard_bits=auto");
     const auto automatic = get_group();
@@ -255,7 +255,7 @@ TEST_F(AdminServiceImplTest, GroupCacheSizingReportsPolicyOnlyForLocalIndexes) {
     EXPECT_TRUE(automatic.cache_sizing().num_shard_bits_auto());
     EXPECT_FALSE(automatic.cache_sizing().has_capacity_mib());
     EXPECT_FALSE(automatic.cache_sizing().has_num_shard_bits());
-    EXPECT_DOUBLE_EQ(0.75, automatic.cache_sizing().index_capacity_ratio());
+    EXPECT_DOUBLE_EQ(0.75, automatic.cache_sizing().group_index_capacity_ratio());
     EXPECT_DOUBLE_EQ(0.90, automatic.cache_sizing().max_total_index_capacity_ratio());
 
     UpdateIndexPolicy("redis", "redis://host:6379");
@@ -267,7 +267,7 @@ TEST_F(AdminServiceImplTest, InstanceCacheSizingCombinesCurrentGroupPolicyWithLi
     RequestContext cleanup("remove-fixture");
     ASSERT_EQ(EC_OK, cache_manager_->RemoveInstance(&cleanup, "default", kInstance));
     registry_manager_->memory_limit_probe_ = []() -> std::optional<uint64_t> { return 256 * kCacheMiB; };
-    UpdateIndexPolicy("local", "local://?capacity=auto&index_capacity_ratio=0.5&num_shard_bits=auto");
+    UpdateIndexPolicy("local", "local://?capacity=auto&group_index_capacity_ratio=0.5&num_shard_bits=auto");
     const std::string id = "sizing";
     auto get_info = [&]() {
         proto::admin::GetInstanceInfoRequest request;
@@ -298,18 +298,18 @@ TEST_F(AdminServiceImplTest, InstanceCacheSizingCombinesCurrentGroupPolicyWithLi
     ASSERT_TRUE(live.has_cache_sizing());
     EXPECT_FALSE(live.cache_sizing().capacity_auto());
     EXPECT_FALSE(live.cache_sizing().num_shard_bits_auto());
-    EXPECT_FALSE(live.cache_sizing().has_index_capacity_ratio());
+    EXPECT_FALSE(live.cache_sizing().has_group_index_capacity_ratio());
     EXPECT_EQ(24u, live.cache_sizing().capacity_mib());
     EXPECT_EQ(6, live.cache_sizing().num_shard_bits());
     EXPECT_DOUBLE_EQ(0.80, live.cache_sizing().max_total_index_capacity_ratio());
 
     // Updating the policy grows the live LRU without changing its shard count.
-    UpdateIndexPolicy("local", "local://?index_capacity_ratio=0.75&num_shard_bits=2");
+    UpdateIndexPolicy("local", "local://?group_index_capacity_ratio=0.75&num_shard_bits=2");
     const auto expanded = get_info();
     ASSERT_EQ(proto::admin::OK, expanded.header().status().code());
     ASSERT_TRUE(expanded.has_cache_sizing());
     EXPECT_TRUE(expanded.cache_sizing().capacity_auto());
-    EXPECT_DOUBLE_EQ(0.75, expanded.cache_sizing().index_capacity_ratio());
+    EXPECT_DOUBLE_EQ(0.75, expanded.cache_sizing().group_index_capacity_ratio());
     EXPECT_FALSE(expanded.cache_sizing().num_shard_bits_auto());
     EXPECT_EQ(192u, expanded.cache_sizing().capacity_mib());
     EXPECT_EQ(6, expanded.cache_sizing().num_shard_bits());

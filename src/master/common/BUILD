@@ -431,4 +431,5 @@ cc_library(
     name = "cgroup_memory",
     srcs = ["cgroup_memory.cc"],
     hdrs = ["cgroup_memory.h"],
+    deps = [":memory_util"],
 )
