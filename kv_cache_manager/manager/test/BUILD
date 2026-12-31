@@ -89,6 +89,7 @@ cc_test(
     deps = [
         "//kv_cache_manager/common:env_util",
         "//kv_cache_manager/common:unittest",
+        "//kv_cache_manager/data_storage",
         "//kv_cache_manager/event:event_publisher",
         "//kv_cache_manager/manager:data_storage_selector",
         "//kv_cache_manager/manager:migration_manager",

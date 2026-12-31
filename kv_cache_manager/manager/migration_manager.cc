@@ -1330,6 +1330,9 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         std::size_t spec_idx;
         DataStorageUri src_uri;
     };
+    // File backends pack equal-sized keys together regardless of their original writer.
+    const bool group_by_session = IsTairMempoolStorageType(dst_type);
+    const std::string no_session;
     std::unordered_map<std::string, std::unordered_map<std::uint64_t, std::size_t>> create_group_indices;
     // Dispatch groups in first-seen order. Each request key and its entry share the same indexes.
     std::vector<DataStorageCreateRequest> create_requests;
@@ -1347,6 +1350,7 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
         // 正是这个重放场景。用 "_" 而非 "/" 连接：按路径派生地址的后端会把 "/" 当成目录层，
         // 既与写路径分配的同名文件冲突，又在 Delete 后留下无法回收的空目录。
         const std::string task_nonce = StringUtil::GenerateRandomString(8);
+        const auto &session = group_by_session ? req.allocation_session_id : no_session;
         item.dst_specs.reserve(req.src_specs.size());
         for (std::size_t s = 0; s < req.src_specs.size(); ++s) {
             DataStorageUri src_uri(req.src_specs[s].uri());
@@ -1360,9 +1364,9 @@ std::vector<ErrorCode> MigrationManager::BatchSubmit(const std::string &trace_id
                 break;
             }
             const auto [group_it, inserted] =
-                create_group_indices[req.allocation_session_id].try_emplace(*spec_size_result, create_requests.size());
+                create_group_indices[session].try_emplace(*spec_size_result, create_requests.size());
             if (inserted) {
-                create_requests.push_back({{}, static_cast<std::size_t>(*spec_size_result), req.allocation_session_id});
+                create_requests.push_back({{}, static_cast<std::size_t>(*spec_size_result), session});
                 create_entries.emplace_back();
             }
             const auto group_idx = group_it->second;
