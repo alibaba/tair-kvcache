@@ -41,10 +41,10 @@ void LogDispatchException(const char *phase, const char *type, const RequestCont
 
 async_simple::coro::Lazy<CoroHttpService::HttpDispatchResult>
 CoroHttpService::DispatchHttpRequest(ServiceRequestExecutor &executor,
-                                    std::function<CachedJsonResponse()> run,
-                                    std::function<void(ServiceRequestExecutor::SubmitResult, const char *)> reject,
-                                    const char *request_type,
-                                    std::shared_ptr<const RequestContext> context) {
+                                     HttpRun run,
+                                     std::function<void(ServiceRequestExecutor::SubmitResult, const char *)> reject,
+                                     const char *request_type,
+                                     std::shared_ptr<const RequestContext> context) {
     async_simple::Promise<HttpDispatchResult> promise;
     auto future = promise.getFuture();
     ServiceRequestExecutor::Request task;
@@ -53,7 +53,14 @@ CoroHttpService::DispatchHttpRequest(ServiceRequestExecutor &executor,
         HttpDispatchResult result;
         result.completion = std::move(completion);
         try {
-            result.cached_response = run();
+            if (auto *deferred = std::get_if<DeferredHttpRun>(&run)) {
+                // Keep a copy in result for exceptions before the callback is accepted.
+                (*deferred)([promise, token = result.completion](CachedJsonResponse cached) mutable {
+                    promise.setValue(HttpDispatchResult{std::move(cached), false, std::move(token)});
+                });
+                return;
+            }
+            result.cached_response = std::get<std::function<CachedJsonResponse()>>(run)();
         } catch (...) {
             LogDispatchException("worker", request_type, context.get());
             result.failed = true;

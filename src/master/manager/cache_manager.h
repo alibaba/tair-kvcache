@@ -47,6 +47,7 @@ class MetricsRegistry;
 class CacheReclaimer;
 class SchedulePlanExecutor;
 class ReclaimerTaskSupervisor;
+struct CacheMetaDelRequest;
 class EventManager;
 class CacheManagerMetricsRecorder;
 class EventReportBackend;
@@ -274,6 +275,12 @@ public:
                           const TokenIdsVector &tokens,
                           const BlockMask &block_mask /*TODO*/);
 
+    void RemoveCacheAsync(RequestContext *request_context,
+                          const std::string &instance_id,
+                          const KeyVector &keys,
+                          const TokenIdsVector &tokens,
+                          std::function<void(ErrorCode)> done);
+
     // 分层迁移编排 facade：把原本散在 AdminServiceImpl::MigrateCache 的业务编排
     // （候选采样 / location 批查 / 逐 block 准入 / Copy+Mark 分发与 fallback / 计数）收到 manager 层，
     // service 层只做 proto glue。返回内部 ErrorCode + accepted/rejected + message，由调用方映射 proto。
@@ -425,6 +432,11 @@ private:
     std::string idle_scan_after_;
     class ReportEventProcessor;
     ErrorCode CheckFixedBlockInstance(RequestContext *request_context, const std::string &instance_id) const;
+    ErrorCode PrepareRemoveCache(RequestContext *request_context,
+                                 const std::string &instance_id,
+                                 const KeyVector &keys,
+                                 const TokenIdsVector &tokens,
+                                 CacheMetaDelRequest &request);
     uint64_t CapturePrimaryEpoch() const noexcept;
     // No cleanup: shared authorization observation outlives delayed callbacks.
     std::shared_ptr<PrimaryEpochGuard> primary_epoch_guard_ = std::make_shared<PrimaryEpochGuard>();

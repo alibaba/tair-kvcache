@@ -888,6 +888,439 @@ TEST_F(BackendGcDeleteTest, CancelPendingDeletesAndDrainEvictsQueuedAndRespectsT
     EXPECT_FALSE(executor->HasActiveDeletes(kTestInstanceName));
 }
 
+class RemoveCacheAdmissionTest : public BackendGcDeleteTest {
+public:
+    uint64_t FailedRequests(const char *reason) const {
+        return metrics_registry_->GetCounter("delete_admission.failed_requests", {{"reason", reason}}).Get();
+    }
+
+    uint64_t FailedKeys(const char *reason) const {
+        return metrics_registry_->GetCounter("delete_admission.failed_keys", {{"reason", reason}}).Get();
+    }
+
+    struct Reply {
+        using Result = std::pair<ErrorCode, std::future<PlanExecuteResult>>;
+        std::promise<Result> promise;
+        std::future<Result> result = promise.get_future();
+        std::atomic<int> calls{0};
+    };
+
+    void SubmitRemove(KeyType key, const std::shared_ptr<Reply> &reply) {
+        executor->SubmitRemoveCache(CacheMetaDelRequest{kTestInstanceName, {key}},
+                                    [reply](ErrorCode ec, std::future<PlanExecuteResult> physical) {
+                                        if (reply->calls.fetch_add(1) == 0) {
+                                            reply->promise.set_value({ec, std::move(physical)});
+                                        } else {
+                                            ADD_FAILURE() << "RemoveCache admission completed twice";
+                                        }
+                                    });
+    }
+
+    struct GatedBackend : MetaLocalBackend {
+        bool Sync(const KeyTypeVec &keys) noexcept override {
+            // The persistent-primary path drains prior writes before CAS.
+            // A memory primary only needs the final barrier.
+            if (keys.size() != 1 || keys.front() != 1 || ++calls != gate_at) {
+                return true;
+            }
+            entered.set_value();
+            return released.wait_for(std::chrono::seconds(10)) == std::future_status::ready && released.get();
+        }
+        int gate_at = 2;
+        std::atomic<int> calls{0};
+        std::promise<void> entered;
+        std::promise<bool> release;
+        std::future<bool> released = release.get_future();
+    };
+
+    void InstallGatedPrimary(GatedBackend *&gate, int gate_at, bool memory_primary = false) {
+        auto persistent = std::make_unique<GatedBackend>();
+        gate = persistent.get();
+        ASSERT_EQ(EC_OK, persistent->Init(kTestInstanceName, std::make_shared<MetaStorageBackendConfig>()));
+        ASSERT_EQ(EC_OK, persistent->Open());
+        auto &manager = *indexer->backend_manager_;
+        manager.cache_backend_.reset(static_cast<MetaLocalBackend *>(manager.persistent_backend_.release()));
+        manager.persistent_backend_ = std::move(persistent);
+        manager.memory_primary_ = memory_primary;
+        gate->gate_at = gate_at;
+        manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+    }
+
+    void CheckConcurrentWrite(KeyType written_key) {
+        using namespace std::chrono_literals;
+        const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+        const auto backend = AddBackend("files", type);
+        GatedBackend *gate = nullptr;
+        ASSERT_NO_FATAL_FAILURE(InstallGatedPrimary(gate, 0));
+        SetLocation(1, "live", type, {"dummy://files/old?size=8"});
+        gate->calls = 0;
+        gate->gate_at = 1;
+        auto entered = gate->entered.get_future();
+        auto reply = std::make_shared<Reply>();
+        SubmitRemove(1, reply);
+        ASSERT_EQ(std::future_status::ready, entered.wait_for(2s));
+        SetLocation(written_key, "live", type, {"dummy://files/new?size=8"});
+        gate->release.set_value(true);
+        ASSERT_EQ(std::future_status::ready, reply->result.wait_for(2s));
+        auto [ec, physical] = reply->result.get();
+        const bool conflict = written_key == 1;
+        EXPECT_EQ(conflict ? EC_ERROR : EC_OK, ec);
+        ASSERT_TRUE(physical.valid());
+        ASSERT_EQ(std::future_status::ready, physical.wait_for(2s));
+        EXPECT_EQ(ec, physical.get().status);
+        EXPECT_EQ(conflict ? 1u : 0u, FailedKeys("key_conflict"));
+        EXPECT_EQ(conflict ? 1u : 0u, FailedRequests("key_conflict"));
+        EXPECT_EQ(0u, FailedRequests("other"));
+        EXPECT_EQ(0u, FailedKeys("target_mismatch"));
+        if (conflict) {
+            EXPECT_TRUE(backend->delete_batches.empty());
+        } else {
+            EXPECT_EQ(std::vector<std::string>{"dummy://files/old?size=8"}, DeletedUris(*backend));
+        }
+        EXPECT_EQ(CLS_SERVING, Locations(written_key).at("live")->status());
+    }
+
+    void CheckFinalSync(ErrorCode expected, bool memory_primary = false) {
+        using namespace std::chrono_literals;
+        GatedBackend *gate = nullptr;
+        ASSERT_NO_FATAL_FAILURE(InstallGatedPrimary(gate, memory_primary ? 1 : 2, memory_primary));
+        const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+        const auto backend = AddBackend("files", type);
+        SetLocation(1, "live", type, {"dummy://files/1?size=8"});
+        gate->calls = 0;
+        auto entered = gate->entered.get_future();
+        auto reply = std::make_shared<Reply>();
+        auto caller = std::async(std::launch::async, [this, reply] { SubmitRemove(1, reply); });
+        // A synchronous implementation must fail the test without trapping the caller.
+        const auto blocked = entered.wait_for(2s);
+        const auto returned = caller.wait_for(2s);
+        EXPECT_EQ(std::future_status::ready, blocked);
+        EXPECT_EQ(std::future_status::ready, returned);
+        if (blocked == std::future_status::ready) {
+            EXPECT_EQ(0, reply->calls.load());
+            EXPECT_TRUE(executor->IsLocationDeleteActive(kTestInstanceName, 1, "live"));
+            EXPECT_EQ(CLS_DELETING, Locations(1).at("live")->status());
+            EXPECT_TRUE(backend->delete_batches.empty());
+            if (expected == EC_SERVICE_NOT_LEADER) {
+                EXPECT_FALSE(executor->CancelPendingDeletesAndDrain(0ms));
+                executor->Deletes().SetPaused(false);
+            } else if (expected == EC_OK) {
+                // Let admission finish but prevent the sole worker from starting physical deletion.
+                EXPECT_FALSE(executor->SetWorkersPaused(true));
+            }
+        }
+        gate->release.set_value(expected != EC_ERROR);
+        ASSERT_EQ(std::future_status::ready, caller.wait_for(2s));
+        caller.get();
+        ASSERT_EQ(std::future_status::ready, reply->result.wait_for(2s));
+        auto [ec, physical] = reply->result.get();
+        EXPECT_EQ(expected, ec);
+        EXPECT_EQ(expected == EC_ERROR ? 1u : 0u, FailedRequests("final_sync"));
+        EXPECT_EQ(expected == EC_SERVICE_NOT_LEADER ? 1u : 0u, FailedRequests("owner_changed"));
+        EXPECT_EQ(0u, FailedRequests("other"));
+        EXPECT_EQ(0u, FailedKeys("pre_sync"));
+        if (expected == EC_OK) {
+            ASSERT_TRUE(physical.valid());
+            EXPECT_EQ(std::future_status::timeout, physical.wait_for(0ms));
+            EXPECT_TRUE(executor->IsLocationDeleteActive(kTestInstanceName, 1, "live"));
+            EXPECT_TRUE(backend->delete_batches.empty());
+            executor->SetWorkersPaused(false);
+        }
+        if (physical.valid()) {
+            ASSERT_EQ(std::future_status::ready, physical.wait_for(2s));
+            EXPECT_EQ(expected, physical.get().status);
+        }
+        ASSERT_TRUE(executor->CancelPendingDeletesAndDrain(2s));
+        EXPECT_EQ(1, reply->calls.load());
+        EXPECT_FALSE(executor->HasActiveDeletes(kTestInstanceName));
+        if (expected == EC_OK) {
+            EXPECT_EQ(std::vector<std::string>{"dummy://files/1?size=8"}, DeletedUris(*backend));
+            EXPECT_TRUE(Locations(1).empty());
+        } else {
+            EXPECT_TRUE(backend->delete_batches.empty());
+            EXPECT_EQ(CLS_DELETING, Locations(1).at("live")->status());
+        }
+    }
+};
+
+TEST_F(RemoveCacheAdmissionTest, ReturnsBeforeSyncAndKeepsLeaseUntilPhysicalDelete) { CheckFinalSync(EC_OK); }
+
+TEST_F(RemoveCacheAdmissionTest, FailedFinalSyncPreventsPhysicalDelete) { CheckFinalSync(EC_ERROR); }
+
+TEST_F(RemoveCacheAdmissionTest, MemoryPrimaryStillWaitsForFinalSync) { CheckFinalSync(EC_OK, true); }
+
+TEST_F(RemoveCacheAdmissionTest, MemoryPrimarySyncFailurePreventsPhysicalDelete) { CheckFinalSync(EC_ERROR, true); }
+
+TEST_F(RemoveCacheAdmissionTest, GenerationChangeDuringFinalSyncPreventsPhysicalDelete) {
+    CheckFinalSync(EC_SERVICE_NOT_LEADER);
+}
+
+TEST_F(RemoveCacheAdmissionTest, ConcurrentRewriteDuringPreReadReportsKeyConflict) { CheckConcurrentWrite(1); }
+
+TEST_F(RemoveCacheAdmissionTest, ConcurrentWriteToShardPeerDoesNotFailRemoveCache) {
+    KeyType peer = 2;
+    while (indexer->GetMutexShardIndex(peer) != indexer->GetMutexShardIndex(1)) {
+        ++peer;
+    }
+    CheckConcurrentWrite(peer);
+}
+
+TEST_F(RemoveCacheAdmissionTest, ReplacementBeforeCasCannotInheritDeleteWithSameIdAndStatus) {
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    const auto backend = AddBackend("files", type);
+    SetLocation(1, "live", type, {"dummy://files/old?size=8"});
+    executor->SetCopyFenceSnapshotReader([&](const std::string &, const KeyVector &) {
+        SetLocation(1, "live", type, {"dummy://files/new?size=8"});
+        return CopyLocationFenceSnapshot{};
+    });
+    ErrorCode ec = EC_OK;
+    const auto result = executor->Submit(CacheMetaDelRequest{kTestInstanceName, {1}}, &ec).get();
+    EXPECT_EQ(EC_EXIST, ec);
+    EXPECT_EQ(EC_EXIST, result.status);
+    EXPECT_EQ(1u, FailedRequests("conflict"));
+    EXPECT_TRUE(backend->delete_batches.empty());
+    EXPECT_EQ(CLS_SERVING, Locations(1).at("live")->status());
+}
+
+TEST_F(RemoveCacheAdmissionTest, PhysicalDeleteSkipsReplacedDeletingLocation) {
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    const auto backend = AddBackend("files", type);
+    SetLocation(1, "live", type, {"dummy://files/old?size=8"});
+    executor->SetWorkersPaused(true);
+    ErrorCode ec = EC_ERROR;
+    auto physical = executor->Submit(CacheMetaDelRequest{kTestInstanceName, {1}}, &ec);
+    EXPECT_EQ(EC_OK, ec);
+    SetLocation(1, "live", type, {"dummy://files/new?size=8"}, CLS_DELETING);
+    executor->SetWorkersPaused(false);
+    EXPECT_EQ(EC_OK, physical.get().status);
+    EXPECT_TRUE(backend->delete_batches.empty());
+    EXPECT_EQ(CLS_DELETING, Locations(1).at("live")->status());
+}
+
+TEST_F(RemoveCacheAdmissionTest, CountsFailedKeysSeparatelyFromTerminalRequestStatus) {
+    auto persistent = std::make_unique<SyncResultBackend>();
+    auto *primary = persistent.get();
+    ASSERT_EQ(EC_OK, primary->Init(kTestInstanceName, std::make_shared<MetaStorageBackendConfig>()));
+    ASSERT_EQ(EC_OK, primary->Open());
+    auto &manager = *indexer->backend_manager_;
+    manager.cache_backend_.reset(static_cast<MetaLocalBackend *>(manager.persistent_backend_.release()));
+    manager.persistent_backend_ = std::move(persistent);
+    manager.recover_state_.store(MetaStorageBackendManager::RecoverState::kRunning);
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    const auto backend = AddBackend("files", type);
+    SetLocation(1, "live", type, {"dummy://files/1?size=8"});
+    SetLocation(2, "live", type, {"dummy://files/2?size=8"});
+
+    // No RPC metrics collector is attached to the scheduler's request context.
+    // Keys are deduplicated before the barrier and count separately from requests.
+    const CacheMetaDelRequest request{kTestInstanceName, {1, 2, 2}};
+    ErrorCode ec = EC_OK;
+    primary->sync_ok = false;
+    EXPECT_EQ(EC_ERROR, executor->Submit(request, &ec).get().status);
+    EXPECT_EQ(EC_ERROR, ec);
+    EXPECT_EQ(2u, FailedKeys("pre_sync"));
+    EXPECT_EQ(1u, FailedRequests("pre_sync"));
+    EXPECT_EQ(0u, FailedRequests("other"));
+    EXPECT_EQ(0u, FailedRequests("final_sync"));
+    EXPECT_TRUE(backend->delete_batches.empty());
+
+    // Only one persistent target now differs. The successful slot still goes
+    // through the final barrier and is the only location released.
+    primary->sync_ok = true;
+    auto replacement = std::make_shared<CacheLocation>(
+        "live", CLS_SERVING, type, 1, std::vector<LocationSpec>{{"tp0", "dummy://files/new?size=8"}});
+    ASSERT_EQ(std::vector<ErrorCode>{EC_OK}, primary->Upsert(&context, {2}, {{{"live", replacement}}}, {{}}, {EC_OK}));
+    const auto physical = executor->Submit(request, &ec).get();
+    EXPECT_EQ(EC_PARTIAL_OK, ec);
+    EXPECT_EQ(EC_OK, physical.status) << physical.error_message;
+    EXPECT_EQ(1u, FailedRequests("partial"));
+    EXPECT_EQ(1u, FailedRequests("pre_sync"));
+    EXPECT_EQ(0u, FailedRequests("other"));
+    EXPECT_EQ(1u, FailedKeys("target_mismatch"));
+    EXPECT_EQ(0u, FailedRequests("target_mismatch"));
+    EXPECT_EQ(0u, FailedKeys("key_conflict"));
+    EXPECT_EQ(0u, FailedKeys("primary_read"));
+    EXPECT_EQ(2u, FailedKeys("pre_sync"));
+    EXPECT_EQ(std::vector<std::string>{"dummy://files/1?size=8"}, DeletedUris(*backend));
+    EXPECT_EQ(CLS_SERVING, Locations(2).at("live")->status());
+}
+
+TEST_F(RemoveCacheAdmissionTest, DuplicateCannotAcknowledgeAnUnconfirmedDeletingMarker) {
+    using namespace std::chrono_literals;
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    const auto backend = AddBackend("files", type);
+    auto persistent = std::make_unique<GatedBackend>();
+    auto *gate = persistent.get();
+    ASSERT_EQ(EC_OK, persistent->Init(kTestInstanceName, std::make_shared<MetaStorageBackendConfig>()));
+    ASSERT_EQ(EC_OK, persistent->Open());
+    indexer->backend_manager_->persistent_backend_ = std::move(persistent);
+    SetLocation(1, "live", type, {"dummy://files/1?size=8"});
+    gate->calls = 0;
+    auto syncing = gate->entered.get_future();
+
+    // Hold the first caller after reading SERVING, before acquiring its lease.
+    // A second caller can now win the CAS and block in the final Sync.
+    auto first = std::make_shared<std::atomic<bool>>(true);
+    auto snapshot = std::make_shared<std::promise<void>>();
+    std::promise<void> resume;
+    executor->SetCopyFenceSnapshotReader(
+        [first, snapshot, wait = resume.get_future().share()](const std::string &, const KeyVector &) {
+            if (first->exchange(false)) {
+                snapshot->set_value();
+                EXPECT_EQ(std::future_status::ready, wait.wait_for(10s));
+            }
+            return CopyLocationFenceSnapshot{};
+        });
+    const auto duplicate = [this] {
+        ErrorCode ec = EC_ERROR;
+        auto physical = executor->Submit(CacheMetaDelRequest{kTestInstanceName, {1}}, &ec);
+        return Reply::Result{ec, std::move(physical)};
+    };
+    auto stale = std::async(std::launch::async, duplicate);
+    if (snapshot->get_future().wait_for(2s) != std::future_status::ready) {
+        resume.set_value();
+        gate->release.set_value(false);
+        FAIL() << "First caller never read SERVING";
+    }
+    auto winner = std::make_shared<Reply>();
+    auto caller = std::async(std::launch::async, [this, winner] { SubmitRemove(1, winner); });
+    const auto blocked = syncing.wait_for(2s);
+    resume.set_value();
+    EXPECT_EQ(std::future_status::ready, blocked);
+    // The stale CAS sees EC_MISMATCH even though its aggregate RMW can be OK.
+    // A fresh caller sees DELETING at preflight and hits the active lease instead.
+    auto replay = std::async(std::launch::async, duplicate);
+    for (auto *attempt : {&stale, &replay}) {
+        if (attempt->wait_for(2s) == std::future_status::ready) {
+            EXPECT_EQ(EC_EXIST, attempt->get().first);
+        } else {
+            ADD_FAILURE() << "Duplicate waited for another request's Sync";
+        }
+    }
+    EXPECT_EQ(0, winner->calls.load());
+    EXPECT_TRUE(executor->IsLocationDeleteActive(kTestInstanceName, 1, "live"));
+    gate->release.set_value(false);
+    ASSERT_EQ(std::future_status::ready, caller.wait_for(2s));
+    caller.get();
+    ASSERT_EQ(std::future_status::ready, winner->result.wait_for(2s));
+    EXPECT_EQ(EC_ERROR, winner->result.get().first);
+    ASSERT_TRUE(executor->CancelPendingDeletesAndDrain(2s));
+    EXPECT_EQ(1, winner->calls.load());
+    EXPECT_EQ(2u, FailedRequests("conflict"));
+    EXPECT_EQ(1u, FailedRequests("final_sync"));
+    EXPECT_FALSE(executor->HasActiveDeletes(kTestInstanceName));
+    EXPECT_TRUE(backend->delete_batches.empty());
+    EXPECT_EQ(CLS_DELETING, Locations(1).at("live")->status());
+}
+
+TEST_F(RemoveCacheAdmissionTest, QueuedAdmissionIsBoundedAndCancelledOnDrain) {
+    using namespace std::chrono_literals;
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    const auto backend = AddBackend("files", type);
+    SetLocation(1, "one", type, {"dummy://files/1?size=8"});
+    SetLocation(2, "two", type, {"dummy://files/2?size=8"});
+    ASSERT_EQ(1u, executor->GetWorkerCount());
+    ASSERT_TRUE(executor->SetWorkersPaused(true));
+    auto queued = std::make_shared<Reply>();
+    auto rejected = std::make_shared<Reply>();
+    auto caller = std::async(std::launch::async, [this, queued, rejected] {
+        SubmitRemove(1, queued);
+        SubmitRemove(2, rejected);
+    });
+    if (caller.wait_for(2s) != std::future_status::ready) {
+        executor->SetWorkersPaused(false);
+        FAIL() << "Submission waited for a paused worker";
+    }
+    caller.get();
+    EXPECT_EQ(0, queued->calls.load());
+    ASSERT_EQ(std::future_status::ready, rejected->result.wait_for(2s));
+    EXPECT_EQ(EC_OUT_OF_LIMIT, rejected->result.get().first);
+    ASSERT_TRUE(executor->CancelPendingDeletesAndDrain(2s));
+    ASSERT_EQ(std::future_status::ready, queued->result.wait_for(2s));
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, queued->result.get().first);
+    EXPECT_EQ(CLS_SERVING, Locations(1).at("one")->status());
+    EXPECT_EQ(CLS_SERVING, Locations(2).at("two")->status());
+    EXPECT_FALSE(executor->HasActiveDeletes(kTestInstanceName));
+    EXPECT_TRUE(backend->delete_batches.empty());
+
+    // Cancelling the queued request must also return its admission slot.
+    executor->Deletes().SetPaused(false);
+    executor->SetWorkersPaused(false);
+    auto next = std::make_shared<Reply>();
+    SubmitRemove(2, next);
+    ASSERT_EQ(std::future_status::ready, next->result.wait_for(2s));
+    auto [ec, physical] = next->result.get();
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_TRUE(physical.valid());
+    ASSERT_EQ(std::future_status::ready, physical.wait_for(2s));
+    EXPECT_EQ(EC_OK, physical.get().status);
+    EXPECT_EQ(std::vector<std::string>{"dummy://files/2?size=8"}, DeletedUris(*backend));
+    EXPECT_EQ(1, queued->calls.load());
+    EXPECT_EQ(1, rejected->calls.load());
+    EXPECT_EQ(1, next->calls.load());
+    EXPECT_EQ(1u, FailedRequests("busy"));
+    EXPECT_EQ(1u, FailedRequests("owner_changed"));
+    EXPECT_EQ(0u, FailedRequests("other"));
+}
+
+TEST_F(RemoveCacheAdmissionTest, QueuedRemovalCannotTargetAReplacementInstance) {
+    using namespace std::chrono_literals;
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    const auto backend = AddBackend("files", type);
+    SetLocation(1, "live", type, {"dummy://files/old?size=8"});
+    ASSERT_TRUE(executor->SetWorkersPaused(true));
+    auto reply = std::make_shared<Reply>();
+    SubmitRemove(1, reply);
+    ASSERT_EQ(indexer, meta_manager_->ExtractMetaIndexer(kTestInstanceName));
+    ASSERT_EQ(EC_OK, CreateMetaIndexer(kTestInstanceName, "local"));
+    const auto replacement = meta_manager_->GetMetaIndexer(kTestInstanceName);
+    ASSERT_NE(indexer, replacement);
+    searcher = std::make_unique<MetaSearcher>(replacement);
+    SetLocation(1, "live", type, {"dummy://files/new?size=8"});
+    executor->SetWorkersPaused(false);
+    ASSERT_EQ(std::future_status::ready, reply->result.wait_for(2s));
+    EXPECT_EQ(EC_SERVICE_NOT_LEADER, reply->result.get().first);
+    ASSERT_TRUE(executor->CancelPendingDeletesAndDrain(2s));
+    EXPECT_EQ(1, reply->calls.load());
+    EXPECT_TRUE(backend->delete_batches.empty());
+    EXPECT_EQ(CLS_SERVING, Locations(1).at("live")->status());
+    searcher = std::make_unique<MetaSearcher>(indexer);
+    EXPECT_EQ(CLS_SERVING, Locations(1).at("live")->status());
+}
+
+TEST_F(RemoveCacheAdmissionTest, StopCancelsQueuedRemovalExactlyOnce) {
+    using namespace std::chrono_literals;
+    ASSERT_TRUE(executor->SetWorkersPaused(true));
+    auto reply = std::make_shared<Reply>();
+    SubmitRemove(1, reply);
+    executor->Stop();
+    ASSERT_EQ(std::future_status::ready, reply->result.wait_for(2s));
+    EXPECT_EQ(EC_ERROR, reply->result.get().first);
+    EXPECT_EQ(1, reply->calls.load());
+    EXPECT_EQ(0u, executor->pending_remove_cache_.load());
+    EXPECT_EQ(1u, FailedRequests("other"));
+}
+
+TEST_F(RemoveCacheAdmissionTest, AdmissionExceptionCompletesOnceWithoutPhysicalDelete) {
+    using namespace std::chrono_literals;
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    const auto backend = AddBackend("files", type);
+    SetLocation(1, "live", type, {"dummy://files/1?size=8"});
+    executor->SetCopyFenceSnapshotReader([](const std::string &, const KeyVector &) -> CopyLocationFenceSnapshot {
+        throw std::runtime_error("injected snapshot failure");
+    });
+    auto reply = std::make_shared<Reply>();
+    SubmitRemove(1, reply);
+    ASSERT_EQ(std::future_status::ready, reply->result.wait_for(2s));
+    EXPECT_EQ(EC_ERROR, reply->result.get().first);
+    EXPECT_EQ(1u, FailedRequests("other"));
+    ASSERT_TRUE(executor->CancelPendingDeletesAndDrain(2s));
+    EXPECT_EQ(1, reply->calls.load());
+    EXPECT_FALSE(executor->HasActiveDeletes(kTestInstanceName));
+    EXPECT_EQ(CLS_SERVING, Locations(1).at("live")->status());
+    EXPECT_TRUE(backend->delete_batches.empty());
+}
+
 TEST_F(BackendGcDeleteTest, SubmitRawRejectsStaleGenerationAfterCancelScanDuringSync) {
     using namespace std::chrono_literals;
     struct SyncHookBackend : MetaLocalBackend {

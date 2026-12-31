@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -95,6 +96,14 @@ enum class LocationDeleteCheck {
     kNone,
     kAdmission,
     kTrim
+};
+
+// Request-local counts, in keys. Export once after releasing all index locks.
+struct DeleteAdmissionFailures {
+    size_t key_conflict = 0;
+    size_t target_mismatch = 0;
+    size_t pre_sync = 0;
+    size_t primary_read = 0;
 };
 
 // Action codes shared by both block-level and location-level RMW modifiers.

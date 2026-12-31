@@ -370,7 +370,15 @@ private:
                     }
                     reason = StopReason(*call);
                     if (prepared && !reason) {
-                        run_(context, &call->request, &response);
+                        if constexpr (std::is_same_v<Request, proto::meta::RemoveCacheRequest>) {
+                            // Admission can finish inline or after this worker returns.
+                            // Keep both the RPC storage and the executor lease until then.
+                            owner_->service_->meta_service_impl_->RemoveCacheAsync(
+                                context, &call->request, &response, [this, call, completion] { Finish(call); });
+                            return;
+                        } else {
+                            run_(context, &call->request, &response);
+                        }
                     }
                 } catch (...) {
                     FinishUnexpected(call, "worker");

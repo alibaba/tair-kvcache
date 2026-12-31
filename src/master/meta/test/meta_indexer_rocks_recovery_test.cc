@@ -174,6 +174,64 @@ TEST_F(MetaIndexerRocksRecoveryTest, MemoryPrimaryOverflowKeepsTheLocalViewAndRe
     EXPECT_TRUE(recovered.SyncAll());
 }
 
+TEST_F(MetaIndexerRocksRecoveryTest, AsyncPersistentPrimaryDeleteAdmissionPersistsRecoverableMarker) {
+    const auto config = RocksConfig(root, "&async_queue_count=4");
+    config->GetMetaStorageBackendConfig()->SetMemoryPrimary(false);
+    RequestContext context("persistent-primary-delete-admission");
+    const KeyVector keys{11, 22};
+    const LocationIdsPerKey ids{{"first"}, {"second"}};
+    CacheLocationMapVector expected{{{"first", Location("first", "uri-first")}},
+                                    {{"second", Location("second", "uri-second")}}};
+    {
+        MetaIndexer indexer;
+        ASSERT_EQ(EC_OK, indexer.Init("instance", config));
+        ASSERT_TRUE(Ready(indexer));
+        auto locations = expected;
+        PropertyMapVector properties(keys.size());
+        ASSERT_NO_FATAL_FAILURE(ExpectResult(indexer.Put(&context, keys, locations, properties), {EC_OK, EC_OK}));
+        const auto admitted = indexer.ReadModifyWriteLocation(
+            &context,
+            keys,
+            ids,
+            [](const std::vector<ErrorCode> &codes,
+               const LocationIdVector &,
+               size_t,
+               CacheLocationVector &locations,
+               PropertyMap &) -> LocationModifierResult {
+                if (codes[0] != EC_OK) {
+                    return {MA_FAIL, codes};
+                }
+                auto deleting = std::make_shared<CacheLocation>(*locations[0]);
+                deleting->set_status(CLS_DELETING);
+                locations[0] = std::move(deleting);
+                return {MA_OK, {EC_OK}};
+            },
+            true,
+            false,
+            LocationDeleteCheck::kAdmission);
+        ASSERT_EQ(EC_OK, admitted.ec);
+        EXPECT_EQ((std::vector<std::vector<ErrorCode>>{{EC_OK}, {EC_OK}}), admitted.per_location_error_codes);
+        ASSERT_TRUE(indexer.Sync(keys));
+        CacheLocationMapVector stored;
+        ASSERT_EQ((std::vector<ErrorCode>{EC_OK, EC_OK}),
+                  indexer.backend_manager_->GetLocationsFromPrimary(&context, keys, stored));
+        for (size_t i = 0; i < keys.size(); ++i) {
+            auto deleting = std::make_shared<CacheLocation>(*expected[i].at(ids[i][0]));
+            deleting->set_status(CLS_DELETING);
+            expected[i][ids[i][0]] = std::move(deleting);
+        }
+        ASSERT_NO_FATAL_FAILURE(ExpectLocations(stored, expected));
+        EXPECT_EQ(2u, indexer.GetKeyCount());
+        EXPECT_EQ(2u, indexer.GetLocationCount());
+    }
+    MetaIndexer recovered;
+    ASSERT_EQ(EC_OK, recovered.Init("instance", config));
+    ASSERT_TRUE(Ready(recovered));
+    CacheLocationMapVector hot;
+    ASSERT_NO_FATAL_FAILURE(ExpectResult(recovered.GetLocations(&context, keys, hot), {EC_OK, EC_OK}));
+    ASSERT_NO_FATAL_FAILURE(ExpectLocations(hot, expected));
+}
+
 TEST_F(MetaIndexerRocksRecoveryTest, MemoryUsageAddsLiveRocksBytesToSampledLocalBytes) {
     RequestContext context("rocks-memory-usage");
     const auto config = PersistentPrimarySyncConfig(root, 4);

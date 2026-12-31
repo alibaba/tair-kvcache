@@ -27,8 +27,14 @@
 #include "src/master/service/util/service_call_guard.h"
 
 // TODO(rui): move into common.h
-#define API_CALL_GUARD_WITH_DEBUG(                                                                                     \
-    api_name, is_leader_only, request_debug_expr, response_debug_expr, response_json_kind, full_access_log_override)   \
+#define API_CALL_GUARD_WITH_DEBUG(...) API_CALL_GUARD_IMPL(ServiceCallGuard service_call_guard, __VA_ARGS__)
+#define API_CALL_GUARD_IMPL(guard,                                                                                     \
+                            api_name,                                                                                  \
+                            is_leader_only,                                                                            \
+                            request_debug_expr,                                                                        \
+                            response_debug_expr,                                                                       \
+                            response_json_kind,                                                                        \
+                            full_access_log_override)                                                                  \
     const bool force_full_access_log = (full_access_log_override);                                                     \
     const bool include_access_log_payload = access_log_options_.include_payload || force_full_access_log;              \
     request_context->set_api_name(api_name);                                                                           \
@@ -57,7 +63,7 @@
             },                                                                                                         \
             access_log_response_kind);                                                                                 \
     }                                                                                                                  \
-    ServiceCallGuard service_call_guard(                                                                               \
+    guard(                                                                                                             \
         cache_manager_.get(),                                                                                          \
         request_context,                                                                                               \
         metrics_reporter_.get(),                                                                                       \
@@ -78,8 +84,8 @@
         });                                                                                                            \
     /* Meta and Admin registrations are recorded together in CacheManager::RegisterInstance. */                        \
     if (is_leader_only && !admission.replica &&                                                                        \
-        !std::is_same_v<decltype(request), const proto::meta::RegisterInstanceRequest *> &&                            \
-        cache_manager_ && !cache_manager_->RecordIdleInstanceAccess(request->instance_id())) {                         \
+        !std::is_same_v<decltype(request), const proto::meta::RegisterInstanceRequest *> && cache_manager_ &&          \
+        !cache_manager_->RecordIdleInstanceAccess(request->instance_id())) {                                           \
         auto *header = response->mutable_header();                                                                     \
         auto *status = header->mutable_status();                                                                       \
         status->set_code(proto::meta::INSTANCE_NOT_EXIST);                                                             \
@@ -916,42 +922,94 @@ void MetaServiceImpl::FinishWriteCache(RequestContext *request_context,
 void MetaServiceImpl::RemoveCache(RequestContext *request_context,
                                   const proto::meta::RemoveCacheRequest *request,
                                   proto::meta::CommonResponse *response) {
+    RemoveCacheAsync(request_context, request, response, {});
+}
+
+void MetaServiceImpl::RemoveCacheAsync(RequestContext *request_context,
+                                       const proto::meta::RemoveCacheRequest *request,
+                                       proto::meta::CommonResponse *response,
+                                       std::function<void()> done) {
+    // Keep the original leader epoch, metrics and span alive through admission.
+    // Explicitly finalize them before either transport reads the response.
+    struct Call {
+        std::optional<ServiceCallGuard> guard;
+        std::unique_ptr<SpanTracer> span;
+        std::unique_ptr<SpanTracerHelper> helper;
+    };
+    auto call = std::make_shared<Call>();
     SPAN_TRACER(request_context);
-    API_CALL_GUARD("RemoveCache", true);
-    auto *header = response->mutable_header();
-    auto *status = header->mutable_status();
-    std::string invalid_fields = "missing or invalid fields: ";
-    if (request->instance_id().empty()) {
-        CHECK_REQUIRED_FIELDS_VALIDATION("RemoveCache", "instance_id", true);
+    bool valid = false;
+    const auto prepare = [&] {
+        API_CALL_GUARD_IMPL(call->guard.emplace,
+                            "RemoveCache",
+                            true,
+                            BuildProtoMessageDebugJson(request),
+                            BuildProtoMessageDebugJson(response),
+                            RequestContext::ResponseJsonKind::kFullMessage,
+                            false);
+        auto *header = response->mutable_header();
+        auto *status = header->mutable_status();
+        std::string invalid_fields = "missing or invalid fields: ";
+        if (request->instance_id().empty()) {
+            CHECK_REQUIRED_FIELDS_VALIDATION("RemoveCache", "instance_id", true);
+        } else if (request->block_keys().empty() && request->token_ids().empty()) {
+            CHECK_REQUIRED_FIELDS_VALIDATION("RemoveCache", "block_keys and token_ids", true);
+        } else {
+            valid = true;
+            return;
+        }
         SET_SPAN_TRACER_STR_IN_HEADER(request_context);
+    };
+    prepare();
+    if (!valid) {
+        call->guard.reset();
+        if (done) {
+            done();
+        }
         return;
     }
-    if (request->block_keys().empty() && request->token_ids().empty()) {
-        CHECK_REQUIRED_FIELDS_VALIDATION("RemoveCache", "block_keys and token_ids", true);
-        SET_SPAN_TRACER_STR_IN_HEADER(request_context);
-        return;
+    call->span = std::move(span_tracer);
+    call->helper = std::move(span_tracer_helper);
+    const bool async = static_cast<bool>(done);
+    auto finish = [call, request_context, request, response, done = std::move(done)](ErrorCode ec) {
+        auto *header = response->mutable_header();
+        auto *status = header->mutable_status();
+        auto span_tracer = std::move(call->span);
+        auto span_tracer_helper = std::move(call->helper);
+        try {
+            if (ec == EC_OK) {
+                status->set_code(proto::meta::OK);
+                status->set_message("Cache removed successfully");
+            } else if (ec == EC_OUT_OF_LIMIT) {
+                status->set_code(proto::meta::SERVICE_BUSY);
+                status->set_message("Too many pending cache removals");
+            } else {
+                status->set_code(ToMetaPbError(ec));
+                status->set_message("Failed to remove cache : " + request_context->error_tracer()->ToJsonString());
+                KVCM_LOG_ERROR("[traceId: %s] RemoveCache failed, ec=%d", request->trace_id().c_str(), ec);
+            }
+            SET_SPAN_TRACER_STR_IN_HEADER(request_context);
+        } catch (...) {
+            span_tracer.reset();
+            span_tracer_helper.reset();
+            status->set_code(proto::meta::INTERNAL_ERROR);
+            status->clear_message();
+        }
+        request_context->set_status_code(status->code());
+        call->guard.reset();
+        if (done) {
+            done();
+        }
+    };
+    CacheManager::KeyVector keys(request->block_keys().begin(), request->block_keys().end());
+    CacheManager::TokenIdsVector tokens(request->token_ids().begin(), request->token_ids().end());
+    if (async) {
+        return cache_manager_->RemoveCacheAsync(
+            request_context, request->instance_id(), keys, tokens, std::move(finish));
     }
-    // 调用Manager层删除缓存
     BlockMask block_mask_req;
     ProtoConvert::BlockMaskFromProto(&request->block_mask(), block_mask_req);
-    ErrorCode ec_info =
-        cache_manager_->RemoveCache(request_context,
-                                    request->instance_id(),
-                                    std::vector<int64_t>(request->block_keys().begin(), request->block_keys().end()),
-                                    std::vector<int64_t>(request->token_ids().begin(), request->token_ids().end()),
-                                    block_mask_req);
-    if (ec_info != EC_OK) {
-        status->set_code(ToMetaPbError(ec_info));
-        request_context->set_status_code(status->code());
-        status->set_message("Failed to remove cache : " + request_context->error_tracer()->ToJsonString());
-        KVCM_LOG_ERROR("[traceId: %s] RemoveCache failed", request->trace_id().c_str());
-    } else {
-        status->set_code(proto::meta::OK);
-        request_context->set_status_code(status->code());
-        status->set_message("Cache removed successfully");
-        KVCM_LOG_INFO("[traceId: %s] RemoveCache succeeded", request->trace_id().c_str());
-    }
-    SET_SPAN_TRACER_STR_IN_HEADER(request_context);
+    finish(cache_manager_->RemoveCache(request_context, request->instance_id(), keys, tokens, block_mask_req));
 }
 
 void MetaServiceImpl::TrimCache(RequestContext *request_context,

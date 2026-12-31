@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "src/master/common/unittest.h"
+#include "src/master/config/instance_info.h"
 #include "src/master/config/registry_manager.h"
 #include "src/master/manager/cache_manager.h"
 #include "src/master/metrics/metrics_registry.h"
@@ -141,6 +142,10 @@ protected:
                                                                        prefix == "/report-event-full"};
             auto metrics_registry = std::make_shared<MetricsRegistry>();
             auto registry_manager = std::make_shared<RegistryManager>("", metrics_registry);
+            auto instance = std::make_shared<InstanceInfo>();
+            instance->set_instance_id("delete-test");
+            instance->set_instance_group_name("group");
+            registry_manager->instance_infos_["delete-test"] = instance;
             auto cache_manager = std::make_shared<CacheManager>(metrics_registry, registry_manager);
             auto meta_impl = std::make_shared<MetaServiceImpl>(cache_manager, nullptr, nullptr, access_log_options);
             auto executor = std::make_shared<ServiceRequestExecutor>();
@@ -151,6 +156,7 @@ protected:
             service->Init();
             service->RegisterHandler();
             for (const std::string api : {"/api/getInstanceInfo",
+                                          "/api/removeCache",
                                           "/api/reportEvent",
                                           "/api/getCacheLocation",
                                           "/api/getCacheLocationsByBackend",
@@ -175,14 +181,13 @@ protected:
     }
 
     template <typename Response>
-    void CheckResponses(const std::string &api) {
+    void CheckResponses(const std::string &api, const std::string &body = R"({"trace_id":"payload-mode"})") {
         std::string metadata_response;
         coro_http::coro_http_client client;
         for (const std::string prefix : {"/metadata", "/full", "/report-event-full"}) {
             SCOPED_TRACE(prefix + api);
             const std::string url = "http://127.0.0.1:" + std::to_string(server_.port()) + prefix + api;
-            const coro_http::resp_data result =
-                client.post(url, R"({"trace_id":"payload-mode"})", coro_http::req_content_type::none);
+            const coro_http::resp_data result = client.post(url, body, coro_http::req_content_type::none);
             ASSERT_FALSE(result.net_err) << result.net_err.message();
             ASSERT_EQ(200, result.status);
 
@@ -210,6 +215,11 @@ private:
 TEST_F(AccessLogPayloadHttpTest, PreservesResponsesForFullJsonAndAccessLogSummaryHandlers) {
     ASSERT_NO_FATAL_FAILURE(CheckResponses<proto::meta::GetInstanceInfoResponse>("/api/getInstanceInfo"));
     ASSERT_NO_FATAL_FAILURE(CheckResponses<proto::meta::ReportEventResponse>("/api/reportEvent"));
+    // A registered instance with no keys completes inline through the async
+    // RemoveCache handler. The final status and request ID must survive both
+    // access-log JSON reuse and ordinary protobuf serialization.
+    ASSERT_NO_FATAL_FAILURE(CheckResponses<proto::meta::CommonResponse>(
+        "/api/removeCache", R"({"trace_id":"payload-mode","instance_id":"delete-test"})"));
 }
 
 TEST_F(AccessLogPayloadHttpTest, RegisteredReadHandlersSerializeWithExpectedArena) {

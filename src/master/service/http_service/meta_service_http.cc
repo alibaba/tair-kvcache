@@ -208,22 +208,47 @@ async_simple::coro::Lazy<CoroHttpService::HttpDispatchResult> MetaServiceHttp::D
     // coroutine retains the protobuf messages, including their arena.
     auto context = std::make_shared<RequestContext>(request->trace_id());
     context->set_client_ip(GetHttpClientIp(http_conn));
+    const auto can_run = [this, request, response](RequestContext *context) {
+        if constexpr (!std::is_same_v<Request, proto::meta::GetClusterInfoRequest>) {
+            if (leader_guard_before_registry_binding_ &&
+                (!meta_service_impl_ || !meta_service_impl_->AcceptingMetaRequest(*request))) {
+                auto *header = response->mutable_header();
+                header->set_request_id(context->request_id());
+                auto *status = header->mutable_status();
+                status->set_code(proto::meta::SERVER_NOT_LEADER);
+                status->set_message("Server is not leader");
+                return false;
+            }
+        }
+        return true;
+    };
+    HttpRun work;
+    if constexpr (std::is_same_v<Request, proto::meta::RemoveCacheRequest>) {
+        work = [context, can_run, run = std::move(prepare_and_run)](HttpDone done) {
+            if (!can_run(context.get())) {
+                return done(std::nullopt);
+            }
+            run(context.get(), [context, done = std::move(done)] {
+                // ServiceCallGuard finalizes the response and access log before done.
+                CachedJsonResponse cached;
+                try {
+                    cached = context->TakeReusableResponseJson();
+                } catch (...) {
+                    // A delayed callback runs outside the worker's exception handler.
+                    // Fall back to serializing the finalized protobuf on the IO thread.
+                    KVCM_LOG_WARN("cannot reuse RemoveCache response, request_id=%s", context->request_id().c_str());
+                }
+                done(std::move(cached));
+            });
+        };
+    } else {
+        work = [context, can_run, run = std::move(prepare_and_run)]() -> CachedJsonResponse {
+            return can_run(context.get()) ? run(context.get()) : std::nullopt;
+        };
+    }
     return DispatchHttpRequest(
         *executor_,
-        [this, context, request, response, run = std::move(prepare_and_run)]() -> CachedJsonResponse {
-            if constexpr (!std::is_same_v<Request, proto::meta::GetClusterInfoRequest>) {
-                if (leader_guard_before_registry_binding_ &&
-                    (!meta_service_impl_ || !meta_service_impl_->AcceptingMetaRequest(*request))) {
-                    auto *header = response->mutable_header();
-                    header->set_request_id(context->request_id());
-                    auto *status = header->mutable_status();
-                    status->set_code(proto::meta::SERVER_NOT_LEADER);
-                    status->set_message("Server is not leader");
-                    return std::nullopt;
-                }
-            }
-            return run(context.get());
-        },
+        std::move(work),
         [context, response](ServiceRequestExecutor::SubmitResult reason, const char *message) {
             auto *header = response->mutable_header();
             header->set_request_id(context->request_id());
@@ -440,8 +465,11 @@ MetaServiceHttp::RemoveCache(coro_http::coro_http_connection *http_conn,
                              proto::meta::RemoveCacheRequest *request,
                              proto::meta::CommonResponse *response) {
     return DispatchRequest(
-        http_conn, request, response, [this, request, response](RequestContext *request_context) -> CachedJsonResponse {
-            API_CONTEXT_GET_AND_INIT_COLLECTOR(RemoveCache, std::nullopt);
+        http_conn,
+        request,
+        response,
+        [this, request, response](RequestContext *request_context, std::function<void()> done) {
+            API_CONTEXT_GET_AND_INIT_COLLECTOR(RemoveCache, done());
             request_context->InitMetricsCollector(std::move(metrics_collector));
             KVCM_LOG_INFO("[traceId: %s] RemoveCache called with instance id: %s, block keys count: %d, "
                           "token ids count: %d",
@@ -452,8 +480,7 @@ MetaServiceHttp::RemoveCache(coro_http::coro_http_connection *http_conn,
             KVCM_LOG_DEBUG("[traceId: %s] RemoveCache request details: %s",
                            request->trace_id().c_str(),
                            request->ShortDebugString().c_str());
-            meta_service_impl_->RemoveCache(request_context, request, response);
-            return request_context->TakeReusableResponseJson();
+            meta_service_impl_->RemoveCacheAsync(request_context, request, response, std::move(done));
         });
 }
 

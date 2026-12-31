@@ -91,6 +91,11 @@ public:
     void RemoveCache(RequestContext *request_context,
                      const proto::meta::RemoveCacheRequest *request,
                      proto::meta::CommonResponse *response);
+    // done owns the transport storage and may run inline or on a scheduler worker.
+    void RemoveCacheAsync(RequestContext *request_context,
+                          const proto::meta::RemoveCacheRequest *request,
+                          proto::meta::CommonResponse *response,
+                          std::function<void()> done);
 
     void TrimCache(RequestContext *request_context,
                    const proto::meta::TrimCacheRequest *request,

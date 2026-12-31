@@ -180,20 +180,71 @@ private:
 };
 } // namespace
 
+// A batch allocates its nodes before taking any shard lock. Intrusive links
+// allow overlapping pre-reads (even for the same key) to finish in any order
+// without allocating a per-key table or searching for a node on removal.
+struct MetaIndexer::DeleteWatch {
+    void Link(DeleteWatch *&head, KeyType target) noexcept {
+        key = target;
+        next = head;
+        previous = &head;
+        if (next) {
+            next->previous = &next;
+        }
+        head = this;
+    }
+
+    void Unlink() noexcept {
+        *previous = next;
+        if (next) {
+            next->previous = previous;
+        }
+    }
+
+    KeyType key;
+    DeleteWatch *next;
+    DeleteWatch **previous;
+    bool conflicted = false;
+};
+
+void MetaIndexer::InvalidateDeleteWatches(int32_t shard, KeyType key) noexcept {
+    for (auto *watch = delete_watches_[shard]; watch; watch = watch->next) {
+        if (watch->key == key) {
+            watch->conflicted = true;
+        }
+    }
+}
+
 class MetaIndexer::ScopedBatchLock {
 public:
     // Optional outputs accumulate time spent waiting for and holding all
     // shard mutexes in this batch.
     ScopedBatchLock(MetaIndexer &indexer,
                     const std::vector<int32_t> &shard_indexs,
+                    const KeyVector *mutation_keys,
                     int64_t *out_lock_wait_time_us,
-                    int64_t *out_lock_hold_time_us)
+                    int64_t *out_lock_hold_time_us,
+                    std::vector<DeleteWatch> *completed = nullptr)
         : indexer_(indexer), shard_indexs_(shard_indexs), out_lock_hold_time_us_(out_lock_hold_time_us) {
         const int64_t begin = TimestampUtil::GetCurrentTimeUs();
+        bool watched = false;
         for (const int32_t shardIdx : shard_indexs_) {
             indexer_.mutex_shards_[shardIdx]->lock();
+            watched = watched || indexer_.delete_watches_[shardIdx] != nullptr;
         }
         lock_acquired_time_us_ = TimestampUtil::GetCurrentTimeUs();
+        // Detach all of our own snapshots before fencing other readers.
+        // Ordinary writes skip the extra key pass on unwatched shards.
+        if (completed) {
+            for (auto &watch : *completed) {
+                watch.Unlink();
+            }
+        }
+        if (watched && mutation_keys) {
+            for (const auto key : *mutation_keys) {
+                indexer_.InvalidateDeleteWatches(indexer_.GetMutexShardIndex(key), key);
+            }
+        }
         if (out_lock_wait_time_us != nullptr) {
             *out_lock_wait_time_us += lock_acquired_time_us_ - begin;
         }
@@ -329,6 +380,7 @@ ErrorCode MetaIndexer::ConfigureHotRuntime(const std::string &instance_id,
         ConfigureBatchingAndPersistence(*config);
         mutex_shard_mask_ = shards - 1;
         mutex_shard_hash_seed_ = kDefaultMetaShardHashSeed;
+        delete_watches_.assign(shards, nullptr);
         mutex_shards_ = std::move(mutexes);
         return EC_OK;
     } catch (...) {
@@ -402,6 +454,7 @@ ErrorCode MetaIndexer::Init(const std::string &instance_id, const std::shared_pt
         return EC_CONFIG_ERROR;
     }
     mutex_shard_mask_ = mutex_shard_num - 1;
+    delete_watches_.resize(mutex_shards_.size() + mutex_shard_num, nullptr);
     for (size_t i = 0; i < mutex_shard_num; ++i) {
         mutex_shards_.emplace_back(std::make_unique<std::mutex>());
     }
@@ -577,7 +630,8 @@ MetaIndexer::Result MetaIndexer::Put(RequestContext *request_context,
                 backend_batch.batch_properties.push_back(std::move(properties[global_index]));
             }
         }
-        ScopedBatchLock lock(*this, batch.shard_indices, &lock_wait_time_us, &lock_hold_time_us);
+        ScopedBatchLock lock(
+            *this, batch.shard_indices, &backend_batch.batch_keys, &lock_wait_time_us, &lock_hold_time_us);
         LocationIdsPerKey previous_ids;
         const std::vector<ErrorCode> read_ecs =
             backend_manager_->GetLocationIds(request_context, backend_batch.batch_keys, previous_ids);
@@ -633,7 +687,7 @@ MetaIndexer::Result MetaIndexer::Delete(RequestContext *request_context, const K
     KeyVector batch_keys;
     for (const IndexBatch &batch : batches) {
         FillBatchKeys(batch.global_indices, keys, batch_keys);
-        ScopedBatchLock lock(*this, batch.shard_indices, &lock_wait_time_us, &lock_hold_time_us);
+        ScopedBatchLock lock(*this, batch.shard_indices, &batch_keys, &lock_wait_time_us, &lock_hold_time_us);
         LocationIdsPerKey previous_ids;
         const std::vector<ErrorCode> read_ecs =
             backend_manager_->GetLocationIds(request_context, batch_keys, previous_ids);
@@ -992,7 +1046,8 @@ MetaIndexer::Result MetaIndexer::ReadModifyWriteBlockImpl(RequestContext *reques
     KeyVector batch_keys;
     for (const auto &batch : batches) {
         FillBatchKeys(batch.global_indices, keys, batch_keys);
-        ScopedBatchLock lock(*this, batch.shard_indices, &stats.lock_wait_time_us, &stats.lock_hold_time_us);
+        ScopedBatchLock lock(
+            *this, batch.shard_indices, &batch_keys, &stats.lock_wait_time_us, &stats.lock_hold_time_us);
 
         // Complete-map consumers must observe accepted writes even when the
         // only persistent backend applies them asynchronously.
@@ -1205,7 +1260,9 @@ MetaIndexer::LocationResult MetaIndexer::RewriteExistingLocations(RequestContext
     size_t failures = 0;
     for (size_t i = 0; i < keys.size(); ++i) {
         const auto rewrite = [&]() {
-            std::lock_guard lock(*mutex_shards_[GetMutexShardIndex(keys[i])]);
+            const auto shard = GetMutexShardIndex(keys[i]);
+            std::lock_guard lock(*mutex_shards_[shard]);
+            InvalidateDeleteWatches(shard, keys[i]);
             const KeyVector key{keys[i]};
             const auto &ids = location_ids[i];
             const LocationIdsPerKey requested{ids};
@@ -1347,7 +1404,36 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
         for (const int32_t global_index : batch.global_indices) {
             batch_location_ids.push_back(location_ids[global_index]);
         }
-        ScopedBatchLock lock(*this, batch.shard_indices, &stats.lock_wait_time_us, &stats.lock_hold_time_us);
+        LocationsPerKey primary_targets;
+        std::vector<std::vector<ErrorCode>> primary_target_ecs;
+        // Watch only the selected keys while the persistent read is unlocked.
+        // Recovery and persistent-only reads keep their serialized path.
+        const bool optimistic_admission = compare_targets && !IsRecovering();
+        std::vector<DeleteWatch> watches;
+        bool pre_sync_ok = true;
+        if (optimistic_admission) {
+            watches.resize(batch_keys.size());
+            {
+                ScopedBatchLock snapshot_lock(
+                    *this, batch.shard_indices, nullptr, &stats.lock_wait_time_us, &stats.lock_hold_time_us);
+                for (size_t i = 0; i < batch_keys.size(); ++i) {
+                    watches[i].Link(delete_watches_[GetMutexShardIndex(batch_keys[i])], batch_keys[i]);
+                }
+            }
+            pre_sync_ok = backend_manager_->Sync(batch_keys);
+            if (pre_sync_ok) {
+                primary_target_ecs = backend_manager_->GetLocationsFromPrimary(
+                    &ephemeral_request_context, batch_keys, batch_location_ids, primary_targets);
+            }
+        }
+        // Always re-lock and unlink, even after a timeout. A failed pre-read
+        // cannot mutate the index and must not invalidate another admission.
+        ScopedBatchLock lock(*this,
+                             batch.shard_indices,
+                             pre_sync_ok ? &batch_keys : nullptr,
+                             &stats.lock_wait_time_us,
+                             &stats.lock_hold_time_us,
+                             &watches);
 
         // 1. One batched read for every (key, location_id) return deserialised CacheLocation
         // Cached maintenance always validates hot data. Only its write route
@@ -1355,8 +1441,11 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
         const bool maintenance_write_local_primary =
             maintenance_no_touch && backend_manager_->UseLocalPrimaryForMaintenance();
         // A queued swap must not be followed by a delete built from its pre-swap row.
-        if ((verify_admission && !backend_manager_->Sync(batch_keys)) ||
+        if (!pre_sync_ok || (verify_admission && !optimistic_admission && !backend_manager_->Sync(batch_keys)) ||
             (maintenance_no_touch && !backend_manager_->SyncBeforeMaintenanceRead(batch_keys))) {
+            if (verify_admission) {
+                location_result.admission_failures.pre_sync += batch_keys.size();
+            }
             PREFIX_INDEXER_LOG(WARN, "delete pre-read Sync failed for keys[%lu]", batch_keys.size());
             for (const int32_t global_idx : batch.global_indices) {
                 location_result.per_location_error_codes[global_idx].assign(location_ids[global_idx].size(),
@@ -1429,11 +1518,9 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
 
         CacheLocationMapVector trim_primary_locations;
         std::vector<ErrorCode> trim_primary_ecs;
-        LocationsPerKey primary_targets;
-        std::vector<std::vector<ErrorCode>> primary_target_ecs;
         if (verify_trim) {
             trim_primary_ecs = read_trim_primary(batch_keys, trim_primary_locations);
-        } else if (compare_targets) {
+        } else if (compare_targets && !optimistic_admission) {
             primary_target_ecs = backend_manager_->GetLocationsFromPrimary(
                 &ephemeral_request_context, batch_keys, batch_location_ids, primary_targets);
         }
@@ -1447,6 +1534,15 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
         for (size_t i = 0; i < batch_keys.size(); ++i) {
             const int32_t global_idx = batch.global_indices[i];
             const KeyType key = batch_keys[i];
+            // Reject even an equal-value rewrite (ABA) or an accepted enqueue
+            // followed by a failed hot update. Never retry against a new owner.
+            if (optimistic_admission && watches[i].conflicted) {
+                ++location_result.admission_failures.key_conflict;
+                location_result.per_location_error_codes[global_idx].assign(location_ids[global_idx].size(),
+                                                                            EC_MISMATCH);
+                key_level_failures[global_idx] = true;
+                continue;
+            }
             std::vector<ErrorCode> &get_ecs = get_ecs_per_key[i];
             const LocationIdVector &loc_ids = batch_location_ids[i];
             CacheLocationVector &loc_values = batch_locations_per_key[i];
@@ -1539,8 +1635,10 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                 key_level_failures[global_idx] = true;
             }
             if (action == MA_OK && compare_targets) {
+                bool read_failed = false;
                 if (primary_target_ecs.size() != batch_keys.size() || primary_targets.size() != batch_keys.size() ||
                     primary_target_ecs[i].size() != loc_ids.size() || primary_targets[i].size() != loc_ids.size()) {
+                    read_failed = true;
                     primary_check = EC_MISMATCH;
                 }
                 for (size_t slot = 0; primary_check == EC_OK && slot < loc_ids.size(); ++slot) {
@@ -1550,12 +1648,22 @@ MetaIndexer::LocationResult MetaIndexer::ReadModifyWriteLocationImpl(RequestCont
                     const auto ec = primary_target_ecs[i][slot];
                     const auto &primary = primary_targets[i][slot];
                     if (ec != EC_OK && ec != EC_NOENT) {
+                        read_failed = true;
                         primary_check = ec;
-                    } else if (ec != EC_OK || !primary || !before_cas[slot] || !before_cas[slot]->Equals(*primary)) {
+                    } else if (ec == EC_OK && (!primary || primary->id() != loc_ids[slot])) {
+                        read_failed = true;
+                        primary_check = EC_MISMATCH;
+                    } else if (ec != EC_OK || !before_cas[slot] || !before_cas[slot]->Equals(*primary)) {
                         primary_check = EC_MISMATCH;
                     }
                 }
                 if (primary_check != EC_OK) {
+                    auto &failures = location_result.admission_failures;
+                    if (read_failed) {
+                        ++failures.primary_read;
+                    } else {
+                        ++failures.target_mismatch;
+                    }
                     location_result.per_location_error_codes[global_idx].assign(loc_ids.size(), primary_check);
                     key_level_failures[global_idx] = true;
                     continue;
@@ -1842,7 +1950,8 @@ MetaIndexer::ReadModifyWriteSingleTargetLocations(RequestContext *request_contex
         // releases the lock first, then drops replaced CacheLocations and
         // their URI strings outside the metadata critical section.
         DeferredLocationRelease deferred_location_release{backend_scratch.retired_locations};
-        ScopedBatchLock lock(*this, batch.shard_indices, &stats.lock_wait_time_us, &stats.lock_hold_time_us);
+        ScopedBatchLock lock(
+            *this, batch.shard_indices, &batch_keys, &stats.lock_wait_time_us, &stats.lock_hold_time_us);
 
         const int64_t begin_get = TimestampUtil::GetCurrentTimeUs();
         backend_manager_->GetSingleLocationViewsWithKeyStatusInto(nullptr,
@@ -2735,7 +2844,7 @@ ErrorCode MetaIndexer::TrimResidues(RequestContext *request_context, const size_
         for (const auto &batch : MakeBatches(keys)) {
             FillBatchKeys(batch.global_indices, keys, batch_keys);
             {
-                ScopedBatchLock lock(*this, batch.shard_indices, nullptr, nullptr);
+                ScopedBatchLock lock(*this, batch.shard_indices, &batch_keys, nullptr, nullptr);
                 page_ec = backend_manager_->TrimPersistentOrphans(request_context, batch_keys, trimmed_keys);
             }
             page_trimmed_keys.insert(page_trimmed_keys.end(), trimmed_keys.begin(), trimmed_keys.end());
@@ -2911,7 +3020,9 @@ ErrorCode MetaIndexer::RetireLocationTombstone(RequestContext *request_context,
     if (!admission) {
         return EC_SERVICE_NOT_LEADER;
     }
-    std::lock_guard lock(*mutex_shards_[GetMutexShardIndex(key)]);
+    const auto shard = GetMutexShardIndex(key);
+    std::lock_guard lock(*mutex_shards_[shard]);
+    InvalidateDeleteWatches(shard, key);
     if (IsRecovering()) {
         return EC_ERROR;
     }

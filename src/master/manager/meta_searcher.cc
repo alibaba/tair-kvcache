@@ -5050,7 +5050,11 @@ ErrorCode MetaSearcher::BatchCASLocationStatus(RequestContext *request_context,
                                                const std::vector<std::vector<LocationCASTask>> &batch_tasks,
                                                std::vector<std::vector<ErrorCode>> &out_batch_results,
                                                bool fill_missing_cache,
-                                               LocationDeleteCheck delete_check) {
+                                               LocationDeleteCheck delete_check,
+                                               DeleteAdmissionFailures *admission_failures) {
+    if (admission_failures) {
+        *admission_failures = {};
+    }
 
     if (keys.size() != batch_tasks.size()) {
         return EC_BADARGS;
@@ -5117,6 +5121,9 @@ ErrorCode MetaSearcher::BatchCASLocationStatus(RequestContext *request_context,
     auto result = meta_indexer_->ReadModifyWriteLocation(
         request_context, keys, location_ids_per_key, modifier, true, fill_missing_cache, delete_check);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, MetaSearcherIndexerReadModifyWriteLocation);
+    if (admission_failures) {
+        *admission_failures = result.admission_failures;
+    }
     out_batch_results = std::move(result.per_location_error_codes);
 
     if (result.ec != ErrorCode::EC_OK) {

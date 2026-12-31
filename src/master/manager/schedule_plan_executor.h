@@ -250,6 +250,10 @@ public:
     }
 
     std::future<PlanExecuteResult> Submit(const CacheMetaDelRequest &task, ErrorCode *admission_ec = nullptr);
+    // Complete admission exactly once, possibly inline on rejection. The future
+    // tracks physical cleanup separately and is invalid if admission never ran.
+    using RemoveCacheCallback = std::function<void(ErrorCode, std::future<PlanExecuteResult>)>;
+    void SubmitRemoveCache(CacheMetaDelRequest task, RemoveCacheCallback done);
     // RemoveInstance supplies the indexer after extracting it from MetaIndexerManager.
     std::future<PlanExecuteResult> Submit(const CacheMetaDelRequest &task, std::shared_ptr<MetaIndexer> indexer);
     std::future<PlanExecuteResult> Submit(const CacheLocationDelRequest &task);
@@ -322,7 +326,22 @@ private:
     std::shared_ptr<DataStorageManager> data_storage_manager_;
     CopyFenceSnapshotReader copy_fence_snapshot_reader_;
     std::shared_ptr<MetricsRegistry> metrics_registry_;
+    // Scheduler contexts do not carry the RPC collector. Pre-bind the small
+    // set of counters and publish key totals once per admission, outside RMW.
+    struct RemoveCacheMetrics {
+        explicit RemoveCacheMetrics(MetricsRegistry &registry);
+        Counter *RecordKeys(const DeleteAdmissionFailures &failures, size_t key_count);
+        Counter &RequestFailure(ErrorCode ec);
+
+        struct ValidationCounters {
+            Counter keys;
+            Counter requests;
+        };
+        ValidationCounters key_conflict, target_mismatch, pre_sync, primary_read;
+        Counter busy, owner_changed, missing_instance, conflict, partial, final_sync, other;
+    } remove_cache_metrics_;
     std::vector<std::thread> workers_;
+    std::atomic<std::size_t> pending_remove_cache_{0};
     std::atomic<bool> stop_;
 
     static constexpr std::size_t kTaskClassCount = static_cast<std::size_t>(ScheduleTaskClass::kCount);

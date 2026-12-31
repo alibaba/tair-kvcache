@@ -42,8 +42,30 @@ ErrorCode ReclaimerTaskSupervisor::Submit(const std::string &trace_id, CacheMeta
                        trace_id.c_str());
         return EC_ERROR;
     }
-    cell_queue_.Push(cell);
+    cell_queue_->Push(cell);
     return admission_ec;
+}
+
+void ReclaimerTaskSupervisor::SubmitRemoveCache(const std::string &trace_id,
+                                                CacheMetaDelRequest request,
+                                                std::function<void(ErrorCode)> done) {
+    auto cell = std::make_shared<ReclaimerTaskSupervisorCell>();
+    cell->trace_id = trace_id;
+    cell->instance_id = request.instance_id;
+    schedule_plan_executor_->SubmitRemoveCache(
+        std::move(request),
+        [queue = cell_queue_, cell, done = std::move(done)](ErrorCode ec, std::future<PlanExecuteResult> result) {
+            if (result.valid()) {
+                cell->result = std::move(result);
+                try {
+                    queue->Push(cell);
+                } catch (...) {
+                    KVCM_LOG_ERROR("Cannot track RemoveCache result, instance[%s]", cell->instance_id.c_str());
+                    ec = EC_ERROR;
+                }
+            }
+            done(ec);
+        });
 }
 
 void ReclaimerTaskSupervisor::Submit(const std::string &trace_id, CacheLocationDelRequest &&request) {
@@ -52,7 +74,7 @@ void ReclaimerTaskSupervisor::Submit(const std::string &trace_id, CacheLocationD
     cell->instance_id = request.instance_id;
     cell->result = schedule_plan_executor_->Submit(request);
     if (cell->result.valid()) {
-        cell_queue_.Push(cell);
+        cell_queue_->Push(cell);
     } else {
         KVCM_LOG_ERROR("Submit CacheLocationDelRequest instance_id[%s] trace_id[%s] failed",
                        request.instance_id.c_str(),
@@ -161,14 +183,14 @@ void ReclaimerTaskSupervisor::SubmitDeferred(const std::string &trace_id, CacheL
     cell->result = std::move(submitted.future);
     cell->ready = std::move(submitted.ready);
     cell->admitted_targets = std::move(claimed);
-    cell_queue_.Push(cell);
+    cell_queue_->Push(cell);
 }
 
 void ReclaimerTaskSupervisor::WorkLoop() {
     while (!stop_.load(std::memory_order_relaxed)) {
         std::vector<std::shared_ptr<ReclaimerTaskSupervisorCell>> sweep;
         std::shared_ptr<ReclaimerTaskSupervisorCell> cell;
-        while (cell_queue_.Pop(&cell)) {
+        while (cell_queue_->Pop(&cell)) {
             sweep.push_back(std::move(cell));
         }
         if (sweep.empty()) {
@@ -191,7 +213,7 @@ void ReclaimerTaskSupervisor::WorkLoop() {
                 ErasePending(entry->admitted_targets);
                 progressed = true;
             } else {
-                cell_queue_.Push(entry);
+                cell_queue_->Push(entry);
             }
         }
         if (!progressed) {
