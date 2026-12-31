@@ -45,6 +45,7 @@ cc_library(
     ],
     deps = [
         ":async_grpc_dispatcher",
+        "//src/master/common:logger",
         "//src/master/common:request_context",
         "//src/master/common:timestamp_util",
         "//src/master/config",

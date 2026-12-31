@@ -101,11 +101,16 @@ async_simple::coro::Lazy<HttpDispatchResult> DispatchAsync(ServiceRequestExecuto
                                                            std::string request_type,
                                                            std::shared_ptr<const RequestContext> context,
                                                            ServiceRequestExecutor::Admission admission) {
-    auto on_reject = [reject = std::move(reject)](SubmitResult reason) {
+    auto on_reject = [reject = std::move(reject), request_type, context](SubmitResult reason) {
         HttpDispatchResult result;
-        if (reject) {
+        if (!reject) {
+            result.failed = true;
+            return result;
+        }
+        try {
             reject(reason, RejectionMessage(reason));
-        } else {
+        } catch (...) {
+            LogDispatchException("rejection", request_type.c_str(), context.get());
             result.failed = true;
         }
         return result;
@@ -125,14 +130,8 @@ async_simple::coro::Lazy<HttpDispatchResult> DispatchAsync(ServiceRequestExecuto
                 LogDispatchException("worker", request_type.c_str(), context.get());
             }
         };
-        task.on_discard = [promise, on_reject, request_type, context](CompletionToken token) mutable {
-            HttpDispatchResult result;
-            try {
-                result = on_reject(SubmitResult::kClosed);
-            } catch (...) {
-                LogDispatchException("discard", request_type.c_str(), context.get());
-                result.failed = true;
-            }
+        task.on_discard = [promise, on_reject](CompletionToken token) mutable {
+            auto result = on_reject(SubmitResult::kClosed);
             result.completion = std::move(token);
             promise.setValue(std::move(result));
         };

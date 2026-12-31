@@ -26,11 +26,21 @@ namespace kv_cache_manager {
 
 template <typename Request, typename Response>
 struct UnaryMethodOptions {
-    using RequestFn = std::function<void(grpc::ServerContext *,
-                                         Request *,
-                                         grpc::ServerAsyncResponseWriter<Response> *,
-                                         grpc::ServerCompletionQueue *,
-                                         void *)>;
+    // Only BindUnaryRequest can populate a binding. Each posted tag must
+    // reach gRPC or the call lease would keep shutdown waiting indefinitely.
+    class RequestBinding {
+    public:
+        explicit operator bool() const { return static_cast<bool>(post_); }
+
+    private:
+        friend class AsyncGrpcDispatcher;
+        std::function<void(grpc::ServerContext *,
+                           Request *,
+                           grpc::ServerAsyncResponseWriter<Response> *,
+                           grpc::ServerCompletionQueue *,
+                           void *)>
+            post_;
+    };
     using TraceIdFn = std::function<std::string(const grpc::ServerContext &, const Request &)>;
     using PrepareFn = std::function<bool(grpc::ServerContext &, RequestContext *, const Request *, Response *)>;
     using RunFn = std::function<void(grpc::ServerContext &, RequestContext *, const Request *, Response *)>;
@@ -45,19 +55,16 @@ struct UnaryMethodOptions {
 
     std::string name;
     Counter queue_full_counter;
-    // Prefer AsyncGrpcDispatcher::BindUnaryRequest. A custom request must be
-    // noexcept and post exactly one receive with the supplied CQ and tag.
-    // Returning without posting leaks the call lease and stalls shutdown.
-    // Reposts and trace extraction run on shared CQ pollers. Keep both
-    // callbacks bounded and non-blocking so other services can make progress.
-    RequestFn request;
+    RequestBinding request;
+    // Trace extraction runs on a shared CQ poller and must not block.
     TraceIdFn extract_trace_id;
     // Blocking work belongs in prepare, run or async_run on executor workers.
     // Returning false from prepare skips the handler and sends the prepared response.
     PrepareFn prepare;
     RunFn run;
-    // Takes precedence over run. The handler must invoke done when it stops
-    // using the borrowed arguments, even if the client cancels.
+    // Takes precedence over run. Finish using all borrowed arguments before
+    // the first invocation of done, even if the client cancels. Retaining a
+    // copy after completion does not extend the lifetime of those arguments.
     AsyncRunFn async_run;
     // Admission rejection runs on the shared CQ poller (possibly with a null
     // RequestContext). Discard runs on the thread closing executor admission.
@@ -69,7 +76,7 @@ struct UnaryMethodOptions {
 // Prepare, register services and methods, then start pollers before BuildAndStart.
 // StartAccepting posts receives once the server is ready. Stop accepting before
 // server shutdown, then drain calls before shutting down the completion queues.
-// Registered services must outlive their calls.
+// Registered services must outlive the gRPC server.
 class AsyncGrpcDispatcher {
 public:
     AsyncGrpcDispatcher(std::shared_ptr<ServiceRequestExecutor> executor,
@@ -79,12 +86,9 @@ public:
     Counter GetQueueFullCounter(const std::string &rpc_service) const;
     bool Prepare(grpc::ServerBuilder &builder, std::size_t poller_count);
 
-    template <typename Request, typename Response>
-    using UnaryMethodOptions = kv_cache_manager::UnaryMethodOptions<Request, Response>;
-
     // Deduce Service from the generated method, which may be inherited by the adapter.
     template <typename Service, typename Request, typename Response>
-    static typename UnaryMethodOptions<Request, Response>::RequestFn
+    static typename UnaryMethodOptions<Request, Response>::RequestBinding
     BindUnaryRequest(std::add_pointer_t<Service> service,
                      void (Service::*method)(grpc::ServerContext *,
                                              Request *,
@@ -92,14 +96,15 @@ public:
                                              grpc::CompletionQueue *,
                                              grpc::ServerCompletionQueue *,
                                              void *)) {
+        static_assert(std::is_base_of_v<grpc::Service, Service>);
         if (!service || !method) {
             return {};
         }
-        return [service, method](grpc::ServerContext *context,
-                                 Request *request,
-                                 grpc::ServerAsyncResponseWriter<Response> *writer,
-                                 grpc::ServerCompletionQueue *cq,
-                                 void *tag) noexcept { (service->*method)(context, request, writer, cq, cq, tag); };
+        typename UnaryMethodOptions<Request, Response>::RequestBinding binding;
+        binding.post_ = [service, method](auto *context, auto *request, auto *writer, auto *cq, void *tag) noexcept {
+            (service->*method)(context, request, writer, cq, cq, tag);
+        };
+        return binding;
     }
 
     template <typename Request, typename Response, bool UseArena = false>
@@ -182,7 +187,7 @@ private:
             tag->unmatched_done = done;
             call->context.AsyncNotifyWhenDone(done);
             lock.unlock();
-            options_.request(&call->context, &call->request, &call->writer, cq_state_->cq.get(), tag.get());
+            options_.request.post_(&call->context, &call->request, &call->writer, cq_state_->cq.get(), tag.get());
             tag.release();
         }
 
@@ -285,11 +290,8 @@ private:
             return call.cancelled.load(std::memory_order_relaxed) ? &cancelled_ : nullptr;
         }
 
-        // A handler may retain copies of done, invoke it concurrently, or throw
-        // after handing off done to async work. While any copy of done lives,
-        // request and response remain borrowed; only the first Complete() wins.
-        // If every copy of done is dropped without invoking it (including a
-        // throw before handoff), ~AsyncCompletion finishes the RPC safely.
+        // Only the first completion wins. If a handler throws after handoff,
+        // the last uncalled copy of done keeps the call alive until it is dropped.
         struct AsyncCompletion {
             AsyncCompletion(Method *method, std::shared_ptr<Call> call, ServiceRequestExecutor::CompletionToken token)
                 : method(method), call(std::move(call)), token(std::move(token)) {}

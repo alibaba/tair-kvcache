@@ -4,6 +4,7 @@
 #include <string>
 #include <utility>
 
+#include "src/master/common/logger.h"
 #include "src/master/common/request_context.h"
 #include "src/master/common/timestamp_util.h"
 #include "src/master/metrics/metrics_registry.h"
@@ -31,6 +32,10 @@ void KvMetaServiceGRpc::Init() {
 }
 
 bool KvMetaServiceGRpc::RegisterMethods(grpc::ServerBuilder &builder, AsyncGrpcDispatcher &dispatcher) {
+    if (registered_) {
+        KVCM_LOG_ERROR("KVMeta gRPC service already registered with a dispatcher");
+        return false;
+    }
     const auto queue_full = dispatcher.GetQueueFullCounter("kv_meta");
     const auto reject = [](const grpc::ServerContext &,
                            const auto &request,
@@ -70,6 +75,7 @@ bool KvMetaServiceGRpc::RegisterMethods(grpc::ServerBuilder &builder, AsyncGrpcD
     ADD_KV_META_METHOD(Remove, RemoveRequest, CommonResponse, Admission::kRegular);
 #undef ADD_KV_META_METHOD
     builder.RegisterService(this);
+    registered_ = true;
     return true;
 }
 

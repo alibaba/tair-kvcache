@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -30,6 +31,20 @@ namespace {
 
 using namespace std::chrono_literals;
 using EchoAsyncService = proto::test_ext::ExtensionEchoService::AsyncService;
+
+// Declare after the async future so a fatal assertion unblocks the task before joining it.
+struct ScopedGate {
+    std::promise<void> gate;
+    bool released = false;
+
+    void Release() {
+        if (!released) {
+            gate.set_value();
+            released = true;
+        }
+    }
+    ~ScopedGate() { Release(); }
+};
 
 class EchoHttpAdapter final : public CoroHttpService {
 public:
@@ -224,10 +239,51 @@ TEST(ServiceExtensionTest, RejectsNullAndLateExtensionsWithoutRunningHooks) {
     EXPECT_EQ(events, std::vector<std::string>{"svc_destroy"});
 }
 
+TEST(ServiceExtensionTest, FailedHostRegistrationPreventsStartup) {
+    struct FailingExtension final : ServiceExtension {
+        explicit FailingExtension(bool throws) : throws(throws) {}
+        bool RegisterGrpcServices(grpc::ServerBuilder &,
+                                  AsyncGrpcDispatcher &,
+                                  std::shared_ptr<ServiceRequestExecutor>) override {
+            if (throws) {
+                throw std::runtime_error("registration failed");
+            }
+            return false;
+        }
+        const bool throws;
+    };
+
+    ServerConfig config;
+    ASSERT_TRUE(config.Parse("",
+                             {{"kvcm.coordination.uri", "memory://"},
+                              {"kvcm.service.worker_thread_num", "1"},
+                              {"kvcm.service.grpc_cq_thread_num", "1"}}));
+    for (bool throws : {false, true}) {
+        SCOPED_TRACE(throws);
+        Server server;
+        ASSERT_TRUE(server.AddServiceExtension(std::make_unique<FailingExtension>(throws)));
+        ASSERT_TRUE(server.Init(config));
+        grpc::ServerBuilder builder;
+        if (throws) {
+            EXPECT_THROW(server.RegisterGrpcServices(builder), std::runtime_error);
+        } else {
+            EXPECT_FALSE(server.RegisterGrpcServices(builder));
+        }
+        ASSERT_FALSE(server.SetBoundGrpcPorts(12345));
+        EXPECT_FALSE(server.StartHttpServer());
+        EXPECT_FALSE(server.Start());
+        grpc::ServerBuilder retry_builder;
+        EXPECT_FALSE(server.RegisterGrpcServices(retry_builder));
+        server.Stop();
+        EXPECT_TRUE(server.Wait());
+    }
+}
+
 TEST(ServiceExtensionTest, UnaryRegistrationRequiresPreparedQueuesAndValidCallbacks) {
     grpc::ServerBuilder builder;
     AsyncGrpcDispatcher dispatcher(std::make_shared<ServiceRequestExecutor>(), nullptr);
     UnaryMethodOptions<proto::test_ext::EchoRequest, proto::test_ext::EchoResponse> options;
+    static_assert(!std::is_assignable_v<decltype(options.request) &, decltype([](auto...) {})>);
     EchoAsyncService service;
     const auto request = AsyncGrpcDispatcher::BindUnaryRequest(&service, &EchoAsyncService::RequestEcho);
     const auto run = [](auto &, auto *, auto *, auto *) {};
@@ -276,9 +332,9 @@ TEST(ServiceExtensionTest, ExpiryDuringPrepareSkipsAsyncRun) {
     ASSERT_TRUE(dispatcher.StartPollers());
     auto server = builder.BuildAndStart();
     ASSERT_NE(nullptr, server);
-    dispatcher.StartAccepting();
-
     auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(port), grpc::InsecureChannelCredentials());
+    ASSERT_TRUE(channel->WaitForConnected(std::chrono::system_clock::now() + 5s));
+    dispatcher.StartAccepting();
     auto stub = proto::test_ext::ExtensionEchoService::NewStub(channel);
     grpc::ClientContext ctx;
     ctx.set_deadline(std::chrono::system_clock::now() + 500ms);
@@ -565,19 +621,7 @@ TEST(ServiceExtensionTest, ExtensionTrafficIsGatedUntilAllStartHooksSucceed) {
     ASSERT_TRUE(server.Init(config));
 
     auto start_future = std::async(std::launch::async, [&] { return server.Start(); });
-    // On a fatal assertion, unblock Start() before start_future waits for it.
-    struct StartGate {
-        std::promise<void> gate;
-        bool released = false;
-
-        void Release() {
-            if (!released) {
-                gate.set_value();
-                released = true;
-            }
-        }
-        ~StartGate() { Release(); }
-    } start_gate{std::move(allow_finish)};
+    ScopedGate start_gate{std::move(allow_finish)};
 
     ASSERT_EQ(std::future_status::ready, start_entered_future.wait_for(5s));
 
@@ -796,55 +840,46 @@ TEST(ServiceExtensionTest, AsyncGrpcThrowAfterHandoffAndShutdownWithInflightCall
     auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.GetRpcListeningPort()),
                                        grpc::InsecureChannelCredentials());
     auto stub = proto::test_ext::ExtensionEchoService::NewStub(channel);
-
-    // 1. Throw before handoff immediately completes RPC with UNKNOWN.
-    {
+    auto echo = [&](const char *payload) {
         grpc::ClientContext ctx;
+        ctx.set_deadline(std::chrono::system_clock::now() + 10s);
         proto::test_ext::EchoRequest req;
-        req.set_payload("throw-before-handoff");
+        req.set_payload(payload);
         proto::test_ext::EchoResponse resp;
-        EXPECT_EQ(grpc::StatusCode::UNKNOWN, stub->Echo(&ctx, req, &resp).error_code());
-    }
+        const auto status = stub->Echo(&ctx, req, &resp);
+        return std::make_pair(status.error_code(), resp.payload());
+    };
 
-    // 2. Throw after handoff preserves borrowed request/response until async owner calls done.
+    EXPECT_EQ(grpc::StatusCode::UNKNOWN, echo("throw-before-handoff").first);
+
+    // Throw after handoff preserves borrowed request/response until async owner calls done.
     {
         auto entered = handoff_gate.entered.get_future();
-        auto call_future = std::async(std::launch::async, [&] {
-            grpc::ClientContext ctx;
-            proto::test_ext::EchoRequest req;
-            req.set_payload("throw-after-handoff");
-            proto::test_ext::EchoResponse resp;
-            const auto st = stub->Echo(&ctx, req, &resp);
-            return std::make_pair(st.ok(), resp.payload());
-        });
+        auto call_future = std::async(std::launch::async, echo, "throw-after-handoff");
+        ScopedGate gate{std::move(handoff_gate.release)};
         ASSERT_EQ(std::future_status::ready, entered.wait_for(5s));
         EXPECT_EQ(std::future_status::timeout, call_future.wait_for(50ms));
-        handoff_gate.release.set_value();
-        const auto [ok, payload] = call_future.get();
-        EXPECT_TRUE(ok);
+        gate.Release();
+        const auto [code, payload] = call_future.get();
+        EXPECT_EQ(grpc::StatusCode::OK, code);
         EXPECT_EQ("survived:throw-after-handoff", payload);
     }
 
-    // 3. Shutdown waits for an outstanding async call to finish cleanly.
+    // Shutdown waits for an outstanding async call to finish cleanly.
     {
         auto entered = shutdown_gate.entered.get_future();
-        auto call_future = std::async(std::launch::async, [&] {
-            grpc::ClientContext ctx;
-            proto::test_ext::EchoRequest req;
-            req.set_payload("inflight-shutdown");
-            proto::test_ext::EchoResponse resp;
-            const auto st = stub->Echo(&ctx, req, &resp);
-            return std::make_pair(st.ok(), resp.payload());
-        });
+        auto call_future = std::async(std::launch::async, echo, "inflight-shutdown");
+        std::future<void> stop_future;
+        ScopedGate gate{std::move(shutdown_gate.release)};
         ASSERT_EQ(std::future_status::ready, entered.wait_for(5s));
-        auto stop_future = std::async(std::launch::async, [&] {
+        stop_future = std::async(std::launch::async, [&] {
             server.Stop();
             server.Wait();
         });
         EXPECT_EQ(std::future_status::timeout, stop_future.wait_for(80ms));
-        shutdown_gate.release.set_value();
-        const auto [ok, payload] = call_future.get();
-        EXPECT_TRUE(ok);
+        gate.Release();
+        const auto [code, payload] = call_future.get();
+        EXPECT_EQ(grpc::StatusCode::OK, code);
         EXPECT_EQ("drained:inflight-shutdown", payload);
         ASSERT_EQ(std::future_status::ready, stop_future.wait_for(5s));
     }

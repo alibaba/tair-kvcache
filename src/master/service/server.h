@@ -74,6 +74,7 @@ public:
     // Optional host integration. By default Start() owns the gRPC and HTTP listeners.
     // Registering on a host builder leaves gRPC startup and shutdown to the host.
     // Omit admin_builder to serve Admin and Debug on the primary listener.
+    // If registration fails or throws, discard the builders and stop this Server.
     bool RegisterGrpcServices(grpc::ServerBuilder &builder, grpc::ServerBuilder *admin_builder = nullptr);
     // Optional server-wide quotas and metrics interceptors. Registration leaves host policy intact.
     void ApplyGrpcOptions(grpc::ServerBuilder &builder, grpc::ServerBuilder *admin_builder = nullptr) const;

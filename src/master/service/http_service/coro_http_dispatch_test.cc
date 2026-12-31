@@ -377,6 +377,22 @@ TEST(CoroHttpDispatchTest, NullDispatchArgumentsAreSafe) {
     }
 }
 
+TEST(CoroHttpDispatchTest, ThrowingAsyncRejectionReturnsFailure) {
+    ServiceRequestExecutor executor;
+    ASSERT_TRUE(executor.Init(1));
+    executor.CloseAdmission();
+    auto rejected = CoroHttpService::DispatchAsyncHttpRequest(
+        executor,
+        [](AsyncDone) { ADD_FAILURE() << "unexpected work"; },
+        [](SubmitResult reason, const char *) {
+            EXPECT_EQ(SubmitResult::kClosed, reason);
+            throw std::runtime_error("rejection failed");
+        });
+    auto result = async_simple::coro::syncAwait(std::move(rejected));
+    EXPECT_TRUE(result.failed);
+    EXPECT_FALSE(result.completion);
+}
+
 TEST(CoroHttpDispatchTest, AsyncQueueFullAndDiscardKeepBothTokensUntilIoResumes) {
     auto executor = std::make_shared<ServiceRequestExecutor>();
     ASSERT_TRUE(executor->Init(1, 1));

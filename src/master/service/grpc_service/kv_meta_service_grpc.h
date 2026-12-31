@@ -48,6 +48,7 @@ public:
 private:
     std::shared_ptr<MetricsRegistry> metrics_registry_;
     std::shared_ptr<KvMetaServiceImpl> service_impl_;
+    bool registered_ = false;
 
     // Keep KVMeta metrics disjoint from the original Meta/Admin APIs. In
     // particular, RegisterInstance and GetInstanceInfo already exist there.

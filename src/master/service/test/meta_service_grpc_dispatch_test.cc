@@ -303,6 +303,21 @@ void ObserveQueuedRequestContext(MetaServiceImpl *,
     response->set_leader_node_id(context->client_ip());
 }
 
+TEST(MetaServiceGrpcRegistrationTest, KvMetaCanOnlyBeRegisteredOnce) {
+    auto executor = std::make_shared<ServiceRequestExecutor>();
+    KvMetaServiceGRpc kv_meta(nullptr, nullptr);
+    grpc::ServerBuilder builder;
+    AsyncGrpcDispatcher dispatcher(executor, nullptr);
+    EXPECT_FALSE(kv_meta.RegisterMethods(builder, dispatcher));
+    ASSERT_TRUE(dispatcher.Prepare(builder, 1));
+    ASSERT_TRUE(kv_meta.RegisterMethods(builder, dispatcher));
+    EXPECT_FALSE(kv_meta.RegisterMethods(builder, dispatcher));
+
+    MetaServiceGRpc standalone(nullptr, nullptr, nullptr, executor);
+    grpc::ServerBuilder other_builder;
+    EXPECT_FALSE(standalone.RegisterAsyncServices(other_builder, 1, &kv_meta));
+}
+
 TEST(MetaServiceGrpcRegistrationTest, SharedAndStandaloneDispatchersAreMutuallyExclusive) {
     auto executor = std::make_shared<ServiceRequestExecutor>();
     MetaServiceGRpc shared(nullptr, nullptr, nullptr, executor);

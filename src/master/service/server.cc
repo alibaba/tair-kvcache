@@ -570,6 +570,9 @@ bool Server::RegisterGrpcServices(grpc::ServerBuilder &builder, grpc::ServerBuil
     if (!CanStart() || meta_service_ || !InitRequestExecutor()) {
         return false;
     }
+    // Builder registrations cannot be undone. Keep startup disabled on failure or exception.
+    const auto previous_phase = startup_phase_;
+    startup_phase_ = StartupPhase::kInactive;
     meta_service_ = std::make_shared<MetaServiceGRpc>(
         metrics_registry_, meta_impl_, registry_manager_, request_executor_, metrics_lifecycle_);
     meta_service_->SetLeaderGuardBeforeRegistryBinding(config_.MetaReplicationEnabled());
@@ -630,6 +633,7 @@ bool Server::RegisterGrpcServices(grpc::ServerBuilder &builder, grpc::ServerBuil
     KVCM_LOG_INFO("Registered gRPC services, grpc_cq_thread_num=%u (configured=%u)",
                   grpc_cq_thread_num,
                   config_.GetServiceGrpcCqThreadNum());
+    startup_phase_ = previous_phase;
     return true;
 }
 

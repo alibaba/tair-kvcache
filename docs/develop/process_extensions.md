@@ -20,8 +20,9 @@ An embedding application can also provide an extension to the `CommandLine`
 constructor, or call `Server::AddServiceExtension` before `Server::Init`. Registration
 returns `false` for a null extension or once initialization or shutdown has begun.
 
-For gRPC, register a generated `AsyncService` on the builder and its unary
-methods on `AsyncGrpcDispatcher`. The dispatcher waits for all service extensions
+For gRPC, register a generated `AsyncService` on the builder and use
+`AsyncGrpcDispatcher::BindUnaryRequest` to bind each unary receive before
+calling `RegisterUnaryMethod`. The dispatcher waits for all service extensions
 to start and drains calls during shutdown. Native synchronous and callback
 services can receive calls at `BuildAndStart()` and must handle their own
 readiness and draining.
@@ -30,9 +31,13 @@ For HTTP, follow `MetaServiceHttp`. Register static POST routes with
 `GetHandler` or `GetArenaHandler` to decode JSON into the same protobuf messages.
 Keep the adapter alive for the Server's lifetime and merge its routes with
 `MergeFrom` in `RegisterHttpHandlers`. Extension routes return HTTP 503 until
-all service extensions have started. When using `DispatchAsyncHttpRequest`,
-finish accessing both messages before invoking or releasing the last copy of
-the completion callback.
+all service extensions have started.
+
+For both `async_run` and `DispatchAsyncHttpRequest`, finish accessing borrowed
+arguments before the first completion call or the release of the last callback
+copy. The executor bounds queued work only. Extensions that offload work should
+limit their own in-flight operations. Pending callbacks must be able to finish
+before `ServiceExtension::Stop()`, which runs only after the executor drains.
 
 Two optional callbacks expose the Server's metrics registry to the extension:
 `OnServerReady(std::shared_ptr<MetricsRegistry>)` is called after successful
