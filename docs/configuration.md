@@ -121,7 +121,7 @@ kvcm.service.io_thread_num=2
 # 不限制 HTTP、Meta 共享业务 worker、独立 CQ 轮询线程、后台任务及 gRPC 其他内部线程。
 # Admin/Debug 等同步 RPC 和 Optimizer 同步流式 RPC 仍占用该配额。
 # 同步 RPC 的线程配额耗尽时可能返回 RESOURCE_EXHAUSTED；异步 Meta 不再因该线程配额被拒绝。
-# Meta 和 KVMeta 共用业务队列。修改后需要重启。
+# KVMeta 与普通 Meta 请求共用普通队列，三个 Match 方法默认使用快速队列。修改后需要重启。
 # 环境变量形式：kvcm_service_grpc_max_threads。
 kvcm.service.grpc_max_threads=0
 

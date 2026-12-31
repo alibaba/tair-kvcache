@@ -98,7 +98,6 @@ private:
     void CreateMetricsReporter();
     bool StartMetricsReportThread();
     void ReportMetrics(bool final_snapshot = false);
-    void ReportRequestMetrics(RequestPath queue, bool final_snapshot);
     void ReportMetadataRole();
     void ReportMetadataMetrics();
     void CreateAndRegisterEventPublisher();

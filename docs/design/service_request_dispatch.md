@@ -70,7 +70,8 @@ gRPC transport 仍为 OK。两套 SDK 均将 SERVICE_BUSY 映射为 ER_SERVICE_B
 队列容量限制请求数。HTTP ReportEvent 另设 64 MiB 在途请求体预算，覆盖解析、排队和响应发送；预算耗尽返回 SERVICE_BUSY，也计入 rejected。该预算按原始 body 计量，不是进程 RSS 上限，也不限制其他请求。
 
 当前版本接受 HTTP 全量快照的大小限制。单个请求超过 64 MiB 时，空载也会返回 SERVICE_BUSY，原样重试仍会被拒绝。全量快照低频上报，且协议要求一次提交完整快照。
-grpc_max_threads 继续限制同步 Admin/Debug 和 Optimizer，不再为 Meta worker 提供回退值，不限制 Meta CQ。
+grpc_max_threads 继续限制同步 Admin/Debug 和 Optimizer，不再为 Meta worker 提供回退值，不限制 Meta CQ。若其为正数且未显式指定业务线程总数，启动日志会提示迁移到 `kvcm.service.worker_thread_num`。
+自动计算有效核数只用于业务线程。CQ 和 HTTP IO 的自动值仍按硬件并发数计算。小配额容器可分别设置 `kvcm.service.grpc_cq_thread_num` 和 `kvcm.service.io_thread_num`。
 有效核数在启动时取硬件并发数、Linux CPU 亲和性与可见的 cgroup CPU 配额的较小值，分数核保留至向上取整。启用双队列时，普通专属线程数为 `min(total - fast, ceil(total / 8))`，其余线程共享。32 核默认总数 39，快速专属 10、普通专属 5、共享 24。慢写占住全部共享线程时，仍有 10 个快速专属线程。持续读压力下普通队列仍有 5 个专属线程。
 FinishWriteCache 保留在普通池，避免写入完成和失败块回收准备占用 Match 的快速队列。普通池饱和时需观察写入重试。
 异步 Meta 的队列反压不同于原同步线程耗尽时的 RESOURCE_EXHAUSTED。
@@ -114,7 +115,7 @@ rg 'Report_Request_Executor_Metrics_By_Print' logs/metrics.log
 
 ## 生命周期
 
-主节点只在承接写请求的普通队列的全部专属线程忙碌、队列积压满一个租约周期且没有出队进展时检查备机能否接管。确认备机可接管后，再复核普通池仍然停滞才让出任期。仅快速池停滞时定期告警，保持当前任期。
+主节点只在承接写请求的普通队列的全部专属线程忙碌、队列积压满一个租约周期且没有出队进展时检查备机能否接管。确认备机可接管后，再复核普通池仍然停滞才让出任期。启用主备复制时，若仅快速池停滞，主节点定期告警并保留任期。未启用复制的单节点没有角色监视循环，可通过 `path=fast` 的队列深度、运行数和完成数判断是否停滞。
 
 信号处理只写 lock-free 通知，由 CommandLine 主线程执行阻塞停机，避免 worker/网络线程 join 自己。
 先停止 LeaderElector、关闭 Leader-only 门禁，再同时关闭两条队列的入队入口，等两条队列及其完成令牌全部排空。
