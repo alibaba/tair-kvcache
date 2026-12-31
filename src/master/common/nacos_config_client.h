@@ -17,6 +17,10 @@ public:
         ReadWrite,
         ReadOnly
     };
+    enum class Confirmation {
+        None,
+        ExactContent
+    };
     struct Record {
         std::string content;
         std::string version;
@@ -31,7 +35,11 @@ public:
     ErrorCode Init(const StandardUri &uri, const std::string &prefix);
     std::string DataId(const std::string &key) const;
     ErrorCode Read(const std::string &key, Record &out) const;
-    ErrorCode CompareExchange(const std::string &key, const std::string &expected, const std::string &value) const;
+    // Only opt in when the exact content identifies the attempted write or its intended effect.
+    ErrorCode CompareExchange(const std::string &key,
+                              const std::string &expected,
+                              const std::string &value,
+                              Confirmation confirmation = Confirmation::None) const;
 
 private:
     ErrorCode ProbeCas() const;

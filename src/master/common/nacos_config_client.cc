@@ -145,7 +145,8 @@ ErrorCode NacosConfigClient::Read(const std::string &key, Record &out) const {
 
 ErrorCode NacosConfigClient::CompareExchange(const std::string &key,
                                              const std::string &expected,
-                                             const std::string &value) const {
+                                             const std::string &value,
+                                             Confirmation confirmation) const {
     if (mode_ == Mode::ReadOnly) {
         return EC_CONFIG_ERROR;
     }
@@ -176,6 +177,40 @@ ErrorCode NacosConfigClient::CompareExchange(const std::string &key,
         {"group", group_}, {"namespaceId", namespace_id_}, {"dataId", id}, {"content", value}, {"type", "text"}};
     // Never fall back to v1 POST: some servers accept the header but overwrite unconditionally.
     auto result = client.Post("/nacos/v2/cs/config", headers, params);
+    const int status = result ? result->status : 0;
+    rapidjson::Document doc;
+    if (result) {
+        doc.Parse(result->body.data(), result->body.size());
+    }
+    int code = -1;
+    if (doc.IsObject() && doc.HasMember("code") && doc["code"].IsInt()) {
+        code = doc["code"].GetInt();
+        if (status == 200 && code == 0 && doc.HasMember("data") && doc["data"].IsTrue()) {
+            return EC_OK;
+        }
+        if (code == 20005) {
+            return EC_MISMATCH;
+        }
+    }
+    // A bare 500 on first insert can mean either a duplicate key or a lost
+    // acknowledgement. Resolve both with the same read, never a second POST.
+    const bool insert_race = expected.empty() && status == 500;
+    const bool confirm = confirmation == Confirmation::ExactContent;
+    Record existing;
+    if ((insert_race || confirm) && Read(key, existing) == EC_OK) {
+        if (confirm && existing.content == value) {
+            KVCM_INTERVAL_LOG_WARN(30,
+                                   "Nacos POST confirmed by readback %s dataId=%s http=%d transport=%s",
+                                   context_.c_str(),
+                                   id.c_str(),
+                                   status,
+                                   httplib::to_string(result.error()).c_str());
+            return EC_OK;
+        }
+        if (insert_race) {
+            return EC_MISMATCH;
+        }
+    }
     if (!result) {
         KVCM_INTERVAL_LOG_WARN(30,
                                "Nacos POST failed %s dataId=%s transport=%s",
@@ -184,31 +219,11 @@ ErrorCode NacosConfigClient::CompareExchange(const std::string &key,
                                httplib::to_string(result.error()).c_str());
         return EC_IO_ERROR;
     }
-    rapidjson::Document doc;
-    doc.Parse(result->body.data(), result->body.size());
-    int code = -1;
-    if (doc.IsObject() && doc.HasMember("code") && doc["code"].IsInt()) {
-        code = doc["code"].GetInt();
-        if (result->status == 200 && code == 0 && doc.HasMember("data") && doc["data"].IsTrue()) {
-            return EC_OK;
-        }
-        if (code == 20005) {
-            return EC_MISMATCH;
-        }
-    }
-    // A simultaneous first insert can fail the unique constraint. Confirm
-    // the winner by reading it; never treat a transport failure as success.
-    if (expected.empty() && result->status == 500) {
-        Record existing;
-        if (Read(key, existing) == EC_OK) {
-            return EC_MISMATCH;
-        }
-    }
     KVCM_INTERVAL_LOG_WARN(30,
                            "Nacos POST rejected %s dataId=%s http=%d code=%d parse_error=%d",
                            context_.c_str(),
                            id.c_str(),
-                           result->status,
+                           status,
                            code,
                            doc.GetParseError());
     return EC_IO_ERROR;
