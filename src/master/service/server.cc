@@ -354,7 +354,8 @@ bool Server::InitRequestExecutor() {
     if (request_pools_.executor) {
         return true;
     }
-    const uint32_t worker_count = config_.ResolveServiceWorkerThreadNum(CpuUtil::EffectiveCpuCount());
+    const double effective_cpus = CpuUtil::EffectiveCpuCount();
+    const uint32_t worker_count = config_.ResolveServiceWorkerThreadNum(effective_cpus);
     const size_t fast_count = config_.ResolveFastPathWorkerThreadNum(worker_count);
     const size_t normal_budget = worker_count - fast_count;
     // Keep one eighth of the budget dedicated to writes under continuous
@@ -375,14 +376,15 @@ bool Server::InitRequestExecutor() {
     }
     request_pools_ = {std::move(executor)};
     KVCM_LOG_INFO("Meta request workers=%u, fast_only=%zu, normal_only=%zu, shared=%zu, "
-                  "fast_queue_capacity=%u, normal_queue_capacity=%u, shutdown_mode=%s",
+                  "fast_queue_capacity=%u, normal_queue_capacity=%u, shutdown_mode=%s, effective_cpus=%g",
                   worker_count,
                   fast_count,
                   normal_count,
                   shared,
                   fast_count ? config_.GetFastPathWorkerQueueCapacity() : 0,
                   config_.GetServiceWorkerQueueCapacity(),
-                  config_.GetServiceWorkerShutdownMode().c_str());
+                  config_.GetServiceWorkerShutdownMode().c_str(),
+                  effective_cpus);
     return true;
 }
 

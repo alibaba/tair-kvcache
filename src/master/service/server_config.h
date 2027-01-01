@@ -182,6 +182,7 @@ private:
     // At 10k four-block Match requests/s, a 6 ms burst is 60 arrivals. Round up to 64
     // waiting slots, separate from running workers, to limit backlog for a 30 ms budget.
     // This is a burst allowance, not a latency bound. Tune for the actual workload.
+    static constexpr double kDefaultFastPathRatio = 0.2;
     static constexpr uint32_t kDefaultFastQueueCapacity = 64;
     static constexpr int32_t kDefaultGrpcMaxReceiveMessageBytes = 64 * 1024 * 1024;
 
@@ -230,7 +231,7 @@ private:
     uint32_t service_grpc_cq_thread_num_ = 0;
     uint32_t service_worker_thread_num_ = 0;
     uint32_t service_worker_queue_capacity_ = 2048;
-    double fast_path_ratio_ = 0.25;
+    double fast_path_ratio_ = kDefaultFastPathRatio;
     uint32_t fast_path_worker_queue_capacity_ = kDefaultFastQueueCapacity;
     std::string service_worker_shutdown_mode_ = "discard_pending";
     int32_t service_rpc_port_ = 0;
