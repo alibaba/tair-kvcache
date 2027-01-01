@@ -236,6 +236,17 @@ size_t CacheLocation::SpecChecksums::EstimateMemUsage() const noexcept {
     return offsets.empty() ? 0 : offsets.capacity() * sizeof(uint32_t) + EstimateStringPayloadCharge(data);
 }
 
+size_t CacheLocation::ReservedPartChecksumCharge() {
+    // Single-part writers publish a 64-character hex digest. Use the same
+    // representation as Finish, including offsets and string capacity.
+    static const size_t charge = [] {
+        SpecChecksums checksums;
+        checksums.Append(0, 1, std::string(64, '0'));
+        return checksums.EstimateMemUsage();
+    }();
+    return charge;
+}
+
 void CacheLocation::SetSpecChecksums(SpecChecksums &&checksums) {
     if (!checksums.offsets.empty()) {
         extended_key_meta_.Ensure().spec_checksums = std::move(checksums);
@@ -362,7 +373,7 @@ CacheLocation CacheLocation::CloneMetadataWithoutSpecs() const {
     copy.status_ = status_;
     copy.type_ = type_;
     copy.id_is_interned_ = id_is_interned_;
-    copy.spec_size_overflow_ = spec_size_overflow_;
+    copy.flags_.spec_size_overflow = flags_.spec_size_overflow;
     return copy;
 }
 

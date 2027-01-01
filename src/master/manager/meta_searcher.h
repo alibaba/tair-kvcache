@@ -4,7 +4,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -229,7 +231,8 @@ public:
                                const KeyVector &keys,
                                const CacheLocationVector &locations,
                                std::vector<AddLocationResult> &out_results,
-                               const LocationIdVector &metadata_source_ids = {});
+                               const LocationIdVector &metadata_source_ids = {},
+                               bool reserve_part_checksum = false);
     struct AdoptReplicaTask {
         std::string src_location_id;
         std::string dst_location_id;
@@ -632,6 +635,10 @@ private:
     const MetadataReplicaStore *replica_ = nullptr;
     std::string replica_instance_;
     std::shared_ptr<MetaIndexer> meta_indexer_;
+    // Per instance, only while Start is between filtering and publishing WRITING.
+    using PendingParts = std::set<std::pair<KeyType, std::string>>;
+    std::mutex pending_parts_mutex_;
+    PendingParts pending_parts_;
     // Scope backpressure to the affected instance and its current lifetime.
     std::atomic<std::size_t> pending_write_rollbacks_{0};
     CheckLocDataExistFunc check_loc_data_exist_func_;

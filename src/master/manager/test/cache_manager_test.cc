@@ -16052,6 +16052,472 @@ protected:
     }
 };
 
+// Single-part client contract. Keep admission, index accounting and publishing real.
+class WriteAdmissionTest : public BatchAllocationTest {
+protected:
+    void SetUp() override {
+        BatchAllocationTest::SetUp();
+        UpdateIndexBackend("local", "local://?capacity=1&num_shard_bits=0&enable_index_watermarks=false");
+        const std::vector<LocationSpecInfo> specs = {{"F", 4096}, {"L", 4096}};
+        const std::vector<LocationSpecGroup> groups = {{"F", {"F"}}, {"L", {"L"}}, {"also_F", {"F"}}};
+        const auto result = cache_manager_->RegisterInstance(request_context_.get(),
+                                                             "default",
+                                                             instance_id_,
+                                                             1,
+                                                             specs,
+                                                             createModelDeployment(),
+                                                             groups,
+                                                             CacheManager::QueryType::QT_UNSPECIFIED);
+        ASSERT_EQ(EC_OK, result.first);
+        Prepare(specs, DataStorageType::DATA_STORAGE_TYPE_NFS, groups, /*use_default_batch=*/true);
+        registry_manager_->instance_group_configs_.at("default")->set_storage_candidates({storage_name_});
+        ON_CALL(*backend_, Create(_, _, _, _)).WillByDefault([this](const auto &keys, size_t size, const auto &, auto) {
+            return Succeed(keys, size);
+        });
+        ON_CALL(*backend_, MightExist(_)).WillByDefault([](const auto &uris) {
+            return std::vector<bool>(uris.size(), true);
+        });
+        ON_CALL(*backend_, Delete(_, _, _)).WillByDefault([](const auto &uris, const auto &, auto) {
+            return std::vector<ErrorCode>(uris.size(), EC_OK);
+        });
+        indexer_ = cache_manager_->meta_indexer_manager_->GetMetaIndexer(instance_id_);
+        ASSERT_NE(nullptr, indexer_);
+        auto *local = dynamic_cast<MetaLocalBackend *>(indexer_->backend_manager_->persistent_backend_.get());
+        ASSERT_NE(nullptr, local);
+        ASSERT_EQ(0u, local->shard_mask_);
+        cache_ = local->cache_;
+        ASSERT_NE(nullptr, cache_);
+        ASSERT_EQ(0u, cache_->GetUsage());
+    }
+
+    void ExpectSettledCounts(size_t count) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while ((indexer_->GetKeyCount() != count || indexer_->GetLocationCount() != count) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        EXPECT_EQ(count, indexer_->GetKeyCount());
+        EXPECT_EQ(count, indexer_->GetLocationCount());
+    }
+
+    std::pair<ErrorCode, StartWriteCacheInfo> Start(const KeyVector &keys,
+                                                   const std::string &trace = "start",
+                                                   const std::string &part = "F",
+                                                   int replicas = 1) {
+        RequestContext context(trace);
+        const CacheManager::StorageReplicaRequirement requirement{
+            DataStorageType::DATA_STORAGE_TYPE_UNKNOWN,
+            replicas,
+            {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2}};
+        return cache_manager_->StartWriteCache(&context,
+                                               instance_id_,
+                                               keys,
+                                               {},
+                                               std::vector<std::string>(keys.size(), part),
+                                               60,
+                                               0,
+                                               requirement,
+                                               {},
+                                               {},
+                                               /*reserve_part_checksum=*/true);
+    }
+
+    ErrorCode Publish(const StartWriteCacheInfo &write) {
+        const size_t count = write.locations().cache_locations_view().size();
+        std::vector<std::string> checksums(count, std::string(64, 'a'));
+        return cache_manager_->FinishWriteCache(
+            request_context_.get(),
+            instance_id_,
+            write.write_session_id(),
+            BlockMaskVector(count, true),
+            CacheManager::FinishWriteCacheOptions::WithChecksumBatches({{"F", std::move(checksums)}}));
+    }
+
+    bool Readable(int64_t key) {
+        auto [ec, locations] = cache_manager_->GetCacheLocation(request_context_.get(),
+                                                                instance_id_,
+                                                                CacheManager::QueryType::QT_PREFIX_MATCH,
+                                                                {key},
+                                                                {},
+                                                                size_t{0},
+                                                                0,
+                                                                {});
+        EXPECT_EQ(EC_OK, ec);
+        const auto &views = locations.cache_locations_view();
+        if (views.empty()) {
+            return false;
+        }
+        EXPECT_EQ(1u, views.size());
+        EXPECT_EQ("F", views.front().SpecName(0));
+        EXPECT_EQ(std::string(64, 'a'), views.front().SpecChecksum(0));
+        return true;
+    }
+
+    enum class WriteMode {
+        Default,
+        OneCopy,
+        ExcludeEvents
+    };
+
+    std::pair<ErrorCode, StartWriteCacheInfo>
+    StartWithoutChecksum(const KeyVector &keys, const std::string &trace, WriteMode mode) {
+        RequestContext context(trace);
+        std::optional<CacheManager::StorageReplicaRequirement> filter;
+        if (mode == WriteMode::ExcludeEvents) {
+            filter = CacheManager::StorageReplicaRequirement{DataStorageType::DATA_STORAGE_TYPE_UNKNOWN,
+                                                             1,
+                                                             {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5,
+                                                              DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2}};
+        }
+        return cache_manager_->StartWriteCache(&context,
+                                               instance_id_,
+                                               keys,
+                                               {},
+                                               std::vector<std::string>(keys.size(), "F"),
+                                               60,
+                                               mode == WriteMode::OneCopy ? 1 : 0,
+                                               filter);
+    }
+
+    void CheckConcurrentStarts(WriteMode first, WriteMode second);
+
+    std::shared_ptr<MetaIndexer> indexer_;
+    std::shared_ptr<Cache> cache_;
+};
+
+TEST_F(WriteAdmissionTest, SequentialStartSkipsWritingPartAndPublishMakesItReadable) {
+    auto [ec, first] = Start({42});
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(1u, first.locations().cache_locations_view().size());
+    EXPECT_FALSE(Readable(42));
+    auto [next_ec, next] = Start({42});
+    ASSERT_EQ(EC_OK, next_ec);
+    EXPECT_TRUE(IsIndexInMaskRange(next.block_mask(), 0));
+    EXPECT_TRUE(next.locations().cache_locations_view().empty());
+    EXPECT_EQ(EC_OK,
+              cache_manager_->FinishWriteCache(
+                  request_context_.get(), instance_id_, next.write_session_id(), BlockMaskOffset{0}));
+    ASSERT_EQ(EC_OK, Publish(first));
+    EXPECT_TRUE(Readable(42));
+}
+
+void WriteAdmissionTest::CheckConcurrentStarts(WriteMode first, WriteMode second) {
+    // A has checked the replica count but has not registered its WRITING location yet.
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto resume = release.get_future();
+    EXPECT_CALL(*backend_, Create(_, 4096, _, _))
+        .Times(testing::Between(1, 2))
+        .WillOnce([&](const auto &, size_t size, const auto &, auto) {
+            entered.set_value();
+            resume.wait_for(std::chrono::seconds(10));
+            return DataStorageCreateResult{{EC_OK, Uri("writer_a", size)}};
+        })
+        .WillRepeatedly(Return(DataStorageCreateResult{{EC_OK, Uri("writer_b", 4096)}}));
+    auto a_future = std::async(std::launch::async, [&] { return StartWithoutChecksum({42}, "writer_a", first); });
+    const auto state = entered.get_future().wait_for(std::chrono::seconds(5));
+    if (state != std::future_status::ready) {
+        release.set_value();
+        FAIL() << "First writer did not reach storage allocation";
+    }
+    auto b_future = std::async(std::launch::async, [&] { return StartWithoutChecksum({42}, "writer_b", second); });
+    // A future implementation may serialize writers. Always release A before joining B.
+    b_future.wait_for(std::chrono::seconds(2));
+    release.set_value();
+    auto [ec_a, a] = a_future.get();
+    auto [ec_b, b] = b_future.get();
+    ASSERT_EQ(EC_OK, ec_a);
+    ASSERT_EQ(EC_OK, ec_b);
+    const size_t count_a = a.locations().cache_locations_view().size();
+    const size_t count_b = b.locations().cache_locations_view().size();
+    EXPECT_EQ(1u, count_a + count_b) << "key=42 part=F, A=" << count_a << " B=" << count_b;
+    EXPECT_EQ(count_a == 0, IsIndexInMaskRange(a.block_mask(), 0));
+    EXPECT_EQ(count_b == 0, IsIndexInMaskRange(b.block_mask(), 0));
+    auto [ec, rows] = cache_manager_->GetCacheMetaDetail(request_context_.get(), instance_id_, {42}, {}, size_t{0}, 1);
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(1u, rows.size());
+    EXPECT_EQ(1u, rows.front().locations.size());
+    for (const auto &location : rows.front().locations) {
+        EXPECT_EQ(CLS_WRITING, location.status);
+        ASSERT_EQ(1u, location.location_specs.size());
+        EXPECT_EQ("F", location.location_specs.front().name());
+    }
+    for (const auto *write : {&a, &b}) {
+        EXPECT_EQ(EC_OK,
+                  cache_manager_->FinishWriteCache(
+                      request_context_.get(), instance_id_, write->write_session_id(), BlockMaskOffset{0}));
+    }
+}
+
+TEST_F(WriteAdmissionTest, ConcurrentStartsMustNotAllocateSamePartTwice) {
+    CheckConcurrentStarts(WriteMode::ExcludeEvents, WriteMode::ExcludeEvents);
+}
+
+TEST_F(WriteAdmissionTest, DefaultWritersShareOnePart) {
+    CheckConcurrentStarts(WriteMode::Default, WriteMode::Default);
+}
+
+TEST_F(WriteAdmissionTest, ExplicitOneCopyWritersShareOnePart) {
+    CheckConcurrentStarts(WriteMode::OneCopy, WriteMode::OneCopy);
+}
+
+TEST_F(WriteAdmissionTest, DefaultAndFilteredWritersShareOnePart) {
+    CheckConcurrentStarts(WriteMode::Default, WriteMode::ExcludeEvents);
+}
+
+TEST_F(WriteAdmissionTest, FilteredAndDefaultWritersShareOnePart) {
+    CheckConcurrentStarts(WriteMode::ExcludeEvents, WriteMode::Default);
+}
+
+TEST_F(WriteAdmissionTest, StorageExclusionsDoNotImplyChecksums) {
+    auto [ec, probe] = StartWithoutChecksum({40}, "probe", WriteMode::Default);
+    ASSERT_EQ(EC_OK, ec);
+    const auto usage = cache_->GetUsage();
+    ASSERT_GT(usage, 0u);
+    ASSERT_EQ(EC_OK,
+              cache_manager_->FinishWriteCache(
+                  request_context_.get(), instance_id_, probe.write_session_id(), BlockMaskOffset{1}));
+    cache_->SetCapacityWithoutEviction(cache_->GetUsage() + 2 * usage);
+    auto [start_ec, write] = StartWithoutChecksum({41, 42}, "legacy", WriteMode::ExcludeEvents);
+    ASSERT_EQ(EC_OK, start_ec);
+    ASSERT_EQ(2u, write.locations().cache_locations_view().size());
+    EXPECT_EQ(EC_OK,
+              cache_manager_->FinishWriteCache(
+                  request_context_.get(), instance_id_, write.write_session_id(), BlockMaskOffset{2}));
+    EXPECT_EQ(cache_->GetCapacity(), cache_->GetUsage());
+}
+
+TEST_F(WriteAdmissionTest, DefaultPartBatchReportsCapacityAfterFullRollback) {
+    auto [ec, probe] = StartWithoutChecksum({40}, "probe", WriteMode::Default);
+    ASSERT_EQ(EC_OK, ec);
+    const auto usage = cache_->GetUsage();
+    ASSERT_EQ(EC_OK,
+              cache_manager_->FinishWriteCache(
+                  request_context_.get(), instance_id_, probe.write_session_id(), BlockMaskOffset{1}));
+    cache_->SetCapacityWithoutEviction(cache_->GetUsage() + usage);
+    auto [start_ec, write] = StartWithoutChecksum({41, 42}, "full", WriteMode::Default);
+    EXPECT_EQ(EC_NOSPC, start_ec);
+    EXPECT_TRUE(write.locations().cache_locations_view().empty());
+    ExpectSettledCounts(1);
+}
+
+TEST_F(WriteAdmissionTest, AllChecksumUpdatesRefusedReportCapacityAndAllowRetry) {
+    auto [ec, write] = Start({41, 42});
+    ASSERT_EQ(EC_OK, ec);
+    cache_->SetCapacityWithoutEviction(cache_->GetUsage());
+    const auto finish =
+        cache_manager_->FinishWriteCache(request_context_.get(),
+                                         instance_id_,
+                                         write.write_session_id(),
+                                         BlockMaskVector{true, true},
+                                         CacheManager::FinishWriteCacheOptions::WithChecksumBatches(
+                                             {{"F", {std::string(1024, 'a'), std::string(1024, 'b')}}}));
+    EXPECT_EQ(EC_NOSPC, finish);
+    ExpectSettledCounts(0);
+    cache_->SetCapacityWithoutEviction(1 << 20);
+    auto [retry_ec, retry] = Start({41, 42});
+    ASSERT_EQ(EC_OK, retry_ec);
+    ASSERT_EQ(2u, retry.locations().cache_locations_view().size());
+    EXPECT_EQ(EC_OK, Publish(retry));
+}
+
+TEST_F(WriteAdmissionTest, AcceptedBatchMustHaveRoomToPublishAllSuccessfulParts) {
+    // Calibrate from a real write. Keep the limit fixed throughout the two-key transaction.
+    auto [probe_ec, probe] = Start({40});
+    ASSERT_EQ(EC_OK, probe_ec);
+    ASSERT_EQ(EC_OK, Publish(probe));
+    ASSERT_TRUE(Readable(40));
+    const auto serving = cache_->GetUsage();
+    ASSERT_GT(serving, 0u);
+    cache_->SetCapacityWithoutEviction(3 * serving - 1);
+
+    auto [start_ec, write] = Start({41, 42});
+    if (start_ec != EC_OK) {
+        EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, ToPbError<proto::meta::ErrorCode>(start_ec));
+        EXPECT_FALSE(Readable(41));
+        EXPECT_FALSE(Readable(42));
+        return;
+    }
+    ASSERT_EQ(2u, write.locations().cache_locations_view().size());
+    const size_t free = cache_->GetCapacity() - cache_->GetUsage();
+    const auto finish_ec = Publish(write);
+    const size_t hits = static_cast<size_t>(Readable(41)) + static_cast<size_t>(Readable(42));
+    EXPECT_EQ(EC_OK, finish_ec) << "all true, free before Finish=" << free << ", readable=" << hits << "/2"
+                                << ", indexed=" << indexer_->GetKeyCount() << " (includes one control key)";
+    EXPECT_EQ(2u, hits) << "Finish returned " << ToPbError<proto::meta::ErrorCode>(finish_ec);
+}
+
+TEST_F(WriteAdmissionTest, FinishMustNotLeaveAnUnownedWritingLocation) {
+    auto [ec, write] = Start({42});
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(1u, write.locations().cache_locations_view().size());
+    // Independently force the update path to run without spare space.
+    cache_->SetCapacityWithoutEviction(cache_->GetUsage());
+    const auto finish_ec = Publish(write);
+    if (finish_ec == EC_OK) {
+        EXPECT_TRUE(Readable(42));
+        return;
+    }
+    EXPECT_FALSE(Readable(42));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (indexer_->GetLocationCount() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    auto [meta_ec, rows] =
+        cache_manager_->GetCacheMetaDetail(request_context_.get(), instance_id_, {42}, {}, size_t{0}, 1);
+    ASSERT_EQ(EC_OK, meta_ec);
+    ASSERT_EQ(1u, rows.size());
+    ASSERT_EQ(1u, rows.front().locations.size());
+    const auto &loc = rows.front().locations.front();
+    if (loc.status == CLS_NOT_FOUND) {
+        EXPECT_EQ(0u, indexer_->GetKeyCount());
+        EXPECT_EQ(0u, indexer_->GetLocationCount());
+        return;
+    }
+    const bool owned = cache_manager_->write_location_manager_->HasLocationId(loc.location_id);
+    EXPECT_TRUE(loc.status == CLS_DELETING || (loc.status == CLS_WRITING && owned))
+        << "status=" << loc.status << ", session owns location=" << owned << ", key_count=" << indexer_->GetKeyCount()
+        << ", location_count=" << indexer_->GetLocationCount() << ", index_bytes=" << cache_->GetUsage();
+}
+
+TEST_F(WriteAdmissionTest, FullIndexMustReportCapacityToCaller) {
+    cache_->SetCapacityWithoutEviction(1);
+    auto [ec, write] = Start({42});
+    ASSERT_NE(EC_OK, ec);
+    EXPECT_TRUE(write.locations().cache_locations_view().empty());
+    EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, ToPbError<proto::meta::ErrorCode>(ec))
+        << "StartWriteCache returned " << ec;
+    EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, ToPbError<proto::meta::ErrorCode>(EC_NOSPC));
+    EXPECT_EQ(0u, indexer_->GetKeyCount());
+    EXPECT_EQ(0u, indexer_->GetLocationCount());
+}
+
+TEST_F(WriteAdmissionTest, AliasesInOneBatchSkipOnlyTheRepeatedPart) {
+    const CacheManager::StorageReplicaRequirement requirement{
+        DataStorageType::DATA_STORAGE_TYPE_UNKNOWN,
+        1,
+        {DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5, DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L2}};
+    auto [ec, write] = cache_manager_->StartWriteCache(
+        request_context_.get(), instance_id_, {42, 42, 43}, {}, {"F", "also_F", "F"}, 60, 0, requirement);
+    ASSERT_EQ(EC_OK, ec);
+    EXPECT_FALSE(IsIndexInMaskRange(write.block_mask(), 0));
+    EXPECT_TRUE(IsIndexInMaskRange(write.block_mask(), 1));
+    EXPECT_FALSE(IsIndexInMaskRange(write.block_mask(), 2));
+    ASSERT_EQ(2u, write.locations().cache_locations_view().size());
+    ASSERT_EQ(EC_OK, Publish(write));
+    EXPECT_TRUE(Readable(42));
+    EXPECT_TRUE(Readable(43));
+}
+
+TEST_F(WriteAdmissionTest, ExactCapacityAcceptsBothPartsWithoutGrowthAtFinish) {
+    auto [probe_ec, probe] = Start({40});
+    ASSERT_EQ(EC_OK, probe_ec);
+    ASSERT_EQ(EC_OK, Publish(probe));
+    cache_->SetCapacityWithoutEviction(3 * cache_->GetUsage());
+    auto [ec, write] = Start({41, 42});
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(2u, write.locations().cache_locations_view().size());
+    const size_t reserved = cache_->GetUsage();
+    EXPECT_EQ(cache_->GetCapacity(), reserved);
+    ASSERT_EQ(EC_OK, Publish(write));
+    EXPECT_EQ(reserved, cache_->GetUsage());
+    EXPECT_TRUE(Readable(41));
+    EXPECT_TRUE(Readable(42));
+}
+
+TEST_F(WriteAdmissionTest, StorageFailureReleasesAdmissionForRetry) {
+    EXPECT_CALL(*backend_, Create(_, 4096, _, _))
+        .WillOnce(Return(DataStorageCreateResult{{EC_IO_ERROR, DataStorageUri{}}}))
+        .WillOnce(Return(DataStorageCreateResult{{EC_OK, Uri("retry", 4096)}}));
+    EXPECT_NE(EC_OK, Start({42}).first);
+    auto [ec, retry] = Start({42});
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(1u, retry.locations().cache_locations_view().size());
+    ASSERT_EQ(EC_OK, Publish(retry));
+    EXPECT_TRUE(Readable(42));
+}
+
+TEST_F(WriteAdmissionTest, DifferentPartAndExplicitReplicaAreStillAdmitted) {
+    auto [first_ec, first] = Start({42});
+    ASSERT_EQ(EC_OK, first_ec);
+    ASSERT_EQ(1u, first.locations().cache_locations_view().size());
+    auto [part_ec, part] = Start({42}, "other_part", "L");
+    ASSERT_EQ(EC_OK, part_ec);
+    ASSERT_EQ(1u, part.locations().cache_locations_view().size());
+    EXPECT_EQ("L", part.locations().cache_locations_view().front().SpecName(0));
+    auto [replica_ec, replica] = Start({42}, "replica", "F", 2);
+    ASSERT_EQ(EC_OK, replica_ec);
+    ASSERT_EQ(1u, replica.locations().cache_locations_view().size());
+    EXPECT_EQ(3u, indexer_->GetLocationCount());
+    for (const auto *write : {&part, &replica, &first}) {
+        EXPECT_EQ(EC_OK,
+                  cache_manager_->FinishWriteCache(
+                      request_context_.get(), instance_id_, write->write_session_id(), BlockMaskOffset{0}));
+    }
+}
+
+TEST_F(WriteAdmissionTest, ExplicitPartialPublishKeepsOnlyTrueSlots) {
+    auto [ec, write] = Start({40, 41, 42});
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(3u, write.locations().cache_locations_view().size());
+    const std::string checksum(64, 'a');
+    ASSERT_EQ(EC_OK,
+              cache_manager_->FinishWriteCache(
+                  request_context_.get(),
+                  instance_id_,
+                  write.write_session_id(),
+                  BlockMaskVector{true, false, true},
+                  CacheManager::FinishWriteCacheOptions::WithChecksumBatches({{"F", {checksum, "", checksum}}})));
+    EXPECT_TRUE(Readable(40));
+    EXPECT_FALSE(Readable(41));
+    EXPECT_TRUE(Readable(42));
+    ExpectSettledCounts(2);
+}
+
+TEST_F(WriteAdmissionTest, FailedGrowthReclaimsOnlyTheUnpublishedLocation) {
+    auto [ec, write] = Start({41, 42});
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(2u, write.locations().cache_locations_view().size());
+    // Even after standard checksums are budgeted, a larger update can still hit the hard limit.
+    cache_->SetCapacityWithoutEviction(cache_->GetUsage() + 256);
+    const auto finish = cache_manager_->FinishWriteCache(
+        request_context_.get(),
+        instance_id_,
+        write.write_session_id(),
+        BlockMaskVector{true, true},
+        CacheManager::FinishWriteCacheOptions::WithChecksumBatches(
+            {{"F", {std::string(64, 'a'), std::string(1024, 'b')}}}));
+    EXPECT_EQ(EC_PARTIAL_OK, finish);
+    ExpectSettledCounts(1);
+    EXPECT_TRUE(Readable(41));
+    EXPECT_FALSE(Readable(42));
+    cache_->SetCapacityWithoutEviction(1 << 20);
+    auto [retry_ec, retry] = Start({41, 42});
+    ASSERT_EQ(EC_OK, retry_ec);
+    EXPECT_TRUE(IsIndexInMaskRange(retry.block_mask(), 0));
+    EXPECT_FALSE(IsIndexInMaskRange(retry.block_mask(), 1));
+    ASSERT_EQ(1u, retry.locations().cache_locations_view().size());
+    ASSERT_EQ(EC_OK, Publish(retry));
+    EXPECT_TRUE(Readable(42));
+}
+
+TEST_F(WriteAdmissionTest, CapacityRejectionRollsBackMixedStartAndAllowsRefill) {
+    auto [ec, probe] = Start({40});
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(EC_OK, Publish(probe));
+    cache_->SetCapacityWithoutEviction(2 * cache_->GetUsage());
+    auto [rejected, empty] = Start({41, 42});
+    EXPECT_EQ(proto::meta::REACH_MAX_ENTITY_CAPACITY, ToPbError<proto::meta::ErrorCode>(rejected));
+    EXPECT_TRUE(empty.locations().cache_locations_view().empty());
+    ExpectSettledCounts(1);
+    EXPECT_TRUE(Readable(40));
+    cache_->SetCapacityWithoutEviction(1 << 20);
+    auto [retry_ec, retry] = Start({41, 42});
+    ASSERT_EQ(EC_OK, retry_ec);
+    ASSERT_EQ(2u, retry.locations().cache_locations_view().size());
+    EXPECT_EQ(EC_OK, Publish(retry));
+}
+
 TEST_F(BatchAllocationTest, MixedSizesForwardTwentySpecRequestsInOneBatchForEveryStorageType) {
     request_context_->set_allocation_session_id("writer-a");
     std::vector<LocationSpecInfo> specs;

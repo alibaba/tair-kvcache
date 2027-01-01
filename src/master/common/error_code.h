@@ -46,6 +46,7 @@ inline PbErrorCode ToPbError(ErrorCode internal_error) {
         {EC_SERVICE_NOT_LEADER, PbErrorCode::SERVER_NOT_LEADER},
         {EC_IO_ERROR, PbErrorCode::IO_ERROR},
         {EC_OUT_OF_LIMIT, PbErrorCode::REACH_MAX_ENTITY_CAPACITY},
+        {EC_NOSPC, PbErrorCode::REACH_MAX_ENTITY_CAPACITY},
         {EC_UNKNOWN, PbErrorCode::UNKNOWN_ERROR},
     };
     if (auto iter = error_map.find(internal_error); iter != error_map.end()) {

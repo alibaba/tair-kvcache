@@ -2086,6 +2086,46 @@ struct CacheManager::ExistingKeyMetaRefresh {
     }
 };
 
+// Cover the gap before WRITING exists in the index. Acquire once per batch,
+// never across backend I/O. Waking a competing caller is unnecessary: the
+// existing write mask already represents parts being written by another caller.
+struct CacheManager::PartWriteAdmission {
+    explicit PartWriteAdmission(MetaSearcher &searcher) : owner(searcher) {}
+    PartWriteAdmission(const PartWriteAdmission &) = delete;
+    PartWriteAdmission &operator=(const PartWriteAdmission &) = delete;
+
+    void Claim(const KeyVector &keys,
+               const std::vector<const std::vector<std::string> *> &specs_by_slot,
+               BlockMaskVector &skip) {
+        held.reserve(keys.size());
+        std::lock_guard lock(owner.pending_parts_mutex_);
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const auto &specs = *specs_by_slot[i];
+            if (specs.size() != 1) {
+                continue;
+            }
+            auto [it, inserted] = owner.pending_parts_.emplace(keys[i], specs.front());
+            if (inserted) {
+                held.push_back(it);
+            } else {
+                skip[i] = true;
+            }
+        }
+    }
+
+    ~PartWriteAdmission() {
+        if (!held.empty()) {
+            std::lock_guard lock(owner.pending_parts_mutex_);
+            for (auto it : held) {
+                owner.pending_parts_.erase(it);
+            }
+        }
+    }
+
+    MetaSearcher &owner;
+    std::vector<MetaSearcher::PendingParts::iterator> held;
+};
+
 std::pair<ErrorCode, StartWriteCacheInfo>
 CacheManager::StartWriteCache(RequestContext *request_context,
                               const std::string &instance_id,
@@ -2096,7 +2136,8 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                               int32_t min_replica_count,
                               std::optional<StorageReplicaRequirement> storage_replica_requirement,
                               const std::vector<std::string> &cache_key_metas,
-                              const std::string &refresh_existing_key_meta) {
+                              const std::string &refresh_existing_key_meta,
+                              bool reserve_part_checksum) {
     SPAN_TRACER(request_context);
     const auto primary_epoch = CapturePrimaryEpoch();
     if (primary_epoch == 0) {
@@ -2200,6 +2241,12 @@ CacheManager::StartWriteCache(RequestContext *request_context,
     const auto &query_keys = keys.empty() ? generated_keys : keys;
     KVCM_METRICS_COLLECTOR_SET_METRICS(service_metrics_collector, manager, request_key_count, query_keys.size());
     ExistingKeyMetaRefresh refresh{cache_key_metas, refresh_existing_key_meta, {}};
+    // Default (0) and explicit single-copy writes compete for the same part.
+    // Preserve independent storage targets, top-ups and distinct placement constraints.
+    const bool single_copy =
+        !target_storage_type && min_replica_count <= 1 &&
+        std::all_of(excluded_storage_types.begin(), excluded_storage_types.end(), IsEventReportStorageType);
+    PartWriteAdmission admission(*meta_searcher);
     const auto filter_ec = FilterWriteCache(request_context,
                                            instance_id,
                                            meta_searcher.get(),
@@ -2212,7 +2259,8 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                                            new_keys_tiered_targets,
                                            target_storage_type,
                                            excluded_storage_types,
-                                           refresh.target.empty() ? nullptr : &refresh);
+                                           refresh.target.empty() ? nullptr : &refresh,
+                                           single_copy ? &admission : nullptr);
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, ManagerFilterWriteCache);
     RETURN_IF_EC_NOT_OK_WITH_TYPE_LOG(WARN, filter_ec, StartWriteCacheInfo, "filter write cache failed");
 
@@ -2277,7 +2325,8 @@ CacheManager::StartWriteCache(RequestContext *request_context,
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_BEGIN(service_metrics_collector, ManagerBatchAddLocation);
         std::vector<MetaSearcher::AddLocationResult> add_results;
         const auto index_begin = sample ? Clock::now() : Clock::time_point{};
-        ec = meta_searcher->BatchAddLocation(request_context, new_keys, new_locations, add_results);
+        ec = meta_searcher->BatchAddLocation(
+            request_context, new_keys, new_locations, add_results, {}, reserve_part_checksum);
         KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, ManagerBatchAddLocation);
         if (sample) {
             using Micros = std::chrono::microseconds;
@@ -2300,6 +2349,15 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                                  std::move(new_locations),
                                  add_results,
                                  primary_epoch);
+            // A refused part batch yields no write session, even when some
+            // locations had to be rolled back. Preserve mixed failure causes.
+            if ((ec == EC_ERROR || (!admission.held.empty() && ec == EC_PARTIAL_OK)) &&
+                std::any_of(add_results.begin(), add_results.end(), [](const auto &r) { return r.ec == EC_NOSPC; }) &&
+                std::all_of(add_results.begin(), add_results.end(), [](const auto &r) {
+                    return r.ec == EC_OK || r.ec == EC_NOSPC;
+                })) {
+                ec = EC_NOSPC;
+            }
         } else {
             location_ids.reserve(add_results.size());
             for (const auto &add_result : add_results) {
@@ -2663,6 +2721,23 @@ ErrorCode CacheManager::FinishWriteCache(RequestContext *request_context,
         if (ec != EC_OK) {
             std::string detail_ec_str = MetaSearcher::BatchErrorCodeToStr(out_batch_results);
             PREFIX_LOG(WARN, "update location status failed, ec: %d, ec_batches: %s", ec, detail_ec_str.c_str());
+            // A local capacity refusal happens before mutation. The session
+            // was consumed, so hand these exact IDs to the abort path. Never
+            // infer non-publication from an aggregate or a timeout.
+            if (out_batch_results.size() == success_batch_keys.size()) {
+                size_t refused = 0;
+                for (size_t i = 0; i < out_batch_results.size(); ++i) {
+                    const auto &row = out_batch_results[i];
+                    if (row.size() == 1 && row.front() == EC_NOSPC) {
+                        ++refused;
+                        failed_del_request.block_keys.push_back(success_batch_keys[i]);
+                        failed_del_request.location_ids.push_back({success_batch_location_ids[i]});
+                    }
+                }
+                if (ec == EC_ERROR && refused == success_batch_keys.size()) {
+                    ec = EC_NOSPC;
+                }
+            }
         }
     }
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, ManagerBatchUpdateLocation);
@@ -3161,8 +3236,10 @@ ErrorCode CacheManager::FilterWriteCache(RequestContext *request_context,
                                          std::vector<std::string> &new_keys_tiered_targets,
                                          std::optional<DataStorageType> target_storage_type,
                                          const std::vector<DataStorageType> &excluded_storage_types,
-                                         ExistingKeyMetaRefresh *refresh) {
-    if (target_storage_type || !excluded_storage_types.empty() || min_replica_count > 1) {
+                                         ExistingKeyMetaRefresh *refresh,
+                                         PartWriteAdmission *admission) {
+    if (target_storage_type || !excluded_storage_types.empty() || min_replica_count > 1 ||
+        (admission && !location_spec_group_names.empty())) {
         return FilterWriteCacheWithMinReplica(request_context,
                                               instance_id,
                                               meta_searcher,
@@ -3171,15 +3248,25 @@ ErrorCode CacheManager::FilterWriteCache(RequestContext *request_context,
                                               location_spec_group_names,
                                               new_location_spec_group_names,
                                               block_mask,
-                                              min_replica_count,
+                                              std::max(1, min_replica_count),
                                               new_keys_tiered_targets,
                                               target_storage_type,
                                               excluded_storage_types,
-                                              refresh);
+                                              refresh,
+                                              admission);
     }
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     static const BlockMask empty_block_mask = static_cast<size_t>(0);
+    const auto instance_info = registry_manager_->GetInstanceInfo(request_context, instance_id);
+    const bool tiered_migration_enabled = IsTieredMigrationEnabled(request_context, registry_manager_, instance_info);
+    const auto all_spec_names = BuildAllLocationSpecNames(instance_info);
+    BlockMaskVector skip_write_flags(keys.size());
+    if (admission && all_spec_names.size() == 1) {
+        // With one registered spec, omitting the group still requests that part.
+        admission->Claim(
+            keys, std::vector<const std::vector<std::string> *>(keys.size(), &all_spec_names), skip_write_flags);
+    }
     std::vector<CacheLocationMap> location_maps;
     auto ec = meta_searcher->BatchGetLocation(request_context, keys, empty_block_mask, location_maps);
     RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "BatchGetLocation failed");
@@ -3202,17 +3289,6 @@ ErrorCode CacheManager::FilterWriteCache(RequestContext *request_context,
     KeyVector prune_keys;
     std::vector<std::vector<std::string>> prune_loc_ids_vec;
     std::vector<std::vector<std::string>> prune_loc_values_vec;
-
-    // Resolve instance_info for spec-group-aware filtering and full-block tiered target checks.
-    // When location_spec_group_names is provided, we check per-spec-group
-    // coverage instead of block-level existence, allowing complementary
-    // locations (e.g. KV-only and Mamba-only) to coexist in the same block.
-    // Fetched unconditionally: tiered_migration_enabled depends on it, so gating the fetch on
-    // "tiered enabled" would be circular. (Equivalent to prior behavior, which always fetched.)
-    std::shared_ptr<const InstanceInfo> instance_info =
-        registry_manager_->GetInstanceInfo(request_context, instance_id);
-    const bool tiered_migration_enabled = IsTieredMigrationEnabled(request_context, registry_manager_, instance_info);
-    const std::vector<std::string> all_spec_names = BuildAllLocationSpecNames(instance_info);
 
     auto requestedSpecNames = [&](size_t i) -> const std::vector<std::string> * {
         if (!instance_info || i >= location_spec_group_names.size() || location_spec_group_names[i].empty()) {
@@ -3239,7 +3315,6 @@ ErrorCode CacheManager::FilterWriteCache(RequestContext *request_context,
     };
 
     // Single pass: decide whether each block can skip this write.
-    std::vector<bool> skip_write_flags(location_maps.size());
     // 多层存储 Mark 消费：批量预取各 block 的冷层目标（一次元数据读，避免逐块往返）。
     // 命中（target 非空）时仅在目标冷 storage 尚无 SERVING/WRITING 副本时纳入待写集合，
     // 并记录其目标冷 storage，由 GenWriteLocation 按 block 路由到冷层。
@@ -3263,6 +3338,9 @@ ErrorCode CacheManager::FilterWriteCache(RequestContext *request_context,
                                         tiered_target_per_key);
     }
     for (size_t i = 0; i < location_maps.size(); ++i) {
+        if (skip_write_flags[i]) {
+            continue;
+        }
         std::vector<std::string> unavailable_loc_ids;
         skip_write_flags[i] = existsForWrite(i, location_maps[i], unavailable_loc_ids);
         std::vector<std::string> confirmed_prune_values;
@@ -3347,10 +3425,40 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
                                                        std::vector<std::string> &new_keys_tiered_targets,
                                                        std::optional<DataStorageType> target_storage_type,
                                                        const std::vector<DataStorageType> &excluded_storage_types,
-                                                       ExistingKeyMetaRefresh *refresh) {
+                                                       ExistingKeyMetaRefresh *refresh,
+                                                       PartWriteAdmission *admission) {
     SPAN_TRACER(request_context);
     const std::string &trace_id = request_context->trace_id();
     static const BlockMask empty_block_mask = static_cast<size_t>(0);
+    // Resolve once before reading the index. Two different group names can
+    // refer to the same part. Keep the owning instance alive for the batch.
+    const auto instance_info = registry_manager_->GetInstanceInfo(request_context, instance_id);
+    const auto all_spec_names = BuildAllLocationSpecNames(instance_info);
+    static const std::vector<std::string> empty_spec_names;
+    std::vector<const std::vector<std::string> *> specs_by_slot;
+    BlockMaskVector skip_write_flags(keys.size());
+    if (instance_info && !location_spec_group_names.empty()) {
+        const auto &groups = instance_info->location_spec_groups();
+        specs_by_slot.assign(keys.size(), &empty_spec_names);
+        for (size_t i = 0; i < keys.size() && i < location_spec_group_names.size(); ++i) {
+            const auto &name = location_spec_group_names[i];
+            if (name.empty()) {
+                continue;
+            }
+            const auto it = std::lower_bound(
+                groups.begin(), groups.end(), name, [](const LocationSpecGroup &g, const std::string &n) {
+                    return g.name() < n;
+                });
+            if (it != groups.end() && it->name() == name) {
+                specs_by_slot[i] = &it->spec_names();
+            }
+        }
+    } else if (admission && all_spec_names.size() == 1) {
+        specs_by_slot.assign(keys.size(), &all_spec_names);
+    }
+    if (admission && !specs_by_slot.empty()) {
+        admission->Claim(keys, specs_by_slot, skip_write_flags);
+    }
     std::vector<CacheLocationMap> location_maps;
     auto ec = meta_searcher->BatchGetLocation(request_context, keys, empty_block_mask, location_maps);
     RETURN_IF_EC_NOT_OK_WITH_LOG(WARN, ec, "BatchGetLocation failed");
@@ -3370,12 +3478,8 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
     std::vector<std::vector<std::string>> prune_loc_ids_vec;
     std::vector<std::vector<std::string>> prune_loc_values_vec;
 
-    // Fetched unconditionally: tiered_migration_enabled depends on instance_info (see FilterWriteCache above).
-    std::shared_ptr<const InstanceInfo> instance_info =
-        registry_manager_->GetInstanceInfo(request_context, instance_id);
     const bool tiered_migration_enabled =
         !target_storage_type && IsTieredMigrationEnabled(request_context, registry_manager_, instance_info);
-    const std::vector<std::string> all_spec_names = BuildAllLocationSpecNames(instance_info);
 
     const auto excludes_type = [&](DataStorageType type) {
         return std::find(excluded_storage_types.begin(), excluded_storage_types.end(), type) !=
@@ -3402,21 +3506,9 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
     const CheckLocDataExistFunc check_loc_data_exist =
         MakePrecheckedWriteLocDataExistFunc(event_check_loc_data_exist, storage_exist_result);
 
-    static const std::vector<std::string> empty_spec_names;
     auto existsForWrite =
         [&](size_t i, const CacheLocationMap &m, std::vector<std::string> &out_prune_loc_ids) -> bool {
-        const std::vector<std::string> *spec_names = &empty_spec_names;
-        if (instance_info && i < location_spec_group_names.size() && !location_spec_group_names[i].empty()) {
-            const auto &groups = instance_info->location_spec_groups();
-            auto it = std::lower_bound(
-                groups.begin(),
-                groups.end(),
-                location_spec_group_names[i],
-                [](const LocationSpecGroup &g, const std::string_view &name) { return g.name() < name; });
-            if (it != groups.end() && it->name() == location_spec_group_names[i]) {
-                spec_names = &it->spec_names();
-            }
-        }
+        const auto *spec_names = specs_by_slot.empty() ? &empty_spec_names : specs_by_slot[i];
         CacheLocationMap target_locations;
         const CacheLocationMap *counted_locations = &m;
         if (filter_storage_types) {
@@ -3437,7 +3529,6 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
         return policy->ExistsForWrite(*counted_locations, *spec_names, check_loc_data_exist, out_prune_loc_ids);
     };
 
-    std::vector<bool> skip_write_flags(location_maps.size());
     std::vector<std::string> tiered_target_per_key(location_maps.size());
     std::vector<std::string> tiered_target_to_write(location_maps.size());
     if (tiered_migration_enabled) {
@@ -3472,6 +3563,9 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
         }
     }
     for (size_t i = 0; i < location_maps.size(); ++i) {
+        if (skip_write_flags[i]) {
+            continue;
+        }
         std::vector<std::string> unavailable_loc_ids;
         skip_write_flags[i] = existsForWrite(i, location_maps[i], unavailable_loc_ids);
         std::vector<std::string> confirmed_prune_values;
@@ -3483,18 +3577,7 @@ ErrorCode CacheManager::FilterWriteCacheWithMinReplica(RequestContext *request_c
             prune_loc_ids_vec.emplace_back(std::move(confirmed_prune_loc_ids));
         }
         if (!tiered_target_per_key[i].empty()) {
-            const std::vector<std::string> *spec_names = &empty_spec_names;
-            if (instance_info && i < location_spec_group_names.size() && !location_spec_group_names[i].empty()) {
-                const auto &groups = instance_info->location_spec_groups();
-                auto it = std::lower_bound(
-                    groups.begin(),
-                    groups.end(),
-                    location_spec_group_names[i],
-                    [](const LocationSpecGroup &g, const std::string_view &name) { return g.name() < name; });
-                if (it != groups.end() && it->name() == location_spec_group_names[i]) {
-                    spec_names = &it->spec_names();
-                }
-            }
+            const auto *spec_names = specs_by_slot.empty() ? &empty_spec_names : specs_by_slot[i];
             if (spec_names->empty() && !all_spec_names.empty()) {
                 spec_names = &all_spec_names;
             }
