@@ -50,6 +50,25 @@
 - [部署指南](deploy/README.md) - 部署说明
 - [配置指南](configuration.md) - 详细的项目配置说明和参数解释
 
+### 模块决策与已知问题
+
+记录各模块中不易直接从代码看出的设计约束、已知且暂不修复的限制，以及计划后续修复的已知问题，供开发与评审参考。本表只作为目录索引，具体内容以对应目录的 `DECISIONS.md` 为准。
+
+| 模块 | 文档 | 涵盖主题 |
+|---|---|---|
+| `manager` | [src/master/manager/DECISIONS.md](../src/master/manager/DECISIONS.md) | `WriteLocationManager` 分片方案、残留 `DELETING` 清理、Group LRU、写路径、空实例回收、`KvMetaManager` 删除行为 |
+| `meta` | [src/master/meta/DECISIONS.md](../src/master/meta/DECISIONS.md) | `memory_primary` 阶段行为与 `Sync`/空壳 hash/异步计数、元数据内存紧凑化锁顺序与暂不实施项 |
+| `data_storage` | [src/master/data_storage/DECISIONS.md](../src/master/data_storage/DECISIONS.md) | 唯一分配路径与 `.retired` 清理、自动配额现状、`EventReportBackend` 可见性与热路径开销 |
+
+编写与维护要求：
+- **哪些内容需要写入**（仅满足以下条件之一时新增）：
+  1. `[DECISION]` **关键设计约束**：仅凭读代码容易误改的约束，如隐蔽的锁顺序、重要不变量，或经过验证并已否决的替代方案。
+  2. `[ACCEPTED]` **已知且暂不修复的限制**：当前决定接受的限制、弱一致性窗口或方案取舍，避免在无关 PR 中被误判为新缺陷或被意外改动。
+  3. `[PLANNED]` **计划后续修复的已知问题**：已确认需要修复、但留待后续单独 PR 处理的问题；修复合入后应及时删除对应条目。
+- **哪些内容不要写入**：常规功能设计与架构说明（应放在 `docs/design/*.md`）、通过阅读代码或接口注释即可看清的设计、已在 [AGENTS.md](../AGENTS.md#约束) 说明的系统级约束、通用工程规范以及变更流水记录。
+- **篇幅与维护**：每条保持简明（约 3–5 行），只写结论、前提或限制，以及后续需要重新评估的条件，详细背景链回 `docs/design/*.md`。维护模块或新增条目时，同步删除已修复、已失效，或已由单元测试、代码检查或构建规则直接保证的旧条目。
+- **归属与拆分**：跨模块条目记录在主要负责模块的 `DECISIONS.md` 中，其他相关模块最多保留一行链接。不限于顶层模块，单个文件变长后可按子目录继续拆分（如 `<module>/<subdir>/DECISIONS.md`），并在上表补充索引；在已有文件中增删条目无需修改本表。只记录与本仓库代码直接相关的内容，不包含特定环境、私有部署或外部扩展实现细节。
+
 ### 模块文档
 - [优化器文档](optimizer.md) - 缓存优化策略和算法说明
 - Prometheus Metrics
