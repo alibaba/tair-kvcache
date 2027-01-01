@@ -175,9 +175,12 @@ DataStorageSelector::SelectByType(RequestContext const *request_context,
         return nullptr;
     }
 
+    // Only VCNS preferences distinguish VCNS from other backends using the HF3FS protocol.
+    const bool match_vcns = target_type == DataStorageType::DATA_STORAGE_TYPE_VCNS_HF3FS;
     for (const auto &backend : candidates) {
         assert(backend);
-        if (backend->GetType() == target_type) {
+        const auto type = match_vcns ? backend->GetStorageConfig().type() : backend->GetType();
+        if (type == target_type) {
             PREFIX_LOG(DEBUG, "selected a storage backend");
             return backend;
         }
