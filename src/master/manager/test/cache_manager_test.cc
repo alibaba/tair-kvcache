@@ -13819,6 +13819,56 @@ TEST_F(HostCacheStateWithoutP2PTest, SharedStorageDoesNotBecomeALocalHost) {
     query(1, 3);
 }
 
+TEST_F(HostCacheStateWithoutP2PTest, GetHostCacheStateOmitsUnavailableBackend) {
+    constexpr auto type = CacheManager::QueryType::QT_PREFIX_MATCH;
+    Prepare(type, createLocationSpecInfos());
+    Report(101, {"tp0"});
+    registry_manager_->instance_group_configs_["default"]->set_event_report_storage_candidates(
+        {"host_state_subscriber"});
+    const auto query = [&] {
+        return cache_manager_->GetHostCacheState(request_context_.get(), instance_id_, type, {101});
+    };
+    auto [ec, matches] = query();
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(1u, matches.size());
+    EXPECT_EQ(worker_, matches[0].host_ip_port);
+    EXPECT_EQ(1, matches[0].local);
+
+    auto backend = registry_manager_->data_storage_manager_->GetDataStorageBackend("host_state_subscriber");
+    ASSERT_NE(nullptr, backend);
+    backend->SetAvailable(false);
+    Stub stub;
+    event_report_visibility_snapshot_stub::Reset();
+    stub.set(ADDR(EventReportBackend, GetQueryVisibilitySnapshot),
+             event_report_visibility_snapshot_stub::CountSnapshot);
+    auto [disabled_ec, disabled_matches] = query();
+    ASSERT_EQ(EC_OK, disabled_ec);
+    EXPECT_TRUE(disabled_matches.empty());
+    EXPECT_EQ(0u, event_report_visibility_snapshot_stub::snapshot_calls.load());
+}
+
+TEST_F(HostCacheStateWithoutP2PTest, GetHostCacheStateSkipsUnavailableFirstCandidate) {
+    constexpr auto type = CacheManager::QueryType::QT_PREFIX_MATCH;
+    Prepare(type, createLocationSpecInfos());
+    auto disabled = std::make_shared<EventReportBackend>(metrics_registry_);
+    StorageConfig config;
+    config.set_global_unique_name("disabled_subscriber");
+    config.set_type(DataStorageType::DATA_STORAGE_TYPE_EVENT_REPORT_L1P5);
+    config.set_storage_spec(std::make_shared<EventReportStorageSpec>());
+    ASSERT_EQ(EC_OK, disabled->Open(config, "disabled_subscriber_test"));
+    disabled->SetAvailable(false);
+    registry_manager_->data_storage_manager_->storage_map_["disabled_subscriber"] = disabled;
+    registry_manager_->instance_group_configs_["default"]->set_event_report_storage_candidates(
+        {"disabled_subscriber", "host_state_subscriber"});
+
+    Report(101, {"tp0"});
+    auto [ec, matches] = cache_manager_->GetHostCacheState(request_context_.get(), instance_id_, type, {101});
+    ASSERT_EQ(EC_OK, ec);
+    ASSERT_EQ(1u, matches.size());
+    EXPECT_EQ(worker_, matches[0].host_ip_port);
+    EXPECT_EQ(1, matches[0].local);
+}
+
 TEST_F(HostCacheStateWithoutP2PTest, PureTairUsesAvailableReporterHosts) {
     Prepare(CacheManager::QueryType::QT_PREFIX_MATCH, createLocationSpecInfos());
     AddTair(101, "tp0");
