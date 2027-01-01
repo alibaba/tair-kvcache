@@ -11,6 +11,7 @@ struct NacosLeaseRecord : Jsonizable {
     using Ready = CoordinationBackend::ReplicaReady;
     std::string owner;
     std::string endpoint;
+    std::string acquisition_id;
     uint64_t epoch = 0;
     uint64_t sequence = 0;
     int64_t ttl_ms = 0;
