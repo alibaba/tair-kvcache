@@ -87,7 +87,7 @@ uint32_t ServerConfig::ResolveServiceWorkerThreadNum(double effective_cpus) cons
     if (service_worker_thread_num_ > 0) {
         return service_worker_thread_num_;
     }
-    return std::max(2u, static_cast<uint32_t>(std::ceil(effective_cpus * 1.2)));
+    return std::max(2u, static_cast<uint32_t>(std::ceil(effective_cpus * 1.5)));
 }
 
 uint32_t ServerConfig::ResolveFastPathWorkerThreadNum(uint32_t total) const {
@@ -839,7 +839,7 @@ void ServerConfig::UpdateDefaultConfig() {
     service_grpc_cq_thread_num_ = 0;
     service_worker_thread_num_ = 0;
     service_worker_queue_capacity_ = 2048;
-    fast_path_ratio_ = 0.25;
+    fast_path_ratio_ = kDefaultFastPathRatio;
     fast_path_worker_queue_capacity_ = kDefaultFastQueueCapacity;
     service_worker_shutdown_mode_ = "discard_pending";
     include_access_log_payload_ = false;

@@ -794,10 +794,10 @@ TEST_F(ServerConfigTest, ServiceRequestExecutorConfig) {
     ServerConfig config;
     ASSERT_TRUE(config.Parse("", {}));
     EXPECT_EQ(0u, config.GetServiceWorkerThreadNum());
-    EXPECT_EQ(77u, config.ResolveServiceWorkerThreadNum(64));
+    EXPECT_EQ(96u, config.ResolveServiceWorkerThreadNum(64));
     EXPECT_EQ(2u, config.ResolveServiceWorkerThreadNum(0));
     ASSERT_TRUE(config.Parse("", {{"kvcm.service.grpc_max_threads", "8"}}));
-    EXPECT_EQ(77u, config.ResolveServiceWorkerThreadNum(64));
+    EXPECT_EQ(96u, config.ResolveServiceWorkerThreadNum(64));
     EXPECT_EQ(2048u, config.GetServiceWorkerQueueCapacity());
     EXPECT_EQ("discard_pending", config.GetServiceWorkerShutdownMode());
     ASSERT_TRUE(config.Parse("",
@@ -836,14 +836,18 @@ TEST_F(ServerConfigTest, WorkerBudgetAndFastPathRatio) {
     const char *capacity = "kvcm.service.fast_path_worker_queue_capacity";
     ASSERT_TRUE(config.Parse("", {}));
     ASSERT_TRUE(config.Check());
-    EXPECT_EQ(39u, config.ResolveServiceWorkerThreadNum(32));
-    EXPECT_EQ(10u, config.ResolveFastPathWorkerThreadNum(39));
+    EXPECT_EQ(48u, config.ResolveServiceWorkerThreadNum(32));
+    EXPECT_EQ(8u, config.ResolveFastPathWorkerThreadNum(40));
+    EXPECT_EQ(10u, config.ResolveFastPathWorkerThreadNum(48));
+    EXPECT_EQ(20u, config.ResolveFastPathWorkerThreadNum(96));
+    EXPECT_EQ(9u, config.ResolveFastPathWorkerThreadNum(41));
     EXPECT_EQ(1u, config.ResolveFastPathWorkerThreadNum(2));
-    EXPECT_EQ(3u, config.ResolveServiceWorkerThreadNum(2.5));
+    EXPECT_EQ(4u, config.ResolveServiceWorkerThreadNum(2.5));
+    EXPECT_EQ(6u, config.ResolveServiceWorkerThreadNum(3.5));
     EXPECT_EQ(2u, config.ResolveServiceWorkerThreadNum(0.25));
     EXPECT_EQ(64u, config.GetFastPathWorkerQueueCapacity());
     ASSERT_TRUE(config.Parse("", {{workers, "0"}, {"kvcm.service.grpc_max_threads", "8"}}));
-    EXPECT_EQ(39u, config.ResolveServiceWorkerThreadNum(32));
+    EXPECT_EQ(48u, config.ResolveServiceWorkerThreadNum(32));
     ASSERT_TRUE(config.Parse("", {{workers, "1"}, {capacity, "0"}}));
     ASSERT_TRUE(config.Check());
     EXPECT_EQ(1u, config.ResolveServiceWorkerThreadNum(32));
@@ -851,14 +855,17 @@ TEST_F(ServerConfigTest, WorkerBudgetAndFastPathRatio) {
     ASSERT_TRUE(config.Parse("", {{workers, "4"}, {ratio, "0.99"}, {capacity, "7"}}));
     EXPECT_EQ(3u, config.ResolveFastPathWorkerThreadNum(4));
     EXPECT_EQ(7u, config.GetFastPathWorkerQueueCapacity());
+    ASSERT_TRUE(config.Parse("", {{ratio, "0.25"}}));
+    EXPECT_EQ(10u, config.ResolveFastPathWorkerThreadNum(40));
     ASSERT_TRUE(config.Parse("", {{ratio, "0.14"}}));
     EXPECT_EQ(7u, config.ResolveFastPathWorkerThreadNum(50));
     ASSERT_TRUE(config.Parse("", {{ratio, "0.14000000000000004"}}));
     EXPECT_EQ(8u, config.ResolveFastPathWorkerThreadNum(50));
     ASSERT_TRUE(config.Parse("", {{ratio, "0"}, {capacity, "0"}}));
     EXPECT_TRUE(config.Check());
-    EXPECT_EQ(0u, config.ResolveFastPathWorkerThreadNum(39));
+    EXPECT_EQ(0u, config.ResolveFastPathWorkerThreadNum(40));
     ASSERT_TRUE(config.Parse("", {{capacity, "0"}}));
+    EXPECT_EQ(8u, config.ResolveFastPathWorkerThreadNum(40));
     EXPECT_FALSE(config.Check());
     for (const auto *value : {"-1", "1", "1.1", "0.2x", "0,25", "", "nan", "inf", "1e999"}) {
         EXPECT_FALSE(config.Parse("", {{ratio, value}})) << value;
