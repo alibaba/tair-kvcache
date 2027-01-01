@@ -521,7 +521,6 @@ private:
                                   const std::string &unique_name,
                                   std::vector<DataStorageUri> &allocated_uris,
                                   std::vector<std::vector<std::pair<size_t, const LocationSpecInfo *>>> &key_to_uris,
-                                  bool &is_create_success,
                                   int64_t common_size);
     ErrorCode CreateBySpec(RequestContext *request_context,
                            const std::string &instance_id,
@@ -531,8 +530,7 @@ private:
                            const std::shared_ptr<DataStorageManager> &data_storage_manager,
                            const std::string &unique_name,
                            std::vector<DataStorageUri> &allocated_uris,
-                           std::vector<std::vector<std::pair<size_t, const LocationSpecInfo *>>> &key_to_uris,
-                           bool &is_create_success);
+                           std::vector<std::vector<std::pair<size_t, const LocationSpecInfo *>>> &key_to_uris);
 
     ErrorCode TryCreateMetaSearcher(RequestContext *request_context, const std::string &instance_id);
     std::pair<ErrorCode, std::shared_ptr<MetaSearcher>>

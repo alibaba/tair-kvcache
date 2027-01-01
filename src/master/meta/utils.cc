@@ -9,6 +9,23 @@
 
 namespace kv_cache_manager {
 
+std::uint64_t GetLocationSpecsSize(const CacheLocation &location) {
+    std::uint64_t total = 0;
+    if (location.GetValidatedTotalSize(total)) {
+        return total;
+    }
+    std::string scratch;
+    for (size_t i = 0; i < location.SpecCount(); ++i) {
+        std::uint64_t size = 0;
+        if (!location.TryGetSpecSize(i, size)) {
+            size = 0;
+            StandardUri::ExtractValidParamAs<std::uint64_t>(location.SpecUriView(i, scratch), "size", size);
+        }
+        total += size;
+    }
+    return total;
+}
+
 FieldMap RedisLocationCodec::SerializeToFieldMap(const CacheLocationMap &locations, PropertyMap properties) const {
     for (const auto &[loc_id, loc_ptr] : locations) {
         auto [it, inserted] = properties.try_emplace(PROPERTY_LOCATION_PREFIX + loc_id);

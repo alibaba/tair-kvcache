@@ -16199,6 +16199,46 @@ TEST_F(BatchAllocationTest, FailureAndMalformedBatchResultsRollbackEverySuccessf
         EXPECT_TRUE(locations.empty());
     }
 }
+
+TEST_F(BatchAllocationTest, AllocationErrorSurvivesPartialRollback) {
+    for (const auto error : {EC_NOSPC, EC_NODE_NOT_REGISTERED, EC_TIMEOUT, EC_ERROR}) {
+        for (const int64_t size : {512, 1024}) {
+            const std::vector<LocationSpecInfo> specs = {{"tp0", 512}, {"tp1", size}};
+            Prepare(specs);
+            const auto uri = Uri(BlockKey(specs[0], 1), 512);
+            if (size == 512) {
+                EXPECT_CALL(*backend_, Create(_, _, _, _))
+                    .WillOnce(Return(DataStorageCreateResult{{EC_OK, uri}, {error, DataStorageUri{}}}));
+            } else {
+                EXPECT_CALL(*batch_backend_, CreateBatch(_, _, _))
+                    .WillOnce(Return(DataStorageBatchCreateResult{{{EC_OK, uri}}, {{error, DataStorageUri{}}}}));
+            }
+            ExpectRollback({uri.ToUriString()});
+            CacheLocationVector locations;
+            EXPECT_EQ(error, Allocate({1}, {}, locations));
+            EXPECT_TRUE(locations.empty());
+        }
+    }
+}
+
+TEST_F(BatchAllocationTest, MixedAllocationErrorsDoNotDependOnSpecOrder) {
+    const std::vector<LocationSpecInfo> specs = {{"tp0", 512}, {"tp1", 1024}};
+    const auto check = [&](ErrorCode first, ErrorCode second, ErrorCode expected) {
+        Prepare(specs);
+        EXPECT_CALL(*batch_backend_, CreateBatch(_, _, _))
+            .WillOnce(Return(DataStorageBatchCreateResult{{{first, DataStorageUri{}}}, {{second, DataStorageUri{}}}}));
+        EXPECT_CALL(*backend_, Delete(_, _, _)).Times(0);
+        CacheLocationVector locations;
+        EXPECT_EQ(expected, Allocate({1}, {}, locations));
+        EXPECT_TRUE(locations.empty());
+    };
+    for (const auto error : {EC_NODE_NOT_REGISTERED, EC_TIMEOUT, EC_ERROR}) {
+        const auto expected = error == EC_NODE_NOT_REGISTERED ? EC_NOSPC : error;
+        check(EC_NOSPC, error, expected);
+        check(error, EC_NOSPC, expected);
+    }
+}
+
 TEST_F(BatchAllocationTest, DefaultBackendPreservesPerSpecCreateOrder) {
     const std::vector<LocationSpecInfo> specs = {{"tp0", 512}, {"tp1", 1024}, {"tp2", 512}};
     Prepare(specs, DataStorageType::DATA_STORAGE_TYPE_NFS, {}, true);

@@ -472,6 +472,52 @@ TEST_F(MetaIndexerTest, UpdateCacheKeyMetaSkipsDivergentReplicaSwapAndWaitsForAc
     EXPECT_TRUE(stored[0].at("target")->Equals(*hot_maps[0].at("target")));
 }
 
+TEST_F(MetaIndexerTest, SyncRedisRecoveryCountsEachPersistentKeyOnceAndRejectsPartialScans) {
+    ASSERT_EQ(EC_OK, InitIndexer(R"({
+        "max_key_count":100, "mutex_shard_num":8,
+        "meta_storage_backend_config":{"storage_type":"local"}
+    })"));
+    class RedisPages : public MetaLocalBackend {
+    public:
+        std::string GetStorageType() noexcept override { return META_REDIS_BACKEND_TYPE_STR; }
+        ErrorCode ScanLocationsForMaintenance(RequestContext *,
+                                              const std::string &cursor,
+                                              int64_t,
+                                              MaintenanceScanBatch &out) noexcept override {
+            auto row = std::make_shared<CacheLocation>();
+            row->set_type(DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL);
+            row->set_validated_total_size(5);
+            out.keys = {42, 43};
+            out.locations = {{{"a", row}}, {}};
+            out.location_results = {EC_OK, EC_NOENT};
+            if (cursor == SCAN_BASE_CURSOR) {
+                out.next_cursor = "next";
+                return EC_OK;
+            }
+            out.next_cursor = SCAN_BASE_CURSOR;
+            out.keys.push_back(44);
+            out.locations.push_back({{"b", row}, {"c", row}});
+            out.location_results.push_back(last_result);
+            return EC_OK;
+        }
+        ErrorCode last_result = EC_OK;
+    };
+    auto pages = std::make_unique<RedisPages>();
+    auto *source = pages.get();
+    auto &manager = *meta_indexer_->backend_manager_;
+    ASSERT_EQ(EC_OK, manager.persistent_backend_->Close());
+    manager.persistent_backend_ = std::move(pages);
+    ASSERT_EQ(EC_OK, meta_indexer_->RecoverMetaData());
+    EXPECT_EQ(2u, meta_indexer_->GetKeyCount());
+    EXPECT_EQ(3u, meta_indexer_->GetLocationCount());
+    EXPECT_EQ(15u, meta_indexer_->GetStorageUsage());
+    source->last_result = EC_TIMEOUT;
+    EXPECT_EQ(EC_TIMEOUT, meta_indexer_->RecoverMetaData());
+    EXPECT_EQ(2u, meta_indexer_->GetKeyCount());
+    EXPECT_EQ(3u, meta_indexer_->GetLocationCount());
+    EXPECT_EQ(15u, meta_indexer_->GetStorageUsage());
+}
+
 TEST_F(MetaIndexerTest, CachedAsyncRedisRefreshAndDeleteAdmissionUseHotView) {
     ASSERT_EQ(EC_OK, InitIndexer(R"({
         "max_key_count":100, "mutex_shard_num":8,

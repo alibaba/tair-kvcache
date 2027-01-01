@@ -326,6 +326,7 @@ private:
     std::vector<IndexBatch> MakeBatches(const KeyVector &keys) const noexcept;
 
     ErrorCode RecoverMetaData() noexcept;
+    ErrorCode RebuildPersistentCounters() noexcept;
     ErrorCode SaveMetaData() noexcept;
     void AdjustKeyCountMeta(const int32_t delta) noexcept;
     void AdjustLocationCountMeta(int64_t delta) noexcept;

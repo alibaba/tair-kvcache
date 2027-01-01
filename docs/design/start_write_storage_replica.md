@@ -149,25 +149,26 @@ HTTP 请求示例：
 
 普通数量补写不改用迁移专用的 `CheckExplicitWriteTargets`，继续遵守 `storage_candidates`。排除模式的 Mark 引导保留其原有迁移准入路径，目标可以位于普通候选名单之外，但类型不能被本次请求排除。不把两种候选范围统一，以免改变既有迁移行为。
 
-#### 分配失败：沿用既有错误处理
+#### 分配失败与错误码
 
 普通写入和旧 min-replica 在需要分配新 Location 时，也会经过相同的后端选择和错误转换。“无可写后端却返回 INSTANCE_NOT_EXIST”是既有问题，不属于本功能新增的缺陷，也不作为本需求的前置修复。
 
 **选定目标后的分配失败继续报错，不返回“成功但本次跳过”。** 指定模式不跨类型回退；排除模式只在未被排除的普通候选内执行原策略。Mark 的前置准入失败仍按 §4.2 退回数量判断，不等于选定目标后 Create 失败再换后端。旧模式可能因 EventReport 副本已足够而成功跳过；新模式缺副本且无法分配时，整个 StartWriteCache 请求失败，不返回部分成功结果。
 
-下表记录新模式复用的既有失败行为，用于接口说明及兼容性验证，不要求借此修正错误码语义。分配阶段各行均假设输入、实例、元数据查询和此前检查成功；更早的错误优先返回。对外状态指 HTTP/gRPC 响应体的 `header.status.code`，不是传输层状态码；映射沿用 [ToPbError](../../kv_cache_manager/common/error_code.h)。
+普通写入、指定模式和排除模式共享总配额检查。总配额已满时，对外状态从 `INTERNAL_ERROR` 调整为 `REACH_MAX_ENTITY_CAPACITY`。分配阶段各行均假设输入、实例、元数据查询和此前检查成功；更早的错误优先返回。对外状态指 HTTP/gRPC 响应体的 `header.status.code`，不是传输层状态码；映射见 [StartWriteCache](../../src/master/service/meta_service_impl.cc)。
 
 | 场景 | 内部错误 | 对外状态 |
 |---|---|---|
 | 目标类型配额达到上限，过滤后没有该类型候选 | `EC_NOENT` | `INSTANCE_NOT_EXIST` |
 | 目标类型后端全部只读，过滤后没有该类型候选 | `EC_NOENT` | `INSTANCE_NOT_EXIST` |
 | 非空 `storage_candidates` 中没有目标类型后端，或目标均不可用，但前置选择策略仍可生成 | `EC_NOENT` | `INSTANCE_NOT_EXIST` |
-| Group 总配额达到上限 | `EC_ERROR` | `INTERNAL_ERROR` |
+| Group 总配额达到上限 | `EC_NOSPC` | `REACH_MAX_ENTITY_CAPACITY` |
 | 分配入口发现 `storage_candidates` 为空 | `EC_CONFIG_ERROR` | `INTERNAL_ERROR` |
-| 后端 Create 返回失败，例如物理空间不足 | `EC_ERROR`，沿用已有分配回滚 | `INTERNAL_ERROR` |
+| 后端 Create 明确报告空间不足 | `EC_NOSPC` | `REACH_MAX_ENTITY_CAPACITY` |
+| 后端 Create 失败且原因不明 | `EC_ERROR`，沿用已有分配回滚 | `INTERNAL_ERROR` |
 | 计数前无法生成选择策略，例如 Group 中已注册候选全部不可用 | `EC_ERROR` | `INTERNAL_ERROR` |
 
-`INSTANCE_NOT_EXIST` 在这些场景下并不表示实例真的不存在，这是现有错误映射的限制，本次不修改公共错误码。C++ SDK 进一步分别映射为 `ER_SERVICE_INSTANCE_NOT_EXIST`、`ER_SERVICE_INTERNAL_ERROR`；不增加新的 SDK 错误转换规则。
+`INSTANCE_NOT_EXIST` 在这些场景下并不表示实例真的不存在，这是现有错误映射的限制，本次不修改公共错误码。C++ SDK 将容量不足映射为 `ER_SERVICE_REACH_MAX_ENTITY_CAPACITY`，无候选和内部错误仍分别映射为 `ER_SERVICE_INSTANCE_NOT_EXIST`、`ER_SERVICE_INTERNAL_ERROR`。
 
 如果业务允许缓存补写失败，业务层可记录失败、放弃本次补写并继续推理；服务端和 SDK 仍返回错误，不能在通用客户端中把上述状态一律转为“跳过成功”，否则会掩盖真实实例或配置错误。确定为临时容量或只读问题时，不立即循环重试，可等待恢复或采用业务已有的退避策略；配置问题应先修正配置。本次不扩展重试框架，也不承诺这些通用错误码足以自动区分原因。
 

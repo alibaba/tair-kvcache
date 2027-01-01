@@ -27,6 +27,7 @@
 #include "src/master/manager/replication_audit.h"
 #include "src/master/meta/meta_indexer.h"
 #include "src/master/meta/metadata_replica_store.h"
+#include "src/master/meta/utils.h"
 #include "src/master/metrics/metrics_collector.h"
 
 namespace kv_cache_manager {
@@ -56,23 +57,6 @@ bool TryGetLocationSpecSize(std::string_view uri_string, std::uint64_t &size) {
     }
     StandardUri::ExtractParamAs<std::uint64_t>(uri_string, "size", size);
     return true;
-}
-
-std::uint64_t GetLocationSpecsSize(const CacheLocation &location) {
-    std::uint64_t total = 0;
-    if (location.GetValidatedTotalSize(total)) {
-        return total;
-    }
-    std::string scratch;
-    for (size_t i = 0; i < location.SpecCount(); ++i) {
-        std::uint64_t size = 0;
-        if (!location.TryGetSpecSize(i, size)) {
-            size = 0;
-            StandardUri::ExtractValidParamAs<std::uint64_t>(location.SpecUriView(i, scratch), "size", size);
-        }
-        total += size;
-    }
-    return total;
 }
 
 void ApplyStorageUsageChange(MetaIndexer *meta_indexer,

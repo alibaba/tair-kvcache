@@ -305,7 +305,7 @@ DataStorageSelectResult DataStorageSelector::SelectCacheWriteDataStorageBackend(
                    instance_group.c_str(),
                    quota.capacity(),
                    group_used_byte_size);
-        result.ec = ErrorCode::EC_ERROR;
+        result.ec = quota.capacity() < 0 ? ErrorCode::EC_ERROR : ErrorCode::EC_NOSPC;
         return result;
     }
 
