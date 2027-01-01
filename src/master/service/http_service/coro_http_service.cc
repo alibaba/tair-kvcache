@@ -129,17 +129,18 @@ bool CoroHttpService::Start(int32_t port, size_t thread_num) {
     return StartListening(port, thread_num) && WaitForExit();
 }
 
-bool CoroHttpService::StartListening(int32_t port, size_t thread_num) {
-    server_ = std::make_unique<coro_http::coro_http_server>(thread_num, static_cast<unsigned short>(port), "0.0.0.0");
-
-    // 注册所有 GET/POST handler
+void CoroHttpService::BindHandlers(coro_http::coro_http_server &server) {
     for (const auto &[path, handler] : get_handlers_) {
-        server_->set_http_handler<coro_http::GET>(path, WrapWithLogger(path, handler));
+        server.set_http_handler<coro_http::GET>(path, WrapWithLogger(path, handler));
     }
     for (const auto &[path, handler] : post_handlers_) {
-        server_->set_http_handler<coro_http::POST>(path, WrapWithLogger(path, handler));
+        server.set_http_handler<coro_http::POST>(path, WrapWithLogger(path, handler));
     }
+}
 
+bool CoroHttpService::StartListening(int32_t port, size_t thread_num) {
+    server_ = std::make_unique<coro_http::coro_http_server>(thread_num, static_cast<unsigned short>(port), "0.0.0.0");
+    BindHandlers(*server_);
     exit_result_.emplace(server_->async_start());
     auto ec = server_->get_errc();
     if (ec) {

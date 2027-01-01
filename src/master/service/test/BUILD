@@ -433,7 +433,11 @@ cc_test(
     srcs = [
         "server_lifecycle_test.cc",
     ],
-    copts = ["-fno-access-control"],
+    copts = [
+        "-std=c++20",
+        "-fcoroutines",
+        "-fno-access-control",
+    ],
     deps = [
         "//src/master/common:unittest",
         "//src/master/config:leader_elector_base",
@@ -441,6 +445,7 @@ cc_test(
         "//src/master/service",
         "//src/master/service:grpc_wrapper",
         "//src/master/service:kv_meta_service_impl",
+        "@yalantinglibs//:ylt",
     ],
 )
 

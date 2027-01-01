@@ -17,6 +17,10 @@
 #include "src/master/service/service_request_pools.h"
 #include "src/master/service/worker.h"
 
+// YalantingLibs exposes cinatra as coro_http.
+namespace cinatra {
+class coro_http_server;
+}
 namespace grpc {
 class Server;
 class ServerBuilder;
@@ -81,6 +85,9 @@ public:
     bool SetBoundGrpcPorts(int rpc_port, int admin_port = 0);
     // Optional for hosts, at most once after Init() and before Start(). Serialize all startup calls.
     bool StartHttpServer();
+    // Alternative to StartHttpServer(): register only Admin routes on a host-owned server.
+    // Start the listener before Start() and drain it before Stop().
+    bool RegisterAdminHttpHandlers(cinatra::coro_http_server &server);
     // Withdraw leadership before the host shuts down its listeners, then call Stop() to drain.
     void BeginShutdown();
 
@@ -94,6 +101,7 @@ private:
     bool CanStart() const { return startup_phase_ != StartupPhase::kInactive && !stop_; }
     bool InitRequestExecutor();
     bool StartRpcServer();
+    std::shared_ptr<AdminServiceHttp> CreateAdminHttpService() const;
     bool StartHttpListeners();
     void CreateMetricsReporter();
     bool StartMetricsReportThread();
@@ -217,6 +225,7 @@ private:
     std::shared_ptr<grpc::Server> admin_rpc_server_;
     std::shared_ptr<MetaServiceHttp> meta_http_service_;
     std::shared_ptr<AdminServiceHttp> admin_http_service_;
+    cinatra::coro_http_server *host_admin_http_ = nullptr; // Borrowed until Start() publishes the bound port.
     std::shared_ptr<DebugServiceHttp> debug_http_service_;
 
     RestartLeaseFile restart_lease_file_;

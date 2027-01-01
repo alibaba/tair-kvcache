@@ -615,6 +615,27 @@ void Server::ApplyGrpcOptions(grpc::ServerBuilder &builder, grpc::ServerBuilder 
                   config_.GetServiceGrpcMemoryQuotaBytes());
 }
 
+std::shared_ptr<AdminServiceHttp> Server::CreateAdminHttpService() const {
+    return std::make_shared<AdminServiceHttp>(metrics_registry_,
+                                              admin_impl_,
+                                              config_.enable_prometheus(),
+                                              config_.prometheus_prefix(),
+                                              config_.prometheus_common_tags());
+}
+
+bool Server::RegisterAdminHttpHandlers(coro_http::coro_http_server &server) {
+    if (startup_phase_ != StartupPhase::kInitialized || stop_) {
+        return false;
+    }
+    admin_http_service_ = CreateAdminHttpService();
+    admin_http_service_->Init();
+    admin_http_service_->RegisterHandler();
+    admin_http_service_->BindHandlers(server);
+    host_admin_http_ = &server;
+    startup_phase_ = StartupPhase::kHttpReady;
+    return true;
+}
+
 bool Server::StartHttpListeners() {
     int32_t http_port = config_.GetServiceHttpPort();
     int32_t admin_http_port = config_.GetServiceAdminHttpPort();
@@ -631,11 +652,7 @@ bool Server::StartHttpListeners() {
         report_event_body_budget_,
         [reporter = metrics_reporter_]() { reporter->ReportEventBodyBudgetRejections(1); });
     meta_http_service_->SetLeaderGuardBeforeRegistryBinding(config_.MetaReplicationEnabled());
-    admin_http_service_ = std::make_shared<AdminServiceHttp>(metrics_registry_,
-                                                             admin_impl_,
-                                                             config_.enable_prometheus(),
-                                                             config_.prometheus_prefix(),
-                                                             config_.prometheus_common_tags());
+    admin_http_service_ = CreateAdminHttpService();
     debug_http_service_ = std::make_shared<DebugServiceHttp>(metrics_registry_, debug_impl_);
 
     ConfigureIngress(*meta_http_service_, *admin_http_service_);
@@ -817,13 +834,21 @@ bool Server::PublishNodeInfo() {
         KVCM_LOG_ERROR("Set the bound gRPC ports before starting the server");
         return false;
     }
+    int admin_http_port = admin_http_service_ ? config_.GetServiceAdminHttpPort() : 0;
+    if (host_admin_http_) {
+        admin_http_port = host_admin_http_->port();
+        if (!admin_http_port || host_admin_http_->get_errc()) {
+            KVCM_LOG_ERROR("Start the host Admin HTTP listener before starting the server");
+            return false;
+        }
+    }
     const auto node_id = leader_elector_->GetSelfNodeID();
     NodeEndpointInfo node_info(node_id,
                                advertised_host_,
                                rpc_port,
                                meta_http_service_ ? config_.GetServiceHttpPort() : 0,
                                admin_port,
-                               admin_http_service_ ? config_.GetServiceAdminHttpPort() : 0,
+                               admin_http_port,
                                config_.GetCustomInfo());
     const auto ec = leader_elector_->SetSelfNodeInfo(node_info);
     if (ec != EC_OK) {
