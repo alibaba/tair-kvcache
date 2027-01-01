@@ -297,7 +297,6 @@ DataStorageSelectResult DataStorageSelector::SelectCacheWriteDataStorageBackend(
         result.ec = ErrorCode::EC_ERROR;
         return result;
     }
-    const bool has_replica_filter = target_type.has_value() || !excluded_storage_types.empty();
     const std::size_t group_used_byte_size = CalcGroupUsedSize(request_context, instance_infos);
     if (quota.capacity() != -1 &&
         (quota.capacity() < 0 || group_used_byte_size >= static_cast<std::size_t>(quota.capacity()))) {
@@ -306,8 +305,7 @@ DataStorageSelectResult DataStorageSelector::SelectCacheWriteDataStorageBackend(
                    instance_group.c_str(),
                    quota.capacity(),
                    group_used_byte_size);
-        // Explicit storage replica requirements retain their documented quota error.
-        result.ec = quota.capacity() < 0 || has_replica_filter ? ErrorCode::EC_ERROR : ErrorCode::EC_NOSPC;
+        result.ec = quota.capacity() < 0 ? ErrorCode::EC_ERROR : ErrorCode::EC_NOSPC;
         return result;
     }
 
@@ -341,7 +339,7 @@ DataStorageSelectResult DataStorageSelector::SelectCacheWriteDataStorageBackend(
     // 0. calculate the candidate list
     std::vector<std::shared_ptr<DataStorageBackend>> candidates;
     GetCandidates(request_context, avail_backends, configured_candidates, storage_quota_avail_table, candidates);
-    if (has_replica_filter) {
+    if (target_type || !excluded_storage_types.empty()) {
         candidates.erase(std::remove_if(candidates.begin(),
                                         candidates.end(),
                                         [&](const auto &backend) {

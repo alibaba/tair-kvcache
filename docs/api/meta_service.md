@@ -160,7 +160,7 @@ curl -g -vvv -X POST http://localhost:6382/api/startWriteCache \
 
 排除模式只统计未被排除类型的 Location；普通补写从过滤后的候选执行原 Group 策略，不写入被排除类型。范围内可执行且尚未覆盖的 Mark 优先引导到具体后端，即使数量已达标也可补写；Mark 沿用迁移准入路径，可以指向普通候选名单外的后端。目标类型被排除时忽略本次 Mark 引导并保留 Mark，暂时不可用时沿用原退路。Finish 清标规则不变。已有 SSD 满足数量要求时，不会仅因 DRAM 副本被回收而补回 DRAM。
 
-在前置检查通过且需要普通分配时，指定类型无可写候选、类型配额已满或排除后无符合 Group 策略的候选，沿用既有映射返回 `INSTANCE_NOT_EXIST`；Group 总配额已满或分配失败返回 `INTERNAL_ERROR`。若全部候选不可用，可能在计数前就返回 `INTERNAL_ERROR`。指定模式不跨类型回退，排除模式不回退到排除类型，均不把分配失败当作跳过成功。详细计数、Mark 和失败语义见[设计说明](../design/start_write_storage_replica.md)。
+在前置检查通过且需要普通分配时，指定类型无可写候选、类型配额已满或排除后无符合 Group 策略的候选，沿用既有映射返回 `INSTANCE_NOT_EXIST`；普通写入、指定模式和排除模式在 Group 总配额已满时统一返回 `REACH_MAX_ENTITY_CAPACITY`（原为 `INTERNAL_ERROR`）。后端分配明确报告空间不足时也返回该状态，无法确定失败原因时返回 `INTERNAL_ERROR`。若全部候选不可用，可能在计数前就返回 `INTERNAL_ERROR`。指定模式不跨类型回退，排除模式不回退到排除类型，均不把分配失败当作跳过成功。详细计数、Mark 和失败语义见[设计说明](../design/start_write_storage_replica.md)。
 
 `cache_key_metas` 可与 `storage_replica_requirement` 同时使用：服务端按原始 key 顺序对齐 metadata，为本次实际补写的副本设置对应值。已有副本的可选刷新遵循上面的规则。C++ `StartWriteWithMeta` 在 metadata 之后接受可选的 `StorageReplicaRequirement`。协议保留已发布的 `storage_replica_requirement = 8`，使用 `cache_key_metas = 9`；此前开发分支使用字段 8 的实验版 SDK 与服务端须一起重新构建，不能与此版本混用。
 

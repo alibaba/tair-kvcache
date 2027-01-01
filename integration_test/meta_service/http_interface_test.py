@@ -389,9 +389,14 @@ class MetaServiceHttpTest(cases.MetaServiceTestBase):
         self.assertEqual([], response.get("locations", []), response)
 
     def test_storage_replica_requirement_quota_error_codes(self):
-        for name, total_quota, type_quota, expected in (
-            ("replica_total_quota", 0, 1024, "INTERNAL_ERROR"),
-            ("replica_type_quota", 1024, 0, "INSTANCE_NOT_EXIST"),
+        target = {"storage_type": "ST_NFS", "min_location_count": 1}
+        exclude = {"excluded_storage_types": ["ST_EVENT_REPORT_L1P5", "ST_EVENT_REPORT_L2"],
+                   "min_location_count": 1}
+        for name, total_quota, type_quota, requirement, expected in (
+            ("plain_total_quota", 0, 1024, None, "REACH_MAX_ENTITY_CAPACITY"),
+            ("replica_total_quota", 0, 1024, target, "REACH_MAX_ENTITY_CAPACITY"),
+            ("exclude_total_quota", 0, 1024, exclude, "REACH_MAX_ENTITY_CAPACITY"),
+            ("replica_type_quota", 1024, 0, target, "INSTANCE_NOT_EXIST"),
         ):
             with self.subTest(name=name):
                 group = self._event_report_instance_group(name, "", storage_uri="local://?capacity=64")
@@ -406,12 +411,14 @@ class MetaServiceHttpTest(cases.MetaServiceTestBase):
                     "model_deployment": self._get_test_model_deployment(),
                     "location_spec_infos": [{"name": "tp0", "size": 1024}],
                 })
-                response = self._client.start_write_cache({
+                request = {
                     "instance_id": name,
                     "block_keys": [83003],
                     "write_timeout_seconds": 30,
-                    "storage_replica_requirement": {"storage_type": "ST_NFS", "min_location_count": 1},
-                }, check_response=False)
+                }
+                if requirement is not None:
+                    request["storage_replica_requirement"] = requirement
+                response = self._client.start_write_cache(request, check_response=False)
                 self.assertEqual(expected, response["header"]["status"]["code"])
                 self.assertEqual([], response.get("locations", []), response)
 
