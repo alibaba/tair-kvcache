@@ -440,6 +440,10 @@ bool Server::Start() {
     if (!CanStart()) {
         return false;
     }
+    if (startup_phase_ == StartupPhase::kAwaitingAdminHttpPort) {
+        KVCM_LOG_ERROR("Set the bound Admin HTTP port before starting the server");
+        return false;
+    }
     if (!meta_service_) {
         if (!StartRpcServer()) {
             startup_phase_ = StartupPhase::kInactive;
@@ -627,11 +631,23 @@ bool Server::RegisterAdminHttpHandlers(coro_http::coro_http_server &server) {
     if (startup_phase_ != StartupPhase::kInitialized || stop_) {
         return false;
     }
-    admin_http_service_ = CreateAdminHttpService();
-    admin_http_service_->Init();
-    admin_http_service_->RegisterHandler();
-    admin_http_service_->BindHandlers(server);
-    host_admin_http_ = &server;
+    auto service = CreateAdminHttpService();
+    service->RegisterHandler();
+    if (!service->BindHandlers(server)) {
+        return false;
+    }
+    service->Init();
+    admin_http_service_ = std::move(service);
+    startup_phase_ = StartupPhase::kAwaitingAdminHttpPort;
+    return true;
+}
+
+bool Server::SetBoundAdminHttpPort(int port) {
+    if (startup_phase_ != StartupPhase::kAwaitingAdminHttpPort || stop_ || port <= 0 || port > 65535) {
+        return false;
+    }
+    config_.SetServicePorts(
+        config_.GetServiceRpcPort(), config_.GetServiceHttpPort(), config_.GetServiceAdminRpcPort(), port);
     startup_phase_ = StartupPhase::kHttpReady;
     return true;
 }
@@ -834,21 +850,13 @@ bool Server::PublishNodeInfo() {
         KVCM_LOG_ERROR("Set the bound gRPC ports before starting the server");
         return false;
     }
-    int admin_http_port = admin_http_service_ ? config_.GetServiceAdminHttpPort() : 0;
-    if (host_admin_http_) {
-        admin_http_port = host_admin_http_->port();
-        if (!admin_http_port || host_admin_http_->get_errc()) {
-            KVCM_LOG_ERROR("Start the host Admin HTTP listener before starting the server");
-            return false;
-        }
-    }
     const auto node_id = leader_elector_->GetSelfNodeID();
     NodeEndpointInfo node_info(node_id,
                                advertised_host_,
                                rpc_port,
                                meta_http_service_ ? config_.GetServiceHttpPort() : 0,
                                admin_port,
-                               admin_http_port,
+                               admin_http_service_ ? config_.GetServiceAdminHttpPort() : 0,
                                config_.GetCustomInfo());
     const auto ec = leader_elector_->SetSelfNodeInfo(node_info);
     if (ec != EC_OK) {

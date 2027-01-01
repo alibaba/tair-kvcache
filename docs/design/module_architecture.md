@@ -44,7 +44,7 @@ KVCache Manager 采用中心化元数据管理 + 去中心化数据搬运：KVCM
 
 需要共用外部 gRPC Server 时，宿主在 `Init()` 后调用 `RegisterGrpcServices()`，监听成功后调用 `Start()`。若端口与配置不同（如绑定 `:0`），在 `Start()` 前用 `SetBoundGrpcPorts()` 传入实际端口。此模式下 HTTP 可选，可调用 `StartHttpServer()` 启用内置 HTTP 监听。
 
-宿主也可以在 `Init()` 后调用 `RegisterAdminHttpHandlers(http)`，将 Admin 路由注册到自己的 `coro_http_server`。此时不启动内置 HTTP 监听，也不注册 Meta 和 Debug 路由。宿主先启动 HTTP 监听，再调用 `Start()` 发布实际端口。退出时先调用 `BeginShutdown()`，再关闭并排空宿主管理的监听器，最后调用 `Stop()` 和 `Wait()`。
+宿主也可以在 `Init()` 后调用 `RegisterAdminHttpHandlers(http)`，将 Admin 路由注册到自己的 `coro_http_server`。若已有相同方法和路径的路由，注册失败并保留原路由。此模式不启动内置 HTTP 监听，也不注册 Meta 和 Debug 路由。宿主监听成功后调用 `SetBoundAdminHttpPort(http.port())`，再调用 `Start()` 发布节点信息。退出时先调用 `BeginShutdown()`，再关闭并排空宿主管理的监听器，最后调用 `Stop()` 和 `Wait()`。
 
 进程装配由 `CommandLine` 管理：先启动可选 `ProcessExtension`，再初始化 Server；Server 初始化成功后、Start 前经 `OnServerReady` 把 Server 的 MetricsRegistry 借给扩展（扩展自有指标与 Server 同 registry 导出），退出或启动失败时先停止、等待 Server，经 `OnServerShutdown` 让扩展释放 registry 引用后再销毁 Server，再关闭扩展，最后释放日志设施；`OnServerShutdown` 抛异常被宿主 containment 记录日志，不跳过其余 teardown。扩展接口和默认空实现均由本仓提供，使用方通过公开的 Bazel label flag 选择自己的工厂实现；公共构建不反向引用使用方仓库。此生命周期独立于分片选主与 Storage 实例，接口和失败处理约束见 [进程扩展](../develop/process_extensions.md)。
 

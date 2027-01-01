@@ -129,18 +129,35 @@ bool CoroHttpService::Start(int32_t port, size_t thread_num) {
     return StartListening(port, thread_num) && WaitForExit();
 }
 
-void CoroHttpService::BindHandlers(coro_http::coro_http_server &server) {
+bool CoroHttpService::BindHandlers(coro_http::coro_http_server &server) {
+    const auto &router = server.get_router();
+    auto has_conflict = [&router](coro_http::http_method method, const auto &handlers) {
+        for (const auto &[path, handler] : handlers) {
+            const auto key = std::string(coro_http::method_name(method)) + " " + path;
+            if (router.get_handlers().contains(key) || router.get_coro_handlers().contains(key)) {
+                KVCM_LOG_ERROR("HTTP route already registered: %s", key.c_str());
+                return true;
+            }
+        }
+        return false;
+    };
+    if (has_conflict(coro_http::GET, get_handlers_) || has_conflict(coro_http::POST, post_handlers_)) {
+        return false;
+    }
     for (const auto &[path, handler] : get_handlers_) {
         server.set_http_handler<coro_http::GET>(path, WrapWithLogger(path, handler));
     }
     for (const auto &[path, handler] : post_handlers_) {
         server.set_http_handler<coro_http::POST>(path, WrapWithLogger(path, handler));
     }
+    return true;
 }
 
 bool CoroHttpService::StartListening(int32_t port, size_t thread_num) {
     server_ = std::make_unique<coro_http::coro_http_server>(thread_num, static_cast<unsigned short>(port), "0.0.0.0");
-    BindHandlers(*server_);
+    if (!BindHandlers(*server_)) {
+        return false;
+    }
     exit_result_.emplace(server_->async_start());
     auto ec = server_->get_errc();
     if (ec) {

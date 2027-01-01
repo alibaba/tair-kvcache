@@ -40,7 +40,7 @@ public:
     virtual void Init() = 0;
     virtual void RegisterHandler() = 0;
 
-    void BindHandlers(coro_http::coro_http_server &server);
+    bool BindHandlers(coro_http::coro_http_server &server);
     bool Start(int32_t port, size_t thread_num = std::thread::hardware_concurrency());
     bool StartListening(int32_t port, size_t thread_num);
     bool WaitForExit();

@@ -86,8 +86,10 @@ public:
     // Optional for hosts, at most once after Init() and before Start(). Serialize all startup calls.
     bool StartHttpServer();
     // Alternative to StartHttpServer(): register only Admin routes on a host-owned server.
-    // Start the listener before Start() and drain it before Stop().
+    // Register before listening. A route conflict leaves the host router unchanged.
     bool RegisterAdminHttpHandlers(cinatra::coro_http_server &server);
+    // After listening succeeds, supply the bound port before Start(). Drain the listener before Stop().
+    bool SetBoundAdminHttpPort(int port);
     // Withdraw leadership before the host shuts down its listeners, then call Stop() to drain.
     void BeginShutdown();
 
@@ -202,6 +204,7 @@ private:
     enum class StartupPhase {
         kInactive,
         kInitialized,
+        kAwaitingAdminHttpPort,
         kHttpReady
     };
     StartupPhase startup_phase_ = StartupPhase::kInactive;
@@ -225,7 +228,6 @@ private:
     std::shared_ptr<grpc::Server> admin_rpc_server_;
     std::shared_ptr<MetaServiceHttp> meta_http_service_;
     std::shared_ptr<AdminServiceHttp> admin_http_service_;
-    cinatra::coro_http_server *host_admin_http_ = nullptr; // Borrowed until Start() publishes the bound port.
     std::shared_ptr<DebugServiceHttp> debug_http_service_;
 
     RestartLeaseFile restart_lease_file_;
