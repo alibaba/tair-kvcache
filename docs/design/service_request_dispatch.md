@@ -54,9 +54,9 @@ gRPC Call 持有请求、响应、ServerContext 和 writer，最后 Finish CQ �
 
 | 配置 | 默认 | 含义 |
 |---|---|---|
-| `kvcm.service.worker_thread_num` | `0` | 正数指定总线程数。0 或未配置时取 `max(2, ceil(有效 CPU 核数 × 1.2))` |
+| `kvcm.service.worker_thread_num` | `0` | 正数指定总线程数。0 或未配置时取 `max(2, ceil(有效 CPU 核数 × 1.5))` |
 | `kvcm.service.worker_queue_capacity` | `2048` | 等待请求上限，不含运行中请求，显式 0 不限制。分池后仅作用于普通池 |
-| `kvcm.service.fast_path_ratio` | `0.25` | 范围 [0, 1)，快速专属线程数为 `min(total - 1, ceil(total × ratio))`。总数为 1 或比例为 0 时单池 |
+| `kvcm.service.fast_path_ratio` | `0.2` | 范围 [0, 1)，快速专属线程数为 `min(total - 1, ceil(total × ratio))`。总数为 1 或比例为 0 时单池 |
 | `kvcm.service.fast_path_worker_queue_capacity` | `64` | 快速池等待请求上限，分池时必须为正数 |
 | `kvcm.service.grpc_cq_thread_num` | `0` | CQ poller 数（每 poller 独立 1 个 CQ）；0 自动取 `clamp(hardware_concurrency() / 4, 2, 32)`，正数显式指定 |
 | `kvcm.service.worker_shutdown_mode` | `discard_pending` | 也支持 drain |
@@ -71,7 +71,7 @@ gRPC transport 仍为 OK；C++/Python SDK 将队满映射为 ER_SERVICE_BUSY，�
 
 grpc_max_threads 继续限制同步 Admin/Debug 和 Optimizer，不再为 Meta worker 提供回退值，不限制 Meta CQ。若其为正数且未显式指定业务线程总数，启动日志会提示迁移到 `kvcm.service.worker_thread_num`。
 自动计算有效核数只用于业务线程。CQ 和 HTTP IO 的自动值仍按硬件并发数计算。小配额容器可分别设置 `kvcm.service.grpc_cq_thread_num` 和 `kvcm.service.io_thread_num`。
-有效核数在启动时取硬件并发数、Linux CPU 亲和性与可见的 cgroup CPU 配额的较小值，分数核保留至向上取整。32 核默认总数 39，快速专属 10、普通专属 5、共享 24。普通专属线程取剩余预算和 ceil(total / 8) 的较小值。运行中总线程数不变。
+有效核数在启动时取硬件并发数、Linux CPU 亲和性与可见的 cgroup CPU 配额的较小值，分数核保留至向上取整。32 核默认总数 48，快速专属 10、普通专属 6、共享 32。普通专属线程取剩余预算和 ceil(total / 8) 的较小值。运行中总线程数不变。
 FinishWriteCache 保留在普通池，避免写入完成和失败块回收准备占用 Match 的快速队列。普通池饱和时需观察写入重试。
 异步 Meta 的队列反压不同于原同步线程耗尽时的 RESOURCE_EXHAUSTED。
 
