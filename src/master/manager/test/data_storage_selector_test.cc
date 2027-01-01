@@ -374,7 +374,10 @@ TEST_F(DataStorageSelectorTest, TestExplicitTypeKeepsQuotaAndWritableChecks) {
     EXPECT_EQ(EC_NOENT, select().ec);
     quota.set_capacity(0);
     instance_group_g->set_quota(quota);
-    EXPECT_EQ(EC_NOSPC, select().ec);
+    EXPECT_EQ(EC_ERROR, select().ec);
+    const auto excluded = data_storage_selector_->SelectCacheWriteDataStorageBackend(
+        request_context_.get(), "default_test_group", std::nullopt, {DataStorageType::DATA_STORAGE_TYPE_HF3FS});
+    EXPECT_EQ(EC_ERROR, excluded.ec);
     quota.set_capacity(1024);
     quota.set_quota_config({});
     instance_group_g->set_quota(quota);
