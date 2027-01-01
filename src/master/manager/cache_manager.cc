@@ -2233,7 +2233,6 @@ CacheManager::StartWriteCache(RequestContext *request_context,
     }
 
     std::vector<std::string> location_ids;
-    std::string write_session_id = StringUtil::GenerateRandomString(32);
     if (new_keys.empty()) {
         // if no new keys, delete this write_session_id as soon as possible
         write_timeout_seconds = 10; // seconds
@@ -2324,15 +2323,15 @@ CacheManager::StartWriteCache(RequestContext *request_context,
         return {EC_SERVICE_NOT_LEADER, StartWriteCacheInfo{}};
     }
     const uint64_t write_generation = schedule_plan_executor_->Deletes().Generation();
-    write_location_manager_->Put(
-        write_session_id,
-        instance_id,
-        std::move(new_keys),
-        std::move(location_ids),
-        std::move(write_location_spec_names),
-        std::min(kMaxWriteTimeoutSeconds, write_timeout_seconds),
-        [this, trace_id, instance_id, write_session_id, primary_epoch, write_generation](
-            std::unique_ptr<WriteLocationManager::WriteLocationInfo> write_location_info) {
+    const auto timeout = std::min(kMaxWriteTimeoutSeconds, write_timeout_seconds);
+    WriteLocationManager::WriteLocationInfo info{
+        instance_id, std::move(new_keys), std::move(location_ids), std::move(write_location_spec_names)};
+    std::string write_session_id;
+    // A collision must not cancel another writer's cleanup or let its Finish consume this session.
+    for (;;) {
+        write_session_id = StringUtil::GenerateRandomString(32);
+        auto on_timeout = [this, trace_id, instance_id, write_session_id, primary_epoch, write_generation](
+                              std::unique_ptr<WriteLocationManager::WriteLocationInfo> write_location_info) {
             if (!PrimaryEpochIsCurrent(primary_epoch) ||
                 !schedule_plan_executor_->Deletes().Accepting(write_generation)) {
                 return;
@@ -2346,7 +2345,11 @@ CacheManager::StartWriteCache(RequestContext *request_context,
                 succeed_block,
                 CacheManager::FinishWriteCacheOptions::WithWriteLocationInfo(std::move(write_location_info)));
             static_cast<void>(ec);
-        });
+        };
+        if (write_location_manager_->TryPut(write_session_id, info, timeout, std::move(on_timeout))) {
+            break;
+        }
+    }
     KVCM_METRICS_COLLECTOR_CHRONO_MARK_END(service_metrics_collector, PutWriteLocationManager);
     if (event_manager_) {
         auto start_write_event = std::make_shared<StartWriteCacheEvent>(instance_id);

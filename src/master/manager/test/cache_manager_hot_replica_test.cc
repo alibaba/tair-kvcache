@@ -596,7 +596,6 @@ TEST_F(CacheManagerHotReplicaTest, ExpirationRunsAfterAStopAndRestart) {
         "new-role", {8}, {"location"}, 0, [&callbacks](std::unique_ptr<WriteLocationManager::WriteLocationInfo>) {
             ++callbacks;
         });
-    writes.next_sleep_time_us_.store(1000);
     writes.Start();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (callbacks.load() == 0 && std::chrono::steady_clock::now() < deadline) {

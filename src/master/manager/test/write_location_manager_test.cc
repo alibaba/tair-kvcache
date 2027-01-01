@@ -99,17 +99,88 @@ TEST_F(WriteLocationManagerTest, FinishValidationMismatchDoesNotConsumeSession) 
     EXPECT_FALSE(manager_.HasLocationId("id1"));
 }
 
-TEST_F(WriteLocationManagerTest, ExpireLoopTest) {
+TEST_F(WriteLocationManagerTest, EarlierDeadlineWakesSleepingExpireLoop) {
+    using namespace std::chrono_literals;
+    manager_.Put("long", {0}, {"long"}, 60, [](WriteLocationInfoPtr) {});
     manager_.Start();
-    manager_.Put("session_1", {1, 2, 3}, {"id1", "id2", "id3"}, 1, [this](WriteLocationInfoPtr info) {
+    {
+        // The loop releases stop_mutex_ when it starts waiting after the first scan.
+        std::unique_lock lock(manager_.stop_mutex_);
+        ASSERT_TRUE(manager_.stop_cond_.wait_for(lock, 2s, [this] {
+            return !manager_.expiring_ && manager_.next_wakeup_point_us_.load() > TimestampUtil::GetSteadyTimeUs();
+        }));
+    }
+    std::promise<void> expired;
+    manager_.Put("session_1", {1, 2, 3}, {"id1", "id2", "id3"}, 1, [this, &expired](WriteLocationInfoPtr info) {
         WriteLocationManager::WriteLocationInfo dummy;
         ASSERT_FALSE(this->manager_.GetAndDelete("session_1", dummy));
         ASSERT_EQ(std::vector<int64_t>({1, 2, 3}), info->keys);
         ASSERT_EQ(std::vector<std::string>({"id1", "id2", "id3"}), info->location_ids);
+        expired.set_value();
     });
-    ASSERT_EQ(1, manager_.ExpireSize());
-    std::this_thread::sleep_for(std::chrono::seconds(6));
-    ASSERT_EQ(0, manager_.ExpireSize());
+    EXPECT_EQ(std::future_status::ready, expired.get_future().wait_for(2s));
+    manager_.Stop();
+    EXPECT_EQ(1u, manager_.ExpireSize());
+    EXPECT_TRUE(manager_.HasLocationId("long"));
+}
+
+TEST_F(WriteLocationManagerTest, OverduePutDuringCallbackDoesNotPinWakeup) {
+    using namespace std::chrono_literals;
+    std::promise<void> expired;
+    manager_.Put("long", {1}, {"long"}, 60, [](WriteLocationInfoPtr) {});
+    manager_.Put("first", {2}, {"first"}, 0, [this, &expired](WriteLocationInfoPtr) {
+        manager_.Put("overdue", {3}, {"overdue"}, -1, [&expired](WriteLocationInfoPtr) { expired.set_value(); });
+    });
+    const auto start = TimestampUtil::GetSteadyTimeUs();
+    manager_.Start();
+    EXPECT_EQ(std::future_status::ready, expired.get_future().wait_for(2s));
+    manager_.Stop();
+    EXPECT_EQ(1u, manager_.ExpireSize());
+    EXPECT_TRUE(manager_.HasLocationId("long"));
+    EXPECT_GT(manager_.next_wakeup_point_us_.load(), start + 1000000);
+}
+
+TEST_F(WriteLocationManagerTest, DuplicateSessionReplacesDeadlineAndLocationReferences) {
+    manager_.Put("session", {1, 2}, {"old", "shared"}, 0, [](WriteLocationInfoPtr) { FAIL(); });
+    manager_.Put("session", {3, 4}, {"new", "shared"}, 60, [](WriteLocationInfoPtr) { FAIL(); });
+    EXPECT_EQ(1u, manager_.ExpireSize());
+    EXPECT_FALSE(manager_.HasLocationId("old"));
+    EXPECT_TRUE(manager_.HasLocationId("shared"));
+    EXPECT_TRUE(manager_.HasLocationId("new"));
+
+    manager_.session_id_map_.DropByExpirePoint(TimestampUtil::GetSteadyTimeUs());
+    WriteLocationManager::WriteLocationInfo info;
+    ASSERT_TRUE(manager_.GetAndDelete("session", info));
+    EXPECT_EQ((std::vector<std::string>{"new", "shared"}), info.location_ids);
+    EXPECT_EQ(0u, manager_.ExpireSize());
+    EXPECT_TRUE(manager_.session_id_map_.IsLocationIndexEmpty());
+}
+
+TEST_F(WriteLocationManagerTest, TryPutCollisionPreservesTimeoutAndAllowsRetry) {
+    WriteLocationManager::WriteLocationInfo first{"instance", {1, 2}, {"old", "shared"}, {"tp0"}};
+    WriteLocationManager::WriteLocationInfo second{"instance", {3, 4}, {"new", "shared"}, {"tp1"}};
+    WriteLocationInfoPtr expired;
+    ASSERT_TRUE(manager_.TryPut("id", first, 0, [&](WriteLocationInfoPtr info) { expired = std::move(info); }));
+    ASSERT_FALSE(manager_.TryPut("id", second, 60, [](WriteLocationInfoPtr) { FAIL(); }));
+    EXPECT_EQ(nullptr, expired);
+    EXPECT_EQ(1u, manager_.ExpireSize());
+    EXPECT_TRUE(manager_.HasLocationId("old"));
+    EXPECT_FALSE(manager_.HasLocationId("new"));
+
+    ASSERT_TRUE(manager_.TryPut("retry", second, 60, [](WriteLocationInfoPtr) { FAIL(); }));
+    manager_.session_id_map_.DropByExpirePoint(TimestampUtil::GetSteadyTimeUs());
+    ASSERT_NE(nullptr, expired);
+    EXPECT_EQ((std::vector<int64_t>{1, 2}), expired->keys);
+    EXPECT_EQ((std::vector<std::string>{"old", "shared"}), expired->location_ids);
+    EXPECT_FALSE(manager_.HasLocationId("old"));
+    EXPECT_TRUE(manager_.HasLocationId("shared"));
+
+    WriteLocationManager::WriteLocationInfo info;
+    ASSERT_EQ(WriteLocationManager::TakeResult::SUCCESS,
+              manager_.GetAndDeleteForFinish("retry", "instance", BlockMaskOffset{2}, 2, {"tp1"}, info));
+    EXPECT_EQ((std::vector<int64_t>{3, 4}), info.keys);
+    EXPECT_EQ((std::vector<std::string>{"new", "shared"}), info.location_ids);
+    EXPECT_TRUE(manager_.session_id_map_.IsLocationIndexEmpty());
 }
 
 TEST_F(WriteLocationManagerTest, HandoffRetainsExpiredSessionAndDrainsInFlightCallback) {
@@ -527,7 +598,7 @@ TEST_F(WriteLocationManagerTest, DropByExpirePointTracksEarliestAcrossShards) {
     ASSERT_EQ(3u, manager.ExpireSize());
 
     // Nothing expired yet.
-    EXPECT_EQ(0, manager.session_id_map_.DropByExpirePoint(500));
+    EXPECT_EQ(1000, manager.session_id_map_.DropByExpirePoint(500));
     EXPECT_EQ(3u, manager.ExpireSize());
     EXPECT_TRUE(expired_sessions.empty());
 

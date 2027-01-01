@@ -70,6 +70,13 @@ public:
     void DoCleanup();
     // The caller stops expiration and drains requests before dropping obsolete sessions.
     void ClearSessionsWithoutCallbacks();
+    // Consume info only on success. On collision the caller can retry with a new
+    // ID and callback without disturbing the existing session's timeout.
+    [[nodiscard]] bool TryPut(const std::string &write_session_id,
+                              WriteLocationInfo &info,
+                              int64_t write_timeout_seconds,
+                              CallBack callback);
+    // Explicit replacement cancels the previous callback.
     void Put(const std::string &write_session_id,
              std::vector<int64_t> &&keys,
              std::vector<std::string> &&location_ids,
@@ -103,8 +110,17 @@ public:
     size_t ExpireSize() const { return session_id_map_.Size(); }
 
 private:
+    enum class OnDuplicate {
+        REPLACE,
+        REJECT,
+    };
+    bool PutImpl(const std::string &write_session_id,
+                 WriteLocationInfo &info,
+                 int64_t write_timeout_seconds,
+                 CallBack callback,
+                 OnDuplicate on_duplicate);
     void ExpireLoop();
-    void StoreMinNextSleepTimeUs(int64_t next_sleep_time_us);
+    bool AdvanceWakeup(int64_t expire_point);
     struct ExpireUnit {
         int64_t expire_point;
         std::string write_session_id;
@@ -141,7 +157,7 @@ private:
         int64_t DropByExpirePoint(int64_t cur_point); // drop by cur_point, return next expire_point
         void DropAll();
         void Clear();
-        void Put(ExpireUnitPtr unit);
+        bool Put(ExpireUnitPtr unit, OnDuplicate on_duplicate = OnDuplicate::REPLACE);
         bool GetAndDelete(const std::string &write_session_id, WriteLocationInfo &location_info);
         TakeResult GetAndDeleteForFinish(const std::string &write_session_id,
                                          const std::string &instance_id,
@@ -194,7 +210,7 @@ private:
     std::thread expire_thread_;
     bool started_ = false;
     std::atomic_bool stop_ = false;
-    alignas(64) std::atomic_int64_t next_sleep_time_us_;
+    alignas(64) std::atomic_int64_t next_wakeup_point_us_{0};
     std::mutex stop_mutex_;
     std::condition_variable stop_cond_;
     bool expiration_paused_ = false;
