@@ -440,6 +440,10 @@ bool Server::Start() {
     if (!CanStart()) {
         return false;
     }
+    if (startup_phase_ == StartupPhase::kAwaitingAdminHttpPort) {
+        KVCM_LOG_ERROR("Set the bound Admin HTTP port before starting the server");
+        return false;
+    }
     if (!meta_service_) {
         if (!StartRpcServer()) {
             startup_phase_ = StartupPhase::kInactive;
@@ -615,6 +619,39 @@ void Server::ApplyGrpcOptions(grpc::ServerBuilder &builder, grpc::ServerBuilder 
                   config_.GetServiceGrpcMemoryQuotaBytes());
 }
 
+std::shared_ptr<AdminServiceHttp> Server::CreateAdminHttpService() const {
+    return std::make_shared<AdminServiceHttp>(metrics_registry_,
+                                              admin_impl_,
+                                              config_.enable_prometheus(),
+                                              config_.prometheus_prefix(),
+                                              config_.prometheus_common_tags());
+}
+
+bool Server::RegisterAdminHttpHandlers(coro_http::coro_http_server &server) {
+    if (startup_phase_ != StartupPhase::kInitialized || stop_) {
+        return false;
+    }
+    auto service = CreateAdminHttpService();
+    service->RegisterHandler();
+    if (!service->BindHandlers(server)) {
+        return false;
+    }
+    service->Init();
+    admin_http_service_ = std::move(service);
+    startup_phase_ = StartupPhase::kAwaitingAdminHttpPort;
+    return true;
+}
+
+bool Server::SetBoundAdminHttpPort(int port) {
+    if (startup_phase_ != StartupPhase::kAwaitingAdminHttpPort || stop_ || port <= 0 || port > 65535) {
+        return false;
+    }
+    config_.SetServicePorts(
+        config_.GetServiceRpcPort(), config_.GetServiceHttpPort(), config_.GetServiceAdminRpcPort(), port);
+    startup_phase_ = StartupPhase::kHttpReady;
+    return true;
+}
+
 bool Server::StartHttpListeners() {
     int32_t http_port = config_.GetServiceHttpPort();
     int32_t admin_http_port = config_.GetServiceAdminHttpPort();
@@ -631,11 +668,7 @@ bool Server::StartHttpListeners() {
         report_event_body_budget_,
         [reporter = metrics_reporter_]() { reporter->ReportEventBodyBudgetRejections(1); });
     meta_http_service_->SetLeaderGuardBeforeRegistryBinding(config_.MetaReplicationEnabled());
-    admin_http_service_ = std::make_shared<AdminServiceHttp>(metrics_registry_,
-                                                             admin_impl_,
-                                                             config_.enable_prometheus(),
-                                                             config_.prometheus_prefix(),
-                                                             config_.prometheus_common_tags());
+    admin_http_service_ = CreateAdminHttpService();
     debug_http_service_ = std::make_shared<DebugServiceHttp>(metrics_registry_, debug_impl_);
 
     ConfigureIngress(*meta_http_service_, *admin_http_service_);

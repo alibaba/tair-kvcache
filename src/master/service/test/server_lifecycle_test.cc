@@ -14,6 +14,8 @@
 #include "src/master/protocol/protobuf/meta_service.grpc.pb.h"
 #include "src/master/service/kv_meta_service_impl.h"
 #include "src/master/service/server.h"
+#include "ylt/coro_http/coro_http_client.hpp"
+#include "ylt/coro_http/coro_http_server.hpp"
 
 using namespace kv_cache_manager;
 
@@ -47,6 +49,16 @@ protected:
         }
         rpc_ = builder.BuildAndStart();
         return rpc_ && server_.SetBoundGrpcPorts(port_) && server_.Start();
+    }
+
+    bool InitForHostAdminHttp() {
+        ServerConfig config;
+        return config.Parse("",
+                            {{"kvcm.coordination.uri", "memory://"},
+                             {"kvcm.service.worker_thread_num", "1"},
+                             {"kvcm.service.grpc_cq_thread_num", "1"},
+                             {"kvcm.service.admin_http_port", "12348"}}) &&
+               server_.Init(config);
     }
 
     // Keep leadership deterministic for the admission tests.
@@ -153,6 +165,74 @@ TEST_F(ServerLifecycleTest, HttpStartsOnlyOnceBetweenInitAndStart) {
     ASSERT_TRUE(server_.Init(config));
     ASSERT_TRUE(server_.StartHttpServer());
     EXPECT_FALSE(server_.StartHttpServer());
+}
+
+TEST_F(ServerLifecycleTest, UnboundHostAdminPortIsNotPublished) {
+    ASSERT_TRUE(InitForHostAdminHttp());
+    EXPECT_FALSE(server_.SetBoundAdminHttpPort(12348));
+    coro_http::coro_http_server http(1, 12348, "127.0.0.1", false);
+    ASSERT_TRUE(server_.RegisterAdminHttpHandlers(http));
+    EXPECT_FALSE(server_.SetBoundAdminHttpPort(0));
+    EXPECT_FALSE(server_.SetBoundAdminHttpPort(65536));
+    EXPECT_FALSE(server_.Start());
+    NodeEndpointInfo node;
+    EXPECT_EQ(EC_NOENT, server_.leader_elector_->GetSelfNodeInfo(node));
+}
+
+TEST_F(ServerLifecycleTest, ConflictingAdminRoutesLeaveHostRoutesIntact) {
+    ASSERT_TRUE(InitForHostAdminHttp());
+
+    coro_http::coro_http_server http(1, 0, "127.0.0.1", false);
+    http.set_http_handler<coro_http::GET>("/metrics",
+                                          [](coro_http::coro_http_request &, coro_http::coro_http_response &) {});
+    EXPECT_FALSE(server_.RegisterAdminHttpHandlers(http));
+    EXPECT_EQ(1u, http.get_router().get_handlers().size());
+    EXPECT_TRUE(http.get_router().get_coro_handlers().empty());
+
+    coro_http::coro_http_server other(1, 0, "127.0.0.1", false);
+    other.set_http_handler<coro_http::POST>(
+        "/api/checkHealth",
+        [](coro_http::coro_http_request &, coro_http::coro_http_response &) -> async_simple::coro::Lazy<void> {
+            co_return;
+        });
+    EXPECT_FALSE(server_.RegisterAdminHttpHandlers(other));
+    EXPECT_EQ(1u, other.get_router().get_coro_handlers().size());
+}
+
+TEST_F(ServerLifecycleTest, HostServesAdminRoutesAlongsideItsOwn) {
+    coro_http::coro_http_server http(1, 0, "127.0.0.1", false);
+    http.set_http_handler<coro_http::GET>("/api/checkHealth",
+                                          [](coro_http::coro_http_request &, coro_http::coro_http_response &res) {
+                                              res.set_status_and_content(coro_http::status_type::ok, "host");
+                                          });
+    EXPECT_FALSE(server_.RegisterAdminHttpHandlers(http));
+    ASSERT_TRUE(InitForHostAdminHttp());
+    ASSERT_TRUE(server_.RegisterAdminHttpHandlers(http));
+    EXPECT_FALSE(server_.RegisterAdminHttpHandlers(http));
+    EXPECT_FALSE(server_.StartHttpServer());
+    auto stopped = http.async_start();
+    ASSERT_FALSE(http.get_errc());
+    ASSERT_GT(http.port(), 0);
+    ASSERT_TRUE(server_.SetBoundAdminHttpPort(http.port()));
+    ASSERT_TRUE(server_.Start());
+    EXPECT_FALSE(server_.SetBoundAdminHttpPort(http.port()));
+    EXPECT_EQ(nullptr, server_.meta_http_service_);
+    EXPECT_EQ(nullptr, server_.debug_http_service_);
+    NodeEndpointInfo node;
+    ASSERT_EQ(EC_OK, server_.leader_elector_->GetSelfNodeInfo(node));
+    EXPECT_EQ(0, node.meta_http_port());
+    EXPECT_EQ(http.port(), node.admin_http_port());
+
+    const auto url = "http://127.0.0.1:" + std::to_string(http.port());
+    coro_http::coro_http_client client;
+    EXPECT_EQ(200, client.get(url + "/api/healthy").status);
+    EXPECT_EQ(200, client.get(url + "/metrics").status);
+    EXPECT_EQ(200, client.post(url + "/api/checkHealth", "{}", coro_http::req_content_type::json).status);
+    server_.BeginShutdown();
+    EXPECT_EQ("host", client.get(url + "/api/checkHealth").resp_body);
+    http.stop();
+    const auto ec = std::move(stopped).get();
+    EXPECT_TRUE(!ec || ec == asio::error::operation_aborted) << ec.message();
 }
 
 TEST_F(ServerLifecycleTest, DisabledKvMetaDoesNotAlterPrimaryMetaListener) {
