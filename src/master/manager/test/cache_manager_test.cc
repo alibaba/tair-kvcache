@@ -3059,7 +3059,7 @@ TEST_F(CacheManagerTest, TestStartWriteCacheSpecGroupNamesWithTokenIdsOnly) {
     // A mismatched length must still be rejected.
     auto [ec_bad, info_bad] =
         cache_manager_->StartWriteCache(request_context_.get(), "token_only_sg", {}, tokens, {"full"}, 100000000);
-    ASSERT_NE(EC_OK, ec_bad);
+    ASSERT_EQ(EC_BADARGS, ec_bad);
 }
 
 TEST_F(CacheManagerTest, TestStartWriteCacheRecordWriteBytes) {
@@ -3886,6 +3886,59 @@ TEST_F(CacheManagerTest, TestStorageReplicaRequirementKeepsMarkAndFinishRules) {
     EXPECT_FALSE(marks[0].HasValidMark());
 }
 
+TEST_F(CacheManagerTest, TestStartWriteCacheWithEmptyAndNamedSpecGroups) {
+    for (int64_t state_size : {512, 1024}) {
+        SCOPED_TRACE(state_size);
+        const std::string instance_id = "mixed_groups_" + std::to_string(state_size);
+        const auto result = cache_manager_->RegisterInstance(request_context_.get(),
+                                                             "default",
+                                                             instance_id,
+                                                             64,
+                                                             {{"attn", 512}, {"state", state_size}},
+                                                             createModelDeployment(),
+                                                             {{"attn_only", {"attn"}}},
+                                                             CacheManager::QueryType::QT_UNSPECIFIED);
+        ASSERT_EQ(EC_OK, result.first);
+
+        auto [ec, info] =
+            cache_manager_->StartWriteCache(request_context_.get(), instance_id, {1, 2}, {}, {"", "attn_only"}, 1000);
+        ASSERT_EQ(EC_OK, ec);
+        const auto &locations = info.locations().cache_locations_view();
+        ASSERT_EQ(2u, locations.size());
+        ASSERT_EQ(2u, locations[0].SpecCount());
+        EXPECT_EQ("attn", locations[0].SpecName(0));
+        EXPECT_EQ("state", locations[0].SpecName(1));
+        ASSERT_EQ(1u, locations[1].SpecCount());
+        EXPECT_EQ("attn", locations[1].SpecName(0));
+    }
+}
+
+TEST_F(CacheManagerTest, TestStartWriteCacheHonorsRegisteredEmptySpecGroupName) {
+    const std::string instance_id = "registered_empty_group";
+    const auto result = cache_manager_->RegisterInstance(request_context_.get(),
+                                                         "default",
+                                                         instance_id,
+                                                         64,
+                                                         {{"attn", 512}, {"state", 1024}},
+                                                         createModelDeployment(),
+                                                         {{"", {"attn"}}},
+                                                         CacheManager::QueryType::QT_UNSPECIFIED);
+    ASSERT_EQ(EC_OK, result.first);
+
+    auto [ec, info] = cache_manager_->StartWriteCache(request_context_.get(), instance_id, {1}, {}, {""}, 1000);
+    ASSERT_EQ(EC_OK, ec);
+    const auto &locations = info.locations().cache_locations_view();
+    ASSERT_EQ(1u, locations.size());
+    ASSERT_EQ(1u, locations[0].SpecCount());
+    EXPECT_EQ("attn", locations[0].SpecName(0));
+
+    auto [all_ec, all_info] = cache_manager_->StartWriteCache(request_context_.get(), instance_id, {2}, {}, {}, 1000);
+    ASSERT_EQ(EC_OK, all_ec);
+    const auto &all_locations = all_info.locations().cache_locations_view();
+    ASSERT_EQ(1u, all_locations.size());
+    EXPECT_EQ(2u, all_locations[0].SpecCount());
+}
+
 TEST_F(CacheManagerTest, TestStartWriteCacheWithLocationSpecGroup) {
     auto expected = std::pair<ErrorCode, std::string>(EC_OK, default_storage_configs);
     std::vector<LocationSpecInfo> location_spec_infos = {
@@ -3962,12 +4015,14 @@ TEST_F(CacheManagerTest, TestStartWriteCacheWithLocationSpecGroup) {
         {
             auto [ec, start_write_cache_info] = cache_manager_->StartWriteCache(
                 request_context_.get(), "test_instance2", keys, {}, {"F0L1", "F0", "F0L1"}, 1000);
-            ASSERT_EQ(EC_ERROR, ec);
+            ASSERT_EQ(EC_BADARGS, ec);
+            EXPECT_NE(std::string::npos,
+                      request_context_->error_tracer()->ToJsonString().find("location_spec_group_names"));
         }
         {
             auto [ec, start_write_cache_info] = cache_manager_->StartWriteCache(
-                request_context_.get(), "test_instance2", keys, {}, {"F0L1", "F0", "F0L1_notexist"}, 1000);
-            ASSERT_EQ(EC_ERROR, ec);
+                request_context_.get(), "test_instance2", keys, {}, {"F0L1", "F0", "F0L1", "F0L1_notexist"}, 1000);
+            ASSERT_EQ(EC_BADARGS, ec);
         }
         {
             auto [ec, start_write_cache_info] = cache_manager_->StartWriteCache(
