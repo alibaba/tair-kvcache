@@ -969,6 +969,7 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
             std::max<int32_t>(0, group->cache_config()->reclaim_strategy()->delay_before_delete_ms()));
     }
     SchedulePlanExecutor::DeleteBackendCache replay_backends;
+    const auto primary_epoch = primary_epoch_guard_.Capture();
 
     if (instance_id.empty() || batch.keys.size() != batch.locations.size() ||
         batch.keys.size() != batch.location_results.size()) {
@@ -1021,8 +1022,10 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
                 }
                 continue;
             }
-            if (IsOrphanWriting(location_id, *location, now_us)) {
-                if (copy_fence != copy_fences.end() && copy_fence->second.ProtectsTarget(location_id)) {
+            if (IsOrphanWriting(*location, now_us, primary_epoch)) {
+                if ((copy_fence != copy_fences.end() && copy_fence->second.ProtectsTarget(location_id)) ||
+                    (location->write_epoch() &&
+                     !schedule_plan_executor_->CanReplayDelete(*location, replay_backends))) {
                     continue;
                 }
                 candidates.emplace(candidate_key,
@@ -1459,15 +1462,15 @@ CacheGarbageCollector::ScanDeleteActions CacheGarbageCollector::BuildDeleteActio
     return actions;
 }
 
-bool CacheGarbageCollector::IsOrphanWriting(const std::string &map_location_id,
-                                            const CacheLocation &location,
-                                            const int64_t now_us) const noexcept {
-    if (map_location_id.empty() || location.id().empty() || map_location_id != location.id() ||
-        location.status() != CLS_WRITING || location.create_time() <= 0 || now_us < location.create_time()) {
+bool CacheGarbageCollector::IsOrphanWriting(const CacheLocation &location,
+                                            const int64_t now_us,
+                                            uint64_t primary_epoch) const noexcept {
+    if (location.status() != CLS_WRITING || location.create_time() <= 0 || now_us < location.create_time()) {
         return false;
     }
     const int64_t age_us = now_us - location.create_time();
-    return age_us / 1000 >= config_.orphan_writing_grace_period_ms;
+    return age_us / 1000 >= config_.orphan_writing_grace_period_ms ||
+           (location.write_epoch() && location.write_epoch() < primary_epoch);
 }
 
 void CacheGarbageCollector::RecordCandidateCount(const std::string &reason, const size_t count) noexcept {

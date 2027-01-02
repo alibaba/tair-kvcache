@@ -86,6 +86,57 @@ protected:
     MetadataReplicationOrigin base;
 };
 
+TEST_F(MetadataHotReplicationTest, NewRegistrationCapturesFirstWriteAndPreservesOriginalStream) {
+    MetadataReplicaStore store({Uri(), 8});
+    MetaIndexerManager manager;
+    ASSERT_TRUE(Adopt(store, manager));
+    auto buffer = std::make_shared<MetadataReplicationBuffer>();
+    std::vector<MetadataReplicationOrigin> origins;
+    MetadataReplicationOrigin added;
+    ASSERT_EQ(EC_OK, manager.PrepareHotReplicationSource(base, buffer, origins, [&](const auto &stream) {
+        added = stream;
+        return true;
+    }));
+    auto next = std::make_shared<InstanceInfo>(*instance);
+    next->set_instance_id("added");
+    ASSERT_EQ(EC_OK, manager.CreateMetaIndexer("added", config, {}, next));
+    ASSERT_EQ("added", added.instance_id);
+    EXPECT_EQ(base.history_id, added.history_id);
+    EXPECT_EQ(MetaIndexerManager::RegistrationFingerprint(*next, *config), added.registration_fingerprint);
+    CacheLocationMapVector locations(1);
+    PropertyMapVector properties{{{"BP#value", "first"}}};
+    RequestContext context("added");
+    ASSERT_EQ(EC_OK, manager.GetMetaIndexer("added")->Put(&context, {9}, locations, properties).ec);
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (buffer->ReadAfter("added", HashKey(9) % 2, 0, 8, 65536).status != MetadataReplicationReadStatus::kBatch) {
+        ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+        std::this_thread::sleep_for(1ms);
+    }
+    EXPECT_EQ(MetadataReplicationReadStatus::kWait, buffer->ReadAfter("instance", 0, 0, 8, 65536).status);
+    ASSERT_TRUE(manager.ExtractMetaIndexer("instance"));
+    next = std::make_shared<InstanceInfo>(*instance);
+    next->set_instance_id("another");
+    ASSERT_EQ(EC_OK, manager.CreateMetaIndexer("another", config, {}, next));
+    EXPECT_EQ("another", added.instance_id);
+    EXPECT_EQ(base.history_id, added.history_id);
+}
+
+TEST_F(MetadataHotReplicationTest, RejectedStreamPreservesRegistrationAndInvalidatesIncompleteHistory) {
+    MetadataReplicaStore store({Uri(), 8});
+    MetaIndexerManager manager;
+    ASSERT_TRUE(Adopt(store, manager));
+    auto buffer = std::make_shared<MetadataReplicationBuffer>();
+    std::vector<MetadataReplicationOrigin> origins;
+    ASSERT_EQ(EC_OK, manager.PrepareHotReplicationSource(base, buffer, origins, [](const auto &) { return false; }));
+    auto next = std::make_shared<InstanceInfo>(*instance);
+    next->set_instance_id("added");
+    EXPECT_EQ(EC_OK, manager.CreateMetaIndexer("added", config, {}, next));
+    EXPECT_TRUE(manager.GetMetaIndexer("added"));
+    MetadataReplicationOrigin found;
+    EXPECT_FALSE(buffer->GetOrigin("added", found));
+    EXPECT_FALSE(buffer->GetOrigin("instance", found));
+}
+
 TEST_F(MetadataHotReplicationTest, StartsNewHistoryFromNonemptyMemoryWithoutDisk) {
     std::ofstream(root) << "not a directory";
     MetadataReplicaStore store({Uri(), 8});

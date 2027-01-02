@@ -146,7 +146,7 @@ protected:
                 hook();
             return allow_initial_source_.load();
         };
-        receiver_callbacks.validate_stream = [this](const auto &) {
+        receiver_callbacks.validate_stream = [this](const auto &, bool) {
             return authorized_.load() && stream_authorized_.load();
         };
         receiver_callbacks.open_instance = [this](const auto &origin, const auto &admitted) {

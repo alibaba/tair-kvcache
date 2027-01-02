@@ -358,6 +358,7 @@ CacheLocation CacheLocation::CloneMetadataWithoutSpecs() const {
     copy.ClearValidatedTotalSize();
     copy.set_cache_key_meta(cache_key_meta());
     copy.set_allocation_session_id(allocation_session_id());
+    copy.set_write_epoch(write_epoch());
     copy.set_object_user_data(object_user_data());
     copy.status_ = status_;
     copy.type_ = type_;
@@ -412,6 +413,10 @@ void CacheLocation::ToRapidWriter(rapidjson::Writer<rapidjson::StringBuffer> &wr
     writer.Uint64(spec_size());
     writer.Key("create_time");
     writer.Int64(create_time_);
+    if (write_epoch()) {
+        writer.Key("write_epoch");
+        writer.Uint64(write_epoch());
+    }
     writer.Key("location_specs");
     writer.StartArray();
     std::string uri_buf;
@@ -445,7 +450,7 @@ bool CacheLocation::Equals(const CacheLocation &other, bool ignore_status) const
         return true;
     }
     if ((!ignore_status && status_ != other.status_) || type_ != other.type_ || create_time_ != other.create_time_ ||
-        spec_size() != other.spec_size()) {
+        spec_size() != other.spec_size() || write_epoch() != other.write_epoch()) {
         return false;
     }
     if (id_ != other.id_ && id() != other.id()) {
@@ -513,6 +518,11 @@ bool CacheLocation::FromRapidValue(const rapidjson::Value &rapid_value) {
         set_id(std::move(id));
     }
     size_t spec_size = 0;
+    uint64_t epoch = 0;
+    if (!GetOrDefault(rapid_value, "write_epoch", epoch, uint64_t{0})) {
+        return false;
+    }
+    set_write_epoch(epoch);
     if (!GetOrDefault(rapid_value, "status", status_, CacheLocationStatus::CLS_NOT_FOUND) ||
         !GetOrDefault(rapid_value, "spec_size", spec_size, size_t{0}) ||
         !GetOrDefault(rapid_value, "create_time", create_time_, int64_t{0})) {

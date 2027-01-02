@@ -1484,6 +1484,29 @@ void RegistryManager::DrainReplicaRetirement(LeaseTerm lease,
     }
 }
 
+ErrorCode RegistryManager::AppendStandbyInstances(const InstanceCatalog &instances) {
+    std::unique_lock lock(mutex_);
+    decltype(instance_infos_) added;
+    for (const auto &[id, info] : instances) {
+        if (instance_infos_.count(id)) {
+            continue;
+        }
+        const auto group = instance_group_configs_.find(info->instance_group_name());
+        if (group == instance_group_configs_.end() || removing_instance_infos_.count(id)) {
+            return EC_MISMATCH;
+        }
+        auto instance = std::make_shared<InstanceInfo>(*info);
+        std::string error;
+        if (!PrepareInstanceBudgetUnsafe(*group->second, *instance, error)) {
+            KVCM_LOG_WARN("Invalid index for new replica instance [%s]: %s", id.c_str(), error.c_str());
+            return EC_CONFIG_ERROR;
+        }
+        added.emplace(id, std::move(instance));
+    }
+    instance_infos_.merge(added);
+    return EC_OK;
+}
+
 void RegistryManager::TrackReplicaDeletes(const InstanceCatalog &deleting) {
     std::unique_lock lock(mutex_);
     for (const auto &[id, intent] : deleting) {

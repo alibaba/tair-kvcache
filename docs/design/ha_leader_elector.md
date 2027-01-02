@@ -333,7 +333,7 @@ message NodeEndpoint {
 |---|---|---|
 | `kvcm.coordination.uri` | 空（单节点模式） | 协调后端 URI。为空时使用内存后端（单节点）。旧配置名 `kvcm.distributed_lock.uri` 向后兼容。 |
 | `kvcm.leader_elector.node_id` | 自动生成 | 节点名前缀，默认取 host:admin_http_port。每次启动都追加下划线和 16 位随机串。 |
-| `kvcm.leader_elector.lease_ms` | 30000 | 租约时间（毫秒）。Redis 可配置更短，Nacos 最小 30000。 |
+| `kvcm.leader_elector.lease_ms` | Nacos 10000，其他 30000 | 租约时间（毫秒）。Nacos 最小 6000，检查周期不超过租期的十分之一。 |
 | `kvcm.leader_elector.loop_interval_ms` | 100 | 选主循环间隔。建议 < lease_ms / 10。 |
 | `kvcm.service.advertised_host` | 空（自动检测） | 对外广告的主机地址。为空时使用 NetUtil::GetLocalIp()。 |
 

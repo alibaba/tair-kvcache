@@ -126,7 +126,7 @@ private:
     bool PreferMetadataCandidate() const;
     void CheckStalledPrimary(uint64_t epoch, const CoordinationBackend::ReplicaReady &roster);
     bool CheckMetadataBootstrap(StartupConfig &startup, bool &resume);
-    bool ValidateReplicationStream(const MetadataReplicationOrigin &origin) const;
+    bool ValidateReplicationStream(const MetadataReplicationOrigin &origin, bool existing_stream = false) const;
     bool ValidateMetadataHandoff(const MetadataReplicationOrigin &origin);
     bool IsHotActivationHistoryCompatible(const MetadataReplicationOrigin &origin,
                                           const std::string &owner,
@@ -252,6 +252,7 @@ private:
         std::string standby_id;
         uint64_t epoch = 0;
         int64_t deadline_us = 0;
+        bool stream_only = false;
     };
     std::atomic<MetadataRole> metadata_role_{MetadataRole::kPreparing};
     struct MetadataMetricSeries;

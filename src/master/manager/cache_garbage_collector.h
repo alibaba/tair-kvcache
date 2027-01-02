@@ -199,8 +199,7 @@ private:
                                          const MaintenanceScanBatch &batch,
                                          int64_t now_us,
                                          const InstanceGroup *group = nullptr);
-    bool
-    IsOrphanWriting(const std::string &map_location_id, const CacheLocation &location, int64_t now_us) const noexcept;
+    bool IsOrphanWriting(const CacheLocation &location, int64_t now_us, uint64_t primary_epoch) const noexcept;
     void ResetWorkerState() noexcept;
     void RegisterMetrics();
     void RecordCandidateCount(const std::string &reason, size_t count) noexcept;

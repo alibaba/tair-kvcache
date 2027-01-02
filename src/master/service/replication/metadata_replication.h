@@ -123,8 +123,8 @@ public:
 
     struct Callbacks {
         std::function<bool(const MetadataReplicationOrigin &)> validate_source;
-        // Optional per-batch authorization; reads cached local role state only.
-        std::function<bool(const MetadataReplicationOrigin &)> validate_stream;
+        // Only an already confirmed session may use cached authority during a coordination timeout.
+        std::function<bool(const MetadataReplicationOrigin &, bool confirmed)> validate_stream;
         std::function<ErrorCode(const MetadataReplicationOrigin &, const std::function<bool()> &)> open_instance;
         std::function<ErrorCode(const std::string &, uint32_t, uint64_t, std::vector<MetadataMutation>)> apply_batch;
         std::function<Progress(const std::string &)> get_progress;
@@ -227,6 +227,7 @@ public:
 
     bool StartSource(const MetadataReplicationSourceIdentity &identity,
                      const std::vector<MetadataReplicationStreamSpec> &streams);
+    bool AddSourceStream(const MetadataReplicationStreamSpec &spec);
     // Revokes sending and cancels RPCs without joining workers or calling back into election.
     void StopSource() noexcept;
     void ClearPrimary() noexcept { StopSource(); }

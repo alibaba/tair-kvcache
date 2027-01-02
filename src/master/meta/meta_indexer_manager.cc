@@ -1,9 +1,11 @@
 #include "src/master/meta/meta_indexer_manager.h"
 
 #include <algorithm>
+#include <chrono>
 #include <exception>
 #include <mutex>
 #include <openssl/sha.h>
+#include <thread>
 
 #include "src/master/common/logger.h"
 #include "src/master/config/instance_info.h"
@@ -123,7 +125,13 @@ ErrorCode MetaIndexerManager::CreateMetaIndexer(const std::string &instance_id,
         KVCM_LOG_ERROR("Init meta indexer failed, instance[%s] ec[%d]", instance_id.c_str(), ec);
         return ec;
     }
-    InvalidateReplicationCatalog();
+    // Registration is already persistent. Failed capture must not leave it unusable.
+    if (!add_stream_ || !AttachNewStream(*indexer)) {
+        if (add_stream_) {
+            KVCM_LOG_WARN("Could not extend replication to instance[%s], invalidating source", instance_id.c_str());
+        }
+        InvalidateReplicationCatalog();
+    }
     if (metrics_registry_ && !resolved.empty()) {
         auto histogram = std::make_shared<RevisitIntervalHistogram>();
         if (histogram->Init(metrics_registry_, resolved, instance_id)) {
@@ -319,6 +327,7 @@ std::optional<MetaIndexerManager::StorageBackendConfigs> MetaIndexerManager::Try
 }
 void MetaIndexerManager::DoCleanup() {
     std::unique_lock lifecycle_guard(lifecycle_mutex_);
+    add_stream_ = {};
     InvalidateReplicationCatalog();
     decltype(meta_indexers_) indexers;
     {
@@ -329,6 +338,7 @@ void MetaIndexerManager::DoCleanup() {
 }
 
 void MetaIndexerManager::InvalidateReplicationCatalog() noexcept {
+    std::lock_guard lock(catalog_mutex_);
     if (replication_buffer_) {
         for (const auto &id : replication_instances_) {
             replication_buffer_->OnCaptureFailure(id);
@@ -345,77 +355,95 @@ ErrorCode MetaIndexerManager::PrepareReplicationSource(const MetadataReplication
         base.baseline_id.empty() || base.leader_epoch == 0 || replication_buffer_) {
         return EC_BADARGS;
     }
-    const auto indexers = GetIndexers();
-    if (indexers.empty()) {
-        return EC_CONFIG_ERROR;
-    }
-    for (const auto &[id, indexer] : indexers) {
+    for (const auto &[id, indexer] : meta_indexers_) {
         if (!indexer || !indexer->backend_manager_ || indexer->IsRecovering() || indexer->GetKeyCount() != 0) {
             return EC_MISMATCH;
         }
-        auto origin = base;
-        origin.instance_id = id;
-        origin.instance_generation = base.history_id + ":" + id;
-        if (indexer->instance_info_) {
-            origin.registration_fingerprint = Fingerprint(*indexer->instance_info_, indexer->initial_config_json_);
-        }
+        auto origin = InstanceOrigin(base, *indexer);
         const auto ec = indexer->backend_manager_->PrepareReplicationBaseline(base.history_id, origin.lane_count);
         if (ec != EC_OK) {
             return ec;
         }
         origins.push_back(std::move(origin));
     }
-    for (const auto &origin : origins) {
-        const auto ec = buffer->RegisterInstance(origin.instance_id, origin);
-        if (ec != EC_OK) {
-            buffer->Stop();
-            return ec;
-        }
+    return InstallReplicationSource(base, buffer, origins);
+}
+
+MetadataReplicationOrigin MetaIndexerManager::InstanceOrigin(const MetadataReplicationOrigin &base,
+                                                             const MetaIndexer &indexer) {
+    auto origin = base;
+    origin.instance_id = indexer.instance_id_;
+    origin.instance_generation = base.history_id + ":" + origin.instance_id;
+    const auto &legacy = indexer.legacy_registration_;
+    if (legacy && legacy->group_id == base.group_id && legacy->baseline_id == base.baseline_id) {
+        origin.registration_fingerprint = legacy->fingerprint;
+    } else if (indexer.instance_info_) {
+        origin.registration_fingerprint = Fingerprint(*indexer.instance_info_, indexer.initial_config_json_);
     }
-    replication_buffer_ = buffer;
-    for (const auto &[id, indexer] : indexers) {
-        replication_instances_.push_back(id);
-        const auto ec = indexer->backend_manager_->SetMutationObserver(buffer);
-        if (ec != EC_OK) {
-            buffer->Stop();
-            return ec;
-        }
-        indexer->track_mutations_.store(true, std::memory_order_release);
+    return origin;
+}
+
+// Attach capture before publishing the new indexer so its first write cannot miss the stream.
+bool MetaIndexerManager::AttachNewStream(MetaIndexer &indexer) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (indexer.IsRecovering() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    return EC_OK;
+    if (!indexer.instance_info_ || indexer.IsRecovering() || indexer.GetKeyCount() != 0) {
+        return false;
+    }
+    std::lock_guard lock(catalog_mutex_);
+    auto origin = InstanceOrigin(replication_base_, indexer);
+    auto &backend = *indexer.backend_manager_;
+    if (backend.GetReplicationLaneCount(origin.lane_count) != EC_OK ||
+        replication_buffer_->RegisterInstance(origin.instance_id, origin) != EC_OK) {
+        return false;
+    }
+    if (backend.SetMutationObserver(replication_buffer_) != EC_OK || !add_stream_(origin)) {
+        (void)backend.SetMutationObserver(nullptr);
+        replication_buffer_->UnregisterInstance(origin.instance_id);
+        return false;
+    }
+    indexer.track_mutations_.store(true, std::memory_order_release);
+    backend.RecordRecoveryOrigin(origin);
+    replication_instances_.push_back(origin.instance_id);
+    return true;
 }
 
 ErrorCode MetaIndexerManager::PrepareHotReplicationSource(const MetadataReplicationOrigin &base,
                                                           const std::shared_ptr<MetadataReplicationBuffer> &buffer,
-                                                          std::vector<MetadataReplicationOrigin> &origins) {
+                                                          std::vector<MetadataReplicationOrigin> &origins,
+                                                          AddStream add_stream) {
     std::unique_lock lifecycle_guard(lifecycle_mutex_);
     origins.clear();
     if (!buffer || buffer == replication_buffer_ || base.history_id.empty() || base.source_id.empty() ||
         base.group_id.empty() || base.baseline_id.empty() || base.leader_epoch == 0) {
         return EC_BADARGS;
     }
-    const auto indexers = GetIndexers();
-    if (indexers.empty()) {
-        return EC_CONFIG_ERROR;
-    }
-    for (const auto &[id, indexer] : indexers) {
+    for (const auto &[id, indexer] : meta_indexers_) {
         if (!indexer || !indexer->backend_manager_ || indexer->IsRecovering()) {
             return EC_MISMATCH;
         }
-        auto origin = base;
-        origin.instance_id = id;
-        origin.instance_generation = base.history_id + ":" + id;
-        const auto &legacy = indexer->legacy_registration_;
-        if (legacy && legacy->group_id == base.group_id && legacy->baseline_id == base.baseline_id) {
-            origin.registration_fingerprint = legacy->fingerprint;
-        } else if (indexer->instance_info_) {
-            origin.registration_fingerprint = Fingerprint(*indexer->instance_info_, indexer->initial_config_json_);
-        }
+        auto origin = InstanceOrigin(base, *indexer);
         const auto ec = indexer->backend_manager_->GetReplicationLaneCount(origin.lane_count);
         if (ec != EC_OK) {
             return ec;
         }
         origins.push_back(std::move(origin));
+    }
+    const auto ec = InstallReplicationSource(base, buffer, origins);
+    if (ec == EC_OK) {
+        add_stream_ = std::move(add_stream);
+    }
+    return ec;
+}
+
+// The caller holds lifecycle_mutex_ exclusively, keeping the indexer set stable.
+ErrorCode MetaIndexerManager::InstallReplicationSource(const MetadataReplicationOrigin &base,
+                                                       const std::shared_ptr<MetadataReplicationBuffer> &buffer,
+                                                       std::vector<MetadataReplicationOrigin> &origins) {
+    if (meta_indexers_.empty()) {
+        return EC_CONFIG_ERROR;
     }
     for (const auto &origin : origins) {
         const auto ec = buffer->RegisterInstance(origin.instance_id, origin);
@@ -427,13 +455,14 @@ ErrorCode MetaIndexerManager::PrepareHotReplicationSource(const MetadataReplicat
     if (replication_buffer_) {
         replication_buffer_->Stop();
     }
-    for (const auto &[id, indexer] : indexers) {
+    for (const auto &[id, indexer] : meta_indexers_) {
         // Detaching drains only accepted encoding work; disk jobs remain asynchronous.
         (void)indexer->backend_manager_->SetMutationObserver(nullptr);
     }
     replication_buffer_ = buffer;
+    replication_base_ = base;
     replication_instances_.clear();
-    for (const auto &[id, indexer] : indexers) {
+    for (const auto &[id, indexer] : meta_indexers_) {
         replication_instances_.push_back(id);
         const auto ec = indexer->backend_manager_->SetMutationObserver(buffer);
         if (ec != EC_OK) {

@@ -1,5 +1,6 @@
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <future>
 #include <httplib.h>
@@ -60,7 +61,7 @@ public:
             auto id = req.get_param_value("dataId");
             std::lock_guard guard(mutex);
             if (fail_read.exchange(false) || (unavailable && lose_readback)) {
-                res.status = 503;
+                res.status = read_status;
                 return;
             }
             if (!read_detail.empty()) {
@@ -173,6 +174,7 @@ public:
     std::atomic<int> reads{0};
     std::atomic<int> posts{0};
     std::atomic<bool> fail_read{false};
+    int read_status = 503;
     bool enforce_cas = true;
     std::string read_detail;
     std::map<std::string, Fields> rows;
@@ -986,8 +988,14 @@ TEST_F(NacosBackendTest, InvalidBootstrapLeavesNoSeed) {
     EXPECT_EQ("1", fields.at("complete"));
 }
 
+std::string StartupSeed() {
+    // This test also runs with this repository as a Bazel external dependency.
+    const auto *root = std::getenv("TEST_SRCDIR");
+    return (root ? std::string(root) + "/kv_cache_manager/" : "") + "package/etc/default_startup_config.json";
+}
+
 TEST_F(NacosBackendTest, ResumeBootstrapAtEachWriteWithoutReapplyingSeed) {
-    const std::string seed = "package/etc/default_startup_config.json";
+    const std::string seed = StartupSeed();
     for (int step = 1; step <= 4; ++step) {
         SCOPED_TRACE(step);
         auto manager =
@@ -1012,7 +1020,7 @@ TEST_F(NacosBackendTest, ResumeBootstrapAtEachWriteWithoutReapplyingSeed) {
 }
 
 TEST_F(NacosBackendTest, BootstrapAfterLostCommitAndReadback) {
-    const std::string seed = "package/etc/default_startup_config.json";
+    const std::string seed = StartupSeed();
     for (int step = 1; step <= 4; ++step) {
         SCOPED_TRACE(step);
         const auto name = uri + std::to_string(step);
@@ -1404,16 +1412,21 @@ TEST_F(NacosBackendTest, SkippedPollAndFailedPublishCannotExtendLease) {
 }
 
 TEST_F(NacosBackendTest, LateSuccessCannotReviveExpiredLease) {
-    auto backend = MakeBackend();
-    uint64_t epoch = 0;
-    ASSERT_EQ(EC_OK, backend->UpdateEpochLease("key", "owner", Action::Acquire, 30000, epoch));
-    now += 29000;
-    response_delay = 1001;
-    const auto writes = revision.load();
-    EXPECT_EQ(EC_NOENT, backend->RenewLock("key", "owner", 30000));
-    EXPECT_EQ(writes + 1, revision.load());
-    EXPECT_FALSE(backend->BindLease("key")->IsValid());
-    EXPECT_EQ(EC_NOENT, backend->RenewLock("key", "owner", 30000));
+    for (int ttl : {6000, 10000, 30000}) {
+        SCOPED_TRACE(ttl);
+        auto backend = MakeBackend();
+        const auto key = "key-" + std::to_string(ttl);
+        uint64_t epoch = 0;
+        response_delay = 0;
+        ASSERT_EQ(EC_OK, backend->UpdateEpochLease(key, "owner", Action::Acquire, ttl, epoch));
+        now += ttl / 5;
+        response_delay = ttl - ttl / 5;
+        const auto writes = revision.load();
+        EXPECT_EQ(EC_NOENT, backend->RenewLock(key, "owner", ttl));
+        EXPECT_EQ(writes + 1, revision.load());
+        EXPECT_FALSE(backend->BindLease(key)->IsValid());
+        EXPECT_EQ(EC_NOENT, backend->RenewLock(key, "owner", ttl));
+    }
 }
 
 TEST_F(NacosBackendTest, ReaderRechecksDeadlineAfterConcurrentRenewal) {
@@ -1682,6 +1695,34 @@ TEST_F(NacosBackendTest, UnpublishedBootstrapCanResumeInANewLeaseButNeverAfterRe
     ASSERT_EQ(EC_OK, b->Unlock("column", "B"));
     ASSERT_EQ(EC_OK, a->UpdateEpochLease("column", "A", Action::Acquire, 10000, term));
     EXPECT_EQ(EC_MISMATCH, a->ClaimEpochBootstrap("column", "A", term, "base"));
+}
+
+TEST_F(NacosBackendTest, OnlyTemporaryUnavailabilityOfLiveReadyIsReportedAsTimeout) {
+    auto backend = MakeBackend();
+    std::string owner, payload;
+    uint64_t epoch = 0;
+    EXPECT_EQ(EC_NOENT, backend->GetEpochReady("column", owner, epoch, payload));
+    for (int status : {408, 429, 500, 502, 503, 504}) {
+        read_status = status;
+        fail_read = true;
+        EXPECT_EQ(EC_TIMEOUT, backend->GetEpochReady("column", owner, epoch, payload)) << status;
+        fail_read = true;
+        EXPECT_EQ(EC_IO_ERROR, backend->GetLastEpochReady("column", owner, epoch, payload)) << status;
+    }
+    for (int status : {400, 401, 403, 404, 409, 501}) {
+        read_status = status;
+        fail_read = true;
+        EXPECT_EQ(EC_IO_ERROR, backend->GetEpochReady("column", owner, epoch, payload)) << status;
+    }
+    {
+        std::lock_guard guard(mutex);
+        read_detail = "invalid";
+    }
+    EXPECT_EQ(EC_IO_ERROR, backend->GetEpochReady("column", owner, epoch, payload));
+    server.stop();
+    worker.join();
+    EXPECT_EQ(EC_TIMEOUT, backend->GetEpochReady("column", owner, epoch, payload));
+    EXPECT_EQ(EC_IO_ERROR, backend->GetLastEpochReady("column", owner, epoch, payload));
 }
 
 TEST_F(NacosBackendTest, OnlyRenewalExtendsObservationAndHistorySurvivesRelease) {

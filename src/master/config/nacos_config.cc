@@ -50,7 +50,7 @@ bool CheckMasterNacosConfig(const std::string &coordination,
     if (!check(coordination, "kvcm.coordination.uri") || !check(registry, "kvcm.registry_storage.uri")) {
         return false;
     }
-    constexpr int64_t min_lease_ms = 30000;
+    constexpr int64_t min_lease_ms = 6000;
     if (ttl_ms < min_lease_ms || ttl_ms > 86400000 || loop_ms <= 0 || loop_ms > ttl_ms / 10) {
         fprintf(stderr,
                 "Invalid Nacos lease_ms=%ld loop_interval_ms=%ld, require %ld <= lease_ms <= 86400000 "

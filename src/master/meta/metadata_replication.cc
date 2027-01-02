@@ -21,28 +21,6 @@
 namespace kv_cache_manager {
 namespace {
 
-bool SameOrigin(const MetadataReplicationOrigin &a, const MetadataReplicationOrigin &b) {
-    return std::tie(a.group_id,
-                    a.source_id,
-                    a.history_id,
-                    a.instance_id,
-                    a.instance_generation,
-                    a.baseline_id,
-                    a.leader_epoch,
-                    a.lane_count,
-                    a.hash_version,
-                    a.registration_fingerprint) == std::tie(b.group_id,
-                                                            b.source_id,
-                                                            b.history_id,
-                                                            b.instance_id,
-                                                            b.instance_generation,
-                                                            b.baseline_id,
-                                                            b.leader_epoch,
-                                                            b.lane_count,
-                                                            b.hash_version,
-                                                            b.registration_fingerprint);
-}
-
 size_t CappedAdd(size_t total, size_t value, size_t limit) { return value > limit - total ? limit : total + value; }
 
 // Upper bounds for the current protobuf layout. The transport also checks the
@@ -565,10 +543,7 @@ MetadataReplicationBuffer::~MetadataReplicationBuffer() = default;
 ErrorCode MetadataReplicationBuffer::RegisterInstance(const std::string &instance_id,
                                                       const MetadataReplicationOrigin &origin) noexcept {
     try {
-        if (instance_id.empty() || origin.instance_id != instance_id || origin.group_id.empty() ||
-            origin.source_id.empty() || origin.history_id.empty() || origin.instance_generation.empty() ||
-            origin.baseline_id.empty() || origin.leader_epoch == 0 || origin.lane_count == 0 ||
-            origin.lane_count > 2048 || origin.hash_version != 1 || impl_->options.max_records == 0 ||
+        if (!ValidOrigin(origin) || origin.instance_id != instance_id || impl_->options.max_records == 0 ||
             impl_->options.max_bytes == 0 || impl_->options.max_instances == 0 || impl_->options.max_batch_bytes == 0 ||
             impl_->options.consumer_slots > Impl::kMaxConsumerSlots) {
             return EC_BADARGS;

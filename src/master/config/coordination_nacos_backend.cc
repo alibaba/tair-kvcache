@@ -42,12 +42,16 @@ std::shared_ptr<Lease> CoordinationNacosBackend::BindLease(const std::string &ke
     return ObserveLocked(key).lease;
 }
 
-ErrorCode CoordinationNacosBackend::ReadLease(const std::string &key, LeaseRecord &lease, Observation &seen) {
+ErrorCode
+CoordinationNacosBackend::ReadLease(const std::string &key, LeaseRecord &lease, Observation &seen, bool live_ready) {
     if (key.empty()) {
         return EC_BADARGS;
     }
     NacosConfigClient::Record row;
     auto ec = client_.Read("lease-" + key, row);
+    if (live_ready && row.temporarily_unavailable) {
+        return EC_TIMEOUT;
+    }
     if (ec == EC_NOENT) {
         // Lease rows survive release. Do not reset a previously observed epoch.
         if (seen.epoch) {
@@ -440,7 +444,7 @@ ErrorCode CoordinationNacosBackend::ReadReady(
     std::lock_guard guard(mutex_);
     auto &seen = ObserveLocked(key);
     LeaseRecord row;
-    auto ec = ReadLease(key, row, seen);
+    auto ec = ReadLease(key, row, seen, live);
     if (ec != EC_OK) {
         return ec;
     }

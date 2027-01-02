@@ -1221,6 +1221,49 @@ public:
     const DataStorageType type = DataStorageType::DATA_STORAGE_TYPE_TAIR_MEMPOOL;
 };
 
+TEST_F(FreeBusyDeleteTest, OldWriteRequiresConditionalDeleteOnTheRegisteredBackend) {
+    struct ConditionalBackend : FakeAdaptiveBackend {
+        using FakeAdaptiveBackend::FakeAdaptiveBackend;
+        bool adaptive = false;
+        bool SupportsAdaptiveReclaim() const override { return adaptive; }
+        bool SupportsExpiredWriteReclaim(const DataStorageUri &) const override { return true; }
+    };
+    auto backend = std::make_shared<ConditionalBackend>("pool");
+    data_storage_manager_->storage_map_["pool"] = backend;
+    const std::string uri = "pace://pool/1?alloc_generation=1&node_id=1&size=8";
+    auto pending =
+        std::make_shared<CacheLocation>("old", CLS_WRITING, type, 1, std::vector<LocationSpec>{{"tp0", uri}});
+    pending->set_write_epoch(1);
+    CacheLocationMapVector locations{{{"old", pending}}};
+    PropertyMapVector properties(1);
+    ASSERT_EQ(EC_OK, indexer->Put(&context, {1}, locations, properties).ec);
+    auto reserve = [&] {
+        auto request = Request(1, {"old"}, {});
+        auto &admission = executor->Deletes();
+        request.demand.Add(
+            admission.Describe(*pending, kTestInstanceName.size(), DeleteSource::GC, {}, request.demand));
+        request.reservation = admission.TryReserve(DeleteSource::GC, request.demand);
+        return request;
+    };
+    {
+        auto request = reserve();
+        ASSERT_TRUE(request.reservation);
+        EXPECT_EQ(EC_OK, Run(request).status);
+        EXPECT_EQ(0u, backend->ordinary_calls);
+        EXPECT_EQ(CLS_WRITING, Locations(1).at("old")->status());
+    }
+    backend->adaptive = true;
+    auto request = reserve();
+    ASSERT_TRUE(request.reservation);
+    auto replacement = std::make_shared<ConditionalBackend>("pool");
+    replacement->adaptive = true;
+    data_storage_manager_->storage_map_["pool"] = replacement;
+    EXPECT_EQ(EC_OK, Run(request).status);
+    EXPECT_EQ(CLS_WRITING, Locations(1).at("old")->status());
+    EXPECT_TRUE(replacement->calls.empty());
+    EXPECT_EQ(0u, replacement->ordinary_calls);
+}
+
 TEST_F(FreeBusyDeleteTest, NonAdaptiveReplayRequiresOrdinaryDelete) {
     struct ConditionalOnly : FakeAdaptiveBackend {
         using FakeAdaptiveBackend::FakeAdaptiveBackend;

@@ -48,6 +48,9 @@ public:
     uint32_t MetaReplicationRetryIntervalMs() const { return meta_replication_retry_interval_ms_; }
     uint32_t MetaReplicationWorkerCount() const { return meta_replication_worker_count_; }
     bool MetaRecoveryEnabled() const { return meta_recovery_enabled_; }
+    bool NacosSingleStandby() const {
+        return MetaRecoveryEnabled() && !MetaReplicationMulti() && coordination_uri_.rfind("nacos://", 0) == 0;
+    }
     const std::string &MetaRecoveryWorkDirectory() const { return meta_recovery_work_directory_; }
     uint64_t MetaRecoverySpillBytes() const { return meta_recovery_spill_bytes_; }
     uint64_t MetaRecoveryInboxBytes() const { return meta_recovery_inbox_bytes_; }
@@ -65,7 +68,9 @@ public:
     const std::string &GetRegistryStorageUri() const { return registry_storage_uri_; }
     const std::string &GetCoordinationUri() const { return coordination_uri_; }
     const std::string &GetLeaderElectorNodeId() const { return leader_elector_node_id_; }
-    int64_t GetLeaderElectorLeaseMs() const { return leader_elector_lease_ms_; }
+    int64_t GetLeaderElectorLeaseMs() const {
+        return leader_elector_lease_ms_.value_or(coordination_uri_.rfind("nacos://", 0) == 0 ? 10000 : 30000);
+    }
     int64_t GetLeaderElectorLoopIntervalMs() const { return leader_elector_loop_interval_ms_; }
     int32_t GetServiceIoThreadNum() const { return service_io_thread_num_; }
     uint32_t ResolveServiceIoThreadNum(unsigned int hardware_threads) const;
@@ -221,7 +226,7 @@ private:
     uint32_t meta_recovery_replay_workers_ = 1;
     std::string coordination_uri_;
     std::string leader_elector_node_id_;
-    int64_t leader_elector_lease_ms_ = 0;
+    std::optional<int64_t> leader_elector_lease_ms_;
     int64_t leader_elector_loop_interval_ms_ = 0;
     int32_t service_io_thread_num_ = 0;
     int32_t service_grpc_max_threads_ = 0;

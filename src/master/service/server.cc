@@ -311,7 +311,9 @@ void Server::OnNoLongerLeader() {
     if (metadata_replication_) {
         metadata_replication_->StopSource();
         cache_manager_->StopPrimaryCallbacks();
-        std::atomic_load(&metadata_replication_buffer_)->Stop();
+        if (const auto buffer = std::atomic_load(&metadata_replication_buffer_)) {
+            buffer->Stop();
+        }
         if (stop_.load()) {
             return;
         }

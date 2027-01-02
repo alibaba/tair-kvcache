@@ -184,7 +184,21 @@ public:
     bool FromJsonString(const std::string &str);
     [[nodiscard]] bool Equals(const CacheLocation &other, bool ignore_status = false) const noexcept;
 
-    void set_status(CacheLocationStatus status) { status_ = status; }
+    void set_status(CacheLocationStatus status) {
+        status_ = status;
+        if (status == CLS_SERVING && write_epoch()) {
+            set_write_epoch(0);
+        }
+    }
+    uint64_t write_epoch() const { return extended_key_meta_.value ? extended_key_meta_.value->write_epoch : 0; }
+    void set_write_epoch(uint64_t epoch) {
+        if (epoch) {
+            extended_key_meta_.Ensure().write_epoch = epoch;
+        } else if (extended_key_meta_.value) {
+            extended_key_meta_.value->write_epoch = 0;
+            extended_key_meta_.DropIfEmpty();
+        }
+    }
     void set_type(DataStorageType type) { type_ = type; }
     void set_id(std::string id) {
         id_ = std::make_shared<const std::string>(std::move(id));
@@ -346,6 +360,7 @@ private:
     // Store nonzero one-byte tags inline. Copies own their other metadata independently.
     struct ExtendedKeyMeta {
         struct Payload {
+            uint64_t write_epoch{0};
             std::string key_meta;
             std::string allocation_session_id;
             std::shared_ptr<const KvMetaObjectUserData> user_data;
@@ -360,7 +375,7 @@ private:
         }
         void DropIfEmpty() {
             if (value && value->key_meta.empty() && value->allocation_session_id.empty() && !value->user_data &&
-                value->spec_checksums.offsets.empty()) {
+                !value->write_epoch && value->spec_checksums.offsets.empty()) {
                 value.reset();
             }
         }

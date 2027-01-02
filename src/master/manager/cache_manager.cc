@@ -2981,6 +2981,13 @@ ErrorCode CacheManager::ResumePrimaryCallbacks() {
         }
         write_location_manager_->Stop();
         write_location_manager_->ClearSessionsWithoutCallbacks();
+        if (auto storage = registry_manager_->data_storage_manager(); nacos_replica_registry_ && storage) {
+            for (const auto &name : storage->GetAllStorageNames()) {
+                if (auto backend = storage->GetDataStorageBackend(name)) {
+                    backend->OnHotStandbyPromotion();
+                }
+            }
+        }
         write_location_manager_->Start();
         ActivateEventCleanupCallbacks();
         return EC_OK;
@@ -3812,6 +3819,9 @@ ErrorCode CacheManager::GenWriteLocationOnStorage(RequestContext *request_contex
         return EC_ERROR;
     }
 
+    // Only client reservations with conditional Free can expire on a role change.
+    const auto backend = nacos_replica_registry_ ? data_storage_manager->GetDataStorageBackend(storage_name) : nullptr;
+    const auto epoch = backend && backend->SupportsAdaptiveReclaim() ? CapturePrimaryEpoch() : 0;
     for (size_t i = 0; i < key_to_uris.size(); ++i) {
         const std::vector<std::pair<size_t, const LocationSpecInfo *>> &uris = key_to_uris[i];
         auto cache_location = std::make_shared<CacheLocation>();
@@ -3820,6 +3830,11 @@ ErrorCode CacheManager::GenWriteLocationOnStorage(RequestContext *request_contex
         }
         cache_location->set_allocation_session_id(request_context->allocation_session_id());
         cache_location->set_type(storage_type);
+        if (epoch && !uris.empty() && std::all_of(uris.begin(), uris.end(), [&](const auto &entry) {
+                return backend->SupportsExpiredWriteReclaim(allocated_uris[entry.first]);
+            })) {
+            cache_location->set_write_epoch(epoch);
+        }
         std::vector<LocationSpec> specs;
         specs.reserve(uris.size());
         for (const std::pair<size_t, const LocationSpecInfo *> &entry : uris) {

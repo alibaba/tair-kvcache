@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -84,9 +85,11 @@ public:
     ErrorCode PrepareReplicationSource(const MetadataReplicationOrigin &base,
                                        const std::shared_ptr<MetadataReplicationBuffer> &buffer,
                                        std::vector<MetadataReplicationOrigin> &origins);
+    using AddStream = std::function<bool(const MetadataReplicationOrigin &)>;
     ErrorCode PrepareHotReplicationSource(const MetadataReplicationOrigin &base,
                                           const std::shared_ptr<MetadataReplicationBuffer> &buffer,
-                                          std::vector<MetadataReplicationOrigin> &origins);
+                                          std::vector<MetadataReplicationOrigin> &origins,
+                                          AddStream add_stream = {});
 
     // Waits for creation/extraction/restoration, then clears the managed indexers.
     // Callers still drain traffic and coordinate cross-manager instance operations.
@@ -118,6 +121,14 @@ private:
     std::shared_ptr<QueryExecutor> query_executor_;
     std::shared_ptr<MetadataReplicationBuffer> replication_buffer_;
     std::vector<std::string> replication_instances_;
+    std::mutex catalog_mutex_;
+    MetadataReplicationOrigin replication_base_;
+    AddStream add_stream_;
+    bool AttachNewStream(MetaIndexer &indexer);
+    static MetadataReplicationOrigin InstanceOrigin(const MetadataReplicationOrigin &base, const MetaIndexer &indexer);
+    ErrorCode InstallReplicationSource(const MetadataReplicationOrigin &base,
+                                       const std::shared_ptr<MetadataReplicationBuffer> &buffer,
+                                       std::vector<MetadataReplicationOrigin> &origins);
 
     void InvalidateReplicationCatalog() noexcept;
 };

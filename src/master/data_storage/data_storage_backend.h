@@ -343,6 +343,8 @@ public:
         return result;
     }
     virtual std::vector<bool> Exist(const std::vector<DataStorageUri> &storage_uris) = 0;
+    // A promoted standby may have replicated locations newer than its cached topology.
+    virtual void OnHotStandbyPromotion() {}
     // A low-latency version of Exist(). Implementations must return ASAP, or conservatively
     // return false-positive results (e.g., all true) when low latency cannot be guaranteed.
     // Views in storage_uris are only valid for the duration of this synchronous call and must
