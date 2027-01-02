@@ -134,6 +134,9 @@ struct MetadataReplicationController::Impl {
     };
 
     struct SourceStream {
+        explicit SourceStream(const MetadataReplicationStreamSpec &source)
+            : spec(source), lanes(source.origin.lane_count) {}
+
         MetadataReplicationStreamSpec spec;
         std::shared_ptr<PeerTransport> peer;
         MetadataReplicationState state = MetadataReplicationState::kConnecting;
@@ -143,6 +146,7 @@ struct MetadataReplicationController::Impl {
         std::string confirmed_copy_id;
         std::string peer_owner;
         bool confirmed = false;
+        bool new_instance = false;
         uint64_t session_generation = 0;
         std::vector<SourceLane> lanes;
         MetadataBackupStatus backup;
@@ -202,6 +206,13 @@ struct MetadataReplicationController::Impl {
     };
 
     struct ReceiverStream {
+        explicit ReceiverStream(const MetadataReplicationOrigin &source)
+            : origin(source), session_id(StringUtil::GenerateRandomString(32)) {
+            for (uint32_t lane = 0; lane < origin.lane_count; ++lane) {
+                lanes.push_back(std::make_unique<ReceiverLane>());
+            }
+        }
+
         MetadataReplicationOrigin origin;
         std::string session_id;
         std::atomic<bool> failed{false};
@@ -393,7 +404,8 @@ struct MetadataReplicationController::Impl {
                 if (!stream->opening && now >= stream->next_open) {
                     stream->opening = true;
                     task = {TaskKind::kOpen, stream, 0, shared->generation, 0, {}};
-                    task.requires_existing_baseline = !stream->peer_process_id.empty() || !shared->peer_copy_id.empty();
+                    task.requires_existing_baseline =
+                        !stream->peer_process_id.empty() || (!stream->new_instance && !shared->peer_copy_id.empty());
                     shared->next_stream = (index + 1) % shared->streams.size();
                     return true;
                 }
@@ -605,8 +617,9 @@ struct MetadataReplicationController::Impl {
         const auto source_stats = task.stream->spec.buffer->Stats(task.stream->spec.origin.instance_id);
         request.set_requires_existing_baseline(
             task.requires_existing_baseline || source_stats.capture_failed ||
-            std::any_of(source_stats.lanes.begin(), source_stats.lanes.end(), [](const auto &lane) {
-                return lane.published_sequence != 0;
+            std::any_of(source_stats.lanes.begin(), source_stats.lanes.end(), [&](const auto &lane) {
+                // A new instance has no snapshot. It can start at zero while the entire log is retained.
+                return task.stream->new_instance ? lane.first_available_sequence > 1 : lane.published_sequence != 0;
             }));
         wire::OpenSessionResponse response;
         const bool ok = Rpc(
@@ -882,6 +895,7 @@ void MetadataReplicationController::SetRecoveryCallbacks(RecoveryCallbacks callb
         }
         if (!shared.primary || shared.stopped || shared.bootstrapping || shared.recovering_peer)
             return EC_ERROR;
+        std::shared_ptr<Impl::PeerTransport> peer;
         if (!impl_->options.source_peers.empty()) {
             const auto target = std::find_if(shared.streams.begin(), shared.streams.end(), [&](const auto &stream) {
                 return stream->peer && stream->peer->endpoint == endpoint;
@@ -889,33 +903,43 @@ void MetadataReplicationController::SetRecoveryCallbacks(RecoveryCallbacks callb
             if (target == shared.streams.end() || shared.next_recovery_token == std::numeric_limits<uint64_t>::max()) {
                 return EC_MISMATCH;
             }
-            const auto peer = (*target)->peer;
+            peer = (*target)->peer;
+        } else if (endpoint != shared.peer_endpoint && impl_->PeerReserved()) {
+            return EC_EXIST;
+        }
+        // Only the recovering peer drops retired instances. Other peers retain
+        // their current stream sets and handoff barriers.
+        if (!retired.empty()) {
             auto excluded = [&](const auto &stream) {
                 const auto &id = stream->spec.origin.instance_id;
                 return stream->peer == peer && std::find(retired.begin(), retired.end(), id) != retired.end();
             };
-            for (const auto &stream : shared.streams) {
-                if (stream->peer == peer && !excluded(stream)) {
-                    streams.push_back({stream->spec, {}, {}, peer->consumer_slot});
-                }
-            }
-            if (streams.empty() || (!retired.empty() && shared.active_handoff)) {
+            if (shared.active_handoff ||
+                std::none_of(shared.streams.begin(), shared.streams.end(), [&](const auto &stream) {
+                    return stream->peer == peer && !excluded(stream);
+                })) {
                 return EC_MISMATCH;
             }
-            // A restarted peer recovers only live instances. Existing peers keep their
-            // full stream sets and handoff barriers until they too replace their copies.
-            if (!retired.empty()) {
-                for (auto it = shared.by_instance.begin(); it != shared.by_instance.end();) {
-                    if (excluded(it->second)) {
-                        ++it->second->session_generation;
-                        Impl::ReleaseConsumers(*it->second);
-                        it = shared.by_instance.erase(it);
-                    } else {
-                        ++it;
+            for (auto it = shared.by_instance.begin(); it != shared.by_instance.end();) {
+                if (excluded(it->second)) {
+                    ++it->second->session_generation;
+                    Impl::ReleaseConsumers(*it->second);
+                    if (!peer) {
+                        it->second->spec.buffer->UnregisterInstance(it->first);
                     }
+                    it = shared.by_instance.erase(it);
+                } else {
+                    ++it;
                 }
-                shared.streams.erase(std::remove_if(shared.streams.begin(), shared.streams.end(), excluded),
-                                     shared.streams.end());
+            }
+            shared.streams.erase(std::remove_if(shared.streams.begin(), shared.streams.end(), excluded),
+                                 shared.streams.end());
+        }
+        if (peer) {
+            for (const auto &stream : shared.streams) {
+                if (stream->peer == peer) {
+                    streams.push_back({stream->spec, {}, {}, peer->consumer_slot});
+                }
             }
             shared.recovering_peer = peer;
             token = shared.recovery_token = ++shared.next_recovery_token;
@@ -928,8 +952,6 @@ void MetadataReplicationController::SetRecoveryCallbacks(RecoveryCallbacks callb
             }
             return EC_OK;
         }
-        if (endpoint != impl_->shared->peer_endpoint && impl_->PeerReserved())
-            return EC_EXIST;
         impl_->shared->bootstrapping = true;
         token = ++impl_->shared->transport_generation;
         shared.CancelCalls();
@@ -1113,16 +1135,12 @@ bool MetadataReplicationController::InstallReceiver(const std::vector<MetadataRe
     for (const auto &origin : origins) {
         if (!ValidOrigin(origin) || !impl_->callbacks.get_progress ||
             !ValidProgress(impl_->callbacks.get_progress(origin.instance_id), origin.lane_count) ||
-            (impl_->callbacks.validate_stream && !impl_->callbacks.validate_stream(origin)))
+            (impl_->callbacks.validate_stream && !impl_->callbacks.validate_stream(origin, false)))
             return false;
-        auto stream = std::make_shared<Impl::ReceiverStream>();
-        stream->origin = origin;
-        stream->session_id = StringUtil::GenerateRandomString(32);
+        auto stream = std::make_shared<Impl::ReceiverStream>(origin);
         stream->published = true;
         // This identity was installed by the recovery protocol, not an empty handshake.
         stream->confirmed.store(true);
-        for (uint32_t lane = 0; lane < origin.lane_count; ++lane)
-            stream->lanes.push_back(std::make_unique<Impl::ReceiverLane>());
         if (!receivers.emplace(origin.instance_id, stream).second)
             return false;
         streams.push_back(std::move(stream));
@@ -1263,19 +1281,13 @@ bool MetadataReplicationController::StartSource(const MetadataReplicationSourceI
         if (!supports_targets) {
             return false;
         }
-        const auto add_stream = [&](std::shared_ptr<Impl::PeerTransport> peer) {
-            auto stream = std::make_shared<Impl::SourceStream>();
-            stream->spec = spec;
-            stream->peer = std::move(peer);
-            stream->lanes.resize(spec.origin.lane_count);
-            prepared.push_back(std::move(stream));
-        };
         if (multi) {
             for (const auto &peer : peers) {
-                add_stream(peer);
+                prepared.push_back(std::make_shared<Impl::SourceStream>(spec));
+                prepared.back()->peer = peer;
             }
         } else {
-            add_stream(nullptr);
+            prepared.push_back(std::make_shared<Impl::SourceStream>(spec));
         }
         buffers.insert(spec.buffer.get());
     }
@@ -1391,6 +1403,26 @@ bool MetadataReplicationController::StartSource(const MetadataReplicationSourceI
         impl_->stopped.store(true);
         return false;
     }
+    return true;
+}
+
+bool MetadataReplicationController::AddSourceStream(const MetadataReplicationStreamSpec &spec) {
+    MetadataReplicationOrigin stored;
+    if (!spec.buffer || !ValidOrigin(spec.origin) || !spec.buffer->GetOrigin(spec.origin.instance_id, stored) ||
+        !SameOrigin(spec.origin, stored) || !impl_->options.source_peers.empty()) {
+        return false;
+    }
+    auto &shared = *impl_->shared;
+    std::lock_guard lock(shared.mutex);
+    if (!shared.primary || shared.stopped || shared.active_handoff || shared.bootstrapping || shared.streams.empty() ||
+        shared.streams.front()->spec.buffer != spec.buffer || shared.by_instance.count(spec.origin.instance_id)) {
+        return false;
+    }
+    auto stream = std::make_shared<Impl::SourceStream>(spec);
+    stream->new_instance = true;
+    shared.streams.push_back(stream);
+    shared.by_instance.emplace(spec.origin.instance_id, stream);
+    shared.wake.notify_all();
     return true;
 }
 
@@ -1696,6 +1728,10 @@ void MetadataReplicationController::OpenSession(const wire::OpenSessionRequest &
         SetStatus(*response.mutable_status(), wire::NOT_READY, "source is not authorized");
         return;
     }
+    const auto admitted = [this, generation, &origin] {
+        return impl_->receiver_generation.load() == generation && impl_->receiver_enabled.load() &&
+               (!impl_->callbacks.validate_stream || impl_->callbacks.validate_stream(origin, false));
+    };
     if (request.recovery_required()) {
         std::unique_lock lock(impl_->receiver_mutex, std::try_to_lock);
         if (!lock.owns_lock()) {
@@ -1703,8 +1739,7 @@ void MetadataReplicationController::OpenSession(const wire::OpenSessionRequest &
             return;
         }
         std::shared_lock memory(impl_->receiver_memory_mutex);
-        if (!impl_->receiver_enabled.load(std::memory_order_acquire) ||
-            (impl_->callbacks.validate_stream && !impl_->callbacks.validate_stream(origin))) {
+        if (!admitted()) {
             SetStatus(*response.mutable_status(), wire::NOT_READY);
             return;
         }
@@ -1731,20 +1766,24 @@ void MetadataReplicationController::OpenSession(const wire::OpenSessionRequest &
         SetStatus(*response.mutable_status(), wire::NOT_READY, "replica initialization is busy");
         return;
     }
-    if (generation != impl_->receiver_generation.load() || !impl_->receiver_enabled.load()) {
+    if (!admitted()) {
         SetStatus(*response.mutable_status(), wire::NOT_READY, "replica role was revoked");
         return;
     }
     auto it = impl_->receivers.find(origin.instance_id);
     if (it == impl_->receivers.end()) {
         // The store serializes idempotent opens. Do not hold the directory lock across disk I/O.
-        lock.unlock();
         origin.local_copy_id = local_slot ? origin.InitialStandbyIdForSlot(*local_slot) : origin.InitialStandbyId();
-        const auto ec = impl_->callbacks.open_instance(origin, [this, generation] {
-            return impl_->receiver_generation.load() == generation && impl_->receiver_enabled.load();
-        });
+        if (!local_slot && !impl_->receivers.empty()) {
+            const auto &copy = impl_->receivers.begin()->second->origin;
+            if (SameHistory(copy, origin)) {
+                origin.local_copy_id = copy.local_copy_id;
+            }
+        }
+        lock.unlock();
+        const auto ec = impl_->callbacks.open_instance(origin, admitted);
         lock.lock();
-        if (generation != impl_->receiver_generation.load() || !impl_->receiver_enabled.load()) {
+        if (!admitted()) {
             SetStatus(*response.mutable_status(), wire::NOT_READY, "replica role was revoked");
             return;
         }
@@ -1754,13 +1793,8 @@ void MetadataReplicationController::OpenSession(const wire::OpenSessionRequest &
         }
         it = impl_->receivers.find(origin.instance_id);
         if (it == impl_->receivers.end()) {
-            auto stream = std::make_shared<Impl::ReceiverStream>();
-            stream->origin = origin;
-            stream->session_id = StringUtil::GenerateRandomString(32);
+            auto stream = std::make_shared<Impl::ReceiverStream>(origin);
             stream->confirm_by = Clock::now() + impl_->PeerReservationDuration();
-            for (uint32_t lane = 0; lane < origin.lane_count; ++lane) {
-                stream->lanes.push_back(std::make_unique<Impl::ReceiverLane>());
-            }
             it = impl_->receivers.emplace(origin.instance_id, std::move(stream)).first;
         }
     }
@@ -1770,8 +1804,7 @@ void MetadataReplicationController::OpenSession(const wire::OpenSessionRequest &
         return;
     }
     std::shared_lock memory_lock(impl_->receiver_memory_mutex);
-    if (!impl_->receiver_enabled.load(std::memory_order_acquire) || impl_->stopped.load() ||
-        (impl_->callbacks.validate_stream && !impl_->callbacks.validate_stream(origin))) {
+    if (impl_->stopped.load() || !admitted()) {
         SetStatus(*response.mutable_status(), wire::NOT_READY, "replica role was revoked");
         return;
     }
@@ -1803,9 +1836,7 @@ void MetadataReplicationController::OpenSession(const wire::OpenSessionRequest &
             return left->origin.instance_id < right->origin.instance_id;
         });
         auto directory = Impl::PrepareReceiverDirectory(std::move(snapshot));
-        if (!impl_->receiver_enabled.load(std::memory_order_acquire) ||
-            (impl_->callbacks.validate_stream && !impl_->callbacks.validate_stream(origin)) ||
-            !std::atomic_compare_exchange_strong(&impl_->receiver_directory, &previous, directory)) {
+        if (!admitted() || !std::atomic_compare_exchange_strong(&impl_->receiver_directory, &previous, directory)) {
             SetStatus(*response.mutable_status(), wire::NOT_READY, "replica role was revoked");
             return;
         }
@@ -1845,7 +1876,8 @@ void MetadataReplicationController::ApplyBatch(const wire::ApplyBatchRequest &re
         return;
     }
     if (!impl_->receiver_enabled.load(std::memory_order_acquire) ||
-        (impl_->callbacks.validate_stream && !impl_->callbacks.validate_stream(stream->origin))) {
+        (impl_->callbacks.validate_stream &&
+         !impl_->callbacks.validate_stream(stream->origin, stream->confirmed.load()))) {
         SetStatus(*response.mutable_status(), wire::NOT_READY, "replication authorization is no longer current");
         return;
     }
@@ -1926,7 +1958,8 @@ void MetadataReplicationController::GetProgress(const wire::GetProgressRequest &
         SetStatus(*response.mutable_status(), wire::STALE_SESSION);
         return;
     }
-    if (impl_->callbacks.validate_stream && !impl_->callbacks.validate_stream(stream->origin)) {
+    if (impl_->callbacks.validate_stream &&
+        !impl_->callbacks.validate_stream(stream->origin, stream->confirmed.load())) {
         SetStatus(*response.mutable_status(), wire::NOT_READY, "replication authorization is no longer current");
         return;
     }

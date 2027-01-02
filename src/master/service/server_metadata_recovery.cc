@@ -85,14 +85,17 @@ void Server::ConfigureMetadataRecovery() {
                origin.baseline_id == config_.MetaReplicationBaselineId();
     };
     callbacks.validate_recovery_source = [this](const auto &origin) { return ValidateRecoverySource(origin); };
-    if (config_.MetaReplicationMulti()) {
+    if (config_.MetaReplicationMulti() || config_.NacosSingleStandby()) {
         callbacks.retired_instances = [this] { return registry_manager_->ReplicaRetirements(); };
+    }
+    if (config_.MetaReplicationMulti()) {
         callbacks.can_retry_prepare = [this] {
             // Prepare has no origin to validate yet. Reuse the role monitor's lease observation.
             const auto authority = std::atomic_load(&metadata_authority_);
             const auto now = leader_elector_->GetLeaseClockTimeUs();
-            return !stop_.load() && authority && authority->epoch == metadata_recovery_source_epoch_.load() &&
-                   now >= 0 && now < authority->deadline_us;
+            return !stop_.load() && authority && !authority->stream_only &&
+                   authority->epoch == metadata_recovery_source_epoch_.load() && now >= 0 &&
+                   now < authority->deadline_us;
         };
     }
     callbacks.validate_target = [this](const std::string &endpoint, const std::string &process_id) {
@@ -209,11 +212,19 @@ bool Server::RefreshRecoveryRegistry() {
             changed = changed || entry == persisted.end() || entry->second->ToJsonString() != instance->ToJsonString();
         }
     }
-    changed = changed || instance_count != persisted.size();
     for (const auto &storage : local_storages) {
         const auto found = storages.find(storage.global_unique_name());
         changed = changed || found == storages.end() || found->second.ToJsonString() != storage.ToJsonString();
     }
+    if (!changed && instance_count && instance_count < persisted.size() && config_.NacosSingleStandby() &&
+        !metadata_local_recovered_.load() && metadata_replication_->HasRecentReceiverContact()) {
+        // Let the sender attach new streams before considering a full recovery.
+        // The next pass still requires the complete catalog and confirmed sessions.
+        if (registry_manager_->AppendStandbyInstances(persisted) == EC_OK) {
+            return false;
+        }
+    }
+    changed = changed || instance_count != persisted.size();
     if (!changed && has_removed_copy) {
         // Keep the current source's streams intact until the next source drops the removed instances.
         std::vector<MetadataReplicationOrigin> hot;

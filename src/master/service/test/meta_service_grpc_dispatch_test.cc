@@ -888,6 +888,30 @@ TEST_P(MetaServiceGrpcDispatchTest, HotStandbyAdmitsOnlyReadsBeforeRegistryBindi
     proto::meta::CommonResponse response;
     ASSERT_TRUE(stub->RemoveCache(&context, request, &response).ok());
     EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, response.header().status().code());
+    EXPECT_EQ(0u, context.GetServerTrailingMetadata().count("kvcm-not-admitted"));
+
+    grpc::ClientContext start_context;
+    start_context.set_deadline(std::chrono::system_clock::now() + 2s);
+    proto::meta::StartWriteCacheRequest start;
+    start.set_instance_id("uncached-instance");
+    start.add_block_keys(1);
+    proto::meta::StartWriteCacheResponse result;
+    ASSERT_TRUE(stub->StartWriteCache(&start_context, start, &result).ok());
+    EXPECT_EQ(proto::meta::SERVER_NOT_LEADER, result.header().status().code());
+    EXPECT_EQ(1u, start_context.GetServerTrailingMetadata().count("kvcm-not-admitted"));
+
+    proto::meta::GetCacheLocationRequest lookup;
+    lookup.set_instance_id("uncached-instance");
+    lookup.add_block_keys(1);
+    for (bool leader_only : {false, true}) {
+        grpc::ClientContext read_context;
+        read_context.set_deadline(std::chrono::system_clock::now() + 2s);
+        lookup.set_leader_only(leader_only);
+        proto::meta::GetCacheLocationResponse reply;
+        ASSERT_TRUE(stub->GetCacheLocation(&read_context, lookup, &reply).ok());
+        EXPECT_EQ(leader_only ? proto::meta::SERVER_NOT_LEADER : proto::meta::INSTANCE_NOT_EXIST,
+                  reply.header().status().code());
+    }
 }
 
 TEST_P(MetaServiceGrpcDispatchTest, LegacyFollowerKeepsMissingInstanceErrorPriority) {

@@ -43,9 +43,11 @@ public:
     }
     // Share this allowlist with optional routing filters. It does not grant admission.
     template <typename Request>
-    static constexpr bool IsReplicaQuery(const Request &) {
-        return std::is_same_v<Request, proto::meta::GetCacheLocationRequest> ||
-               std::is_same_v<Request, proto::meta::GetCacheLocationsByBackendRequest> ||
+    static constexpr bool IsReplicaQuery(const Request &request) {
+        if constexpr (std::is_same_v<Request, proto::meta::GetCacheLocationRequest>) {
+            return !request.leader_only();
+        }
+        return std::is_same_v<Request, proto::meta::GetCacheLocationsByBackendRequest> ||
                std::is_same_v<Request, proto::meta::GetCacheLocationLenRequest> ||
                std::is_same_v<Request, proto::meta::GetCacheMetaRequest>;
     }

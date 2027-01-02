@@ -19,19 +19,6 @@ inline std::shared_ptr<grpc::Channel> RecoveryChannel(const std::string &endpoin
     return grpc::CreateCustomChannel(endpoint, grpc::InsecureChannelCredentials(), arguments);
 }
 
-inline bool SameOrigin(const MetadataReplicationOrigin &a, const MetadataReplicationOrigin &b) {
-    return a.group_id == b.group_id && a.source_id == b.source_id && a.history_id == b.history_id &&
-           a.instance_id == b.instance_id && a.instance_generation == b.instance_generation &&
-           a.baseline_id == b.baseline_id && a.leader_epoch == b.leader_epoch && a.lane_count == b.lane_count &&
-           a.hash_version == b.hash_version && a.registration_fingerprint == b.registration_fingerprint;
-}
-
-inline bool ValidOrigin(const MetadataReplicationOrigin &origin) {
-    return !origin.group_id.empty() && !origin.source_id.empty() && !origin.history_id.empty() &&
-           !origin.instance_id.empty() && !origin.instance_generation.empty() && !origin.baseline_id.empty() &&
-           origin.leader_epoch != 0 && origin.lane_count != 0 && origin.lane_count <= 2048 && origin.hash_version == 1;
-}
-
 inline void EncodeOrigin(const MetadataReplicationOrigin &origin, wire::Origin &out) {
     out.set_protocol_version(kReplicationProtocolVersion);
     out.set_group_id(origin.group_id);

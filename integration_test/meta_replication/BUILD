@@ -299,6 +299,7 @@ py_test(
     srcs = [
         "server_nacos_failover_test.py",
         "server_replication_test.py",
+        "tcp_relay.py",
     ],
     args = ["$(location //src/master:kv_cache_manager_bin)"],
     data = ["//src/master:kv_cache_manager_bin"],

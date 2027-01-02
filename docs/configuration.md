@@ -42,7 +42,7 @@ redis://[auth_token@]host:port/?db=<non-negative-integer>[&param=value...]
 
 Redis、[Nacos](design/nacos.md) 与本地文件后端使用同一流程。无路径的 local 仅在当前进程的后端生命周期内保留数据。持久化 local 适用于单写者，需对 Registry 所在目录有写权限。恢复时无法读取完整配置或缺失必要引用会阻止晋升。已保存的合法存储暂时打不开时单独重试，其余存储与 Admin 可用。
 
-**租期变更**  所有后端的默认租期统一为 30000 毫秒。原先未指定租期的 Redis 集群从 10 秒变为 30 秒，主节点异常退出且锁未主动释放时，等待过期的时间可能增加约 20 秒。如需保留原切换节奏，请在所有副本显式设置 `kvcm.leader_elector.lease_ms=10000`。Nacos 低于 30000 毫秒会拒绝启动。
+**租期变更**  Nacos 默认租期为 10000 毫秒，其他后端保持 30000 毫秒。如需沿用旧租期，在所有副本显式配置 `kvcm.leader_elector.lease_ms=30000`。Nacos 允许显式配置 6000 至 86400000 毫秒，租期与实际接管时间的关系见 [Nacos 选主说明](design/nacos.md)。
 
 **升级 Redis 时**，先停止旧写入者并备份同一 DB 的完整 Registry，再启动新版本。旧版本不识别初始化标记，不支持与新版本交替初始化。
 
@@ -74,7 +74,7 @@ CacheReclaimer 异步删除相关参数的生命周期语义见
 # 选主节点名前缀，留空使用 host:admin_http_port。所有后端都会追加下划线和 16 位随机串。
 # kvcm.leader_elector.node_id=node_0
 
-# 所有选主后端默认 30000 ms。Nacos 最小 30000 ms，文件和环境变量合并后按最终值校验。
+# Nacos 默认 10000 ms，最小 6000 ms。其他后端默认 30000 ms，文件和环境变量合并后按最终值校验。
 # kvcm.leader_elector.lease_ms=600000
 # Redis 可显式沿用旧的 10 秒租约
 # kvcm.leader_elector.lease_ms=10000

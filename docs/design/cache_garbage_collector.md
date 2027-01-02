@@ -292,14 +292,16 @@ Location 同时满足以下条件才进入请求：
 1. `status == CLS_WRITING`；
 2. `instance_id`、`block_key` 和 `location_id` 均有效；
 3. `create_time` 可解析，且不晚于当前时间；
-4. `now - create_time >= orphan_writing_grace_period`。
+4. 已过 `orphan_writing_grace_period`，或可确认属于旧主任期且所有位置都能安全地按分配代次回收。
 5. `MigrationManager::HasActiveCopyTargetLocation(instance_id, block_key, location_id) == false`。
 
 任一条件不确定都 fail-closed 跳过，不尝试删除。V1 不逐 Location 记录拒绝原因，避免全量扫描制造高基数指标和日志；只对 batch shape、backend 读取等操作异常计数。
 
 `create_time` 使用现有微秒时间戳。实现先判断 `now_us >= create_time`，再用有符号或检查过的 duration 计算 age，不能用无符号减法掩盖时钟回拨。
 
-V1 不查询 `WriteLocationManager`。理由是：
+Nacos 热备复制使用已有的主节点任期。仅对支持按分配代次回收的客户端写入，在 `CLS_WRITING` 记录中保存 `write_epoch`，转为 `CLS_SERVING` 时清除。仅当记录的任期非零且小于当前任期时，GC 才可以提前回收。执行前需要再次确认注册的后端支持自适应回收且每个位置都支持 `SupportsExpiredWriteReclaim`，只允许使用结构化删除。
+
+旧格式、迁移目标和当前任期内的写入继续按宽限期处理。标记了任期的记录即使超过宽限期也不能降级为普通删除。GC 不查询 `WriteLocationManager`，理由如下。
 
 - 服务端 write session 硬上限为 30 分钟；
 - grace 最小为 1 小时，在 write session 硬上限之外保留 30 分钟安全余量；默认即为 1 小时；

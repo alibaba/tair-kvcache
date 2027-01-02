@@ -639,6 +639,11 @@ PlanExecuteResult SchedulePlanExecutor::DoLocationDelTask(const CacheLocationDel
                     adaptive_locations->emplace_back(block_key, iter->second);
                     continue; // This storage batch owns its physical Delete and CAD.
                 }
+                if (iter->second->write_epoch() && task.reservation && task.reservation->source == DeleteSource::GC) {
+                    // Leave this reservation for a later conditional release. Never issue an ordinary Free.
+                    result = {EC_PARTIAL_OK, "GC requires conditional delete", true};
+                    continue;
+                }
                 bool invalid_spec = spec_count == 0;
                 bool missing_backend = false;
                 bool unsupported_ordinary_delete = false;
@@ -1394,8 +1399,13 @@ bool SchedulePlanExecutor::CanReplayDelete(const CacheLocation &location,
         } else if (host != storage) {
             return false;
         }
-        if (!backend->SupportsIdempotentDelete(uri) ||
-            (!backend->SupportsAdaptiveReclaim() && !backend->SupportsOrdinaryDelete(std::string(uri)))) {
+        if (location.write_epoch()) {
+            if (!backend->SupportsAdaptiveReclaim() ||
+                !backend->SupportsExpiredWriteReclaim(DataStorageUri{std::string(uri)})) {
+                return false;
+            }
+        } else if (!backend->SupportsIdempotentDelete(uri) ||
+                   (!backend->SupportsAdaptiveReclaim() && !backend->SupportsOrdinaryDelete(std::string(uri)))) {
             return false;
         }
     }
@@ -1652,8 +1662,10 @@ SchedulePlanExecutor::PrepareDeleteTaskImpl(const std::string &instance_id,
             if (target_location_ids != nullptr && target_ids.find(location.id()) == target_ids.end()) {
                 continue;
             }
-            if (replay_deleting ? !CanReplayDelete(location, replay_backends, reservation)
-                                : ShouldDeferDelete(location, deferred_by_storage, trim, reservation)) {
+            const bool conditional = location.write_epoch() && reservation && reservation->source == DeleteSource::GC;
+            if ((replay_deleting || conditional)
+                    ? !CanReplayDelete(location, replay_backends, reservation)
+                    : ShouldDeferDelete(location, deferred_by_storage, trim, reservation)) {
                 if (trim) {
                     admission_result.result = MakeErrorResult(EC_ERROR, "Storage not ready for trim");
                     return admission_result;

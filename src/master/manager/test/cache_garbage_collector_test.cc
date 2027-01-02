@@ -815,6 +815,51 @@ TEST_F(CacheGarbageCollectorTest, MaintenanceSlicesDoNotPromoteCandidatesFromLat
     backend->Close();
 }
 
+TEST_F(CacheGarbageCollectorTest, ReclaimOnlyFencedReservationsFromPreviousPrimary) {
+    class ConditionalBackend final : public ProbeTestBackend {
+    public:
+        using ProbeTestBackend::ProbeTestBackend;
+        bool adaptive = true;
+        bool SupportsAdaptiveReclaim() const override { return adaptive; }
+        bool SupportsExpiredWriteReclaim(const DataStorageUri &uri) const override {
+            return uri.HasParam("generation");
+        }
+    };
+    auto gc = MakeGc(DefaultConfig());
+    PrepareForSingleStep(*gc);
+    const auto type = DataStorageType::DATA_STORAGE_TYPE_DUMMY;
+    storage_backends["files"] = std::make_shared<ConditionalBackend>(type);
+    const std::string safe = "dummy://files/a?generation=1&size=8";
+    auto pending = MakeStoredLocation("pending", CLS_WRITING, type, {safe});
+    uint64_t epoch = 7;
+    gc->SetPrimaryEpochProvider([&] { return epoch; });
+    auto eligible = [&](const CacheLocation &loc) {
+        CacheLocationMap locations{{loc.id(), std::make_shared<CacheLocation>(loc)}};
+        const auto batch = MakeBatch(SCAN_BASE_CURSOR, {7}, {locations});
+        const auto actions = gc->BuildDeleteActions("instance_a", batch, TimestampUtil::GetCurrentTimeUs());
+        return !actions.executor_request.block_keys.empty();
+    };
+    EXPECT_FALSE(eligible(*pending));
+    pending->set_write_epoch(epoch);
+    CacheLocation restored;
+    ASSERT_TRUE(restored.FromJsonString(pending->ToJsonString()));
+    EXPECT_FALSE(eligible(restored));
+    epoch = 6;
+    EXPECT_FALSE(eligible(restored));
+    epoch = 8;
+    EXPECT_TRUE(eligible(restored));
+    auto mixed = MakeStoredLocation("mixed", CLS_WRITING, type, {safe, "dummy://files/b?size=4"});
+    mixed->set_write_epoch(restored.write_epoch());
+    EXPECT_FALSE(eligible(*mixed));
+    auto ordinary = std::make_shared<ConditionalBackend>(type);
+    ordinary->adaptive = false;
+    storage_backends["files"] = ordinary;
+    EXPECT_FALSE(eligible(restored));
+    restored.set_status(CLS_SERVING);
+    EXPECT_EQ(0u, restored.write_epoch());
+    EXPECT_FALSE(eligible(restored));
+}
+
 TEST_F(CacheGarbageCollectorTest, ReplayRequiresOptInForEverySpecAndUsesItsOwnFullDelay) {
     auto config = DefaultConfig();
     config.scan_batch_size = 10;
@@ -2003,7 +2048,7 @@ TEST_F(CacheGarbageCollectorTest, AbandonedCopyTargetAndMissingSourceUseOrdinary
     EXPECT_EQ((std::set<std::string>{"source_location", "target_location"}),
               (std::set<std::string>(request.location_ids[0].begin(), request.location_ids[0].end())));
     EXPECT_FALSE(might_exist_calls.empty());
-    EXPECT_TRUE(gc->IsOrphanWriting(target->id(), *target, now_us));
+    EXPECT_TRUE(gc->IsOrphanWriting(*target, now_us, 0));
 }
 
 TEST_F(CacheGarbageCollectorTest, MissingScannedKeyIsNotCountedAsOperationError) {

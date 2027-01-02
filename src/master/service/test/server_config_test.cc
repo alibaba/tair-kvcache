@@ -107,7 +107,7 @@ TEST_F(ServerConfigTest, NacosMetadataReplicationSupportsPeerAndStaticMembers) {
     invalid["kvcm.registry_storage.uri"] = "redis://127.0.0.1:6379";
     EXPECT_FALSE(valid(invalid));
     invalid = settings;
-    invalid["kvcm.leader_elector.lease_ms"] = "29999";
+    invalid["kvcm.leader_elector.lease_ms"] = "5999";
     EXPECT_FALSE(valid(invalid));
     invalid = settings;
     invalid.erase("kvcm.meta_replication.baseline_id");
@@ -358,16 +358,16 @@ TEST_F(ServerConfigTest, NacosLease) {
         {"kvcm.registry_storage.uri", "nacos://localhost:8848?group=registry&cluster_name=test"}};
     ASSERT_TRUE(config.Parse("", options));
     EXPECT_TRUE(config.Check());
-    EXPECT_EQ(30000, config.GetLeaderElectorLeaseMs());
+    EXPECT_EQ(10000, config.GetLeaderElectorLeaseMs());
     const std::string key = "kvcm.leader_elector.lease_ms";
-    for (int ttl : {-1, 0, 10000, 20000, 29999, 30000, 40000, 86400000, 86400001}) {
+    for (int ttl : {-1, 0, 5999, 6000, 8000, 10000, 20000, 29999, 30000, 40000, 86400000, 86400001}) {
         options[key] = std::to_string(ttl);
         ASSERT_TRUE(config.Parse("", options));
         EXPECT_EQ(ttl, config.GetLeaderElectorLeaseMs());
-        EXPECT_EQ(ttl >= 30000 && ttl <= 86400000, config.Check()) << ttl;
+        EXPECT_EQ(ttl >= 6000 && ttl <= 86400000, config.Check()) << ttl;
     }
     options.erase(key);
-    options["kvcm.leader_elector.loop_interval_ms"] = "3001";
+    options["kvcm.leader_elector.loop_interval_ms"] = "1001";
     ASSERT_TRUE(config.Parse("", options));
     EXPECT_FALSE(config.Check());
     options.erase("kvcm.leader_elector.loop_interval_ms");
@@ -375,6 +375,8 @@ TEST_F(ServerConfigTest, NacosLease) {
     std::ofstream(file) << key << "=10000\nkvcm.coordination.uri=" << options.at("kvcm.coordination.uri")
                         << "\nkvcm.registry_storage.uri=" << options.at("kvcm.registry_storage.uri") << "\n";
     ASSERT_TRUE(config.Parse(file, {}));
+    EXPECT_TRUE(config.Check());
+    ASSERT_TRUE(config.Parse(file, {{"kvcm.leader_elector.loop_interval_ms", "1001"}}));
     EXPECT_FALSE(config.Check());
     ASSERT_TRUE(config.Parse(file, {{key, "40000"}}));
     EXPECT_TRUE(config.Check());
@@ -388,7 +390,7 @@ TEST_F(ServerConfigTest, NacosLease) {
     std::remove(file.c_str());
     ASSERT_TRUE(config.Parse("", options));
     EXPECT_TRUE(config.Check());
-    EXPECT_EQ(30000, config.GetLeaderElectorLeaseMs());
+    EXPECT_EQ(10000, config.GetLeaderElectorLeaseMs());
     ASSERT_TRUE(config.Parse("", {}));
     EXPECT_TRUE(config.Check());
     EXPECT_EQ(30000, config.GetLeaderElectorLeaseMs());

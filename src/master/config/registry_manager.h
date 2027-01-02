@@ -83,6 +83,7 @@ public:
     using InstanceCatalog = std::map<std::string, std::shared_ptr<const InstanceInfo>>;
     using GroupCatalog = std::map<std::string, std::shared_ptr<const InstanceGroup>>;
     void TrackReplicaDeletes(const InstanceCatalog &deleting);
+    ErrorCode AppendStandbyInstances(const InstanceCatalog &instances);
     // Validate the complete snapshot before resizing any live group budgets.
     ErrorCode RefreshReplicaGroupCapacities(const GroupCatalog &groups);
     // Read current persisted configuration without changing loaded objects or running storage lifecycle.

@@ -59,6 +59,23 @@ struct MetadataReplicationOrigin {
     }
 };
 
+inline bool ValidOrigin(const MetadataReplicationOrigin &origin) {
+    return !origin.group_id.empty() && !origin.source_id.empty() && !origin.history_id.empty() &&
+           !origin.instance_id.empty() && !origin.instance_generation.empty() && !origin.baseline_id.empty() &&
+           origin.leader_epoch != 0 && origin.lane_count != 0 && origin.lane_count <= 2048 && origin.hash_version == 1;
+}
+
+inline bool SameHistory(const MetadataReplicationOrigin &a, const MetadataReplicationOrigin &b) {
+    return a.group_id == b.group_id && a.source_id == b.source_id && a.leader_epoch == b.leader_epoch &&
+           a.history_id == b.history_id && a.baseline_id == b.baseline_id;
+}
+
+inline bool SameOrigin(const MetadataReplicationOrigin &a, const MetadataReplicationOrigin &b) {
+    return SameHistory(a, b) && a.instance_id == b.instance_id && a.instance_generation == b.instance_generation &&
+           a.lane_count == b.lane_count && a.hash_version == b.hash_version &&
+           a.registration_fingerprint == b.registration_fingerprint;
+}
+
 struct MetadataRecoveryProgress {
     std::vector<uint64_t> received;
     std::vector<uint64_t> memory;

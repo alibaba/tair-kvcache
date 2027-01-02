@@ -20,6 +20,7 @@ import uuid
 from unittest.mock import patch
 
 from integration_test.meta_replication.server_replication_test import MultiStandbyReplicationTestBase
+from integration_test.meta_replication.tcp_relay import TcpRelay
 from integration_test.testlib.ranged_port_util import RangedPortUtil
 
 
@@ -149,6 +150,7 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
     def _ready(self, primary):
         # NacosConfigClient escapes "/" in the lock for the column-0 replication group.
         lease = json.loads(self._nacos_get("lease-_TAIR_KVCM_LEADER_KEY.2fcolumn-0")["content"])
+        self.assertEqual(self.lease_ms, lease["ttl_ms"])
         ready = lease["ready"]
         self.assertEqual(primary, ready["primary_slot"])
         self.assertEqual(lease["owner"], ready["owner"])
@@ -174,6 +176,41 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
         self._expect_promotion(1, {self.KEY: initial})
         self._write(1, self.KEY + 1)
 
+    def test_single_peer_registration_after_takeover_and_removal(self):
+        self.lease_ms = 10000
+        self.single_peer = True
+        initial = self._boot(2)
+        self._crash(0)
+        self._expect_promotion(1, {self.KEY: initial})
+        self._start_member(0)
+        self._wait_readable_standby(0)
+        self.assertEqual(initial, self._query(0, self.KEY).get("locations"))
+        before = self._wait(lambda: self._node_values(0).get("recovery_attempts_total"))
+        seed = json.loads(self.startup.read_text())["bootstrap_instance"]
+
+        def register(name, key):
+            registration = {
+                "instance_group": self.GROUP, "instance_id": name, "block_size": seed["block_size"],
+                "location_spec_infos": seed["location_spec_infos"], "model_deployment": seed["model_deployment"],
+            }
+            result = self._post(1, "registerInstance", registration, meta=True)
+            self.assertEqual("OK", self._status(result), result)
+            with patch.object(self, "INSTANCE", name):
+                return self._write_replicated(1, key)
+
+        register(self.RETIRED_INSTANCE, self.KEY + 1)
+        result = self._post(1, "removeInstance", {"instance_group": self.GROUP, "instance_id": self.RETIRED_INSTANCE})
+        self.assertEqual("OK", self._status(result), result)
+        fresh = register("fresh", self.KEY + 2)
+        self._wait_readable_standby(0)
+        self.assertEqual(before, self._node_values(0)["recovery_attempts_total"])
+        self._crash(1)
+        self._expect_promotion(0, {self.KEY: initial})
+        with patch.object(self, "INSTANCE", "fresh"):
+            self.assertEqual(fresh, self._query(0, self.KEY + 2).get("locations"))
+        with patch.object(self, "INSTANCE", self.RETIRED_INSTANCE):
+            self.assertEqual("INSTANCE_NOT_EXIST", self._status(self._query(0, self.KEY + 1)))
+
     def test_pair_takeover(self):
         initial = self._boot(2)
         standby = self._ready(0)["members"][1]
@@ -181,6 +218,24 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
         self._expect_promotion(1, {self.KEY: initial})
         self.assertEqual(standby["owner"], self._ready(1)["owner"])
         self._write(1, self.KEY + 1)
+
+    def test_short_lease_survives_takeover_and_handoff(self):
+        self.lease_ms = 10000
+        initial = self._boot(3)
+        self._ready(0)
+        with self._paused(0):
+            leader, = self._wait(lambda: [i for i in (1, 2) if self._post(i, "checkHealth")["is_leader"]])
+            self._expect_promotion(leader, {self.KEY: initial})
+            self._ready(leader)
+        self._assert_write_rejected(0, self.KEY + 1)
+        self._wait_readable_standby(0)
+        fresh = self._write_replicated(leader, self.KEY + 1)
+        self.assertEqual("OK", self._status(self._post(leader, "leaderDemote")))
+        successor = self._wait_leader()
+        self.assertNotEqual(leader, successor)
+        self._expect_promotion(successor, {self.KEY: initial, self.KEY + 1: fresh})
+        self._ready(successor)
+        self._assert_write_rejected(leader, self.KEY + 2)
 
     def test_restarted_peer_joins_same_primary_after_retirement(self):
         self._seed_instances()
@@ -587,6 +642,28 @@ class ServerNacosFailoverTest(MultiStandbyReplicationTestBase):
         self._expect_promotion(leader, {self.KEY: initial})
         self._ready(leader)
         self._verify_group(leader, self.KEY, initial)
+
+    def test_nacos_outage_preserves_established_replication_until_lease_expiry(self):
+        host, port = os.environ["KVCM_NACOS_ENDPOINT"].split(":")
+        relay = TcpRelay((host, int(port)))
+        self.addCleanup(relay.stop)
+        self.uri = self.uri.replace(f"nacos://{host}:{port}", f"nacos://{relay.endpoint}")
+        initial = self._boot(3)
+        peers = (1, 2)
+        before = [self._wait(lambda: self._progress(0, peer)) for peer in peers]
+        relay.disconnect()
+        self._wait(lambda: relay.rejected_connections and
+                   all(not self._post(peer, "checkHealth")["read_ready"] for peer in peers))
+        written = self._write(0, self.KEY + 1)
+        self._wait(lambda: all(self._progress(0, peer) >= start + 2 for peer, start in zip(peers, before)))
+        self._wait(lambda: not self._node_values(0).get("serving_epoch"))
+        for node in self.processes:
+            self._assert_write_rejected(node, self.KEY + 2)
+        relay.reconnect()
+        promoted = self._wait_leader()
+        self.assertIn(promoted, peers)
+        self._expect_promotion(promoted, {self.KEY: initial, self.KEY + 1: written})
+        self._write(promoted, self.KEY + 2)
 
     def test_planned_handoff(self):
         initial = self._boot(2)

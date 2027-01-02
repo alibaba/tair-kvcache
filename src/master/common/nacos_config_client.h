@@ -25,6 +25,7 @@ public:
         std::string content;
         std::string version;
         int64_t modify_time_ms = 0; // Zero when the server omits modifyTime or returns an invalid value.
+        bool temporarily_unavailable = false; // No authoritative response to this GET.
     };
 
     explicit NacosConfigClient(Mode mode = Mode::ReadWrite) : mode_(mode) {}

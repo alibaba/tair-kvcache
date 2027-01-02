@@ -108,6 +108,11 @@ ErrorCode NacosConfigClient::Read(const std::string &key, Record &out) const {
     const httplib::Params params{{"show", "all"}, {"group", group_}, {"tenant", namespace_id_}, {"dataId", id}};
     auto result = client.Get("/nacos/v1/cs/configs", params, httplib::Headers{});
     if (!result || result->status != 200) {
+        // A gateway or overloaded Nacos can answer without consulting the lease.
+        // Do not classify a missing, forbidden or malformed record as a transient outage.
+        const int status = result ? result->status : 0;
+        out.temporarily_unavailable = !result || status == 408 || status == 429 || status == 500 || status == 502 ||
+                                      status == 503 || status == 504;
         KVCM_INTERVAL_LOG_WARN(30,
                                "Nacos GET failed %s dataId=%s http=%d transport=%s",
                                context_.c_str(),

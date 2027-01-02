@@ -162,6 +162,48 @@ TEST_F(ServerMetadataReplicationTest, CachedSourceAuthorityExpiresAndCannotFollo
     EXPECT_FALSE(server_.ValidateReplicationStream(origin_));
 }
 
+TEST_F(ServerMetadataReplicationTest, NacosTransportLossOnlyPreservesExistingStreamUntilOriginalDeadline) {
+    server_.config_.coordination_uri_ = "nacos://127.0.0.1:8848";
+    ASSERT_TRUE(server_.ValidateReplicationSource(origin_));
+    const auto deadline = server_.metadata_authority_->deadline_us;
+    server_.metadata_read_generation_.store(1);
+    backend_->get_error = EC_TIMEOUT;
+    // Keep the role monitor out of the recovery path in this authority-only fixture.
+    server_.metadata_role_.store(Server::MetadataRole::kPromoting);
+    server_.RefreshMetadataRole();
+    server_.RefreshMetadataRole();
+    EXPECT_FALSE(server_.ValidateReplicationStream(origin_, true));
+    server_.metadata_role_.store(Server::MetadataRole::kPreparing);
+    ASSERT_TRUE(server_.metadata_authority_);
+    EXPECT_EQ(deadline, server_.metadata_authority_->deadline_us);
+    EXPECT_EQ(0, server_.metadata_read_generation_.load());
+    EXPECT_TRUE(server_.ValidateReplicationStream(origin_, true));
+    EXPECT_FALSE(server_.ValidateReplicationStream(origin_));
+    EXPECT_FALSE(server_.ValidateReplicationSource(origin_));
+    auto other = origin_;
+    ++other.leader_epoch;
+    EXPECT_FALSE(server_.ValidateReplicationStream(other, true));
+    auto expired = std::make_shared<Server::MetadataAuthority>(*server_.metadata_authority_);
+    expired->deadline_us = server_.leader_elector_->GetLeaseClockTimeUs() - 1;
+    server_.metadata_authority_ = expired;
+    EXPECT_FALSE(server_.ValidateReplicationStream(origin_, true));
+}
+
+TEST_F(ServerMetadataReplicationTest, RedisTimeoutAndInvalidNacosRecordsRevokeExistingStreams) {
+    for (const auto error : {EC_TIMEOUT, EC_NOENT, EC_MISMATCH, EC_IO_ERROR}) {
+        if (error != EC_TIMEOUT) {
+            server_.config_.coordination_uri_ = "nacos://127.0.0.1:8848";
+        }
+        backend_->get_error = EC_OK;
+        ASSERT_TRUE(server_.ValidateReplicationSource(origin_));
+        backend_->get_error = error;
+        server_.metadata_role_.store(Server::MetadataRole::kPromoting);
+        server_.RefreshMetadataRole();
+        server_.metadata_role_.store(Server::MetadataRole::kPreparing);
+        EXPECT_FALSE(server_.ValidateReplicationStream(origin_, true));
+    }
+}
+
 TEST_F(ServerMetadataReplicationTest, NoninitialHistoryCannotPretendToHaveAnEmptyReplicaBaseline) {
     origin_.history_id = "history-after-takeover";
     EXPECT_FALSE(server_.ValidateReplicationSource(origin_));

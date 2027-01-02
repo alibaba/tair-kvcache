@@ -239,7 +239,9 @@ protected:
         callbacks.validate_source = [this](const auto &origin) {
             return origin.source_id == origin_.source_id && origin.leader_epoch == origin_.leader_epoch;
         };
-        callbacks.validate_stream = [this](const auto &) { return stream_authorized_.load(); };
+        callbacks.validate_stream = [this](const auto &, bool confirmed) {
+            return stream_authorized_.load() && (confirmed || !stream_only_.load());
+        };
         callbacks.open_instance = [this](const auto &origin, const auto &admitted) {
             if (before_open_) {
                 before_open_();
@@ -454,6 +456,7 @@ protected:
     std::atomic<unsigned> apply_calls_{0};
     std::atomic<unsigned> accepted_sources_{0};
     std::atomic<bool> stream_authorized_{true};
+    std::atomic<bool> stream_only_{false};
     std::atomic<unsigned> handoff_probes_{0};
     std::atomic<bool> handoff_eligible_{false};
     std::function<void()> before_open_;
@@ -1075,6 +1078,40 @@ TEST_F(MetadataReplicationGRpcTest, CachedAuthorizationRejectsBatchWithoutFailin
     ASSERT_TRUE(stub->ApplyBatch(&accepted_context, ApplyRequest(opened.session_id()), &accepted).ok());
     EXPECT_EQ(wire::OK, accepted.status().code());
     EXPECT_EQ(1, apply_calls_.load());
+}
+
+TEST_F(MetadataReplicationGRpcTest, CachedLeaseCannotOpenOrConfirmASession) {
+    auto stub =
+        wire::MetadataReplicationService::NewStub(grpc::CreateChannel(Endpoint(), grpc::InsecureChannelCredentials()));
+    stream_only_ = true;
+    grpc::ClientContext rejected_context;
+    wire::OpenSessionResponse rejected;
+    ASSERT_TRUE(stub->OpenSession(&rejected_context, OpenRequest(), &rejected).ok());
+    ASSERT_EQ(wire::NOT_READY, rejected.status().code());
+
+    stream_only_ = false;
+    grpc::ClientContext context;
+    wire::OpenSessionResponse opened;
+    ASSERT_TRUE(stub->OpenSession(&context, OpenRequest(), &opened).ok());
+    ASSERT_EQ(wire::OK, opened.status().code());
+    stream_only_ = true;
+    wire::GetProgressRequest query;
+    query.set_instance_id(origin_.instance_id);
+    query.set_session_id(opened.session_id());
+    grpc::ClientContext probe;
+    wire::GetProgressResponse progress;
+    ASSERT_TRUE(stub->GetProgress(&probe, query, &progress).ok());
+    EXPECT_EQ(wire::NOT_READY, progress.status().code());
+    grpc::ClientContext batch;
+    wire::ApplyBatchResponse reply;
+    ASSERT_TRUE(stub->ApplyBatch(&batch, ApplyRequest(opened.session_id()), &reply).ok());
+    EXPECT_EQ(wire::NOT_READY, reply.status().code());
+    EXPECT_EQ(0, apply_calls_.load());
+
+    stream_only_ = false;
+    ConfirmSession(opened.session_id());
+    stream_only_ = true;
+    ConfirmSession(opened.session_id());
 }
 
 TEST_F(MetadataReplicationGRpcTest, ReconnectRejectsChangedRegistrationFingerprint) {

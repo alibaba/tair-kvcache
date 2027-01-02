@@ -353,6 +353,8 @@ message GetCacheLocationRequest {
     // Opt in to stored checksum values on returned locations. False avoids the
     // value copy and protobuf-binary encoding; JSON may still print defaults.
     bool include_checksums = 9;
+    // A cached leader route must not return a partially replicated write after failover.
+    bool leader_only = 10;
 }
 
 message CacheLocationVector {

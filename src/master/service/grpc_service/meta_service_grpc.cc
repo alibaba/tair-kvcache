@@ -416,6 +416,11 @@ private:
                 (!service_->meta_service_impl_ || !service_->meta_service_impl_->AcceptingMetaRequest(request))) {
                 code = proto::meta::SERVER_NOT_LEADER;
                 error = "Server is not leader";
+                if constexpr (std::is_same_v<Request, proto::meta::StartWriteCacheRequest>) {
+                    // A later loss of leadership can return the same code after executing
+                    // a write. Only this pre-dispatch rejection is safe to send elsewhere.
+                    rpc_context.AddTrailingMetadata("kvcm-not-admitted", "1");
+                }
             }
         }
         if (!error) {

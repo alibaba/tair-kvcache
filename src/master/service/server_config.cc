@@ -860,7 +860,7 @@ void ServerConfig::UpdateDefaultConfig() {
     registry_storage_uri_.clear();
     startup_config_.clear();
     leader_elector_node_id_.clear();
-    leader_elector_lease_ms_ = 30000;
+    leader_elector_lease_ms_.reset();
     leader_elector_loop_interval_ms_ = 100;
     schedule_plan_executor_thread_count_ = 64;
     // 高吞吐默认：排空副本复制与常规迁移共享该预算，取 16 以支撑大节点排空窗口内的热块复制，

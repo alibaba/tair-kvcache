@@ -120,7 +120,7 @@ private:
     };
     using LeaseRecord = NacosLeaseRecord;
     Observation &ObserveLocked(const std::string &key);
-    ErrorCode ReadLease(const std::string &key, LeaseRecord &lease, Observation &seen);
+    ErrorCode ReadLease(const std::string &key, LeaseRecord &lease, Observation &seen, bool live_ready = false);
     ErrorCode Mutate(const std::string &key,
                      const std::string &owner,
                      uint64_t epoch,

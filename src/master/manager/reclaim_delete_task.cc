@@ -485,6 +485,14 @@ struct Batch : std::enable_shared_from_this<Batch> {
                     dispatch_failure_reason = reason;
                     return {};
                 }
+                // The registered backend may have changed since GC scanned the location.
+                for (size_t i = 0; i < sent_refs.size(); ++i) {
+                    if (targets[sent_refs[i].target_idx].second->write_epoch() &&
+                        !current->SupportsExpiredWriteReclaim(uris_to_send[i])) {
+                        dispatch_failure_reason = "backend_changed";
+                        return {};
+                    }
+                }
                 original_backend = current;
                 DataStorageDeleteOptions options{can_send};
                 if (retry) {

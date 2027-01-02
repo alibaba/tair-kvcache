@@ -229,14 +229,9 @@ bool Server::InitMetadataReplication() {
     metadata_replica_store_ = std::make_shared<MetadataReplicaStore>(std::move(store_options));
     const bool nacos_registry = StandardUri::FromUri(config_.GetRegistryStorageUri()).GetProtocol() == "nacos";
     cache_manager_->SetReplicaStore(metadata_replica_store_, nacos_registry);
-    if (nacos_registry && config_.MetaReplicationMulti()) {
+    if (nacos_registry && (config_.MetaReplicationMulti() || config_.NacosSingleStandby())) {
         registry_manager_->TrackReplicaRetirements();
     }
-    MetadataReplicationBuffer::Options buffer_options;
-    buffer_options.max_records = config_.MetaReplicationBufferRecords();
-    buffer_options.max_bytes = static_cast<size_t>(config_.MetaReplicationBufferBytes());
-    buffer_options.max_batch_bytes = config_.MetaReplicationMaxBatchBytes();
-    std::atomic_store(&metadata_replication_buffer_, std::make_shared<MetadataReplicationBuffer>(buffer_options));
     MetadataReplicationController::Options options;
     options.peer_endpoint = config_.MetaReplicationPeerEndpoint();
     if (config_.MetaReplicationMulti()) {
@@ -285,7 +280,9 @@ bool Server::InitMetadataReplication() {
         metadata_campaign_eligible_.store(false);
         leader_elector_->SetCampaignEnabled(false);
     };
-    callbacks.validate_stream = [this](const auto &origin) { return ValidateReplicationStream(origin); };
+    callbacks.validate_stream = [this](const auto &origin, bool confirmed) {
+        return ValidateReplicationStream(origin, confirmed);
+    };
     callbacks.validate_handoff = [this](const auto &origin) { return ValidateMetadataHandoff(origin); };
     metadata_replication_ = std::make_shared<MetadataReplicationController>(std::move(options), std::move(callbacks));
     ConfigureMetadataRecovery();
@@ -364,16 +361,21 @@ bool Server::ValidateReplicationSource(const MetadataReplicationOrigin &origin) 
                                 bootstrap_owner == origin.source_id && bootstrap_epoch == origin.leader_epoch;
     if (!empty_baseline) {
         std::vector<MetadataReplicationOrigin> recovered;
-        if (!config_.MetaRecoveryEnabled() || metadata_replica_store_->GetHotOrigins(recovered) != EC_OK ||
-            cache_manager_->ValidateHotReplica(recovered) != EC_OK ||
-            std::none_of(recovered.begin(), recovered.end(), [&](const auto &value) {
-                return value.instance_id == origin.instance_id && value.source_id == origin.source_id &&
-                       value.history_id == origin.history_id && value.leader_epoch == origin.leader_epoch &&
-                       value.baseline_id == origin.baseline_id &&
-                       value.instance_generation == origin.instance_generation &&
-                       value.lane_count == origin.lane_count && value.hash_version == origin.hash_version &&
-                       value.registration_fingerprint == origin.registration_fingerprint;
-            })) {
+        if (!config_.MetaRecoveryEnabled() || metadata_replica_store_->GetHotOrigins(recovered) != EC_OK) {
+            return false;
+        }
+        // A recovered peer can extend the same live history with a registered
+        // empty instance. Never replace an existing instance's identity.
+        const auto existing = std::find_if(recovered.begin(), recovered.end(), [&](const auto &copy) {
+            return copy.instance_id == origin.instance_id;
+        });
+        if (existing == recovered.end()) {
+            if (!config_.NacosSingleStandby() || !SameHistory(recovered.front(), origin) ||
+                origin.instance_generation != origin.history_id + ":" + origin.instance_id ||
+                !ValidateRecoverySource(origin)) {
+                return false;
+            }
+        } else if (!SameOrigin(*existing, origin) || cache_manager_->ValidateHotReplica(recovered) != EC_OK) {
             return false;
         }
     }
@@ -425,7 +427,14 @@ bool Server::StartMetadataReplication() {
     metadata_history_id_ = base.history_id;
     base.leader_epoch = epoch;
     std::vector<MetadataReplicationOrigin> origins;
-    const auto prepared = indexers->PrepareHotReplicationSource(base, buffer, origins);
+    MetaIndexerManager::AddStream add_stream;
+    if (config_.NacosSingleStandby()) {
+        add_stream = [controller = std::weak_ptr(metadata_replication_), buffer](const auto &origin) {
+            const auto active = controller.lock();
+            return active && active->AddSourceStream({origin, buffer});
+        };
+    }
+    const auto prepared = indexers->PrepareHotReplicationSource(base, buffer, origins, std::move(add_stream));
     if (prepared != EC_OK) {
         KVCM_LOG_ERROR("metadata replication source preparation failed, ec=%d", prepared);
         return false;
@@ -761,7 +770,10 @@ ErrorCode Server::ReadMetadataReady(bool live,
 
 void Server::RefreshReplicaRoster(uint64_t epoch, const CoordinationBackend::ReplicaReady &ready) {
     const auto owner = leader_elector_->GetSelfNodeID();
-    if (ready.owner != owner || ready.epoch != epoch || !leader_elector_->IsServingEpoch(epoch)) {
+    if (config_.MetaReplicationMulti() && (ready.owner != owner || ready.epoch != epoch)) {
+        return;
+    }
+    if (!leader_elector_->IsServingEpoch(epoch)) {
         return;
     }
     const auto term = leader_elector_->CurrentTerm();
@@ -916,7 +928,19 @@ void Server::RefreshMetadataRole() {
             value->deadline_us = begin + ttl_ms * 1000 - config_.GetLeaderElectorLoopIntervalMs() * 1000;
             authority = std::move(value);
         }
-        std::atomic_store(&metadata_authority_, authority);
+        if (ready == EC_TIMEOUT && begin >= 0 && config_.GetCoordinationUri().rfind("nacos://", 0) == 0) {
+            // Preserve only the remaining validation window of an established stream.
+            // Never extend its deadline or restore an authority superseded during the read.
+            auto previous = std::atomic_load(&metadata_authority_);
+            if (previous && !previous->stream_only) {
+                auto stream = std::make_shared<MetadataAuthority>(*previous);
+                stream->stream_only = true;
+                std::atomic_compare_exchange_strong(
+                    &metadata_authority_, &previous, std::shared_ptr<const MetadataAuthority>(std::move(stream)));
+            }
+        } else {
+            std::atomic_store(&metadata_authority_, authority);
+        }
         // Recovery may hold the mutex below. Revoke a superseded grant before trying it.
         const auto &granted = metadata_read_authority_;
         if (!authority || !granted || granted->epoch != epoch || granted->source_id != owner ||
@@ -927,10 +951,9 @@ void Server::RefreshMetadataRole() {
         if (role == MetadataRole::kServing) {
             const auto serving_epoch = leader_elector_->ServingEpoch();
             if (serving_epoch != 0) {
-                if (config_.MetaReplicationMulti()) {
-                    if (ready == EC_OK) {
-                        RefreshReplicaRoster(serving_epoch, roster);
-                    }
+                if ((config_.MetaReplicationMulti() && ready == EC_OK) ||
+                    (config_.NacosSingleStandby() && !registry_manager_->ReplicaRetirements().empty())) {
+                    RefreshReplicaRoster(serving_epoch, roster);
                 }
                 CheckStalledPrimary(serving_epoch, roster);
                 std::lock_guard lock(metadata_background_mutex_);
@@ -1073,14 +1096,14 @@ void Server::RefreshMetadataRole() {
     }
 }
 
-bool Server::ValidateReplicationStream(const MetadataReplicationOrigin &origin) const {
+bool Server::ValidateReplicationStream(const MetadataReplicationOrigin &origin, bool existing_stream) const {
     const auto authority = std::atomic_load(&metadata_authority_);
     const auto role = metadata_role_.load();
     const auto now = leader_elector_->GetLeaseClockTimeUs();
     return now >= 0 && !stop_.load() && role != MetadataRole::kPromoting && role != MetadataRole::kServing &&
            role != MetadataRole::kNeedsRecovery && authority && authority->source_id == origin.source_id &&
            authority->history_id == origin.history_id && authority->epoch == origin.leader_epoch &&
-           now < authority->deadline_us;
+           (existing_stream || !authority->stream_only) && now < authority->deadline_us;
 }
 
 bool Server::ValidateMetadataHandoff(const MetadataReplicationOrigin &origin) {

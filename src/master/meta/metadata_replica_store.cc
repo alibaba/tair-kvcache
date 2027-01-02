@@ -96,13 +96,6 @@ private:
     std::unique_ptr<QueryExecutor> executor_;
 };
 
-bool SameOrigin(const MetadataReplicationOrigin &a, const MetadataReplicationOrigin &b) {
-    return a.group_id == b.group_id && a.source_id == b.source_id && a.history_id == b.history_id &&
-           a.instance_id == b.instance_id && a.instance_generation == b.instance_generation &&
-           a.baseline_id == b.baseline_id && a.leader_epoch == b.leader_epoch && a.lane_count == b.lane_count &&
-           a.hash_version == b.hash_version && a.registration_fingerprint == b.registration_fingerprint;
-}
-
 using Usage = std::array<uint64_t, static_cast<size_t>(DataStorageType::COUNT)>;
 void AdjustLocationUsage(const CacheLocationConstPtr &location, Usage &usage, bool remove) {
     if (!location) {
@@ -398,10 +391,8 @@ MetadataReplicaStore::~MetadataReplicaStore() { Stop(); }
 ErrorCode MetadataReplicaStore::OpenInstance(const MetadataReplicationOrigin &origin,
                                              const std::function<bool()> &admitted) noexcept {
     try {
-        if (origin.instance_id.empty() || origin.instance_generation.empty() || origin.group_id.empty() ||
-            origin.baseline_id.empty() || origin.source_id.empty() || origin.history_id.empty() ||
-            origin.leader_epoch == 0 || origin.lane_count == 0 || origin.lane_count > 2048 ||
-            origin.hash_version != 1 || impl_->invalid_sync_option || impl_->replica_queue_wait_ms > MetaRocksBackend::kMaxReplicaQueueWaitMs) {
+        if (!ValidOrigin(origin) || impl_->invalid_sync_option ||
+            impl_->replica_queue_wait_ms > MetaRocksBackend::kMaxReplicaQueueWaitMs) {
             return EC_BADARGS;
         }
         if (const auto existing = impl_->CheckOpen(origin)) {
@@ -734,10 +725,7 @@ ErrorCode MetadataReplicaStore::BeginRecovery(const MetadataReplicationOrigin &o
                                               const std::vector<uint64_t> &start,
                                               const std::string &token) noexcept {
     try {
-        if (origin.instance_id.empty() || origin.instance_generation.empty() || origin.group_id.empty() ||
-            origin.baseline_id.empty() || origin.source_id.empty() || origin.history_id.empty() ||
-            origin.registration_fingerprint.empty() || origin.leader_epoch == 0 || origin.lane_count == 0 ||
-            origin.lane_count > 2048 || origin.hash_version != 1 || start.size() != origin.lane_count ||
+        if (!ValidOrigin(origin) || origin.registration_fingerprint.empty() || start.size() != origin.lane_count ||
             token.empty() || token.size() > 256 || impl_->options.recovery_scan_batch_size == 0 ||
             impl_->options.recovery_scan_batch_size > 65536 || impl_->options.recovery_scan_workers == 0 ||
             impl_->options.recovery_scan_workers > MetaRocksBackend::kMaxRecoveryScanWorkers ||
