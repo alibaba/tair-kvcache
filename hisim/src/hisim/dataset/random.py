@@ -15,7 +15,9 @@ class RandomIDsDataset(BaseDataset):
             start, stop, step = index.indices(len(self))
             return [self[i] for i in range(start, stop, step)]
 
-        if index >= len(self):
+        if index < 0:
+            index += len(self)
+        if index < 0 or index >= len(self):
             raise IndexError
 
         min_id, max_id = (
@@ -82,7 +84,9 @@ class IdenticalIDsDataset(BaseDataset):
             start, stop, step = index.indices(len(self))
             return [self[i] for i in range(start, stop, step)]
 
-        if index >= len(self):
+        if index < 0:
+            index += len(self)
+        if index < 0 or index >= len(self):
             raise IndexError
 
         req_id = int(self.tokenizer.vocab_size * 0.5)  # avoid the special tokens.
