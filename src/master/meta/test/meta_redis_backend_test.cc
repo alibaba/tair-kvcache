@@ -105,6 +105,7 @@ TEST_F(MetaRedisBackendTest, TestInvalidClientPoolSize) {
     ASSERT_EQ(EC_OK, meta_redis_backend_->Init("instance_0", meta_storage_backend_config_));
     // open first
     ASSERT_EQ(EC_OK, meta_redis_backend_->Open());
+    EXPECT_EQ(32, meta_redis_backend_->client_pool_->max_pool_size_);
     ASSERT_EQ(0, meta_redis_backend_->client_pool_->pool_state_->AllClientSize());
     ASSERT_EQ(EC_OK, meta_redis_backend_->Close());
 }

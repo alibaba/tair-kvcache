@@ -412,8 +412,8 @@ TEST_F(ServerConfigTest, TestSimple) {
         ASSERT_EQ(60000, config.GetCacheReclaimerInflightDeleteTimeoutMs());
         EXPECT_EQ(50, config.GetFreeBusyInitialBackoffMs());
         EXPECT_EQ(5000u, config.GetDeleteLimits().max_backoff_ms);
-        EXPECT_EQ(512ULL << 20, config.GetFreeBusyRetryMemoryLimitBytes());
-        EXPECT_EQ(512ULL << 20, config.GetDeleteLimits().retry_memory_bytes);
+        EXPECT_EQ(1ULL << 30, config.GetFreeBusyRetryMemoryLimitBytes());
+        EXPECT_EQ(1ULL << 30, config.GetDeleteLimits().retry_memory_bytes);
         ASSERT_EQ(300000, config.GetCacheReclaimerPendingLocationLimitPerGroupType());
         ASSERT_EQ(2ULL * 1024 * 1024 * 1024 * 1024, config.GetCacheReclaimerPendingBytesLimitPerGroupType());
         ASSERT_EQ(1024, config.GetCacheReclaimerPendingDeleteHandlerLimit());
@@ -1077,6 +1077,22 @@ TEST_F(ServerConfigTest, MetricsPrefixUsesEnvironmentPrecedence) {
         ASSERT_TRUE(config.Parse("", {}));
         EXPECT_EQ("from_dotted", config.metrics_prefix());
         EXPECT_EQ("from_dotted", config.prometheus_prefix());
+    }
+}
+
+TEST_F(ServerConfigTest, TestReclaimParallelism) {
+    ServerConfig defaults;
+    ASSERT_TRUE(defaults.Parse("", {}));
+    EXPECT_EQ(4u, defaults.GetCacheReclaimerCronThreadCount());
+    EXPECT_EQ(32u, defaults.GetCacheReclaimerWorkerSize());
+    ServerConfig configured;
+    ASSERT_TRUE(configured.Parse(
+        "", {{"kvcm.cache_reclaimer.cron_thread_count", "1"}, {"kvcm.cache_reclaimer.worker_size", "16"}}));
+    EXPECT_EQ(1u, configured.GetCacheReclaimerCronThreadCount());
+    EXPECT_EQ(16u, configured.GetCacheReclaimerWorkerSize());
+    for (const auto &value : {"0", "-1", "1.5", "33", "2x", "18446744073709551616"}) {
+        ServerConfig invalid;
+        EXPECT_FALSE(invalid.Parse("", {{"kvcm.cache_reclaimer.cron_thread_count", value}}));
     }
 }
 

@@ -2825,6 +2825,10 @@ ErrorCode MetaIndexer::SampleReclaimKeys(RequestContext *request_context,
     return ec;
 }
 
+bool MetaIndexer::SupportsParallelReclaimSampling(bool index_only) const noexcept {
+    return !backend_manager_ || backend_manager_->SupportsParallelReclaimSampling(index_only);
+}
+
 bool MetaIndexer::PreferSingleTaskReclaimSampling(bool index_only) const noexcept {
     return backend_manager_ && backend_manager_->PreferSingleTaskReclaimSampling(index_only);
 }
@@ -2837,13 +2841,14 @@ ErrorCode MetaIndexer::SampleReclaimCandidates(RequestContext *request_context,
                                                const int64_t count,
                                                ReclaimCandidateVector &out_candidates,
                                                bool require_read_success,
-                                               bool index_only) const noexcept {
+                                               bool index_only,
+                                               ReclaimShardPartition partition) const noexcept {
     out_candidates.clear();
     if (count > 0) {
         out_candidates.reserve(static_cast<size_t>(count));
     }
     const ErrorCode ec = backend_manager_->SampleReclaimCandidates(
-        request_context, count, out_candidates, require_read_success, index_only);
+        request_context, count, out_candidates, require_read_success, index_only, partition);
     if (ec != EC_OK) {
         KVCM_LOG_ERROR("instance[%s] meta indexer sample reclaim candidates failed, count[%lu] candidate size[%lu]",
                        instance_id_.c_str(),

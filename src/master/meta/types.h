@@ -35,6 +35,12 @@ using KeyVector = std::vector<KeyType>;
 // still reference the old `KeyTypeVec` spelling.
 using KeyTypeVec = KeyVector;
 
+// Interleaved LRU shards owned by one local sampling task.
+struct ReclaimShardPartition {
+    uint32_t index{0};
+    uint32_t count{1};
+};
+
 // A key selected for LRU reclamation together with the access timestamp used
 // to rank it. A zero timestamp means that the backend could not provide a
 // usable value; callers preserve the historical best-effort behavior by

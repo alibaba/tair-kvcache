@@ -22,6 +22,12 @@ bool CacheReclaimStrategy::FromRapidValue(const rapidjson::Value &rapid_value) {
         return false;
     }
     set_group_lru_location_read_batch_size(static_cast<uint32_t>(batch_size));
+    uint64_t max_slices = 0;
+    KVCM_JSON_GET_DEFAULT_MACRO(rapid_value, "max_slices_per_group", max_slices, uint64_t{0});
+    if (max_slices > kMaxSlicesPerGroup) {
+        return false;
+    }
+    set_max_slices_per_group(static_cast<uint32_t>(max_slices));
     return true;
 }
 
@@ -35,6 +41,7 @@ void CacheReclaimStrategy::ToRapidWriter(rapidjson::Writer<rapidjson::StringBuff
     Put(writer, "delay_before_delete_ms", delay_before_delete_ms_);
     Put(writer, "instance_reclaim_budget_policy", instance_reclaim_budget_policy_);
     Put(writer, "group_lru_location_read_batch_size", group_lru_location_read_batch_size_);
+    Put(writer, "max_slices_per_group", max_slices_per_group_);
 }
 
 bool CacheReclaimStrategy::ValidateRequiredFields(std::string &invalid_fields) const {
@@ -59,6 +66,10 @@ bool CacheReclaimStrategy::ValidateRequiredFields(std::string &invalid_fields) c
         group_lru_location_read_batch_size_ > kMaxGroupLruLocationReadBatchSize) {
         valid = false;
         local_invalid_fields += "{group_lru_location_read_batch_size}";
+    }
+    if (max_slices_per_group_ == 0 || max_slices_per_group_ > kMaxSlicesPerGroup) {
+        valid = false;
+        local_invalid_fields += "{max_slices_per_group}";
     }
     if (!valid) {
         invalid_fields += "{CacheReclaimStrategy: " + local_invalid_fields + "}";

@@ -675,6 +675,16 @@ public:
         return EC_OK;
     }
 
+    ErrorCode SampleReclaimPartition(RequestContext *context,
+                                     int64_t count,
+                                     ReclaimCandidateVector &out,
+                                     bool strict,
+                                     ReclaimShardPartition partition) noexcept override {
+        last_partition = partition;
+        return SampleReclaimCandidates(context, count, out, strict);
+    }
+    ReclaimShardPartition last_partition;
+
     int calls() const { return calls_; }
     std::vector<bool> read_modes;
     int timestamp_lookup_calls() const { return timestamp_lookup_calls_; }
@@ -1565,6 +1575,14 @@ TEST_F(MetaStorageBackendManagerTest, ReclaimScopeDeterminesSamplingSourceDuring
     ASSERT_EQ(EC_OK, mgr.SampleReclaimCandidates(nullptr, 1, candidates, true, /*index_only=*/true));
     ASSERT_EQ(1u, candidates.size());
     EXPECT_EQ(22, candidates.front().key);
+    ASSERT_TRUE(mgr.SupportsParallelReclaimSampling(/*index_only=*/true));
+    ASSERT_EQ(EC_OK, mgr.SampleReclaimCandidates(nullptr, 1, candidates, true, /*index_only=*/true, {1, 2}));
+    ASSERT_EQ(1u, candidates.size());
+    EXPECT_EQ(22, candidates.front().key);
+    const auto &local = static_cast<RecordingReclaimBackend &>(*mgr.cache_backend_);
+    EXPECT_EQ(1u, local.last_partition.index);
+    EXPECT_EQ(2u, local.last_partition.count);
+    EXPECT_TRUE(local.read_modes.back());
     cache->Erase("held");
     group->Refresh();
     ASSERT_EQ(EC_OK, mgr.SampleReclaimCandidates(nullptr, 1, candidates));
@@ -2306,6 +2324,7 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverConfigurationBounds) {
         EXPECT_EQ(expected_mb * 1024 * 1024, recoverer->max_bytes_per_sec_);
     };
     check("async_redis", "", nullptr, nullptr, nullptr, nullptr, 16, 4096, 256, 48);
+    check("async_redis", "", "32", nullptr, nullptr, nullptr, 32, 4096, 256, 48);
     check("redis", "&client_max_pool_size=2147483647", nullptr, nullptr, nullptr, nullptr, 16, 4096, 256, 48);
     check("redis", "&client_max_pool_size=2147483647", "100", "20000", "4096", "10241", 32, 16384, 2048, 10240);
     check("async_redis", "&client_max_pool_size=2", "0", "-1", "0", "-1", 1, 1, 1, 0);
@@ -2313,7 +2332,7 @@ TEST_F(MetaStorageBackendManagerTest, TestRecoverConfigurationBounds) {
     check("redis", "&client_max_pool_size=2", "8", "7", "3", "1", 2, 7, 3, 1);
     check("async_redis", "&client_max_pool_size=4", "8", "7", "3", "48", 4, 7, 3, 48);
     check("async_redis", "&client_max_pool_size=16", "32", "bad", "bad", "bad", 16, 4096, 256, 48);
-    check("redis", "&client_max_pool_size=0", "32", "7", "3", nullptr, 16, 7, 3, 48);
+    check("redis", "&client_max_pool_size=0", "32", "7", "3", nullptr, 32, 7, 3, 48);
 }
 
 TEST_F(MetaStorageBackendManagerTest, TestRecoverEstimateBatchBytes) {
